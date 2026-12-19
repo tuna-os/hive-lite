@@ -4127,6 +4127,32 @@ func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
+// The merge gate is refused as conflicting, yet the base is already in the
+// head: each round resets nothing and the rounds count until the bead parks
+// (hive-lite#34, merge-gate path).
+func TestMergeGateAlreadyMergedConflictIsBounded(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	oldHead := pr.Head.SHA
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "success") // base is merged in; CI green; GitHub still refuses
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason does not say the base is merged in: %+v", b)
+			}
+			return
+		}
+	}
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
 // GitHub refused the merge for a reason the next tick cannot change (a
 // ruleset counting an older failed run of a required check): the merge
 // waits mergeRetryWait before it asks again. installer#442 was refused 202

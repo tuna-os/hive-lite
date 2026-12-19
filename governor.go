@@ -584,6 +584,18 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	return candidate{}, false
 }
 
+// baseMergedLoop: the last conflict round found the base already merged in and
+// GitHub still refuses the merge. Once those rounds used up max_retries the
+// bead goes to a person (or the decider) instead of cycling again. It reports
+// whether it parked the bead.
+func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead) bool {
+	if b.LastError != errBaseMerged || b.Retries < g.cfg.Governor.MaxRetries {
+		return false
+	}
+	g.escalate(ctx, b, fmt.Sprintf("%s (%d rounds)", errBaseMerged, b.Retries))
+	return true
+}
+
 // queuedMark records "enqueued at this head, at this time" in last_error.
 func queuedMark(sha string) string {
 	return fmt.Sprintf("in merge queue @%s since %d", sha, time.Now().Unix())
@@ -796,6 +808,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		if errors.Is(err, errConflict) {
 			// approved, but it conflicts with the base: a conflict round, then
 			// the normal gate (CI and review of the merged head)
+			if g.baseMergedLoop(ctx, b) {
+				return nil
+			}
 			b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
 			log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, pr.Number)
 			return nil
@@ -1215,7 +1230,16 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				b.LastError = queuedMark(p.Head.SHA)
 			} else if errors.Is(err, errConflict) {
 				log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, b.PR)
-				b.Stage, b.LastError, b.Retries, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0, 0 // approved: only the conflict is left
+				if g.baseMergedLoop(ctx, b) {
+					_ = g.store.Save(b)
+					continue
+				}
+				// approved: only the conflict is left. Rounds that found the
+				// base already merged in keep their count.
+				if b.LastError != errBaseMerged {
+					b.Retries = 0
+				}
+				b.Stage, b.LastError, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0
 			} else if err != nil {
 				log.Printf("%s: merge: %v", b.ID, err)
 				b.LastError = "merge: " + err.Error()
