@@ -1878,6 +1878,7 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{ID: 9102, Body: "Ruling: stays open.\n\n<!-- hive-decider -->", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "NONE"},
 		{ID: 9103, Body: "Needs a decision.\n\n-- hive: backend=claude model=x", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "NONE"},
 		{ID: 9005, Body: `Use "ok" on the 5" screen; close this audit.`, User: User{"owner"}, AuthorAssociation: "OWNER"},
+		{ID: 9006, Body: `- comment issuecomment-1: Everything merged (#42, #55, #59); next step "run the filer"`, User: User{"owner"}, AuthorAssociation: "OWNER"},
 	}
 	r.tick(t)
 	b := r.bead(t, 7)
@@ -1905,6 +1906,11 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9001", `maintainer said ""fabricated quote""`, false},
 		{"issuecomment-9001", `maintainer said "foo\\" ; "fabricated quote"`, false},
 		{"issuecomment-9005", `maintainer said "close this audit" and "5\""`, true},
+		{"issuecomment-9006", `maintainer said "comment issuecomment-1: "Everything merged (#42, #55, #59)"; next step "run the filer` + "`" + `""`, false},
+		{"issuecomment-9006", `maintainer said "next step \"run the filer\""`, true},
+		{"issuecomment-9006", `maintainer said "Everything merged ("fabricated` + "`" + `")"`, false},
+		{"issuecomment-9001", `maintainer said ""fabricated.""`, false},
+		{"issuecomment-9001", `maintainer said ""fabricated` + "`" + `""`, false},
 		{"issuecomment-9002", "the maintainer approved closing it", false},
 		{"issuecomment-9002", "a user asked to close it", true},
 		{"issuecomment-9002", "a user (not a maintainer) commented on the decision", true},
