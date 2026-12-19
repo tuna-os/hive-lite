@@ -3347,7 +3347,7 @@ func TestRunThatPublishesIsRefused(t *testing.T) {
 		{RunSpec{Workflow: "missing.yml"}, false},
 	} {
 		spec := tc.spec
-		if why := checkRun(&spec, dir, "main", pr, false); (why == "") != tc.ok {
+		if why := checkRun(&spec, dir, "main", pr, false, pacConf{Prefix: defaultPaCPrefix}); (why == "") != tc.ok {
 			t.Errorf("%+v: ok=%v want %v (%s)", tc.spec, why == "", tc.ok, why)
 		}
 	}
@@ -3534,14 +3534,14 @@ func TestRunMayPublishWhenAllowed(t *testing.T) {
 	os.MkdirAll(wf, 0o755)
 	os.WriteFile(filepath.Join(wf, "build.yml"), []byte("on:\n  workflow_dispatch:\n    inputs:\n      publish:\n        type: boolean\njobs:\n  b:\n    steps:\n      - run: podman push x\n"), 0o644)
 	ok := RunSpec{Workflow: "build.yml", Dispatch: true, Inputs: map[string]string{"publish": "true"}}
-	if why := checkRun(&ok, dir, "main", nil, true); why != "" {
+	if why := checkRun(&ok, dir, "main", nil, true, pacConf{Prefix: defaultPaCPrefix}); why != "" {
 		t.Fatalf("an allowed publish was refused: %s", why)
 	}
-	if why := checkRun(&ok, dir, "main", nil, false); why == "" {
+	if why := checkRun(&ok, dir, "main", nil, false, pacConf{Prefix: defaultPaCPrefix}); why == "" {
 		t.Fatal("a publish was allowed without allow_publish")
 	}
 	bad := RunSpec{Workflow: "build.yml", Dispatch: true, Inputs: map[string]string{"nope": "1"}}
-	if why := checkRun(&bad, dir, "main", nil, true); why == "" {
+	if why := checkRun(&bad, dir, "main", nil, true, pacConf{Prefix: defaultPaCPrefix}); why == "" {
 		t.Fatal("an undeclared input passed")
 	}
 }
@@ -5127,10 +5127,10 @@ func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, ".tekton"), 0o755)
 	os.WriteFile(filepath.Join(dir, ".tekton", "lint.yaml"), []byte("kind: PipelineRun\nmetadata:\n  name: tunaos-lint\n  annotations:\n    a: b\nspec: {}\n"), 0o644)
 	spec := RunSpec{Workflow: ".tekton/lint.yaml"}
-	if why := checkRun(&spec, dir, "main", &pr.PRState, false); why != "" || spec.Check != "tunaos-lint" {
+	if why := checkRun(&spec, dir, "main", &pr.PRState, false, pacConf{Prefix: defaultPaCPrefix}); why != "" || spec.Check != "tunaos-lint" {
 		t.Fatalf("PaC target: refused %q, check %q", why, spec.Check)
 	}
-	if why := checkRun(&RunSpec{Workflow: ".tekton/missing.yaml"}, dir, "main", &pr.PRState, false); why == "" {
+	if why := checkRun(&RunSpec{Workflow: ".tekton/missing.yaml"}, dir, "main", &pr.PRState, false, pacConf{Prefix: defaultPaCPrefix}); why == "" {
 		t.Fatal("a missing .tekton file was accepted")
 	}
 	ctx := context.Background()
@@ -5152,5 +5152,33 @@ func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
 	r.fk.checks[pr.Head.SHA] = "pac-new"
 	if res := r.a.gov.followPaC(ctx, b, p); !strings.Contains(res, "tunaos-lint: completed success") {
 		t.Fatalf("the re-run's result: %q", res)
+	}
+}
+
+// The Pipelines-as-Code app id and check prefix come from [forge]: with no app
+// id a check is recognized by its name prefix only; with one, by the app too.
+func TestIsPaCCheckConfigurable(t *testing.T) {
+	byApp := CheckRun{Name: "other", App: &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{ID: 42}}
+	byName := CheckRun{Name: "Tekton / lint"}
+	none := pacConf{Prefix: "Tekton / "}
+	if isPaCCheck(byApp, "", none) {
+		t.Error("no app id set: a check was recognized by its app")
+	}
+	if !isPaCCheck(byName, "", none) || !isPaCCheck(byName, "lint", none) {
+		t.Error("a check with the configured prefix was not recognized")
+	}
+	if isPaCCheck(CheckRun{Name: "Pipelines as Code CI / lint"}, "", none) {
+		t.Error("the default prefix matched a custom-prefix config")
+	}
+	withApp := pacConf{AppID: 42, Prefix: "Tekton / "}
+	if !isPaCCheck(byApp, "", withApp) {
+		t.Error("app id set: a check by that app was not recognized")
+	}
+	var c Config
+	if c.PaC().Prefix != defaultPaCPrefix || c.PaC().AppID != 0 {
+		t.Errorf("defaults: %+v", c.PaC())
 	}
 }
