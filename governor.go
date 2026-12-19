@@ -586,7 +586,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 
 // baseMergedLoop: the last conflict round found the base already merged in and
 // GitHub still refuses the merge. Once those rounds used up max_retries the
-// bead goes to a person (or the decider) instead of cycling again. It reports
+// bead goes to a person instead of cycling again. It reports
 // whether it parked the bead.
 func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead) bool {
 	if b.LastError != errBaseMerged || b.Retries < g.cfg.Governor.MaxRetries {
@@ -773,6 +773,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 	case "MERGE":
 		// A ruling to merge supersedes any earlier direction: nothing is left
 		// for the worker unless the merge itself needs a conflict round.
+		// A bead parked because the base is already merged in must not get a
+		// fresh round budget: park left that reason in last_error.
+		baseMerged := strings.HasPrefix(b.LastError, errBaseMerged)
 		b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, 0, 0
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
 			// the gate passed but this head lacks both reviews: send it to
@@ -808,7 +811,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		if errors.Is(err, errConflict) {
 			// approved, but it conflicts with the base: a conflict round, then
 			// the normal gate (CI and review of the merged head)
-			if g.baseMergedLoop(ctx, b) {
+			if baseMerged {
+				// a conflict round cannot help: the base is already in the head
+				g.escalate(ctx, b, fmt.Sprintf("%s: the decider ruled MERGE but GitHub still refuses it", errBaseMerged))
 				return nil
 			}
 			b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)

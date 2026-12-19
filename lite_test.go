@@ -4428,3 +4428,23 @@ func TestFollowUpForRepoWithIssuesOffIsFiledInSource(t *testing.T) {
 		t.Fatalf("follow-up not filed in the source repo with its real home: %+v", got)
 	}
 }
+
+// A bead parked because the base is already merged in must not get a fresh
+// round budget from a decider MERGE ruling that GitHub still refuses as
+// conflicting: it goes to a person (hive-lite#34, decider path).
+func TestDeciderMergeAlreadyMergedConflictEscalates(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	r.fk.conflict = true
+	b := r.bead(t, 7)
+	b.LastError = errBaseMerged + " (3 rounds at abc)" // as park leaves it
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "already merged in") {
+		t.Fatalf("not escalated: %+v", b)
+	}
+}
