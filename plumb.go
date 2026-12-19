@@ -300,7 +300,8 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 				break
 			}
 			j := jobs.Jobs[i]
-			if l, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, j.ID), 2500); err == nil {
+			if l, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, j.ID), 8<<20); err == nil {
+				l = failureExcerpt(l, 2500)
 				fmt.Fprintf(&s, "\n\nLog tail of %s (%s):\n```\n%s\n```", j.Name, j.Conclusion, fence(l))
 			}
 		}
