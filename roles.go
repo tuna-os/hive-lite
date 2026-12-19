@@ -61,6 +61,7 @@ var deciderSchema = json.RawMessage(`{
     "direction":    {"type": "string"},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "keep_issue_open": {"type": "boolean"},
+    "who":          {"type": "string", "enum": ["owner", "operator"]},
     "follow_ups":   {"type": "array", "items": {"type": "object", "required": ["repo", "title", "body"],
                      "properties": {"repo":        {"type": "string"},
                                     "title":       {"type": "string"},
@@ -90,6 +91,7 @@ type Decision struct {
 	Direction   string     `json:"direction"`
 	CloseReason string     `json:"close_reason"`
 	KeepOpen    bool       `json:"keep_issue_open"` // the open PR must not close the issue
+	Who         string     `json:"who,omitempty"`   // ESCALATE: "owner" or "operator"
 	Until       string     `json:"until,omitempty"` // WAIT_UNTIL: RFC 3339 date to check back
 	Then        string     `json:"then,omitempty"`  // WAIT_UNTIL: what to check when the date arrives
 	FollowUps   []FollowUp `json:"follow_ups,omitempty"`
@@ -191,12 +193,21 @@ What the control plane and the worker can and cannot do (rule within this):
   closing keywords for the issue to "Refs #<issue>" itself. Never direct the worker to do it.
 - When remaining work belongs in another managed repository (listed below), include
   "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": true | false}]
-  (at most 10, on DIRECT, MERGE, CLOSE_ISSUE, or ESCALATE). Set "actionable": true only when an
+  (at most 10, on DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE). Set "actionable": true only when an
   agent can do that follow-up in that repository (it gets stage/010-actionable); otherwise omit it
   or set false. hive-lite links each new issue back to this issue, deduplicates retries, and
   comments here with what was filed; it refuses any repo outside the managed rosters. If nothing
   is left in this repo once the follow-ups are filed, rule CLOSE_ISSUE (or MERGE without
-  keep_issue_open); if work remains here too, rule DIRECT or MERGE with keep_issue_open: true.
+  keep_issue_open); if work remains here too, rule DIRECT or MERGE with keep_issue_open: true;
+  if this issue must wait for the follow-ups to land, rule WAIT_UNTIL with them. Never ESCALATE
+  because another managed repository must be edited: that is what follow_ups are for.
+- Full job logs, artifacts, cache usage and check-run output are readable through the GitHub
+  API (a RUN reports them to you): never escalate for access to them.
+- A live desktop session, a portal dialog or a two-machine network test runs in a VM (KubeVirt
+  or corral on the cluster), and a GPU runner set exists (tuna-iso-gpu). Physical hardware means
+  a named device the maintainer holds, nothing less.
+- When directing a workflow change, prefer GITHUB_TOKEN with the narrowest "permissions:". A
+  new secret is an owner ask: choose it only if no existing token works.
 - A PR that conflicts with its base is rebased by hive-lite itself (it merges the base in and the
   worker resolves the markers). Never DIRECT a rebase; rule on the change itself.
 - "CI on the head" counts only the checks that gate the merge. A check listed under "CI checks
@@ -240,13 +251,22 @@ Rule exactly one way:
   ".tekton/<file>.yaml" (dispatch false, no inputs). hive-lite comments "/retest <pipelinerun>"
   on the PR and waits for that check to finish on the head.
 - WAIT_UNTIL: the work so far is in place and the item only needs time to pass before a check or
-  measurement (such as a 7- or 14-day before/after comparison). Give "until" (an RFC 3339
+  measurement (such as a 7- or 14-day before/after comparison), or the only remaining step waits
+  on something else: another issue or PR, a release or image, an upstream fix, or a maintainer's
+  DEFER or "wait for X". Waiting is never a reason to ESCALATE, and a maintainer's answer to wait
+  is final: do not ask again. Give "until" (an RFC 3339
   timestamp in the future, at most 30 days ahead) and "then" (what to check when that date
   arrives — often a RUN to take the measurement). It rests without using a ruling and comes back
   to you on that date with your note.
-- ESCALATE: only when no ruling can move it: it needs physical hardware or a person's account,
-  secrets hive-lite cannot hold, spending money, or a legal or licensing call. Even then prefer
-  DIRECT with the reversible slice that can be done now.
+- ESCALATE: only when no ruling can move it, and say who: "who": "owner" | "operator".
+  "owner" is only for: the maintainer's personal accounts or consoles (registering an OAuth app,
+  billing, paid services), creating or adding a secret or key, org-admin settings, a product or
+  policy choice he has not made, physical hardware he holds, text posted upstream (hivecommons)
+  or representing the project to a third party, or a legal or licensing call.
+  "operator" is any other person's step: a workflow-security or guarded-path review, an admin
+  merge, retargeting a PR's base, cluster or host access, a live test in a VM, closing or merging
+  PRs that a decided checklist names, rulesets. Even then prefer DIRECT with the reversible slice
+  that can be done now.
 
 Evidence (required for every ruling except ESCALATE): list what your ruling rests on, as items
 hive-lite can check before it acts. A ruling whose evidence does not check out is rejected.
@@ -285,6 +305,7 @@ Your final message must be only this JSON object:
    "direction": "<for DIRECT>", "run": {"workflow": "...", "dispatch": true | false},
    "until": "<RFC 3339 for WAIT_UNTIL>", "then": "<what to check for WAIT_UNTIL>",
    "close_reason": "completed" | "not_planned", "keep_issue_open": true | false,
+   "who": "<for ESCALATE: owner | operator>",
    "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": false}],
    "rationale": "<1-3 sentences, public>",
    "evidence": [{"kind": "...", "ref": "...", "claim": "..."}]}
@@ -1209,9 +1230,12 @@ var (
 	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv)`)
 	// agentSigRE spots a comment an agent posted from a person's account:
 	// the full hive's contributor footer and its <!-- hive-decider -->,
-	// <!-- hive:… --> markers (docs#906), or hive-lite's own marker.
+	// <!-- hive:… --> markers (docs#906), hive-lite's own marker, or the
+	// board deliberation posted as "Deliberated on James's behalf (hive-lite
+	// board): verdict ..." (ohio#82: read as his answer, it re-queued the
+	// item minutes later).
 	agentWordRE = regexp.MustCompile(`(?i)\b(agent|bot|hive|decider|automat)`)
-	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]`)
+	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]|^Deliberated on \S+ behalf`)
 )
 
 func prNumber(pr *PRState) int {
@@ -1535,7 +1559,7 @@ func checkFollowUps(cfg *Config, d *Decision) string {
 		return ""
 	}
 	if d.Decision == "RUN" {
-		return "RUN cannot file follow-up issues; rule DIRECT, MERGE, CLOSE_ISSUE, or ESCALATE"
+		return "RUN cannot file follow-up issues; rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL, or ESCALATE"
 	}
 	if len(d.FollowUps) > maxFollowUps {
 		return fmt.Sprintf("too many follow-up issues (%d, max %d)", len(d.FollowUps), maxFollowUps)
