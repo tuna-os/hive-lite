@@ -178,6 +178,13 @@ If the pilot proves out, hive-lite's sessions could move to it later. That would
 - **Muse MCP clients** need `HIVE_SPOKES` once #28 is in.
 - **Archiving repos:** James asked for abandoned repos to be archived. A candidate list is waiting on his OK; nothing has been archived.
 
+## Deploys are manual until the open fixes merge (2026-12-19 07:40)
+
+- **`hive-lite-deploy.timer` is stopped.** After #30 merged, it rebuilt `main` and dropped the unmerged fixes from school.
+- **Both spokes run the `combined` branch** (cf7cb2e): `main` plus #32, #33, #36, #40 and #41. Background jobs merge each PR as soon as its CI turns green.
+- **After each merge:** rebuild `combined` from `origin/main` plus whatever is still unmerged, then deploy it (school: `~/.local/bin/hive-lite`; reef: image import plus `kubectl set image`).
+- **When all five are in `main`:** `systemctl --user start hive-lite-deploy.timer`. The deployer then covers school; reef still needs the image step.
+
 ## reef runs in Kubernetes (since 2026-12-19 07:15 UTC, tuna-os/hive#378)
 
 - **Where:** reef runs on karnataka as Deployment `hive-lite/hive-lite-reef`. Its sessions run as crux kubejob Jobs (`engine = "kube"`, PR #40) inside the namespace quota.
