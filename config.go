@@ -35,6 +35,10 @@ type Config struct {
 		Actionable string `toml:"actionable"`
 		Hold       string `toml:"hold"`
 		NeedsHuman string `toml:"needs_human"`
+		// Operator: the label for work a person must do that is not the
+		// owner's call (a guarded-path review, an admin merge, a VM test,
+		// host access). It stays off the owner's queue and board.
+		Operator string `toml:"operator"`
 		// Extra labels put on every PR hive-lite opens, in the same write as
 		// the hold label. Beside a full hive on the same App, its pause label
 		// (hive-pause/<hive>) keeps the hive from adopting hive-lite's PRs.
@@ -58,6 +62,9 @@ type Config struct {
 		// QueueProject: the title of the org project board that lists every
 		// queued item (created on first use). Empty: no board.
 		QueueProject string `toml:"queue_project"`
+		// OperatorProject: the board for operator escalations, if any.
+		// Empty: operator items go on no board (never the owner's).
+		OperatorProject string `toml:"operator_project"`
 		// AllowPublish: a RUN may dispatch a run that publishes (the maintainer,
 		// 2026-12-18: "hive-lite can publish without my approval"). Off by
 		// default: RUN then refuses any run that publishes.
@@ -67,7 +74,7 @@ type Config struct {
 		// default: workflows are then a denied path. deny_paths still wins.
 		AllowWorkflows bool `toml:"allow_workflows"`
 		// GuardedPaths: "owner/repo:path" prefixes hive-lite never merges a
-		// change to; such a PR goes to the maintainer's queue (hive-lite's
+		// change to; such a PR goes to an operator (hive-lite's
 		// own guardrails, now that its code goes through its own pipeline).
 		GuardedPaths   []string `toml:"guarded_paths"`
 		BudgetUSDDaily float64  `toml:"budget_usd_daily"` // 0 = unlimited
@@ -321,6 +328,9 @@ func (c *Config) defaults() {
 	}
 	if l.NeedsHuman == "" {
 		l.NeedsHuman = "needs-human"
+	}
+	if l.Operator == "" {
+		l.Operator = "hive-lite/needs-operator"
 	}
 	g := &c.Governor
 	if g.AutonomyMode == "" {
@@ -592,4 +602,10 @@ func (c *Config) allManagedRepos() []string {
 		out = append(out, r)
 	}
 	return out
+}
+
+// parkedFor: the labels park the item for a person, the owner's
+// needs-human or the operator's label.
+func (c *Config) parkedFor(ls []Label) bool {
+	return hasLabel(ls, c.Labels.NeedsHuman) || hasLabel(ls, c.Labels.Operator)
 }
