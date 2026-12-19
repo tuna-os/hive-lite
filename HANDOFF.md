@@ -178,12 +178,12 @@ If the pilot proves out, hive-lite's sessions could move to it later. That would
 - **Muse MCP clients** need `HIVE_SPOKES` once #28 is in.
 - **Archiving repos:** James asked for abandoned repos to be archived. A candidate list is waiting on his OK; nothing has been archived.
 
-## Deploys are manual until the open fixes merge (2026-12-19 07:40)
+## Deploys and CI (2026-12-19 13:35)
 
-- **`hive-lite-deploy.timer` is stopped.** After #30 merged, it rebuilt `main` and dropped the unmerged fixes from school.
-- **Both spokes run `main` plus #25** (b62ed61, 2026-12-19 12:25). #27, #28, #36, #40, #41 and #44 have merged; `scratchpad/merge-seq5.sh` merges #25 and this PR when CI turns green.
-- **After #25 merges:** `systemctl --user start hive-lite-deploy.timer`. The deployer then covers school; reef still needs the image step (image import plus `kubectl set image`, and the tag in dotfiles `home-k3s/hive-lite/reef.yaml`).
-- **Applied 2026-12-19 12:25:** `[roles] in_order = ["worker", "reviewer"]`, worker and reviewer lists starting claude-b, agy-gemini, muse-spark, muse-ember (James: "Claude b should fallback to Gemini then muse"), and `[contribute] public_url` on both spokes. reef's config lives in the Secret `hive-lite-reef-files`; keep `~/.config/hive-lite/reef/hive.toml` in step for `cutover-reef.sh to-host`.
+- **Deploys are automatic again.** `hive-lite-deploy.timer` builds `main` and restarts school. `hive-lite-deploy-reef.timer` (`~/.local/share/hive-lite/deploy-reef.sh`) builds the reef image from the deployed binary, imports it, rolls `deploy/hive-lite-reef` and rolls back if the rollout fails. A change reaches both spokes within about 10 minutes of merging.
+- **CI is Pipelines-as-Code on the cluster ("PaC first", James 2026-12-19).** `.tekton/pull-request.yaml` runs gofmt, vet, the race suite and the hive-mcp tests in namespace `pac-tuna-os`. `main` requires the check "Pipelines as Code CI / hive-lite-test" (app `konflux-utah`, 6177391); `.github/workflows/ci.yml` is a manual fallback only. `OWNERS` lists the hive-lite bots so PaC runs their PRs without `/ok-to-test`. Re-run a check with a `/retest` comment.
+- **Roles applied 2026-12-19 12:25:** `[roles] in_order = ["worker", "reviewer"]`, worker and reviewer lists starting claude-b, agy-gemini, muse-spark, muse-ember (James: "Claude b should fallback to Gemini then muse"), and `[contribute] public_url` on both spokes. reef's config lives in the Secret `hive-lite-reef-files`; keep `~/.config/hive-lite/reef/hive.toml` in step for `cutover-reef.sh to-host`.
+- **Cluster:** bihar joined karnataka's k3s as an agent node (hanthor/dotfiles `home-k3s/bihar/README.md`). It is tainted `tuna-os/slow-link`; Tekton pods tolerate it and prefer it. All nodes pull images through the zot cache on bihar. hive-lite's session Jobs stay on karnataka (`[sandbox.kube] node`).
 
 ## reef runs in Kubernetes (since 2026-12-19 07:15 UTC, tuna-os/hive#378)
 
