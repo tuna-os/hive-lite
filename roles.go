@@ -61,6 +61,12 @@ var deciderSchema = json.RawMessage(`{
     "direction":    {"type": "string"},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "keep_issue_open": {"type": "boolean"},
+    "follow_ups":   {"type": "array", "items": {"type": "object", "required": ["repo", "title", "body"],
+                     "properties": {"repo":        {"type": "string"},
+                                    "title":       {"type": "string"},
+                                    "body":        {"type": "string"},
+                                    "actionable":  {"type": "boolean"},
+                                    "fingerprint": {"type": "string"}}}},
     "rationale":    {"type": "string"},
     "evidence":     {"type": "array", "items": {"type": "object", "required": ["kind", "ref", "claim"],
                      "properties": {"kind":  {"type": "string", "enum": ["file", "commit", "pr", "issue", "check", "comment"]},
@@ -68,6 +74,15 @@ var deciderSchema = json.RawMessage(`{
                                     "claim": {"type": "string"}}}}
   }
 }`)
+
+// FollowUp is a cross-repo issue the decider asks hive-lite to file.
+type FollowUp struct {
+	Repo        string `json:"repo"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	Actionable  bool   `json:"actionable"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+}
 
 // Decision is the decider's ruling.
 type Decision struct {
@@ -77,6 +92,7 @@ type Decision struct {
 	KeepOpen    bool       `json:"keep_issue_open"` // the open PR must not close the issue
 	Until       string     `json:"until,omitempty"` // WAIT_UNTIL: RFC 3339 date to check back
 	Then        string     `json:"then,omitempty"`  // WAIT_UNTIL: what to check when the date arrives
+	FollowUps   []FollowUp `json:"follow_ups,omitempty"`
 	Rationale   string     `json:"rationale"`
 	Evidence    []Evidence `json:"evidence"`
 	Run         *RunSpec   `json:"run,omitempty"` // RUN: the CI run to start or wait for
@@ -173,6 +189,14 @@ What the control plane and the worker can and cannot do (rule within this):
   PR is only part of the issue and the issue must stay open after the merge, set
   "keep_issue_open": true (with MERGE or DIRECT): hive-lite then rewrites the description's
   closing keywords for the issue to "Refs #<issue>" itself. Never direct the worker to do it.
+- When remaining work belongs in another managed repository (listed below), include
+  "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": true | false}]
+  (at most 10, on DIRECT, MERGE, CLOSE_ISSUE, or ESCALATE). Set "actionable": true only when an
+  agent can do that follow-up in that repository (it gets stage/010-actionable); otherwise omit it
+  or set false. hive-lite links each new issue back to this issue, deduplicates retries, and
+  comments here with what was filed; it refuses any repo outside the managed rosters. If nothing
+  is left in this repo once the follow-ups are filed, rule CLOSE_ISSUE (or MERGE without
+  keep_issue_open); if work remains here too, rule DIRECT or MERGE with keep_issue_open: true.
 - A PR that conflicts with its base is rebased by hive-lite itself (it merges the base in and the
   worker resolves the markers). Never DIRECT a rebase; rule on the change itself.
 - "CI on the head" counts only the checks that gate the merge. A check listed under "CI checks
@@ -257,6 +281,7 @@ Your final message must be only this JSON object:
    "direction": "<for DIRECT>", "run": {"workflow": "...", "dispatch": true | false},
    "until": "<RFC 3339 for WAIT_UNTIL>", "then": "<what to check for WAIT_UNTIL>",
    "close_reason": "completed" | "not_planned", "keep_issue_open": true | false,
+   "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": false}],
    "rationale": "<1-3 sentences, public>",
    "evidence": [{"kind": "...", "ref": "...", "claim": "..."}]}
 `
@@ -887,6 +912,9 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	defer wt.Remove()
 	var s strings.Builder
 	fmt.Fprintf(&s, wfRules(r.cfg, deciderRules), b.Repo)
+	if repos := r.cfg.allManagedRepos(); len(repos) > 0 {
+		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups may target only these)\n%s\n", strings.Join(repos, ", "))
+	}
 	if f := facts(r.cfg, wt.Dir); f != "" {
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
 	}
@@ -951,6 +979,12 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		if res.Err == nil && d.Decision == "WAIT_UNTIL" {
 			if _, why := checkWaitUntil(&d, time.Now()); why != "" {
 				res.Err = errors.New("wait refused: " + why)
+				infra = false
+			}
+		}
+		if res.Err == nil {
+			if why := checkFollowUps(r.cfg, &d); why != "" {
+				res.Err = errors.New("follow_ups refused: " + why)
 				infra = false
 			}
 		}
@@ -1128,7 +1162,7 @@ const maxEvidence = 10
 // red). A forge error is an outage (errInfra); a fact that does not hold is
 // a bad ruling.
 func (r *Roles) checkEvidence(ctx context.Context, b *Bead, pr *PRState, wt *Worktree, d *Decision) error {
-	if d.Decision == "ESCALATE" {
+	if d.Decision == "ESCALATE" && len(d.Evidence) == 0 {
 		return nil
 	}
 	if len(d.Evidence) == 0 {
@@ -1381,6 +1415,9 @@ func notPassedNote(runs []CheckRun) string {
 // rejectedNote repeats why the last ruling's evidence was rejected, so the
 // next ruling does not cite the same thing again.
 func rejectedNote(lastErr string) string {
+	if i := strings.Index(lastErr, "follow_ups refused: "); i >= 0 {
+		return "\nYour last ruling's follow_ups were refused: " + lastErr[i+len("follow_ups refused: "):] + ".\n"
+	}
 	if i := strings.Index(lastErr, "run refused: "); i >= 0 {
 		return "\nYour last ruling was a RUN that hive-lite refused: " + lastErr[i+len("run refused: "):] + ".\n"
 	}
@@ -1414,6 +1451,36 @@ func rejectedNote(lastErr string) string {
 func keepsOpen(summary string, issue int) bool {
 	re := regexp.MustCompile(`(?i)\brefs:?\s+#` + strconv.Itoa(issue) + `\b|\b(stays?|remains?|keeps?|left|kept)\s+open\b|\bdoes(n't| not) close\b|\bpartial\b|\bslice \d+ of\b|\bstill to come\b`)
 	return re.MatchString(summary)
+}
+
+// maxFollowUps caps the follow-up issues one ruling may file.
+const maxFollowUps = 10
+
+// checkFollowUps verifies that any follow-up issues a ruling asks for target
+// managed repos (this spoke's or the peer spoke's roster), stay within the
+// per-ruling cap, and carry a title and body.
+func checkFollowUps(cfg *Config, d *Decision) string {
+	if len(d.FollowUps) == 0 {
+		return ""
+	}
+	if d.Decision == "RUN" {
+		return "RUN cannot file follow-up issues; rule DIRECT, MERGE, CLOSE_ISSUE, or ESCALATE"
+	}
+	if len(d.FollowUps) > maxFollowUps {
+		return fmt.Sprintf("too many follow-up issues (%d, max %d)", len(d.FollowUps), maxFollowUps)
+	}
+	for i, f := range d.FollowUps {
+		if _, ok := cfg.managedRepo(f.Repo); !ok {
+			return fmt.Sprintf("repo %q is not in this spoke's or a peer spoke's roster", f.Repo)
+		}
+		if strings.TrimSpace(f.Title) == "" {
+			return fmt.Sprintf("follow_ups[%d] has an empty title", i)
+		}
+		if strings.TrimSpace(f.Body) == "" {
+			return fmt.Sprintf("follow_ups[%d] has an empty body", i)
+		}
+	}
+	return ""
 }
 
 // brokenAfter backend failures in a row rest an agent for brokenRest, as a

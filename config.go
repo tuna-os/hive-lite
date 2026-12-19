@@ -21,6 +21,8 @@ type Config struct {
 		BaseURL         string   `toml:"base_url"` // REST API
 		GitURL          string   `toml:"git_url"`  // clone/push base
 		Repos           []string `toml:"repos"`
+		PeerRepos       []string `toml:"peer_repos"`   // other spokes' repos (follow-up issues only)
+		PeerConfigs     []string `toml:"peer_configs"` // other spokes' hive.toml files (read for their repos)
 		PollIntervalSec int      `toml:"poll_interval_sec"`
 		TokenEnv        string   `toml:"token_env"` // PAT auth
 		AppID           int64    `toml:"app_id"`    // App auth (preferred)
@@ -240,8 +242,52 @@ func loadConfig(path string) (*Config, error) {
 	if und := md.Undecoded(); len(und) > 0 {
 		return nil, fmt.Errorf("%s: unknown keys %v", path, und)
 	}
+	if err := c.loadPeerRepos(path, md); err != nil {
+		return nil, err
+	}
 	c.defaults()
 	return c, c.validate()
+}
+
+// loadPeerRepos reads [forge].repos from any configured peer_configs (or
+// sibling hive-lite/*/hive.toml files when neither peer_configs nor
+// peer_repos is set), so a spoke knows the other spoke's roster.
+func (c *Config) loadPeerRepos(path string, md toml.MetaData) error {
+	read := func(p string) ([]string, error) {
+		var peer struct {
+			Forge struct {
+				Repos []string `toml:"repos"`
+			} `toml:"forge"`
+		}
+		if _, err := toml.DecodeFile(p, &peer); err != nil {
+			return nil, err
+		}
+		return peer.Forge.Repos, nil
+	}
+	for _, p := range c.Forge.PeerConfigs {
+		repos, err := read(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("forge.peer_configs %s: %w", p, err)
+		}
+		c.Forge.PeerRepos = append(c.Forge.PeerRepos, repos...)
+	}
+	if !md.IsDefined("forge", "peer_configs") && !md.IsDefined("forge", "peer_repos") {
+		if abs, err := filepath.Abs(path); err == nil && filepath.Base(abs) == "hive.toml" && filepath.Base(filepath.Dir(filepath.Dir(abs))) == "hive-lite" {
+			matches, _ := filepath.Glob(filepath.Join(filepath.Dir(filepath.Dir(abs)), "*", "hive.toml"))
+			for _, m := range matches {
+				if m == abs {
+					continue
+				}
+				if repos, err := read(m); err == nil {
+					c.Forge.PeerRepos = append(c.Forge.PeerRepos, repos...)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (c *Config) defaults() {
@@ -414,6 +460,11 @@ func (c *Config) validate() error {
 			return fmt.Errorf("forge.repos: %q is not owner/name", r)
 		}
 	}
+	for _, r := range c.Forge.PeerRepos {
+		if strings.Count(r, "/") != 1 {
+			return fmt.Errorf("forge.peer_repos: %q is not owner/name", r)
+		}
+	}
 	if c.Forge.AppID == 0 && c.Forge.TokenEnv == "" {
 		return fmt.Errorf("forge: set app_id (+installation_id, key_file) or token_env")
 	}
@@ -508,4 +559,37 @@ func (c *Config) queueCap(repo string) int {
 		}
 	}
 	return c.Governor.MaxQueued
+}
+
+// managedRepo returns the canonical "owner/name" from this spoke's or a peer
+// spoke's roster, or ("", false) when repo is not managed.
+func (c *Config) managedRepo(repo string) (string, bool) {
+	repo = strings.TrimSpace(repo)
+	for _, r := range c.Forge.Repos {
+		if strings.EqualFold(r, repo) {
+			return r, true
+		}
+	}
+	for _, r := range c.Forge.PeerRepos {
+		if strings.EqualFold(r, repo) {
+			return r, true
+		}
+	}
+	return "", false
+}
+
+// allManagedRepos returns the deduplicated list of repos in this spoke's and
+// peer spokes' rosters.
+func (c *Config) allManagedRepos() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range append(slices.Clone(c.Forge.Repos), c.Forge.PeerRepos...) {
+		key := strings.ToLower(strings.TrimSpace(r))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, r)
+	}
+	return out
 }
