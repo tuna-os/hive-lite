@@ -1020,6 +1020,11 @@ func writeComments(s *strings.Builder, cs []Comment) {
 	for _, c := range cs {
 		role := ""
 		switch {
+		case strings.HasSuffix(c.User.Login, "[bot]"):
+			// a bot's comment (hive-lite's own triage, Renovate, CI) is never
+			// the maintainer's word: four rulings were rejected for that on
+			// 2026-12-19
+			role = " (a bot account: automation, not a person or the maintainer)"
 		case agentSigRE.MatchString(c.Body):
 			// posted from a person's account, but an agent wrote it: cite it
 			// as an agent's comment, never as the person's word

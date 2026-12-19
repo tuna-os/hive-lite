@@ -3531,3 +3531,18 @@ func TestProxyRefusesPathTraversal(t *testing.T) {
 		t.Fatalf("the allowed path: %d, hits %d", s, hits)
 	}
 }
+
+// 2026-12-19 02:54-03:17: four rulings (escape-hatch#299, hive#385,
+// gnome-extensions-store#42 twice) were rejected for calling a bot
+// account's comment (tuna-reef-hive[bot]'s triage) the maintainer's: the
+// Discussion labelled agent-signed and maintainer comments, but said
+// nothing about bot accounts. A bot's comment is labelled as one.
+func TestDiscussionMarksBotComments(t *testing.T) {
+	var s strings.Builder
+	c := Comment{ID: 4242, Body: "**Needs a decision.** Which option?", AuthorAssociation: "NONE"}
+	c.User.Login = "tuna-reef-hive[bot]"
+	writeComments(&s, []Comment{c})
+	if out := s.String(); !strings.Contains(out, "tuna-reef-hive[bot] (a bot account: automation, not a person or the maintainer), issuecomment-4242") {
+		t.Fatalf("bot comment not marked:\n%s", out)
+	}
+}
