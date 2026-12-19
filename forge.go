@@ -370,6 +370,82 @@ func (f *Forge) notOnBase(ctx context.Context, repo string, failed []CheckRun) [
 	return out
 }
 
+var runIDInURL = regexp.MustCompile(`/actions/runs/(\d+)`)
+
+// CancelledOnlyRuns names the Actions runs on sha whose latest attempt
+// failed only through cancelled jobs: at least one job was cancelled and
+// no job concluded failure or timed_out on its own, except an aggregate
+// job (the required check itself, e.g. "Recipe compliance") whose failure
+// merely reports a cancelled leg. installer#442 sat merge-ready for five
+// hours because such a run was never re-run (hive-lite#45). A run with a
+// real failure, or a failing check with no run to inspect, yields nothing:
+// that is a CI fix round, not a re-run.
+func (f *Forge) CancelledOnlyRuns(ctx context.Context, repo, sha string) ([]int64, error) {
+	runs, err := f.CheckRuns(ctx, repo, sha)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[int64]bool{}
+	var ids []int64
+	for _, c := range latestRuns(runs) {
+		if c.Status != "completed" || (c.Conclusion != "failure" && c.Conclusion != "cancelled" && c.Conclusion != "timed_out") {
+			continue
+		}
+		m := runIDInURL.FindStringSubmatch(c.DetailsURL)
+		if m == nil {
+			return nil, nil // cannot inspect it: never guess cancelled-only
+		}
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	required, _ := f.RequiredChecks(ctx, repo)
+	isRequired := map[string]bool{}
+	for _, name := range required {
+		isRequired[name] = true
+	}
+	for _, id := range ids {
+		cancelled := false
+		for page := 1; ; page++ {
+			var pg struct {
+				Total int `json:"total_count"`
+				Jobs  []struct {
+					Name       string `json:"name"`
+					Status     string `json:"status"`
+					Conclusion string `json:"conclusion"`
+				} `json:"jobs"`
+			}
+			if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?per_page=100&page=%d", repo, id, page), nil, &pg); err != nil {
+				return nil, err
+			}
+			for _, j := range pg.Jobs {
+				switch {
+				case j.Status != "completed":
+					return nil, nil // still running: wait for it
+				case j.Conclusion == "cancelled":
+					cancelled = true
+				case j.Conclusion == "failure" || j.Conclusion == "timed_out":
+					if !isRequired[j.Name] {
+						return nil, nil // a job failed on its own
+					}
+				}
+			}
+			if len(pg.Jobs) < 100 || page*100 >= pg.Total {
+				break
+			}
+		}
+		if !cancelled {
+			return nil, nil
+		}
+	}
+	return ids, nil
+}
+
 // HumanChangesRequest returns the newest CHANGES_REQUESTED review from a
 // human writer that no later approval superseded.
 func (f *Forge) HumanChangesRequest(ctx context.Context, repo string, pr int) (*Review, error) {
