@@ -235,6 +235,10 @@ Rule exactly one way:
   satisfies a PR's required check: GitHub gates the merge on the PR's own run. When that run
   failed or was cancelled for a reason the diff cannot cause, give "rerun": true (with
   "dispatch": false and no inputs): hive-lite re-runs its failed jobs and waits for the result.
+  Pipelines-as-Code checks (the PR's "Pipelines as Code CI / <pipelinerun>" checks, from files
+  in .tekton/) are not workflows and have no dispatch: to re-run one, give "workflow":
+  ".tekton/<file>.yaml" (dispatch false, no inputs). hive-lite comments "/retest <pipelinerun>"
+  on the PR and waits for that check to finish on the head.
 - WAIT_UNTIL: the work so far is in place and the item only needs time to pass before a check or
   measurement (such as a 7- or 14-day before/after comparison). Give "until" (an RFC 3339
   timestamp in the future, at most 30 days ahead) and "then" (what to check when that date

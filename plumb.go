@@ -26,11 +26,12 @@ import (
 
 // RunSpec is the run a RUN ruling asks for.
 type RunSpec struct {
-	Workflow string            `json:"workflow"` // a file in .github/workflows
+	Workflow string            `json:"workflow"` // a file in .github/workflows, or a Pipelines-as-Code file (.tekton/*.yaml)
 	Ref      string            `json:"ref"`      // the default branch or the PR's head branch
 	Inputs   map[string]string `json:"inputs,omitempty"`
 	Dispatch bool              `json:"dispatch"`        // false: wait for the next run GitHub starts itself
 	Rerun    bool              `json:"rerun,omitempty"` // re-run the failed jobs of the newest run on ref
+	Check    string            `json:"check,omitempty"` // a PaC target's pipelinerun name, set by checkRun; empty: /retest re-runs them all
 }
 
 // plumbing is a bead's RUN in flight.
@@ -39,6 +40,10 @@ type plumbing struct {
 	Since   int64 `json:"since"`
 	RunID   int64 `json:"run_id,omitempty"`
 	Attempt int   `json:"attempt,omitempty"` // a rerun: the attempt to wait for
+	// a Pipelines-as-Code re-run: the check runs on SHA newer than MinID
+	PaC   bool   `json:"pac,omitempty"`
+	SHA   string `json:"sha,omitempty"`
+	MinID int64  `json:"min_id,omitempty"`
 }
 
 // WorkflowRun is one Actions run.
@@ -58,10 +63,13 @@ var (
 	// steps that publish whatever the inputs say
 	publishStepRE = regexp.MustCompile(`(?i)\b(docker|podman|buildah|oras|skopeo)\s+(push|copy)\b|\bpush:\s*true\b|\bgh\s+release\b|action-gh-release|cosign\s+sign|push-to-registry`)
 	dispatchRE    = regexp.MustCompile(`(?m)^\s*workflow_dispatch\b`)
+	pacNameRE     = regexp.MustCompile(`(?m)^metadata:\s*\n(?:[ \t]+\S.*\n)*?[ \t]+name:\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]*)["']?\s*$`)
 	localUsesRE   = regexp.MustCompile(`uses:\s*\./\.github/workflows/([A-Za-z0-9_.-]+\.ya?ml)`)
 )
 
 const (
+	pacApp     = 6177391 // the GitHub app behind Pipelines-as-Code checks (konflux-utah)
+	pacPrefix  = "Pipelines as Code CI / "
 	maxRuns    = 2 // RUNs an item may have before a person (they use no ruling)
 	plumbPoll  = 5 * time.Minute
 	plumbStart = 30 * time.Minute // a dispatch must start a run by then
@@ -74,6 +82,9 @@ const (
 func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) string {
 	if spec == nil {
 		return `RUN needs "run"`
+	}
+	if isPaC(spec.Workflow) {
+		return checkPaC(spec, dir, pr)
 	}
 	if !workflowFileRE.MatchString(spec.Workflow) {
 		return fmt.Sprintf("workflow %q is not a file name in .github/workflows", spec.Workflow)
@@ -140,6 +151,53 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) s
 		}
 	}
 	return ""
+}
+
+// isPaC: the target is a Pipelines-as-Code pipeline, re-run by a "/retest" comment.
+func isPaC(w string) bool {
+	return strings.HasPrefix(w, ".tekton/") || strings.HasPrefix(w, pacPrefix)
+}
+
+// pacCheck is the check name a PaC target stands for ("" when the pipeline's
+// name cannot be read: /retest then re-runs them all).
+func pacCheck(w, dir string) string {
+	if n, ok := strings.CutPrefix(w, pacPrefix); ok {
+		return n
+	}
+	src, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(w)))
+	if err != nil {
+		return ""
+	}
+	if m := pacNameRE.FindSubmatch(src); m != nil {
+		return string(m[1])
+	}
+	return ""
+}
+
+func checkPaC(spec *RunSpec, dir string, pr *PRState) string {
+	if pr == nil {
+		return "a Pipelines-as-Code check is re-run on a PR; this item has none"
+	}
+	if strings.HasPrefix(spec.Workflow, ".tekton/") {
+		if strings.Contains(spec.Workflow, "..") || !workflowFileRE.MatchString(strings.TrimPrefix(spec.Workflow, ".tekton/")) {
+			return fmt.Sprintf("%q is not a file in .tekton", spec.Workflow)
+		}
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(spec.Workflow))); err != nil {
+			return fmt.Sprintf("there is no %s in this checkout", spec.Workflow)
+		}
+	}
+	if spec.Dispatch || spec.Rerun || len(spec.Inputs) > 0 {
+		return "a Pipelines-as-Code check is re-run by a /retest comment: no dispatch, rerun or inputs"
+	}
+	spec.Ref, spec.Check = pr.Head.Ref, pacCheck(spec.Workflow, dir)
+	return ""
+}
+
+func isPaCCheck(c CheckRun, name string) bool {
+	if name != "" {
+		return c.Name == pacPrefix+name
+	}
+	return (c.App != nil && c.App.ID == pacApp) || strings.HasPrefix(c.Name, pacPrefix)
 }
 
 func falsy(v string) bool {
@@ -347,6 +405,9 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 // startRun carries out a RUN ruling.
 func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix()}
+	if isPaC(p.Workflow) {
+		return g.startPaC(ctx, b, d, p)
+	}
 	if p.Rerun {
 		run, err := g.forge.LatestRun(ctx, b.Repo, p.Workflow, p.Ref)
 		if err != nil {
@@ -372,6 +433,76 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	return nil
 }
 
+// startPaC re-runs a Pipelines-as-Code check with a /retest comment on the PR.
+func (g *Governor) startPaC(ctx context.Context, b *Bead, d *Decision, p plumbing) error {
+	pr, err := g.forge.GetPR(ctx, b.Repo, b.PR)
+	if err != nil {
+		return err
+	}
+	p.PaC, p.SHA, p.Ref = true, pr.Head.SHA, pr.Head.Ref
+	runs, err := g.forge.CheckRuns(ctx, b.Repo, p.SHA)
+	if err != nil {
+		return err
+	}
+	for _, c := range runs {
+		if isPaCCheck(c, p.Check) && c.ID > p.MinID {
+			p.MinID = c.ID
+		}
+	}
+	cmd := "/retest"
+	if p.Check != "" {
+		cmd += " " + p.Check
+	}
+	if err := g.forge.Comment(ctx, d.RunID, b.Repo, b.PR, cmd); err != nil {
+		return fmt.Errorf("%s: %w", cmd, err)
+	}
+	j, _ := json.Marshal(p)
+	b.Plumb, b.DecideWhy, b.Stage, b.BackoffUntil = string(j), "", StNeedsHuman, time.Now().Add(time.Minute).Unix()
+	b.LastError = "waiting for the re-run of " + p.Workflow
+	log.Printf("%s: RUN %s: posted %q on #%d", b.ID, p.Workflow, cmd, b.PR)
+	return nil
+}
+
+// followPaC is the result of the re-run once its checks finish ("" while it
+// is still going).
+func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) string {
+	runs, err := g.forge.CheckRuns(ctx, b.Repo, p.SHA)
+	if err != nil {
+		return ""
+	}
+	age := time.Since(time.Unix(p.Since, 0))
+	var mine []CheckRun
+	for _, c := range latestRuns(runs) {
+		if isPaCCheck(c, p.Check) && c.ID > p.MinID {
+			mine = append(mine, c)
+		}
+	}
+	if len(mine) == 0 {
+		if age > plumbStart {
+			return fmt.Sprintf("the /retest of %s started no check within %s.", p.Workflow, plumbStart)
+		}
+		return ""
+	}
+	var s strings.Builder
+	done := true
+	for _, c := range mine {
+		if c.Status != "completed" {
+			done = false
+		}
+		fmt.Fprintf(&s, "\n- %s: %s %s", c.Name, c.Status, c.Conclusion)
+		if c.Status == "completed" && c.Conclusion != "success" && c.Output.Summary != "" {
+			fmt.Fprintf(&s, "\n```\n%s\n```", fence(trunc(c.Output.Summary, 2500)))
+		}
+	}
+	if !done {
+		if age <= plumbWait {
+			return ""
+		}
+		return fmt.Sprintf("the re-run of %s did not finish within %s.%s", p.Workflow, plumbWait, s.String())
+	}
+	return "the re-run of " + p.Workflow + " finished:" + s.String()
+}
+
 // followRun watches a bead's RUN; once the run is over (or never came), the
 // result goes back to the decider.
 func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRState) (candidate, bool) {
@@ -386,7 +517,12 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 	}
 	age := time.Since(time.Unix(p.Since, 0))
 	result := ""
-	if p.RunID == 0 {
+	if p.PaC {
+		if result = g.followPaC(ctx, b, p); result == "" {
+			return candidate{}, false
+		}
+		_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf("🐝 hive-lite: the `%s` re-run the decider asked for finished. The decider rules again with its result.", p.Workflow))
+	} else if p.RunID == 0 {
 		run, err := g.forge.FindRun(ctx, b.Repo, p)
 		switch {
 		case err != nil:
