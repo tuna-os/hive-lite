@@ -178,6 +178,20 @@ If the pilot proves out, hive-lite's sessions could move to it later. That would
 - **Muse MCP clients** need `HIVE_SPOKES` once #28 is in.
 - **Archiving repos:** James asked for abandoned repos to be archived. A candidate list is waiting on his OK; nothing has been archived.
 
+## reef runs in Kubernetes (since 2026-12-19 07:15 UTC, tuna-os/hive#378)
+
+- **Where:** reef runs on karnataka as Deployment `hive-lite/hive-lite-reef`. Its sessions run as crux kubejob Jobs (`engine = "kube"`, PR #40) inside the namespace quota.
+  - school is still the systemd unit on the host.
+  - Manifests and `cutover-reef.sh` (to-k8s / to-host) live in hanthor/dotfiles `home-k3s/hive-lite` (PR #525).
+- **Logs:** the pod writes `/var/lib/hive-lite/logs/reef.log`, and `~/.local/state/hive-lite/reef.log` is a symlink to it, so the babysit routine is unchanged.
+- **Status:** still `127.0.0.1:3109` (host network).
+- **Secrets:** `hive-lite-reef-env` and `hive-lite-reef-files` are created out of band. `hive-lite-sync-reef.timer` re-syncs the agy token every 15 minutes.
+- **Deploys:** the image is built locally and imported with `podman save | sudo k3s ctr images import -`, as `localhost/hive-lite:<rev>`.
+  - The auto-deployer covers school only, through a `HIVE_LITE_SPOKES=school` drop-in.
+  - To update reef: build the image, import it, then `kubectl -n hive-lite set image deployment/hive-lite-reef hive-lite=<tag>`. Also update the image in the files Secret's `hive.toml` (`sandbox.image`), which the sessions use.
+- **Never** set replicas in `reef.yaml`. Re-applying the manifest with `replicas: 0` once scaled the live spoke away for 12 minutes.
+- **Rollback:** `cutover-reef.sh to-host`.
+
 ## Waiting on James
 
 Done 2026-12-18: Claude account B is live; James approved and we posted the RFC reply to Danathar (hivecommons/hive#24964, comment 7854239715); bst-ci's required check is `Test` instead of the retired `actionlint` (James's approval). Most new questions now reach him through his queue board (orgs/tuna-os/projects/2).
