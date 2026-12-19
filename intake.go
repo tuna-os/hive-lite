@@ -285,7 +285,8 @@ Pick one verdict:
 - NEEDS_DECISION: a person must choose or act first. Give question: the decision, the options,
   and the one you recommend and why, in a few lines the maintainer can answer at a glance.
 - CLOSE: already done on the default branch, a duplicate, or obsolete. Cite evidence hive-lite
-  can check (kind file|commit|pr|issue|check|comment, a ref, a claim). It checks every item and
+  can check (kind file|commit|pr|issue|check|comment, a ref, a claim; for pr and issue the ref
+  is "#123" or "owner/repo#123"). It checks every item and
   refuses the close if one does not hold. An issue about a deployed system is done only when
   the deploy is shown, not when the code merged; one done once something is measured (a check
   turns green, a fixture leaves amber) only when a check on the default branch shows it.
