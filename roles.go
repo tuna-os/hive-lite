@@ -1466,6 +1466,10 @@ func rejectedNote(lastErr string) string {
 		return "\nYour last ruling was a RUN that could not start; GitHub refused the dispatch: " + trunc(lastErr[i:], 600) +
 			". A workflow GitHub cannot parse (or that has no workflow_dispatch) will not run however often you ask: DIRECT the fix to the workflow instead, or RUN another one.\n"
 	}
+	if i := strings.Index(lastErr, "MERGE refused: "); i >= 0 {
+		return "\nYour last ruling was a MERGE that hive-lite refused: " + trunc(lastErr[i+len("MERGE refused: "):], 600) +
+			". MERGE stays unavailable until that is fixed; repeating it wastes a ruling. DIRECT the fix (for a workflow safety check, remove or narrow the flagged permission or change) or ESCALATE.\n"
+	}
 	if strings.Contains(lastErr, "the ruling cites no evidence") {
 		return "\nYour last ruling was rejected because it cited no evidence.\n"
 	}

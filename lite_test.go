@@ -4925,3 +4925,10 @@ func TestDeciderToldRunCap(t *testing.T) {
 		t.Fatal("deciderRules omits the RUN cap")
 	}
 }
+
+func TestRejectedNoteMergeRefused(t *testing.T) {
+	n := rejectedNote("decider: MERGE refused: workflow safety check: .github/workflows/upstream-sync.yml grants new write permission: actions")
+	if !strings.Contains(n, "MERGE that hive-lite refused") || !strings.Contains(n, "grants new write permission: actions") {
+		t.Fatalf("note = %q", n)
+	}
+}
