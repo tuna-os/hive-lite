@@ -4402,3 +4402,29 @@ func TestFollowUpForRepoWithIssuesOffIsFiledInSource(t *testing.T) {
 		t.Fatalf("follow-up not filed in the source repo with its real home: %+v", got)
 	}
 }
+
+// With the decider on, a merged PR whose issue is still open goes to the
+// decider before any worker starts on the already-merged repo.
+func TestMergedOpenIssueGoesToDeciderFirst(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_PARTIAL=1"))
+	defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
+	nextPartGrace = 0
+	approvedPR(t, r)
+	for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("not merged: %+v", b)
+	}
+	for i := 0; i < 2; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	b := r.bead(t, 7)
+	if strings.HasPrefix(b.LastError, nextPartMark) || b.PR != 0 && b.Stage == StActionable && b.Decisions == 0 {
+		t.Fatalf("a worker was dispatched before the decider ruled: %+v", b)
+	}
+	if b.Decisions == 0 && b.DecideWhy == "" && !strings.Contains(b.LastError, "merged and the issue is still open") {
+		t.Fatalf("the decider was not asked: %+v", b)
+	}
+}
