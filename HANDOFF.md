@@ -148,6 +148,26 @@ The first audit ran on 2026-12-18 and covered all 72 issues hive-lite closed fro
   2. Compare each issue's ask and "Done when" with what landed.
   3. Reopen any issue closed too early, with a done/left comment, and file a follow-up for each leftover.
 
+## Adjacent work and plans (from Muse/James, 2026-12-19)
+
+**libghostty-vt pilot lane (do not clobber).** A terminal-session pilot runs isolated on karnataka as `pilot-supervisor` (127.0.0.1:8791, `~/pilot-homes/libghostty`). Its numbers: 0.076–0.16 MB per session, capture identical to tmux, paste gating and session reaping fixed, crux#207 docs. The implementation goes upstream after the pilot. hive-lite must not touch it:
+- it starts no podman containers;
+- hive-lite's reaper only removes `crux-step-*` containers;
+- never edit `~/pilot-homes`, and never stop or restart that process.
+
+If the pilot proves out, hive-lite's sessions could move to it later. That would be a planned change, never done mid-pilot.
+
+**Kubernetes migration (tuna-os/hive#378):**
+- Done:
+  - hanthor/dotfiles#521 is merged: namespace, quotas, LimitRange, PriorityClasses and a Deployment template at `replicas: 0`. It runs nothing.
+  - hanthor/dotfiles#522 is merged: `set-sandbox-cpus.py`. Its `--check` passes, because the live configs already set `sandbox.cpus = 2` (applied 2026-12-19 00:52). It edits only that key, so it cannot clobber the rest of the configs.
+  - The CPU cause: per-session CPU was unlimited, and orphaned sandboxes held about 27 cores. The cap and the reaper fix it.
+- Blocked on James:
+  - placement: school on bihar or karnataka;
+  - the namespace quota numbers;
+  - who runs the cutover (stop the unit, copy state, start in k8s, roll back by restarting the unit).
+- Not started until then. hive-lite's own workers are kept off #378 (feed-skip).
+
 ## Waiting on James
 
 Done 2026-12-18: Claude account B is live; James approved and we posted the RFC reply to Danathar (hivecommons/hive#24964, comment 7854239715); bst-ci's required check is `Test` instead of the retired `actionlint` (James's approval). Most new questions now reach him through his queue board (orgs/tuna-os/projects/2).

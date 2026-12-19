@@ -3358,6 +3358,11 @@ esac
 	if !strings.Contains(string(b), "crux-step-old-1-1") || strings.Contains(string(b), "rm -f -t 5 crux-step-new") {
 		t.Fatalf("reaper calls:\n%s", b)
 	}
+	// 2026-12-19 02:20: nine sandboxes sat in podman's "created" state for
+	// up to 22h (crun create hung); `podman ps` without -a never saw them
+	if !strings.Contains(string(b), "ps -a ") {
+		t.Fatalf("the reaper lists only running sandboxes:\n%s", b)
+	}
 }
 
 // tuna-os/hive#378: sessions had no CPU bound, so a pile of them took the
