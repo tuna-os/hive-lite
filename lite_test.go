@@ -3566,3 +3566,25 @@ func TestNoChangeAfterRulingEscalates(t *testing.T) {
 		t.Fatalf("not escalated without a further ruling: %+v", b)
 	}
 }
+
+// A DIRECT on the last allowed ruling must not leave MaxRetries blind reruns,
+// and a human retry must not carry the stale ruling.
+func TestNoChangeAfterLastRulingEscalates(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "WORKER_NOCHANGE_ALWAYS=1"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t) // decider: DIRECT
+	b := r.bead(t, 7)
+	if b.Direction == "" {
+		t.Fatalf("no direction: %+v", b)
+	}
+	b.Decisions = r.a.cfg.Governor.MaxDecisions
+	r.a.store.Save(b)
+	r.tick(t) // worker: no change again
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated {
+		t.Fatalf("not escalated on the last ruling: %+v", b)
+	}
+}
