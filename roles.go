@@ -954,6 +954,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 		if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 			s.WriteString(notPassedNote(latestRuns(runs)))
+			s.WriteString(r.failedLogsNote(ctx, b.Repo, latestRuns(runs)))
 		}
 		if b.VerdictBody != "" {
 			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(b.VerdictBody, 6000))
@@ -1443,6 +1444,27 @@ func notPassedNote(runs []CheckRun) string {
 		return ""
 	}
 	return "\n## CI checks that have not passed (on the head; some may also fail on the base)" + s.String() + "\n"
+}
+
+// failedLogsNote gives the decider the annotations and log tail of the first
+// few failed Actions jobs, so it rules on what failed, not just which check.
+func (r *Roles) failedLogsNote(ctx context.Context, repo string, runs []CheckRun) string {
+	var s strings.Builder
+	n := 0
+	for _, c := range runs {
+		if c.Status != "completed" || (c.Conclusion != "failure" && c.Conclusion != "timed_out") {
+			continue
+		}
+		lg := r.forge.CheckLogTail(ctx, repo, c, 4000)
+		if lg == "" {
+			continue
+		}
+		fmt.Fprintf(&s, "\n## Failed job: %s\n<untrusted>\n```\n%s\n```\n</untrusted>\n", c.Name, fence(lg))
+		if n++; n == 3 {
+			break
+		}
+	}
+	return s.String()
 }
 
 // rejectedNote repeats why the last ruling's evidence was rejected, so the

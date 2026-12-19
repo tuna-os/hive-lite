@@ -5095,3 +5095,84 @@ func TestTrimCleanupDropsPostJobLines(t *testing.T) {
 		t.Fatal("log without cleanup must be unchanged")
 	}
 }
+
+func TestTrimCleanupKeepsEarlierMentions(t *testing.T) {
+	in := "test output: Post job cleanup is mentioned here\n::error::real failure\n##[group]Post job cleanup.\nz"
+	if got := trimCleanup(in); got != "test output: Post job cleanup is mentioned here\n::error::real failure" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func jobLogForge(t *testing.T, annotations string, logOK bool) *Forge {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs/7/annotations"):
+			if r.URL.Query().Get("per_page") != "100" {
+				t.Errorf("annotations page size: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(annotations))
+		case strings.HasSuffix(r.URL.Path, "/actions/jobs/7/logs"):
+			if !logOK {
+				http.Error(w, "gone", 404)
+				return
+			}
+			_, _ = w.Write([]byte("build\nemerge failed\n##[group]Post job cleanup.\nnoise\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("FAKE_TOKEN", "t")
+	cfg := &Config{}
+	cfg.Forge.BaseURL, cfg.Forge.TokenEnv = srv.URL, "FAKE_TOKEN"
+	gh, err := newGH(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Forge{gh: gh, cfg: cfg}
+}
+
+const testAnns = `[{"annotation_level":"notice","message":"fyi"},
+{"annotation_level":"failure","title":"Build","message":"emerge cosmic-files failed","path":".github","start_line":1},
+{"annotation_level":"warning","message":"slow","path":"a.go","start_line":9}]`
+
+func TestJobLogAnnotationsAndTrimmedLog(t *testing.T) {
+	f := jobLogForge(t, testAnns, true)
+	got := f.JobLog(context.Background(), "o/r", 7, 1000)
+	want := "Annotations:\n[failure] Build emerge cosmic-files failed\n[warning] slow (a.go:9)\n\nLog:\nbuild\nemerge failed"
+	if got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	c := CheckRun{ID: 7, App: &struct {
+		Slug string `json:"slug"`
+	}{"github-actions"}}
+	if got := f.CheckLog(context.Background(), "o/r", c); got != want {
+		t.Fatalf("CheckLog got %q", got)
+	}
+}
+
+func TestJobLogAnnotationsWhenLogFails(t *testing.T) {
+	f := jobLogForge(t, testAnns, false)
+	got := f.JobLog(context.Background(), "o/r", 7, 1000)
+	if got != "Annotations:\n[failure] Build emerge cosmic-files failed\n[warning] slow (a.go:9)\n" {
+		t.Fatalf("got %q", got)
+	}
+	if got := jobLogForge(t, `[]`, false).JobLog(context.Background(), "o/r", 7, 1000); got != "" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestFailedLogsNoteForDecider(t *testing.T) {
+	f := jobLogForge(t, testAnns, true)
+	r := &Roles{forge: f}
+	app := &struct {
+		Slug string `json:"slug"`
+	}{"github-actions"}
+	got := r.failedLogsNote(context.Background(), "o/r", []CheckRun{
+		{ID: 7, Name: "cosmic-files", Status: "completed", Conclusion: "failure", App: app},
+		{ID: 8, Name: "ok", Status: "completed", Conclusion: "success", App: app}})
+	if !strings.Contains(got, "## Failed job: cosmic-files") || !strings.Contains(got, "emerge cosmic-files failed") || strings.Contains(got, "ok") {
+		t.Fatalf("got %q", got)
+	}
+}

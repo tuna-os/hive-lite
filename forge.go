@@ -414,10 +414,15 @@ func (f *Forge) IssueComments(ctx context.Context, repo string, n int) ([]Commen
 // its annotations (the ::error lines, which can be far from the log's end),
 // then the tail of its log without the trailing post-job cleanup.
 func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
+	return f.CheckLogTail(ctx, repo, c, 12000)
+}
+
+// CheckLogTail is CheckLog with the log tail cut to n bytes.
+func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int) string {
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
 		return ""
 	}
-	return f.JobLog(ctx, repo, c.ID, 12000)
+	return f.JobLog(ctx, repo, c.ID, n)
 }
 
 // JobLog is a job's annotations followed by the last n bytes of its log, cut
@@ -431,7 +436,7 @@ func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string
 		Line    int    `json:"start_line"`
 	}
 	var out strings.Builder
-	if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/check-runs/%d/annotations?per_page=30", repo, id), nil, &anns) == nil {
+	if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/check-runs/%d/annotations?per_page=100", repo, id), nil, &anns) == nil {
 		for _, a := range anns {
 			if a.Level == "notice" {
 				continue
@@ -451,6 +456,9 @@ func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string
 	if out.Len() == 0 {
 		return l
 	}
+	if l == "" {
+		return "Annotations:\n" + out.String()
+	}
 	return "Annotations:\n" + out.String() + "\nLog:\n" + l
 }
 
@@ -459,7 +467,7 @@ func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string
 func trimCleanup(log string) string {
 	lines := strings.Split(log, "\n")
 	for i, l := range lines {
-		if strings.Contains(l, "Post job cleanup") || strings.Contains(l, "##[group]Post Run ") {
+		if strings.Contains(l, "##[group]Post job cleanup") || strings.Contains(l, "##[group]Post Run ") {
 			return strings.TrimRight(strings.Join(lines[:i], "\n"), "\n")
 		}
 	}
