@@ -339,7 +339,7 @@ func (s *Sandbox) Reap(ctx context.Context) {
 	if s.cfg.Sandbox.Engine != "podman" {
 		return
 	}
-	out, err := exec.CommandContext(ctx, "podman", "ps", "--filter", "name=crux-step-", "--format", "json").Output()
+	out, err := exec.CommandContext(ctx, "podman", "ps", "-a", "--filter", "name=crux-step-", "--format", "json").Output()
 	if err != nil {
 		return
 	}
