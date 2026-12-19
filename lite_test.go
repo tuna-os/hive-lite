@@ -5154,3 +5154,26 @@ func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
 		t.Fatalf("the re-run's result: %q", res)
 	}
 }
+
+// A review that asks for "Refs #7" instead of "Closes #7" gives the worker
+// nothing to change in code: the control plane rewrites the description.
+func TestFixRoundWithoutDiffRewritesClosesToRefs(t *testing.T) {
+	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"partial: use Refs #7"}`)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	if !strings.Contains(pr.Body, "Closes #7") {
+		t.Fatalf("setup: %s", pr.Body)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo '{"summary":"Refs #7 (does not close it).","partial":true}'`}
+	b := r.bead(t, 7)
+	b.Stage, b.ReviewSHA, b.Verdict, b.VerdictBody = StPROpen, pr.Head.SHA, "REQUEST_CHANGES", "say Refs #7"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if strings.Contains(r.fk.onlyPR().Body, "Closes #7") || !strings.Contains(r.fk.onlyPR().Body, "Refs #7") {
+		t.Fatalf("still closes: %s (bead %+v)", r.fk.onlyPR().Body, r.bead(t, 7))
+	}
+}
