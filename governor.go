@@ -483,6 +483,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if pr.Head.SHA != b.HeadSHA {
 		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
+		if strings.Contains(b.LastError, errNoChange.Error()) {
+			b.LastError = "" // an earlier no-change does not carry over to a new head
+		}
 	}
 	if b.Stage == StActionable || b.Stage == StClaimed {
 		b.Stage = StPROpen
@@ -491,6 +494,15 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false // in the merge queue at this head: GitHub merges it
 	}
 	fix := func(fb *Feedback) (candidate, bool) {
+		// A fix round that changed nothing says why: the decider rules on
+		// that instead of the worker being re-dispatched blindly.
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
+			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
+			if fb.Why == "review" && fb.Verdict != "" {
+				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
+			}
+			return g.park(ctx, b, is, pr, why)
+		}
 		if b.Retries >= gc.MaxRetries {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
 			if fb.Why == "review" && fb.Verdict != "" {

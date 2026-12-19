@@ -1045,7 +1045,7 @@ func TestDeciderRulesInsteadOfParking(t *testing.T) {
 	r.clearBackoff(t)
 	r.tick(t) // decider rules DIRECT at once, no blind retries
 	b := r.bead(t, 7)
-	if b.Decisions != 1 || b.Direction == "" || b.Stage != StActionable || b.Retries != 0 {
+	if b.Decisions != 1 || b.Direction == "" || b.Stage != StActionable {
 		t.Fatalf("after ruling: %+v", b)
 	}
 	if c := comments(r, 7); !strings.Contains(c, "hive-lite ruled, on the maintainer's behalf: go ahead") || !strings.Contains(c, "Append one line") {
@@ -1810,6 +1810,7 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{ID: 9001, Body: "/hive approve\nClose this audit as done.", User: User{"owner"}, AuthorAssociation: "OWNER"},
 		{ID: 9002, Body: "I approve, close it", User: User{"drive-by"}, AuthorAssociation: "NONE"},
 		{ID: 9003, Body: "The preview half is merged.\n\n-- hive: backend=claude model=x\n\n---\n🐝 **Hive Agent**: `contributor`", User: User{"owner"}, AuthorAssociation: "OWNER"},
+		{ID: 9005, Body: `Use "ok" on the 5" screen; close this audit.`, User: User{"owner"}, AuthorAssociation: "OWNER"},
 	}
 	r.tick(t)
 	b := r.bead(t, 7)
@@ -1821,6 +1822,22 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9001", `the maintainer approved: "close this audit as done"`, true},
 		{"https://github.com/o/r/issues/7#issuecomment-9001", "the maintainer decided it", true},
 		{"issuecomment-9001", `the maintainer said "ship the exporters"`, false},
+		{"issuecomment-9001", `maintainer said "ok" and the next step is to "close this audit"`, true},
+		{"issuecomment-9001", `maintainer said "ok" and the next step is to "ship the exporters"`, false},
+		{"issuecomment-9001", `maintainer said “close this audit” and “/hive approve”`, true},
+		{"issuecomment-9001", `maintainer said "5\"" and the next step is "close this audit"`, true},
+		{"issuecomment-9005", `maintainer said "use \"ok\" on the 5\" screen" and the next step is "close this audit"`, true},
+		{"issuecomment-9005", `maintainer said “5" screen” and the next step is “close this audit”`, true},
+		{"issuecomment-9001", `maintainer said "5\"" ; "fabricated quote"`, false},
+		{"issuecomment-9005", `maintainer said “5" screen” and “fabricated quote”`, false},
+		{"issuecomment-9001", `maintainer said "close this audit" on 5" ; "fabricated quote"`, false},
+		{"issuecomment-9001", `maintainer said 5" ; "fabricated quote"`, false},
+		{"issuecomment-9001", `maintainer said 5" ; "fabricated quote" ; x"`, false},
+		{"issuecomment-9001", `maintainer said "fabricated quote`, false},
+		{"issuecomment-9001", `maintainer said “open and “fabricated quote”`, false},
+		{"issuecomment-9001", `maintainer said ""fabricated quote""`, false},
+		{"issuecomment-9001", `maintainer said "foo\\" ; "fabricated quote"`, false},
+		{"issuecomment-9005", `maintainer said "close this audit" and "5\""`, true},
 		{"issuecomment-9002", "the maintainer approved closing it", false},
 		{"issuecomment-9002", "a user asked to close it", true},
 		{"issuecomment-9002", "a user (not a maintainer) commented on the decision", true},
@@ -3586,6 +3603,76 @@ func TestNonMaintainerCommentMarkedAndHinted(t *testing.T) {
 	n := rejectedNote("evidence does not check out: comment \"issuecomment-5\": the claim says a maintainer wrote it, but fizzy is none")
 	if !strings.Contains(n, "(maintainer)") {
 		t.Errorf("no hint: %s", n)
+	}
+}
+
+// A fix round that changes nothing parks for the decider at once, keeping
+// the worker's reason and the "(last feedback: ci)" marker.
+func TestFixNoChangeParksForDecider(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.checks[pr.Head.SHA] = "failure"
+	// the next worker run exits cleanly having changed nothing; a fallback
+	// agent must not be tried after it
+	r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = "1"
+	marker := filepath.Join(t.TempDir(), "second-ran")
+	// "second" has not run yet, so it is tried first; "fake" is the fallback
+	second := *r.a.cfg.Agents["fake"]
+	second.Name = "second"
+	r.a.cfg.Agents["second"] = &second
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", "cat >/dev/null; touch " + marker + `; echo more >> README.md; echo '{"summary":"x"}'`}
+	r.a.cfg.Roles.Worker = []string{"fake", "second"}
+	b := r.bead(t, 7)
+	b.BackoffUntil, b.CIHandledSHA = 0, "none"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t) // fix round: no change
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("fallback worker ran after a no-change fix round")
+	}
+	b = r.bead(t, 7)
+	if b.Retries != 1 || !strings.Contains(b.LastError, "A or B?") {
+		t.Fatalf("worker's reason not kept: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t) // parked for the decider on the first no-change, not re-dispatched
+	b = r.bead(t, 7)
+	p, _ := os.ReadFile(plog)
+	if b.Decisions != 1 || b.Direction == "" || !strings.Contains(string(p), "A or B?") || !strings.Contains(string(p), "(last feedback: ci)") {
+		t.Fatalf("decider not asked at once with the worker's reason: %+v", b)
+	}
+	// a new head clears a stale no-change
+	b.Stage, b.HeadSHA, b.DecideWhy = StPROpen, "old", ""
+	b.LastError = errNoChange.Error()
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.checks[pr.Head.SHA] = "success"
+	r.tick(t)
+	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) {
+		t.Fatalf("stale no-change kept: %q", b.LastError)
+	}
+}
+
+// a successful fix push clears an earlier no-change from the bead
+func TestFixPushClearsNoChange(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.syncHeads(t, r.remote, "failure") // pr.Head.SHA == b.HeadSHA, so only publish can clear it
+	b := r.bead(t, 7)
+	b.BackoffUntil, b.CIHandledSHA, b.LastError = 0, "none", errNoChange.Error()
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) || b.HeadSHA == pr.Head.SHA {
+		t.Fatalf("fix push did not clear LastError: %+v", b)
 	}
 }
 
