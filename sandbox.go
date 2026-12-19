@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/hivecommons/hive/crux/agentstep"
 	"github.com/hivecommons/hive/crux/api"
+	"github.com/hivecommons/hive/crux/kubejob"
 	"github.com/hivecommons/hive/crux/sandbox"
 )
 
@@ -64,7 +66,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	}
 
 	homeIn := home
-	if s.cfg.Sandbox.Engine == "podman" {
+	if s.cfg.containerized() {
 		homeIn = sandboxHome
 	}
 	env := map[string]string{
@@ -83,6 +85,12 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		for _, k := range []string{"PATH", "HOME", "TMPDIR"} {
 			delete(env, k)
 		}
+	}
+	if s.cfg.Sandbox.Engine == "kube" {
+		// a Job's env is literal: the daemon's PATH and TMPDIR would replace
+		// the image's
+		delete(env, "PATH")
+		delete(env, "TMPDIR")
 	}
 	cache, err := s.cacheEnv(repo, env)
 	if err != nil {
@@ -165,7 +173,7 @@ func (s *Sandbox) credentials(a *Agent, prov *Provider, home, tok string, env ma
 	case "claude":
 		env["ANTHROPIC_BASE_URL"] = base
 		inside := filepath.Join(home, ".claude")
-		if s.cfg.Sandbox.Engine == "podman" {
+		if s.cfg.containerized() {
 			inside = sandboxHome + "/.claude"
 		}
 		env["CLAUDE_CONFIG_DIR"] = inside
@@ -254,7 +262,75 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		spec.VenvEntryDir = l.cache
 		return sandbox.PodmanLauncher{Binary: "podman"}.Run(ctx, spec)
 	}
+	if l.s.cfg.Sandbox.Engine == "kube" {
+		lr, err := l.kubeLauncher(spec)
+		if err != nil {
+			return sandbox.Result{}, err
+		}
+		return lr.Run(ctx, spec)
+	}
 	return l.local(ctx, spec)
+}
+
+// kubeLauncher is crux's Job launcher for one run. Every path the podman
+// engine bind-mounts (the run's HOME, the repo's mirror, the build cache)
+// lies on the spoke's data or cache claim, so each becomes a subPath mount
+// of that claim at the same absolute path: the worktree's .git keeps
+// naming its mirror, and caches keep their places.
+func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher, error) {
+	c := l.s.cfg
+	k := c.Sandbox.Kube
+	if k.Claim == "" {
+		return nil, errors.New("sandbox.kube.claim is required with engine = \"kube\"")
+	}
+	o := kubejob.Options{
+		WorkspaceClaim:      k.Claim,
+		WorkspaceClaimMount: c.DataDir,
+		ServiceAccount:      k.ServiceAccount,
+		TTLSeconds:          600,
+		PodLabels:           map[string]string{"app.kubernetes.io/part-of": "hive-lite", "app.kubernetes.io/component": "session"},
+		Resources:           kubejob.Resources{Requests: map[string]string{"cpu": "500m", "memory": "1Gi"}, Limits: map[string]string{}},
+	}
+	if c.Sandbox.CPUs > 0 {
+		o.Resources.Limits["cpu"] = strconv.FormatFloat(c.Sandbox.CPUs, 'f', -1, 64)
+	}
+	if c.Sandbox.MemoryMB > 0 {
+		o.Resources.Limits["memory"] = fmt.Sprintf("%dMi", c.Sandbox.MemoryMB)
+	}
+	if k.Node != "" {
+		o.NodeSelector = map[string]string{"kubernetes.io/hostname": k.Node}
+	}
+	mount := func(path string, ro bool) error {
+		for _, cl := range []struct{ claim, root string }{{k.Claim, c.DataDir}, {k.CacheClaim, c.Sandbox.CacheDir}} {
+			if cl.claim == "" || cl.root == "" {
+				continue
+			}
+			if rel, err := filepath.Rel(cl.root, path); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+				o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: cl.claim, MountPath: path, ReadOnly: ro, SubPath: rel})
+				return nil
+			}
+		}
+		return fmt.Errorf("%s is on neither sandbox.kube claim", path)
+	}
+	if l.home != "" {
+		// HOME is a per-run directory; the agent sees it at sandboxHome
+		rel, err := filepath.Rel(c.DataDir, l.home)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return nil, fmt.Errorf("the run's HOME %s is not under data_dir", l.home)
+		}
+		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: sandboxHome, SubPath: rel})
+	}
+	if gd := gitCommonDir(spec.Workspace); gd != "" {
+		if err := mount(gd, true); err != nil {
+			return nil, err
+		}
+	}
+	if l.cache != "" {
+		if err := mount(l.cache, false); err != nil {
+			return nil, err
+		}
+	}
+	return &kubejob.Launcher{Options: o}, nil
 }
 
 func (l *watchLauncher) local(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {

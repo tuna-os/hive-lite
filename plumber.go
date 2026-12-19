@@ -92,7 +92,7 @@ func (p *Plumber) Loop(ctx context.Context) {
 }
 
 // Run is one pass: read the clogs, diagnose the worst one in hive-lite's
-// own code, and file it as an issue the pipeline fixes (James,
+// own code, and file it as an issue the pipeline fixes (the maintainer,
 // 2026-12-19: the plumber files the symptom and its cause; another agent
 // brings the PR, so a reviewer's objection becomes a fix round, not a
 // discarded attempt).
@@ -136,7 +136,7 @@ func (p *Plumber) Run(ctx context.Context) error {
 		Body        string `json:"body"`
 	}
 	ok := false
-	for _, name := range p.roles.order(append(append([]string{}, p.cfg.Roles.Decider...), p.cfg.Roles.Reviewer...)) {
+	for _, name := range p.roles.order("plumber", append(append([]string{}, p.cfg.Roles.Decider...), p.cfg.Roles.Reviewer...)) {
 		if p.roles.cooling(name) {
 			continue
 		}

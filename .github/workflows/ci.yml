@@ -1,8 +1,9 @@
 name: CI
+# PR and push checks run on the tuna-os cluster through Pipelines-as-Code
+# (.tekton/pull-request.yaml, check "Pipelines as Code CI / hive-lite-test").
+# This GitHub-hosted copy is a manual fallback for when the cluster is down.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:

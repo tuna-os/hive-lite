@@ -1,7 +1,7 @@
 package main
 
 // Workflow edits and their safety check. With governor.allow_workflows,
-// agents may change .github/workflows/ (James, 2026-12-18: "agents can
+// agents may change .github/workflows/ (the maintainer, 2026-12-18: "agents can
 // change workflows but with an extra autonomous safety check"). A PR that
 // touches workflows or composite actions then passes, on its exact head
 // SHA, a deterministic gate (rules a workflow change must not break) and an

@@ -39,6 +39,8 @@ flowchart TD
     DEC -->|CLOSE_ISSUE| X
     DEC -->|RUN: a CI run nobody else can start| RUN["RUN<br/>dispatch with publish=false,<br/>or wait for the next run"]
     RUN -->|conclusion, jobs, log tails, artifacts| DEC
+    DEC -->|WAIT_UNTIL: a date at most 30 days ahead| WAIT["046 waiting<br/>off the board, no ruling used,<br/>no stall sweep"]
+    WAIT -->|the date arrives, with the note| DEC
     DEC -->|ESCALATE, or rulings used up| H["045 needs you<br/>assigned, @-mentioned, on the board;<br/>frozen: no agent touches it"]
     H -->|your comment: the decider rules on it| DEC
     H -->|you remove the label: try again| A
@@ -51,7 +53,7 @@ and skips any that is resting: a usage limit rests an agent until the reset time
 |---|---|---|---|
 | worker | claude, claude-b, agy, kiro-sonnet, kiro-ergo, muse-spark, agy-gemini; fallback muse-ember, opencode | issue, discussion, ruling, CI logs or review | a summary; the daemon commits |
 | reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES |
-| decider | opus, opus-b, agy-opus, kiro-opus | issue, discussion, PR, checks, why it is stuck | DIRECT, MERGE, CLOSE_ISSUE, RUN or ESCALATE, with evidence |
+| decider | opus, opus-b, agy-opus, kiro-opus | issue, discussion, PR, checks, why it is stuck | DIRECT, MERGE, CLOSE_ISSUE, RUN, WAIT_UNTIL or ESCALATE, with evidence |
 | triager / scanner | the decider's / the reviewer's agents | an issue, or a repo | a verdict, or findings |
 | plumber | the workers, then a reviewer | the last 6 h of clogs | a fix to hive-lite itself |
 
@@ -322,6 +324,8 @@ The merge gate re-runs the deterministic gate before merging, and a decider MERG
 ## RUN and the plumber: the pipeline unclogs itself
 
 **RUN** is a ruling for items whose next step is a CI run no agent can start or wait for. The decider names a workflow, a ref (the default branch or the PR's head) and inputs. hive-lite refuses a run that would publish: an input that publishes and isn't set to "false", a value that publishes, or publish steps in a workflow that has no input to turn them off (local workflows it calls are checked too). With `governor.allow_publish = true` (karnataka's spokes: James, 2026-12-18) a RUN may publish, and the decider is told to prefer a testing or pre-release target. It then dispatches the run, or waits for the next one GitHub starts (a nightly, say), and gives the decider the run's conclusion, jobs, failed-job log tails and artifact names to rule on again (`plumb.go`).
+
+**WAIT_UNTIL** is a ruling for items that need time to pass, such as a 7- or 14-day before/after comparison. The decider gives `{"until": "<RFC 3339, at most 30 days ahead>", "then": "<what to check>"}`. The item rests in `046-waiting`: it is not escalated, not on the maintainer's board, uses no ruling, and the stall sweep ignores it. Nothing dispatches it before the date. After the date it goes back to the decider with the note, often for a RUN that takes the measurement. A date past 30 days, or a missing `until` or `then`, is refused.
 
 **The stall sweep** sends any item that has sat over 6 hours in a PR stage, with nothing running, to the decider (or to a person once its rulings are spent). No item stays in a stage forever.
 
