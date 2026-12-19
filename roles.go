@@ -231,7 +231,7 @@ Rule exactly one way:
   "dispatch": true | false}. Every input that publishes, pushes, releases, deploys or uploads
   must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the
   run finishes you get its conclusion, jobs, failed-job log tails and artifact names, and rule
-  again. Prefer RUN to ESCALATE whenever a run is all that is missing. A dispatched run never
+  again. An item may have at most 2 RUNs; once they are spent, RUN is unavailable. Prefer RUN to ESCALATE whenever a run is all that is missing and RUNs remain. A dispatched run never
   satisfies a PR's required check: GitHub gates the merge on the PR's own run. When that run
   failed or was cancelled for a reason the diff cannot cause, give "rerun": true (with
   "dispatch": false and no inputs): hive-lite re-runs its failed jobs and waits for the result.
@@ -936,6 +936,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(b.DecideWhy, 4000))
 	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
 		time.Now().UTC().Format(time.RFC3339), b.Retries, b.Decisions, r.cfg.Governor.MaxDecisions)
+	fmt.Fprintf(&s, "%s", runsNote(b.RunsUsed))
 	if b.Direction != "" {
 		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", b.Direction)
 	}
@@ -1650,4 +1651,13 @@ func isTrailingWordQuote(s string, i int, prev rune) bool {
 	}
 	next, _ := utf8.DecodeRuneInString(s[i+1:])
 	return unicode.IsSpace(next) || strings.ContainsRune(",.;:!?)]}\"", next)
+}
+
+// runsNote tells the decider how many of the item's RUN rulings are spent, so it
+// does not pick a RUN that Decide would refuse after burning a ruling.
+func runsNote(used int) string {
+	if used >= maxRuns {
+		return fmt.Sprintf("RUNs used: %d of %d. No RUNs remain: RUN is unavailable. Rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE on what the runs already showed.\n", used, maxRuns)
+	}
+	return fmt.Sprintf("RUNs used: %d of %d (an item may have at most %d RUN rulings).\n", used, maxRuns, maxRuns)
 }

@@ -552,7 +552,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
 			log.Printf("%s: PR #%d conflicts with its base and has no checks: conflict round", b.ID, pr.Number)
-			if b.LastError == errBaseMerged && b.Retries >= gc.MaxRetries {
+			if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
 				return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
 			}
 			b.LastError = conflictMark(pr.Head.SHA)
@@ -616,6 +616,24 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	b.Stage = StMergeReady
 	return candidate{}, false
+}
+
+// baseMergedLoop: the last conflict round found the base already merged in and
+// GitHub still refuses the merge. Once those rounds used up max_retries the
+// bead goes to a person instead of cycling again. It reports
+// whether it parked the bead.
+func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead) bool {
+	if !strings.HasPrefix(b.LastError, errBaseMerged) || b.Retries < g.cfg.Governor.MaxRetries {
+		return false
+	}
+	why := fmt.Sprintf("%s (%d rounds)", errBaseMerged, b.Retries)
+	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+		// the decider can close a PR whose work already landed, merge it, or escalate
+		b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, why
+		return true
+	}
+	g.escalate(ctx, b, why)
+	return true
 }
 
 // queuedMark records "enqueued at this head, at this time" in last_error.
@@ -878,11 +896,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 	case "MERGE":
 		// A ruling to merge supersedes any earlier direction: nothing is left
 		// for the worker unless the merge itself needs a conflict round.
-		keep := b.Retries
-		if b.BaseMergedSHA != pr.Head.SHA {
-			keep = 0 // only rounds that found the base already merged at this head survive a ruling
+		// A bead parked because the base is already merged in must not get a
+		// fresh round budget: park left that reason in last_error.
+		baseMerged := strings.HasPrefix(b.LastError, errBaseMerged)
+		b.Direction, b.DirectionPending, b.BackoffUntil = "", false, 0
+		if !baseMerged {
+			b.Retries = 0
 		}
-		b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, keep, 0
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
 			// the gate passed but this head lacks both reviews: send it to
 			// them, and the merge gate merges it once both approve. Refusing
@@ -923,6 +943,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			}
 			// approved, but it conflicts with the base: a conflict round, then
 			// the normal gate (CI and review of the merged head)
+			if baseMerged {
+				// a conflict round cannot help: the base is already in the head
+				g.escalate(ctx, b, fmt.Sprintf("%s: the decider ruled MERGE but GitHub still refuses it", errBaseMerged))
+				return nil
+			}
 			b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
 			log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, pr.Number)
 			return nil
@@ -1347,19 +1372,16 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				b.LastError = queuedMark(p.Head.SHA)
 			} else if errors.Is(err, errConflict) {
 				log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, b.PR)
-				// approved: only the conflict is left. Rounds that found the base
-				// already merged keep counting, or GitHub's stale "dirty" cycles
-				// merge -> conflict round forever.
-				keep := b.Retries
-				if b.BaseMergedSHA != p.Head.SHA {
-					keep = 0
-				}
-				if keep >= g.cfg.Governor.MaxRetries {
-					g.escalate(ctx, b, fmt.Sprintf("%s (%d rounds at %s); GitHub still refuses the merge", errBaseMerged, keep, short(p.Head.SHA)))
+				if g.baseMergedLoop(ctx, b) {
 					_ = g.store.Save(b)
 					continue
 				}
-				b.Stage, b.LastError, b.Retries, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), keep, 0
+				// approved: only the conflict is left. Rounds that found the
+				// base already merged in keep their count.
+				if !strings.HasPrefix(b.LastError, errBaseMerged) {
+					b.Retries = 0
+				}
+				b.Stage, b.LastError, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0
 			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
 				// handled (re-run, wait, decider park, or CI fix round)
 			} else if err != nil {

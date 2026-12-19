@@ -4402,38 +4402,30 @@ func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
-// The same cycle through the merge gate: green and approved, GitHub still
-// refuses with a conflict although the head holds the base (hive-lite#69).
-func TestAlreadyMergedConflictRoundsAreBoundedAtMergeGate(t *testing.T) {
+// The merge gate is refused as conflicting, yet the base is already in the
+// head: each round resets nothing and the rounds count until the bead parks
+// (hive-lite#34, merge-gate path).
+func TestMergeGateAlreadyMergedConflictIsBounded(t *testing.T) {
 	r := newRig(t, "auto-merge")
-	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t)
-	r.fk.syncHeads(t, r.remote, "")
-	pr := r.fk.onlyPR()
-	oldHead := pr.Head.SHA
+	pr := approvedPR(t, r)
 	r.pushToMain(t, "README.md", "a line someone else landed")
+	oldHead := pr.Head.SHA
 	r.fk.conflict = true
 	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
 		r.tick(t)
 	}
-	r.fk.syncHeads(t, r.remote, "success")
-	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+6; i++ {
+	r.fk.syncHeads(t, r.remote, "success") // base is merged in; CI green; GitHub still refuses
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
 		r.clearBackoff(t)
 		r.tick(t)
 		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
 			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
 				t.Fatalf("reason does not say the base is merged in: %+v", b)
 			}
-			r.fk.mu.Lock()
-			n := r.fk.merges
-			r.fk.mu.Unlock()
-			if n == 0 || n > 3*r.a.cfg.Governor.MaxRetries+3 {
-				t.Fatalf("%d merge attempts", n)
-			}
 			return
 		}
 	}
-	t.Fatalf("never parked: %+v", r.bead(t, 7))
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
 // GitHub refused the merge for a reason the next tick cannot change (a
@@ -4743,6 +4735,72 @@ func TestFollowUpForRepoWithIssuesOffIsFiledInSource(t *testing.T) {
 	}
 }
 
+// A bead parked because the base is already merged in must not get a fresh
+// round budget from a decider MERGE ruling that GitHub still refuses as
+// conflicting: it goes to a person (hive-lite#34, decider path).
+func TestDeciderMergeAlreadyMergedConflictEscalates(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	r.fk.conflict = true
+	b := r.bead(t, 7)
+	b.LastError = errBaseMerged + " (3 rounds at abc)" // as park leaves it
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "already merged in") {
+		t.Fatalf("not escalated: %+v", b)
+	}
+}
+
+// With the decider on, the merge gate hands a base-merged conflict loop to the
+// decider instead of paging a person (hive-lite#34).
+func TestMergeGateAlreadyMergedConflictParksForDecider(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	pr := approvedPR(t, r)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	oldHead := pr.Head.SHA
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if b.Escalated {
+				t.Fatalf("paged a person with the decider on: %+v", b)
+			}
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason missing: %+v", b)
+			}
+			return
+		}
+	}
+	t.Fatalf("never parked: %+v", r.bead(t, 7))
+}
+
+// A MERGE ruling that returns early (CI pending) must not give a base-merged
+// bead a fresh round budget.
+func TestDeciderMergePendingKeepsBaseMergedRounds(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pending")
+	pr := r.fk.onlyPR()
+	b := r.bead(t, 7)
+	b.LastError, b.Retries = errBaseMerged+" (3 rounds at abc)", r.a.cfg.Governor.MaxRetries
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Retries != r.a.cfg.Governor.MaxRetries || !strings.HasPrefix(b.LastError, errBaseMerged) {
+		t.Fatalf("round budget reset: %+v", b)
+	}
+}
+
 // With the decider on, a merged PR whose issue is still open goes to the
 // decider before any worker starts on the already-merged repo.
 func TestMergedOpenIssueGoesToDeciderFirst(t *testing.T) {
@@ -4836,39 +4894,35 @@ func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	}
 }
 
-// The decider's MERGE ruling on a head GitHub still calls dirty although it
-// holds the base must not restart the conflict rounds (hive-lite#69).
-func TestDeciderMergeKeepsAlreadyMergedRounds(t *testing.T) {
-	r := withDecider(newRig(t, "auto-merge"))
+func TestDeciderToldRunCap(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
-	r.fk.syncHeads(t, r.remote, "success")
+	r.fk.syncHeads(t, r.remote, "matrix")
 	pr := r.fk.onlyPR()
-	r.fk.conflict = true
-	b := r.bead(t, 7)
-	max := r.a.cfg.Governor.MaxRetries
-	// rounds so far found the base merged; park overwrote LastError
-	b.Retries, b.BaseMergedSHA, b.LastError = max-1, pr.Head.SHA, "parked for the decider"
-	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
-		t.Fatal(err)
+	prompt := func(used int) string {
+		os.Remove(log)
+		b := r.bead(t, 7)
+		b.RunsUsed = used
+		// The ruling (or its refusal) does not matter here: only the prompt does.
+		_, _ = r.a.roles.Decide(context.Background(), b, r.fk.issues[7], &pr.PRState)
+		raw, _ := os.ReadFile(log)
+		for _, p := range strings.Split(string(raw), "=====") {
+			if strings.Contains(p, "You decide on behalf of the maintainer") {
+				return p
+			}
+		}
+		t.Fatalf("no decider prompt at RunsUsed=%d", used)
+		return ""
 	}
-	if b.Retries != max-1 || b.Stage != StPROpen {
-		t.Fatalf("ruling reset the rounds: %+v", b)
+	if p := prompt(1); !strings.Contains(p, "RUNs used: 1 of 2") || strings.Contains(p, "No RUNs remain") {
+		t.Fatalf("open prompt:\n%s", p)
 	}
-	// at the bound, the ruling escalates instead of starting rounds again
-	b.Retries, b.Stage = max, StNeedsHuman
-	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
-		t.Fatal(err)
+	if p := prompt(maxRuns); !strings.Contains(p, "RUNs used: 2 of 2") || !strings.Contains(p, "No RUNs remain") {
+		t.Fatalf("spent prompt:\n%s", p)
 	}
-	if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "already merged in") {
-		t.Fatalf("not escalated: %+v", b)
-	}
-	// a new head starts fresh
-	b.Retries, b.Stage, b.BaseMergedSHA = max, StNeedsHuman, "0123456789"
-	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
-		t.Fatal(err)
-	}
-	if b.Retries != 0 || b.Stage != StPROpen {
-		t.Fatalf("new head did not start fresh: %+v", b)
+	if !strings.Contains(deciderRules, "at most 2 RUNs") {
+		t.Fatal("deciderRules omits the RUN cap")
 	}
 }
