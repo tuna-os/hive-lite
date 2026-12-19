@@ -332,7 +332,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		g.deciderOn() && g.cfg.Intake.Decision != "" && hasLabel(is.Labels, g.cfg.Intake.Decision) {
 		// Triage said a person must decide first. The decider decides on
 		// the maintainer's behalf; only what it escalates reaches them
-		// (James, 2026-12-18).
+		// (the maintainer, 2026-12-18).
 		b.Stage, b.DecideWhy = StNeedsHuman, triageDecision
 	}
 	if (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady) && pr != nil && !g.running(b.ID) {

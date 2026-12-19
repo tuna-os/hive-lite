@@ -3,7 +3,7 @@
 
 Any MCP client (Muse, Claude, other agent assistants) works hive-lite
 tasks directly: this stdlib-only server holds one contributor-protocol
-1.4 websocket session per spoke (reef/school, see hive_direct.py) and
+1.4 websocket session per spoke (HIVE_SPOKES, see hive_direct.py) and
 exposes it as MCP tools over stdio (default) or streamable HTTP
 (--http, bearer-token gated when HIVE_MCP_TOKEN is set).
 
@@ -11,8 +11,7 @@ Tools: hive_whoami, hive_list_tasks, hive_claim, hive_progress,
 hive_complete, hive_release, hive_status.
 
 Registration tokens are read from 0600 JSON files, never argv/logged:
-  HIVE_REEF_TOKEN_FILE   (default ~/.config/hive-lite/reef-registration.json)
-  HIVE_SCHOOL_TOKEN_FILE (default ~/.config/hive-lite/school-registration.json)
+  HIVE_<NAME>_TOKEN_FILE (default ~/.config/hive-lite/<name>-registration.json)
   HIVE_AGENT_BACKEND     muse|claude|kiro|opencode|agy|... (default muse)
   HIVE_AGENT_MODEL       optional model name reported to the hub
 One identity, one client: do not run the relay container (or a second
@@ -22,7 +21,7 @@ import hmac, json, os, sys, threading, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from hive_direct import SPOKES, Session, redact, summary  # noqa: E402
+from hive_direct import SPOKES, Session, redact, spoke_or_default, summary  # noqa: E402
 
 
 class Manager:
@@ -45,8 +44,7 @@ class Manager:
                         pass
 
     def session(self, spoke):
-        if spoke not in SPOKES:
-            raise ValueError(f"unknown spoke {spoke!r}; use one of {sorted(SPOKES)}")
+        spoke = spoke_or_default(spoke)
         with self.lock:
             s = self.sessions.get(spoke)
             if s is None:
@@ -68,7 +66,7 @@ class Manager:
                 out[sp] = {"error": str(e)}
         return out
 
-    def list_tasks(self, spoke="reef", limit=20):
+    def list_tasks(self, spoke=None, limit=20):
         """Preview actionable work (GitHub search). Claiming is hub-assigned:
         hive_claim asks the spoke for the next task; you cannot pick one."""
         s = self.session(spoke)
@@ -86,34 +84,34 @@ class Manager:
             req.add_header("Authorization", f"Bearer {tok}")
         with urllib.request.urlopen(req, timeout=30) as r:
             data = json.load(r)
-        return {"spoke": spoke, "note": "preview only; hive_claim is hub-assigned",
+        return {"spoke": s.spoke, "note": "preview only; hive_claim is hub-assigned",
                 "tasks": [{"repo": i["repository_url"].split("/repos/")[-1],
                            "number": i["number"], "title": i["title"],
                            "url": i["html_url"],
                            "labels": [l["name"] for l in i.get("labels", [])]}
                           for i in data.get("items", [])]}
 
-    def claim(self, spoke="reef"):
+    def claim(self, spoke=None):
         s = self.session(spoke)
         if s.task:
-            return {"spoke": spoke, "already_holding": summary(s.task),
+            return {"spoke": s.spoke, "already_holding": summary(s.task),
                     "prompt": s.task.get("prompt", "")}
         msg = s.ready()
         if msg.get("type") != "task_assign":
-            return {"spoke": spoke, **summary(msg)}
+            return {"spoke": s.spoke, **summary(msg)}
         s.accept()
         s.progress()
-        return {"spoke": spoke, **summary(msg), "prompt": msg.get("prompt", ""),
+        return {"spoke": s.spoke, **summary(msg), "prompt": msg.get("prompt", ""),
                 "task_token_file": s.task_token_file}
 
-    def progress(self, spoke="reef"):
+    def progress(self, spoke=None):
         s = self.session(spoke)
         if not s.task:
             raise ValueError(f"no task held on {spoke}; hive_claim first")
         s.progress()
-        return {"spoke": spoke, "progress_sent": True, "task": summary(s.task)}
+        return {"spoke": s.spoke, "progress_sent": True, "task": summary(s.task)}
 
-    def complete(self, spoke="reef", pr_url=None, summary_text="",
+    def complete(self, spoke=None, pr_url=None, summary_text="",
                  verdict=None, verdict_reason=None):
         s = self.session(spoke)
         if not s.task:
@@ -124,10 +122,10 @@ class Manager:
               else {"verdict": verdict, "verdict_reason": verdict_reason or ""})
         task = summary(s.task)
         refusal = s.finish("task_complete", **kw)
-        return {"spoke": spoke, "completed": task,
+        return {"spoke": s.spoke, "completed": task,
                 "hub_refusal": redact(refusal) if refusal else None}
 
-    def release(self, spoke="reef", reason="", failed=False):
+    def release(self, spoke=None, reason="", failed=False):
         s = self.session(spoke)
         if not s.task:
             raise ValueError(f"no task held on {spoke}")
@@ -136,7 +134,7 @@ class Manager:
             s.finish("task_failed", failure_reason=reason or "agent failed task")
         else:       # frees lease, no cooldown
             s.finish("task_declined", reason=reason or "released by agent")
-        return {"spoke": spoke, "released": task, "failed": failed}
+        return {"spoke": s.spoke, "released": task, "failed": failed}
 
     def status(self):
         return {sp: {"connected": True,
@@ -146,7 +144,7 @@ class Manager:
 
 MANAGER = Manager()
 _SPOKE = {"spoke": {"type": "string", "enum": sorted(SPOKES),
-                    "description": "reef or school (default reef)"}}
+                    "description": "spoke name from HIVE_SPOKES (default: the first)"}}
 TOOLS = [
     {"name": n, "description": d,
      "inputSchema": {"type": "object", "properties": p, "required": r}}
@@ -173,7 +171,7 @@ TOOLS = [
 
 def call_tool(name, a, manager=MANAGER):
     a = a or {}
-    spoke = a.get("spoke", "reef")
+    spoke = a.get("spoke")
     if name == "hive_whoami":
         return manager.whoami(a.get("spoke"))
     if name == "hive_list_tasks":

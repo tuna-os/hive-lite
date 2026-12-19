@@ -92,7 +92,7 @@ func (p *Plumber) Loop(ctx context.Context) {
 }
 
 // Run is one pass: read the clogs, diagnose the worst one in hive-lite's
-// own code, and file it as an issue the pipeline fixes (James,
+// own code, and file it as an issue the pipeline fixes (the maintainer,
 // 2026-12-19: the plumber files the symptom and its cause; another agent
 // brings the PR, so a reviewer's objection becomes a fix round, not a
 // discarded attempt).
