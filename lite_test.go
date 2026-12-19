@@ -3589,6 +3589,224 @@ func TestNonMaintainerCommentMarkedAndHinted(t *testing.T) {
 	}
 }
 
+// Issue #8: a WAIT_UNTIL ruling parks an item until a future date without
+// escalating or putting it on the maintainer's board, uses no ruling, ignores
+// the stall sweep, and returns to the decider with its note after the date.
+func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	until := time.Now().UTC().Add(14 * 24 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	note := "Run bench.yml to compare 14-day before/after metrics."
+	wait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":%q,"rationale":"Wait 14 days for the comparison window.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, until, note)
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+wait))
+	r.a.cfg.Governor.Maintainer = "maintainer"
+	r.a.cfg.Governor.QueueProject = "Queue"
+	r.fk.issues[7] = &Issue{Number: 7, Title: "14-day comparison", Body: "x", Labels: []Label{{"hive/actionable"}}}
+
+	r.tick(t) // worker: no change
+	b := r.bead(t, 7)
+	b.Decisions = r.a.cfg.Governor.MaxDecisions - 1 // one ruling left: WAIT_UNTIL must not spend it
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.clearBackoff(t)
+	r.tick(t) // decider: WAIT_UNTIL
+
+	b = r.bead(t, 7)
+	if b.Stage != StWaiting || b.Escalated || b.WaitUntil == 0 || b.WaitThen != note || b.Decisions != r.a.cfg.Governor.MaxDecisions-1 {
+		t.Fatalf("unexpected bead after WAIT_UNTIL: %+v", b)
+	}
+	if hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("needs-human label added on WAIT_UNTIL: %v", r.fk.issues[7].Labels)
+	}
+	if r.a.gov.queued(b) || strings.Contains(strings.Join(r.fk.writes, "\n"), "/assignees") || strings.Contains(strings.Join(r.fk.writes, "\n"), "/graphql") {
+		t.Fatalf("WAIT_UNTIL put item on maintainer's board: %v", r.fk.writes)
+	}
+	if !strings.Contains(comments(r, 7), "wait until") || !strings.Contains(comments(r, 7), note) {
+		t.Fatalf("WAIT_UNTIL comment missing wait details:\n%s", comments(r, 7))
+	}
+
+	// Even past stallAfter (7 days in stage), before the date nothing dispatches it
+	// and neither the stall sweep, Pipeline, nor Plumber marks it stuck/parked.
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*24*time.Hour).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	runsBefore, _ := r.a.store.Runs(50)
+	r.clearBackoff(t)
+	r.tick(t)
+	runsAfter, _ := r.a.store.Runs(50)
+	if len(runsAfter) != len(runsBefore) {
+		t.Fatalf("dispatched before wait date: before=%d after=%d", len(runsBefore), len(runsAfter))
+	}
+	if b := r.bead(t, 7); b.Stage != StWaiting || b.Escalated {
+		t.Fatalf("moved before wait date: %+v", b)
+	}
+	stages, done, _, err := r.a.store.Pipeline(time.Now(), time.Now().Add(-24*time.Hour), r.a.cfg.Forge.Repos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sc := range stages {
+		if sc.Stuck > 0 || sc.Moving > 0 {
+			t.Fatalf("waiting bead counted in pipeline stage %+v", sc)
+		}
+	}
+	if done[StWaiting] != 0 {
+		t.Fatalf("waiting bead counted in done: %+v", done)
+	}
+	if d := (&Plumber{cfg: r.a.cfg}).Digest(time.Now().Add(-6 * time.Hour)); d != "" {
+		t.Fatalf("waiting bead appeared in plumber digest:\n%s", d)
+	}
+
+	// After the date arrives, the decider gets it with the note.
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET wait_until = ? WHERE id = ?`, time.Now().Add(-time.Minute).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Measurement verified.","evidence":[{"kind":"file","ref":"README.md","claim":"verified"}]}`
+	r.tick(t)
+
+	p, _ := os.ReadFile(log)
+	parts := strings.Split(string(p), "=====")
+	var last string
+	for _, x := range parts {
+		if strings.Contains(x, "You decide on behalf of the maintainer") {
+			last = x
+		}
+	}
+	if !strings.Contains(last, note) {
+		t.Fatalf("decider prompt after wait did not carry note %q:\n%s", note, last)
+	}
+	if b := r.bead(t, 7); b.Stage != StClosed {
+		t.Fatalf("decider did not rule after wait ended: %+v", b)
+	}
+}
+
+func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name  string
+		until string
+		then  string
+		ok    bool
+	}{
+		{"valid 14d", now.Add(14 * 24 * time.Hour).Format(time.RFC3339), "check metrics", true},
+		{"valid 30d", now.Add(30 * 24 * time.Hour).Format(time.RFC3339), "check metrics", true},
+		{"over 30d", now.Add(31 * 24 * time.Hour).Format(time.RFC3339), "check metrics", false},
+		{"just over 30d", now.Add(30*24*time.Hour + time.Minute).Format(time.RFC3339), "check metrics", false},
+		{"in the past", now.Add(-time.Hour).Format(time.RFC3339), "check metrics", false},
+		{"not rfc3339", "2027-01-15", "check metrics", false},
+		{"empty until", "", "check metrics", false},
+		{"empty then", now.Add(7 * 24 * time.Hour).Format(time.RFC3339), "   ", false},
+	} {
+		_, why := checkWaitUntil(&Decision{Decision: "WAIT_UNTIL", Until: tc.until, Then: tc.then}, now)
+		if (why == "") != tc.ok {
+			t.Errorf("%s: ok=%v want %v (%s)", tc.name, why == "", tc.ok, why)
+		}
+	}
+
+	// End-to-end rig test: a date more than 30 days out is refused by the governor/decider loop.
+	log := filepath.Join(t.TempDir(), "prompts")
+	far := now.Add(31 * 24 * time.Hour).Format(time.RFC3339)
+	badWait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"check metrics","rationale":"Wait 31 days.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, far)
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+badWait))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Wait 31 days", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider: refused WAIT_UNTIL > 30 days
+
+	b := r.bead(t, 7)
+	if b.Stage == StWaiting || b.WaitUntil != 0 || !strings.Contains(b.LastError, "wait refused:") || !strings.Contains(b.LastError, "30 days") || b.Decisions != 1 {
+		t.Fatalf("date >30 days out was not refused cleanly: %+v", b)
+	}
+
+	// Next attempt sees why it was refused and succeeds with a 7-day date.
+	okDate := time.Now().UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"check metrics","rationale":"Wait 7 days.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, okDate)
+	r.clearBackoff(t)
+	r.tick(t)
+	p, _ := os.ReadFile(log)
+	if !strings.Contains(string(p), "WAIT_UNTIL that hive-lite refused") {
+		t.Fatalf("decider prompt did not explain refused WAIT_UNTIL:\n%s", string(p))
+	}
+	if b := r.bead(t, 7); b.Stage != StWaiting || b.Decisions != 1 {
+		t.Fatalf("valid WAIT_UNTIL after refusal did not park without spending another ruling: %+v", b)
+	}
+}
+
+func TestWaitUntilWithOpenPRAndMigration(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	until := time.Now().UTC().Add(7 * 24 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
+	note := "Check canary error rate and merge if clean."
+	wait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":%q,"rationale":"Soak PR for 7 days.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, until, note)
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log, "DECISION_JSON="+wait))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Canary PR", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker opens PR
+	r.fk.syncHeads(t, r.remote, "pending")
+	r.tick(t) // CI pending -> 030-pr-open
+	b := r.bead(t, 7)
+	if b.Stage != StPROpen || b.PR == 0 {
+		t.Fatalf("want open PR waiting on CI: %+v", b)
+	}
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*time.Hour).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t) // stall sweep -> decider -> WAIT_UNTIL
+	if b = r.bead(t, 7); b.Stage != StWaiting || b.Escalated || b.Decisions != 0 {
+		t.Fatalf("open PR not parked in waiting: %+v", b)
+	}
+
+	// Even with green CI and >6h in stage, nothing reviews, merges, or sweeps it before the date.
+	r.fk.syncHeads(t, r.remote, "success")
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-8*time.Hour).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	runsBefore, _ := r.a.store.Runs(50)
+	r.tick(t)
+	runsAfter, _ := r.a.store.Runs(50)
+	if len(runsAfter) != len(runsBefore) || r.fk.onlyPR().Merged {
+		t.Fatalf("PR moved before wait date: runs %d->%d merged=%v", len(runsBefore), len(runsAfter), r.fk.onlyPR().Merged)
+	}
+
+	// After the date, the decider wakes up with the note and merges the green PR.
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET wait_until = ? WHERE id = ?`, time.Now().Add(-time.Minute).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"MERGE","rationale":"7-day canary clean.","evidence":[{"kind":"file","ref":"README.md","claim":"verified"}]}`
+	r.tick(t)
+	if b = r.bead(t, 7); b.Stage != StMerged || !r.fk.onlyPR().Merged {
+		t.Fatalf("PR did not merge after wait ended: %+v merged=%v", b, r.fk.onlyPR().Merged)
+	}
+
+	// Migration from the schema just prior to WAIT_UNTIL (has runs_used, lacks wait_until and 046-waiting).
+	path := filepath.Join(t.TempDir(), "prev.db")
+	prev := strings.ReplaceAll(schema, ", '046-waiting'", "")
+	i := strings.Index(prev, "    runs_used INTEGER NOT NULL DEFAULT 0,")
+	j := strings.Index(prev[i:], "\n);")
+	prev = prev[:i] + "    runs_used INTEGER NOT NULL DEFAULT 0" + prev[i+j:]
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(prev); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO beads (id, external_ref, title, stage, retries, updated_at, repo, issue, runs_used) VALUES ('o/r#1','u','t','045-needs-human',1,1,'o/r',1,2)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	mb, err := st.Bead("o/r#1")
+	if err != nil || mb == nil || mb.RunsUsed != 2 {
+		t.Fatalf("migrated bead: %+v %v", mb, err)
+	}
+	mb.Stage, mb.WaitUntil, mb.WaitThen = StWaiting, time.Now().Add(time.Hour).Unix(), "check later"
+	if err := st.Save(mb); err != nil {
+		t.Fatalf("save migrated waiting bead: %v", err)
+	}
+}
+
 // A worker that has nothing left to do (already merged) after a DIRECT ruling
 // must go to a person, not loop through the remaining rulings.
 func TestNoChangeAfterRulingEscalates(t *testing.T) {
@@ -3635,5 +3853,25 @@ func TestNoChangeAfterLastRulingEscalates(t *testing.T) {
 func TestTriageRulesStateRefFormat(t *testing.T) {
 	if !strings.Contains(triageRules, `"#123" or "owner/repo#123"`) {
 		t.Error("triage rules do not state the pr/issue ref format")
+	}
+}
+
+// An issue a maintainer filed is their direction, however short: triage is
+// told to research it and find the plausible good idea, not send it back
+// (compass#564, "switch gui framework from iced to rune", title only).
+func TestTriageResearchesMaintainerIssues(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := newRig(t, "auto-merge", "PROMPT_LOG="+log,
+		`TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"an ADR compares rune with iced","rationale":"spike first"}`)
+	r.a.cfg.Intake.Triage = true
+	r.fk.issues[5] = &Issue{Number: 5, Title: "switch gui framework from iced to rune", User: User{"boss"}, AuthorAssociation: "OWNER", UpdatedAt: "t1"}
+	r.intake(t)
+	p, _ := os.ReadFile(log)
+	if !strings.Contains(string(p), "A maintainer (boss) filed this issue: it is their direction") {
+		t.Fatal("triage was not told a maintainer filed it")
+	}
+	if maintainerFiled(&Issue{User: User{"drive-by"}, AuthorAssociation: "NONE"}) != "" ||
+		maintainerFiled(&Issue{User: User{"renovate[bot]"}, AuthorAssociation: "MEMBER"}) != "" {
+		t.Fatal("an outsider's or a bot's issue counts as the maintainer's")
 	}
 }
