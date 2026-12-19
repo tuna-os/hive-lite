@@ -513,7 +513,7 @@ func (f *Forge) Comment(ctx context.Context, runID, repo string, n int, body str
 
 // OpenPR opens a PR from head into base. When GitHub answers 422 "a pull
 // request already exists" (a crashed run opened it, or a retry after a lost
-// response), it adopts the open PR with the same head and base and rewrites its
+// response), it adopts the open PR from the same head (retargeting it to base if needed) and rewrites its
 // title and body to this call's: the earlier run's summary and closing keyword
 // no longer describe the branch (tuna-os/media-writer#264 failed 12 times).
 func (f *Forge) OpenPR(ctx context.Context, runID, repo, head, base, title, body string) (*PRState, error) {
@@ -528,21 +528,32 @@ func (f *Forge) OpenPR(ctx context.Context, runID, repo, head, base, title, body
 	var open []PRState
 	q := fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100&head=%s", repo, url.QueryEscape(owner+":"+head))
 	if gerr := f.gh.Do(ctx, "GET", q, nil, &open); gerr != nil {
-		return &p, err
+		return &p, fmt.Errorf("%w (listing open PRs failed: %v)", err, gerr)
 	}
+	// Only our own branch in this repo, never a fork's. Prefer the PR with the
+	// wanted base; one on another base is retargeted.
+	var pick *PRState
 	for i := range open {
 		o := &open[i]
-		if o.Head.Ref != head || o.Base.Ref != base {
+		if o.Head.Ref != head || o.Head.Repo == nil || !strings.EqualFold(o.Head.Repo.FullName, repo) {
 			continue
 		}
-		if perr := f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, o.Number), repo,
-			map[string]string{"title": title, "body": body}, nil); perr != nil {
-			return &p, err
+		if pick == nil || (o.Base.Ref == base && pick.Base.Ref != base) {
+			pick = o
 		}
-		o.Title, o.Body = title, body
-		return o, nil
 	}
-	return &p, err
+	if pick == nil {
+		return &p, fmt.Errorf("%w (no open PR from %s in %s to adopt)", err, head, repo)
+	}
+	patch := map[string]string{"title": title, "body": body}
+	if pick.Base.Ref != base {
+		patch["base"] = base
+	}
+	if perr := f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, pick.Number), repo, patch, nil); perr != nil {
+		return &p, fmt.Errorf("%w (adopting #%d: updating it failed: %v)", err, pick.Number, perr)
+	}
+	pick.Title, pick.Body, pick.Base.Ref = title, body, base
+	return pick, nil
 }
 
 // PostReview posts a COMMENT review: a GitHub App cannot approve a PR it
