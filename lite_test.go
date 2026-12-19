@@ -64,6 +64,8 @@ type fakeGH struct {
 	prAuthor                         map[int]string   // PR number -> author login (default the App)
 	minted                           []map[string]any // scoped installation tokens asked for
 	repos                            map[string]*fakeGH
+	jobs                             map[int64][]map[string]any // a run's jobs, when a test sets them
+	mergeRefuse                      string                     // if set, merges are refused over this required check
 }
 
 func newFake() *fakeGH {
@@ -169,6 +171,15 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			switch {
 			case len(seg) == 3:
 				out(run)
+			case seg[3] == "jobs" && f.jobs[id] != nil:
+				all := f.jobs[id]
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				if page <= 0 {
+					page = 1
+				}
+				start := min((page-1)*100, len(all))
+				end := min(start+100, len(all))
+				out(map[string]any{"total_count": len(all), "jobs": all[start:end]})
 			case seg[3] == "jobs":
 				out(map[string]any{"jobs": []map[string]any{{"id": 9, "name": "render", "conclusion": run.Conclusion}}})
 			default:
@@ -353,6 +364,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		http.Error(w, `{"message":"Repository rule violations found\n\n`+f.ruleset+`\n\n"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.mq:
 		http.Error(w, `{"message":"Repository rule violations found\n\nChanges must be made through the merge queue\n\n"}`, 405)
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.mergeRefuse != "":
+		http.Error(w, fmt.Sprintf(`{"message":%q}`, fmt.Sprintf("Repository rule violations found\n\nRequired status check %q is failing.\n\n", f.mergeRefuse)), 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge":
 		pr := f.prs[num(1)]
 		pr.Merged, pr.State = true, "closed"
@@ -385,6 +398,16 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "failure"})
 		case "pending":
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "in_progress"})
+		case "cancelled-leg": // the aggregate failed because a leg was cancelled
+			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "failure", DetailsURL: "https://github.com/o/r/actions/runs/42/job/1"})
+		case "unlisted-cancelled": // required check "test" passed; ruleset check "Recipe compliance" failed
+			runs = append(runs,
+				CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "success"},
+				CheckRun{ID: 2, Name: "Recipe compliance", Status: "completed", Conclusion: "failure", DetailsURL: "https://github.com/o/r/actions/runs/42/job/1"})
+		case "unlisted-pending": // re-run of "Recipe compliance" is still running while "test" is green
+			runs = append(runs,
+				CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "success"},
+				CheckRun{ID: 2, Name: "Recipe compliance", Status: "in_progress", DetailsURL: "https://github.com/o/r/actions/runs/42/job/1"})
 		case "rerun-green": // a cancelled first attempt, then a re-run that passed (listed newest first)
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "cancelled"})
@@ -718,6 +741,224 @@ func TestCIFailureFixRound(t *testing.T) {
 	}
 	if n := strings.Count(sh(t, r.remote, "git", "log", "--oneline", "hive-lite/8"), "\n"); n != 3 {
 		t.Fatalf("want init + work + fix commits, got %d", n)
+	}
+}
+
+// installer#442 (PR #581, 2026-12-19): the aggregate required check failed
+// only because one leg was cancelled; the merge sat refused for 5 hours.
+// The failed jobs are re-run once per head; a second failure goes to the
+// decider, and a real failure still gets a fix round.
+func TestCancelledLegRerunsOncePerHead(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+	r.fk.jobs = map[int64][]map[string]any{42: {
+		{"id": 1, "name": "test", "conclusion": "failure"},
+		{"id": 2, "name": "test (niri)", "conclusion": "cancelled"},
+		{"id": 3, "name": "test (gnome)", "conclusion": "success"},
+	}}
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "cancelled-leg")
+	r.tick(t)
+	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "POST /actions/runs/42/rerun-failed-jobs"); n != 1 {
+		t.Fatalf("%d re-runs, want 1: %v", n, r.fk.writes)
+	}
+	if b := r.bead(t, 8); b.Retries != 0 {
+		t.Fatalf("a fix round ran for a cancelled leg: %+v", b)
+	}
+	r.tick(t) // still failing at the same head: no second re-run, the decider is asked
+	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs"); n != 1 {
+		t.Fatalf("%d re-runs, want 1", n)
+	}
+	if b := r.bead(t, 8); b.Stage == StFixing || b.Retries != 0 || b.Decisions != 1 {
+		t.Fatalf("second cancellation was not ruled on by the decider: %+v", b)
+	}
+}
+
+// If a re-run uncovers a real failure in the previously-cancelled leg, the PR
+// must go to a CI fix round rather than being parked for the decider.
+func TestRealFailureAfterRerunGetsFixRound(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+	r.fk.jobs = map[int64][]map[string]any{42: {
+		{"id": 1, "name": "test", "conclusion": "failure"},
+		{"id": 2, "name": "test (niri)", "conclusion": "cancelled"},
+		{"id": 3, "name": "test (gnome)", "conclusion": "success"},
+	}}
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "cancelled-leg")
+	r.tick(t) // re-run once
+	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs"); n != 1 {
+		t.Fatalf("%d re-runs, want 1", n)
+	}
+	r.fk.mu.Lock()
+	r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "failure"
+	r.fk.jobs[42][1]["conclusion"] = "failure"
+	r.fk.mu.Unlock()
+	r.tick(t) // re-run uncovered a real failure: fix round, not decider
+	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs"); n != 1 {
+		t.Fatalf("%d re-runs, want 1", n)
+	}
+	if b := r.bead(t, 8); b.Decisions != 0 || b.Retries != 1 {
+		t.Fatalf("want fix round (retries=1, decisions=0), got %+v", b)
+	}
+}
+
+// Fail-fast workflows (a real failure in one matrix leg cancelling sibling
+// legs, with no aggregate job) and large matrices (>100 jobs with a real
+// failure on page 2) must go to a fix round, not re-run.
+func TestFailFastAndPaginatedJobsGetFixRound(t *testing.T) {
+	t.Run("fail-fast", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+		r.fk.jobs = map[int64][]map[string]any{42: {
+			{"id": 1, "name": "test (gnome)", "conclusion": "failure"},
+			{"id": 2, "name": "test (niri)", "conclusion": "cancelled"},
+		}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "cancelled-leg")
+		r.tick(t)
+		if strings.Contains(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs") {
+			t.Fatal("re-ran a fail-fast failure")
+		}
+		if b := r.bead(t, 8); b.Retries != 1 {
+			t.Fatalf("no fix round: %+v", b)
+		}
+	})
+
+	t.Run("page-2-failure", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+		jobs := []map[string]any{
+			{"id": 1, "name": "test", "conclusion": "failure"},
+			{"id": 2, "name": "test (niri)", "conclusion": "cancelled"},
+		}
+		for i := 3; i <= 100; i++ {
+			jobs = append(jobs, map[string]any{"id": i, "name": fmt.Sprintf("test (leg-%d)", i), "conclusion": "success"})
+		}
+		jobs = append(jobs, map[string]any{"id": 101, "name": "test (leg-101)", "conclusion": "failure"})
+		r.fk.jobs = map[int64][]map[string]any{42: jobs}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "cancelled-leg")
+		r.tick(t)
+		if strings.Contains(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs") {
+			t.Fatal("re-ran a run whose real failure is on page 2")
+		}
+		if b := r.bead(t, 8); b.Retries != 1 {
+			t.Fatalf("no fix round: %+v", b)
+		}
+	})
+}
+
+// installer#442 (PR #581): when the PR reaches 050-merge-ready (CIState read
+// success) and GitHub refuses the merge over a required check whose aggregate
+// failed only because a leg was cancelled, hive-lite re-runs it once per head,
+// waits while it runs, and merges when green; a second cancellation goes to the
+// decider, and a real failure goes to a CI fix round.
+func TestMergeGateCancelledLegRerunsOncePerHead(t *testing.T) {
+	t.Run("rerun-and-merge", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		r.fk.required = []string{"test"}
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+		r.fk.jobs = map[int64][]map[string]any{42: {
+			{"id": 1, "name": "Recipe compliance", "conclusion": "failure"},
+			{"id": 2, "name": "Recipe compliance (niri)", "conclusion": "cancelled"},
+			{"id": 3, "name": "Recipe compliance (gnome)", "conclusion": "success"},
+		}}
+		r.fk.mergeRefuse = "Recipe compliance"
+		pr := approvedPR(t, r)
+		r.fk.syncHeads(t, r.remote, "unlisted-cancelled")
+		r.tick(t) // reaches 050-merge-ready, merge refused -> re-runs run 42 once
+		if n := strings.Count(strings.Join(r.fk.writes, "\n"), "POST /actions/runs/42/rerun-failed-jobs"); n != 1 {
+			t.Fatalf("%d re-runs, want 1: %v", n, r.fk.writes)
+		}
+		if b := r.bead(t, 7); b.Retries != 0 || b.BackoffUntil != 0 || b.Stage != StPROpen {
+			t.Fatalf("after merge-gate re-run: %+v", b)
+		}
+		// While the re-run is running, hive-lite waits instead of retrying the merge.
+		r.fk.syncHeads(t, r.remote, "unlisted-pending")
+		mergesBefore := strings.Count(strings.Join(r.fk.writes, "\n"), fmt.Sprintf("PUT /pulls/%d/merge", pr.Number))
+		r.tick(t)
+		if m := strings.Count(strings.Join(r.fk.writes, "\n"), fmt.Sprintf("PUT /pulls/%d/merge", pr.Number)); m != mergesBefore {
+			t.Fatalf("retried merge while re-run was in progress: %v", r.fk.writes)
+		}
+		// Once the re-run passes, the merge gate merges the PR.
+		r.fk.mu.Lock()
+		r.fk.mergeRefuse = ""
+		r.fk.mu.Unlock()
+		r.fk.syncHeads(t, r.remote, "success")
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage != StMerged {
+			t.Fatalf("want merged after green re-run, got %+v", b)
+		}
+	})
+
+	t.Run("second-cancellation-goes-to-decider", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		r.fk.required = []string{"test"}
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+		r.fk.jobs = map[int64][]map[string]any{42: {
+			{"id": 1, "name": "Recipe compliance", "conclusion": "failure"},
+			{"id": 2, "name": "Recipe compliance (niri)", "conclusion": "cancelled"},
+			{"id": 3, "name": "Recipe compliance (gnome)", "conclusion": "success"},
+		}}
+		r.fk.mergeRefuse = "Recipe compliance"
+		approvedPR(t, r)
+		r.fk.syncHeads(t, r.remote, "unlisted-cancelled")
+		r.tick(t) // 050-merge-ready -> refused -> 1st re-run
+		r.tick(t) // 050-merge-ready -> refused again -> parked for decider (no 2nd re-run)
+		if n := strings.Count(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs"); n != 1 {
+			t.Fatalf("%d re-runs, want 1", n)
+		}
+		r.tick(t) // decider runs
+		if b := r.bead(t, 7); b.Decisions != 1 || b.Retries != 0 {
+			t.Fatalf("want decider ruling after second cancellation, got %+v", b)
+		}
+	})
+
+	t.Run("real-failure-gets-fix-round", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		r.fk.required = []string{"test"}
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+		r.fk.jobs = map[int64][]map[string]any{42: {
+			{"id": 1, "name": "Recipe compliance", "conclusion": "failure"},
+			{"id": 2, "name": "Recipe compliance (niri)", "conclusion": "cancelled"},
+			{"id": 3, "name": "Recipe compliance (gnome)", "conclusion": "failure"},
+		}}
+		r.fk.mergeRefuse = "Recipe compliance"
+		approvedPR(t, r)
+		r.fk.syncHeads(t, r.remote, "unlisted-cancelled")
+		r.tick(t) // 050-merge-ready -> refused -> real failure -> queued for CI fix round
+		if strings.Contains(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs") {
+			t.Fatal("re-ran a merge-gate failure with a real failing leg")
+		}
+		r.tick(t) // worker runs CI fix round
+		if b := r.bead(t, 7); b.Retries != 1 || b.Decisions != 0 {
+			t.Fatalf("want CI fix round (retries=1, decisions=0), got %+v", b)
+		}
+	})
+}
+
+func TestRealFailureAmongCancelledGetsFixRound(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+	r.fk.jobs = map[int64][]map[string]any{42: {
+		{"id": 1, "name": "test", "conclusion": "failure"},
+		{"id": 2, "name": "test (niri)", "conclusion": "cancelled"},
+		{"id": 3, "name": "test (gnome)", "conclusion": "failure"},
+	}}
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "cancelled-leg")
+	r.tick(t)
+	if strings.Contains(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs") {
+		t.Fatal("re-ran a run with a real failure")
+	}
+	if b := r.bead(t, 8); b.Retries != 1 {
+		t.Fatalf("no fix round: %+v", b)
 	}
 }
 
