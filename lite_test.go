@@ -3556,16 +3556,23 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 	r.tick(t)
 	pr := r.fk.onlyPR()
 	r.fk.checks[pr.Head.SHA] = "failure"
+	// the next worker run exits cleanly having changed nothing
+	r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = "1"
 	b := r.bead(t, 7)
-	b.Retries, b.BackoffUntil, b.HeadSHA, b.CIHandledSHA = 1, 0, pr.Head.SHA, "none"
-	b.LastError = errNoChange.Error() + "; the agent said: the failing check is unrelated"
+	b.BackoffUntil, b.CIHandledSHA = 0, "none"
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	r.tick(t)
+	r.tick(t) // fix round: no change
+	b = r.bead(t, 7)
+	if b.Retries != 1 || !strings.Contains(b.LastError, "A or B?") {
+		t.Fatalf("worker's reason not kept: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t) // parked for the decider on the first no-change, not re-dispatched
 	b = r.bead(t, 7)
 	p, _ := os.ReadFile(plog)
-	if b.Decisions != 1 || !strings.Contains(string(p), "the failing check is unrelated") || !strings.Contains(string(p), "(last feedback: ci)") {
+	if b.Decisions != 1 || b.Direction == "" || !strings.Contains(string(p), "A or B?") || !strings.Contains(string(p), "(last feedback: ci)") {
 		t.Fatalf("decider not asked at once with the worker's reason: %+v", b)
 	}
 	// a new head clears a stale no-change
@@ -3578,5 +3585,23 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) {
 		t.Fatalf("stale no-change kept: %q", b.LastError)
+	}
+}
+
+// a successful fix push clears an earlier no-change from the bead
+func TestFixPushClearsNoChange(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.checks[pr.Head.SHA] = "failure"
+	b := r.bead(t, 7)
+	b.BackoffUntil, b.CIHandledSHA, b.LastError = 0, "none", errNoChange.Error()
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) || b.HeadSHA == pr.Head.SHA {
+		t.Fatalf("fix push did not clear LastError: %+v", b)
 	}
 }
