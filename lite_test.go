@@ -459,7 +459,9 @@ case "$p" in
 *"You are hive-lite's plumber"*) echo "$PLUMBER_JSON" ;;
 *"You scan "*) echo "$SCAN_JSON" ;;
 *"You are the security reviewer"*) if [ -n "$SECURITY_JSON" ]; then echo "$SECURITY_JSON"; else echo '{"verdict":"APPROVE","summary":"no workflow risk"}'; fi ;;
-*"independent reviewer"*) if [ -n "$VERDICT_JSON" ]; then echo "$VERDICT_JSON"; else echo '{"verdict":"APPROVE","summary":"looks right"}'; fi ;;
+*"You are the independent reviewer"*)
+   if [ -n "$RC_FIRST" ]; then n=$(cat "$RC_COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$RC_COUNT"; [ "$n" -le "$RC_FIRST" ] && { echo '{"verdict":"REQUEST_CHANGES","summary":"again"}'; exit 0; }; fi
+   if [ -n "$VERDICT_JSON" ]; then echo "$VERDICT_JSON"; else echo '{"verdict":"APPROVE","summary":"looks right"}'; fi ;;
 *"Resolve the merge conflicts"*)
    sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md
    echo '{"summary":"Kept both sides."}' ;;
@@ -511,7 +513,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Governor.AutonomyMode = mode
 	cfg.Roles.Worker = []string{"fake"}
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
-		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
+		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
 		"DECISION_JSON": os.Getenv("DECISION_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
 		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON")}}}
 	cfg.Sandbox.Engine = "local"
@@ -684,6 +686,23 @@ func TestReviewerRequestsChangesThenEscalates(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 5); b.Retries > 1 || b.Escalated {
 		t.Fatalf("not reset: %+v", b)
+	}
+}
+
+// The MaxRetries-th fix round is still reviewed: fix pushes count in Retries,
+// but only a failed review (LastError set) means the review did not complete.
+func TestLastFixRoundIsReviewed(t *testing.T) {
+	r := newRig(t, "auto-merge", "RC_FIRST=3", "RC_COUNT="+filepath.Join(t.TempDir(), "n"))
+	r.fk.issues[6] = &Issue{Number: 6, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	for i := 0; i < 12 && !pr.Merged; i++ {
+		r.fk.syncHeads(t, r.remote, "success")
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 6); !pr.Merged || b.Stage != StMerged {
+		t.Fatalf("3rd fix head not reviewed and merged: %+v", b)
 	}
 }
 

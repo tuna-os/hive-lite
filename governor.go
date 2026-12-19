@@ -562,7 +562,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if b.ReviewSHA != pr.Head.SHA {
 		b.Stage = StPROpen
-		if b.Retries >= gc.MaxRetries {
+		// Retries also counts successful fix rounds; only a recorded failure
+		// (LastError, cleared on every fix push) means reviews kept failing.
+		if b.Retries >= gc.MaxRetries && b.LastError != "" {
 			return g.park(ctx, b, is, pr, "the review did not complete: "+b.LastError)
 		}
 		return candidate{bead: b, issue: is, pr: pr, role: "reviewer"}, true
