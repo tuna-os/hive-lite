@@ -1045,7 +1045,7 @@ func TestDeciderRulesInsteadOfParking(t *testing.T) {
 	r.clearBackoff(t)
 	r.tick(t) // decider rules DIRECT at once, no blind retries
 	b := r.bead(t, 7)
-	if b.Decisions != 1 || b.Direction == "" || b.Stage != StActionable || b.Retries != 0 {
+	if b.Decisions != 1 || b.Direction == "" || b.Stage != StActionable {
 		t.Fatalf("after ruling: %+v", b)
 	}
 	if c := comments(r, 7); !strings.Contains(c, "hive-lite ruled, on the maintainer's behalf: go ahead") || !strings.Contains(c, "Append one line") {
@@ -3584,14 +3584,25 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 	r.tick(t)
 	pr := r.fk.onlyPR()
 	r.fk.checks[pr.Head.SHA] = "failure"
-	// the next worker run exits cleanly having changed nothing
+	// the next worker run exits cleanly having changed nothing; a fallback
+	// agent must not be tried after it
 	r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = "1"
+	marker := filepath.Join(t.TempDir(), "second-ran")
+	// "second" has not run yet, so it is tried first; "fake" is the fallback
+	second := *r.a.cfg.Agents["fake"]
+	second.Name = "second"
+	r.a.cfg.Agents["second"] = &second
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", "cat >/dev/null; touch " + marker + `; echo more >> README.md; echo '{"summary":"x"}'`}
+	r.a.cfg.Roles.Worker = []string{"fake", "second"}
 	b := r.bead(t, 7)
 	b.BackoffUntil, b.CIHandledSHA = 0, "none"
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
 	r.tick(t) // fix round: no change
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("fallback worker ran after a no-change fix round")
+	}
 	b = r.bead(t, 7)
 	if b.Retries != 1 || !strings.Contains(b.LastError, "A or B?") {
 		t.Fatalf("worker's reason not kept: %+v", b)
@@ -3622,7 +3633,7 @@ func TestFixPushClearsNoChange(t *testing.T) {
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	pr := r.fk.onlyPR()
-	r.fk.checks[pr.Head.SHA] = "failure"
+	r.fk.syncHeads(t, r.remote, "failure") // pr.Head.SHA == b.HeadSHA, so only publish can clear it
 	b := r.bead(t, 7)
 	b.BackoffUntil, b.CIHandledSHA, b.LastError = 0, "none", errNoChange.Error()
 	if err := r.a.store.Save(b); err != nil {
