@@ -211,6 +211,9 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if b, ok := in["body"].(string); ok {
 			f.prs[num(1)].Body = b
 		}
+		if b, ok := in["title"].(string); ok {
+			f.prs[num(1)].Title = b
+		}
 		out(map[string]any{})
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "comments":
 		if r.Method == "POST" {
@@ -229,6 +232,12 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		out(l)
 	case p == "/pulls" && r.Method == "POST":
+		for _, o := range f.prs {
+			if o.State == "open" && o.Head.Ref == in["head"] && o.Base.Ref == in["base"] {
+				http.Error(w, `{"message":"Validation Failed","errors":[{"message":"A pull request already exists for o:`+o.Head.Ref+`."}]}`, 422)
+				return
+			}
+		}
 		f.next++
 		pr := &fakePR{}
 		pr.Number, pr.Title, pr.Body, pr.State = f.next, in["title"].(string), in["body"].(string), "open"
@@ -3430,5 +3439,44 @@ func TestGuardedPathWaitsForAPerson(t *testing.T) {
 	}
 	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "guarded path README.md") {
 		t.Fatalf("not sent to a person: %+v", b)
+	}
+}
+
+// TestOpenPRAdoptsExisting: tuna-os/media-writer#264 failed 12 times with 422
+// "A pull request already exists" after a crashed run left its PR open.
+func TestOpenPRAdoptsExisting(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	ctx := context.Background()
+	other := &fakePR{}
+	other.Number, other.State, other.Title = 50, "open", "other base"
+	other.Head.Ref, other.Base.Ref = "hive-lite/7", "dev"
+	r.fk.prs[50] = other
+	old := &fakePR{}
+	old.Number, old.State, old.Title, old.Body = 51, "open", "old", "Closes #7"
+	old.Head.Ref, old.Base.Ref = "hive-lite/7", "main"
+	old.Head.Repo = &struct {
+		FullName string `json:"full_name"`
+	}{"o/r"}
+	r.fk.prs[51] = old
+	p, err := r.a.forge.OpenPR(ctx, "", "o/r", "hive-lite/7", "main", "new", "Refs #7")
+	if err != nil || p.Number != 51 {
+		t.Fatalf("want adopted #51, got %v %v", p.Number, err)
+	}
+	if old.Title != "new" || old.Body != "Refs #7" || other.Title != "other base" {
+		t.Fatalf("title/body not rewritten: %q %q", old.Title, old.Body)
+	}
+	if _, err := r.a.forge.OpenPR(ctx, "", "o/r", "hive-lite/7", "release", "x", "y"); err != nil {
+		t.Fatalf("a new base is a new PR: %v", err)
+	}
+}
+
+// compass#558 (2026-12-19 02:11, 02:16): the decider ruled RUN of
+// actions-security.yml twice, and GitHub refused both dispatches ("failed
+// to parse workflow: Invalid dependency lockfile"). It never saw why. It is
+// told, and that a workflow GitHub cannot parse needs a DIRECT fix.
+func TestDeciderSeesWhyItsRunCouldNotStart(t *testing.T) {
+	n := rejectedNote(`decider: dispatch actions-security.yml: github: HTTP 422: {"message":"Invalid Argument - failed to parse workflow: Invalid dependency lockfile"}`)
+	if !strings.Contains(n, "failed to parse workflow") || !strings.Contains(n, "DIRECT") {
+		t.Fatalf("note: %q", n)
 	}
 }

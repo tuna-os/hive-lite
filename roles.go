@@ -1326,6 +1326,11 @@ func rejectedNote(lastErr string) string {
 	if i := strings.Index(lastErr, "evidence does not check out: "); i >= 0 {
 		return "\nYour last ruling was rejected because its evidence did not check out: " + lastErr[i+len("evidence does not check out: "):] + ". Cite only what exists, by its exact name.\n"
 	}
+	if i := strings.Index(lastErr, "dispatch "); i >= 0 && strings.HasPrefix(lastErr, "decider: ") {
+		// compass#558: two RUNs of a workflow GitHub could not parse
+		return "\nYour last ruling was a RUN that could not start; GitHub refused the dispatch: " + trunc(lastErr[i:], 600) +
+			". A workflow GitHub cannot parse (or that has no workflow_dispatch) will not run however often you ask: DIRECT the fix to the workflow instead, or RUN another one.\n"
+	}
 	if strings.Contains(lastErr, "the ruling cites no evidence") {
 		return "\nYour last ruling was rejected because it cited no evidence.\n"
 	}
