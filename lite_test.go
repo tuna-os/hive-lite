@@ -4863,6 +4863,7 @@ func TestMergedOpenIssueNeverBlindlyDispatchesWorker(t *testing.T) {
 				b.Direction = "do the rest"
 			} else {
 				b.Decisions = r.a.cfg.Governor.MaxDecisions
+				b.MergedOpenRounds = maxMergedOpenRounds // fresh budgets already used up
 			}
 			r.a.store.Save(b)
 			for i := 0; i < 2; i++ {
@@ -4967,5 +4968,61 @@ func TestConflictedPRWithFailedChecksGetsConflictRound(t *testing.T) {
 	}
 	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
 		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
+	}
+}
+
+// Rulings used before the merge do not count against the merged-and-open
+// question: it gets a fresh budget and reaches the decider, not a person.
+func TestMergedOpenGetsFreshRulingBudget(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_PARTIAL=1"))
+	defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
+	nextPartGrace = 0
+	approvedPR(t, r)
+	for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
+		r.tick(t)
+	}
+	b := r.bead(t, 7)
+	if b.Stage != StMerged {
+		t.Fatalf("not merged: %+v", b)
+	}
+	b.Decisions = r.a.cfg.Governor.MaxDecisions
+	r.a.store.Save(b)
+	for i := 0; i < 2; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	b = r.bead(t, 7)
+	if b.Escalated || b.Stage == StNeedsHuman || strings.Contains(b.LastError, "rulings by the decider") {
+		t.Fatalf("escalated without asking the decider: %+v", b)
+	}
+	if b.MergedOpenRounds != 1 {
+		t.Fatalf("budget not granted once: %+v", b)
+	}
+}
+
+// merge, still open, rule cannot repeat forever: after maxMergedOpenRounds
+// fresh budgets, a spent budget goes to a person.
+func TestMergedOpenFreshBudgetIsBounded(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_PARTIAL=1"))
+	defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
+	nextPartGrace = 0
+	approvedPR(t, r)
+	for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
+		r.tick(t)
+	}
+	b := r.bead(t, 7)
+	if b.Stage != StMerged {
+		t.Fatalf("not merged: %+v", b)
+	}
+	b.Decisions = r.a.cfg.Governor.MaxDecisions
+	b.MergedOpenRounds = maxMergedOpenRounds
+	r.a.store.Save(b)
+	for i := 0; i < 2; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	b = r.bead(t, 7)
+	if b.Stage != StNeedsHuman || !b.Escalated || b.MergedOpenRounds != maxMergedOpenRounds {
+		t.Fatalf("loop not bounded: %+v", b)
 	}
 }

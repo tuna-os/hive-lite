@@ -440,6 +440,13 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// wait, acceptance) or be done already: the decider rules before
 			// any worker starts on a repo where the work may have merged.
 			merged := b.PR
+			// A merged PR ends one phase; this question starts another and
+			// gets a fresh ruling budget, but only maxMergedOpenRounds times:
+			// merge, still open, rule must reach a person in the end.
+			if b.MergedOpenRounds < maxMergedOpenRounds {
+				b.MergedOpenRounds++
+				b.Decisions, b.RunsUsed, b.Retries = 0, 0, 0
+			}
 			b.PR, b.HeadSHA = 0, ""
 			b.Direction, b.DirectionPending = "", false
 			return g.park(ctx, b, is, nil, fmt.Sprintf("PR #%d merged and the issue is still open: is anything left to do (DIRECT), something to run or wait for, or is it done (CLOSE_ISSUE)?", merged))
@@ -666,8 +673,9 @@ func queued(b *Bead, sha string) bool {
 // A merged PR whose issue stays open: the issue gets its next part after a
 // grace period (GitHub closes an issue a few seconds after a closing merge).
 const (
-	mergedOpenMark = "merged, issue still open: PR #"
-	nextPartMark   = "next part after PR #"
+	maxMergedOpenRounds = 2 // fresh ruling budgets a merged-and-still-open issue gets
+	mergedOpenMark      = "merged, issue still open: PR #"
+	nextPartMark        = "next part after PR #"
 )
 
 var nextPartGrace = 15 * time.Minute
