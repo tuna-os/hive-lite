@@ -5026,3 +5026,23 @@ func TestMergedOpenFreshBudgetIsBounded(t *testing.T) {
 		t.Fatalf("loop not bounded: %+v", b)
 	}
 }
+
+// The commit list in a prompt is bounded like the diff: tuna-os/hive#183's
+// decider prompt listed every commit between main and the PR's base (v4) and
+// reached 1,090,033 bytes, over the 1 MiB bound (2026-12-19).
+func TestCommitLogIsBounded(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 20000; i++ {
+		fmt.Fprintf(&b, "%07x a commit subject long enough to matter in a prompt, number %d\n", i, i)
+	}
+	got := commitLog(b.String())
+	if len(got) > commitLogBytes+100 {
+		t.Fatalf("commit list is %d bytes, want at most about %d", len(got), commitLogBytes)
+	}
+	if !strings.HasPrefix(got, "0000000 ") || !strings.Contains(got, "older commits not shown") {
+		t.Fatalf("want the newest commits and a note of what was left out:\n%s", got[len(got)-200:])
+	}
+	if small := "abc1234 one commit\n"; commitLog(small) != small {
+		t.Fatal("a short list changed")
+	}
+}

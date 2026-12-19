@@ -821,7 +821,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 		s.WriteString(notPassedNote(latestRuns(runs)))
 	}
-	fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commits, pr.Base.Ref, fence(trunc(diff, 80000)))
+	fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), pr.Base.Ref, fence(trunc(diff, 80000)))
 
 	// Separation of powers: prefer a reviewer agent that did not author it.
 	order := r.order("reviewer", r.cfg.Roles.Reviewer)
@@ -955,7 +955,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		if b.VerdictBody != "" {
 			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(b.VerdictBody, 6000))
 		}
-		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commits, base, fence(trunc(diff, 60000)))
+		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), base, fence(trunc(diff, 60000)))
 	}
 	var errs []string
 	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling
@@ -1663,4 +1663,30 @@ func runsNote(used int) string {
 		return fmt.Sprintf("RUNs used: %d of %d. No RUNs remain: RUN is unavailable. Rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE on what the runs already showed.\n", used, maxRuns)
 	}
 	return fmt.Sprintf("RUNs used: %d of %d (an item may have at most %d RUN rulings).\n", used, maxRuns, maxRuns)
+}
+
+// commitLogBytes bounds the commit list in a prompt, like the diff. A PR whose
+// base is not the default branch (tuna-os/hive#395 targets v4) listed every
+// commit between the branches: tuna-os/hive#183's decider prompt reached
+// 1,090,033 bytes, over the 1 MiB bound, and failed every tick (2026-12-19).
+const commitLogBytes = 20000
+
+// commitLog keeps the newest commits of a `git log --format=%h %s` list
+// within commitLogBytes and says how many it left out.
+func commitLog(log string) string {
+	if len(log) <= commitLogBytes {
+		return log
+	}
+	lines := strings.SplitAfter(log, "\n")
+	var b strings.Builder
+	kept := 0
+	for _, l := range lines {
+		if b.Len()+len(l) > commitLogBytes {
+			break
+		}
+		b.WriteString(l)
+		kept++
+	}
+	fmt.Fprintf(&b, "... and %d older commits not shown\n", len(lines)-kept)
+	return b.String()
 }
