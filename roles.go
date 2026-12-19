@@ -1572,6 +1572,15 @@ func claimQuotes(claim string) ([]string, bool) {
 				if prev != 0 && unicode.IsSpace(prev) {
 					return nil, false
 				}
+				// A real closing mark ends the phrase: end of claim, whitespace
+				// or closing punctuation follows. Anything else (a letter, "(",
+				// another quote) means a nested quote opens here.
+				if i+w < len(claim) {
+					next, _ := utf8.DecodeRuneInString(claim[i+w:])
+					if !unicode.IsSpace(next) && !strings.ContainsRune(",.;:!?)]}", next) {
+						return nil, false
+					}
+				}
 				if len(strings.TrimSpace(buf.String())) >= 4 {
 					out = append(out, buf.String())
 				}
