@@ -1,0 +1,458 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// contribRig is a rig with the contribute module on and served.
+type contribRig struct {
+	*rig
+	h   *ContributeHub
+	url string // ws://.../api/contribute/ws
+}
+
+func newContribRig(t *testing.T) *contribRig {
+	t.Helper()
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Contribute.Enabled = true
+	h := newContributeHub(r.a.cfg, r.a.store, r.a.forge, r.a.gh, r.a.roles.git)
+	r.a.gov.contrib, h.kick, h.busy = h, r.a.gov.Poke, r.a.gov.running
+	m := http.NewServeMux()
+	h.routes(m)
+	srv := httptest.NewServer(m)
+	t.Cleanup(srv.Close)
+	return &contribRig{rig: r, h: h, url: "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/contribute/ws"}
+}
+
+func (cr *contribRig) contributor(t *testing.T, login, tier, token string) *Contributor {
+	t.Helper()
+	c := &Contributor{ID: "c_" + login, Login: login, TokenHash: sha256Hex(token), Tier: tier, RegisteredAt: time.Now().Unix(), LastActive: time.Now().Unix()}
+	if err := cr.a.store.SaveContributor(c); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (cr *contribRig) ready(t *testing.T, n int) *Bead {
+	t.Helper()
+	b, err := cr.a.store.Ensure("o/r", n, "issue", beadID("o/r", n))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr.fk.issues[n] = &Issue{Number: n, Title: "Fix the thing", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	return b
+}
+
+// dial connects and authenticates; it returns the connection and auth reply.
+func dial(t *testing.T, url, token string) (*websocket.Conn, wsMsg) {
+	t.Helper()
+	c, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if m := next(t, c); m.Type != "auth_challenge" || m.Nonce == "" {
+		t.Fatalf("want auth_challenge, got %+v", m)
+	}
+	_ = c.WriteJSON(wsMsg{Type: "auth_response", RegistrationToken: token, CLIBackend: "claude", Model: "claude-sonnet-5-5", ReasoningEffort: "high"})
+	return c, next(t, c)
+}
+
+func next(t *testing.T, c *websocket.Conn) wsMsg {
+	t.Helper()
+	for {
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		var m wsMsg
+		if err := c.ReadJSON(&m); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if m.Type != "ping" {
+			return m
+		}
+	}
+}
+
+func TestContributeHandshake(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "contributor", "tok-a")
+	cr.contributor(t, "mallory", "revoked", "tok-m")
+	_, ok := dial(t, cr.url, "tok-a")
+	if ok.Type != "auth_ok" || ok.ProtocolVersion != "1.4" || ok.TrustTier != "contributor" || ok.ContributorID != "c_alice" ||
+		strings.Join(ok.Permissions, ",") != "issues:write,contents:write,pulls:write" || len(ok.ServerCapabilities) == 0 {
+		t.Fatalf("auth_ok: %+v", ok)
+	}
+	if _, m := dial(t, cr.url, "tok-wrong"); m.Type != "auth_failed" {
+		t.Fatalf("a bad token was let in: %+v", m)
+	}
+	if _, m := dial(t, cr.url, "tok-m"); m.Type != "auth_failed" || !strings.Contains(m.Reason, "revoked") {
+		t.Fatalf("a revoked contributor was let in: %+v", m)
+	}
+}
+
+// ready gets the longest-waiting ready item, which hive-lite's own worker
+// then keeps off; with nothing left, task_unavailable says why.
+func TestContributeReadyAssignsAndLeases(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "contributor", "tok-a")
+	cr.contributor(t, "bob", "contributor", "tok-b")
+	cr.ready(t, 7)
+	a, _ := dial(t, cr.url, "tok-a")
+	_ = a.WriteJSON(wsMsg{Type: "ready"})
+	m := next(t, a)
+	if m.Type != "task_assign" || m.Kind != "issue" || m.Repo != "o/r" || m.Number != 7 || m.TaskID == "" || m.Forge != "github" ||
+		!strings.Contains(m.Prompt, "git commit -s") || !strings.Contains(m.Prompt, "Closes #7") {
+		t.Fatalf("task_assign: %+v", m)
+	}
+	if !cr.a.store.Leased("o/r#7") {
+		t.Fatal("no lease")
+	}
+	if !strings.Contains(comments(cr.rig, 7), "<!-- hive:claim who=alice kind=contributor") {
+		t.Fatal("no claim marker on the issue")
+	}
+	cr.tick(t)
+	if len(cr.fk.prs) != 0 {
+		t.Fatal("hive-lite's worker took a leased item")
+	}
+	b, _ := dial(t, cr.url, "tok-b")
+	_ = b.WriteJSON(wsMsg{Type: "ready"})
+	if m := next(t, b); m.Type != "task_unavailable" || m.Reason != "no_matching_work" {
+		t.Fatalf("want no_matching_work, got %+v", m)
+	}
+}
+
+// After task_accepted the relay gets its credential: an installation token
+// scoped to the task's one repository and the tier's permissions.
+func TestContributeTokenIsScoped(t *testing.T) {
+	cr := newContribRig(t)
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	cr.a.gh.key, cr.a.cfg.Forge.AppID, cr.a.cfg.Forge.InstallationID = key, 1, 1
+	cr.contributor(t, "nina", "newcomer", "tok-n")
+	cr.ready(t, 7)
+	c, _ := dial(t, cr.url, "tok-n")
+	_ = c.WriteJSON(wsMsg{Type: "ready"})
+	task := next(t, c)
+	_ = c.WriteJSON(wsMsg{Type: "task_accepted", TaskID: task.TaskID, TaskGen: task.TaskGen})
+	if m := next(t, c); m.Type != "token_refresh" || m.GitHubToken != "ghs_scoped" || m.TokenExpiresAt == "" {
+		t.Fatalf("token_refresh: %+v", m)
+	}
+	cr.fk.mu.Lock()
+	defer cr.fk.mu.Unlock()
+	var scoped []map[string]any // hive-lite's own token is minted here too, unscoped
+	for _, m := range cr.fk.minted {
+		if m["repositories"] != nil {
+			scoped = append(scoped, m)
+		}
+	}
+	if len(scoped) != 1 {
+		t.Fatalf("minted %d scoped tokens", len(scoped))
+	}
+	got, _ := json.Marshal(scoped[0])
+	if !strings.Contains(string(got), `"repositories":["r"]`) || strings.Contains(string(got), "contents") || !strings.Contains(string(got), `"issues":"write"`) {
+		t.Fatalf("a newcomer's token is not scoped: %s", got)
+	}
+}
+
+func TestContributeLeaseExpires(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "contributor", "tok-a")
+	cr.ready(t, 7)
+	a, _ := dial(t, cr.url, "tok-a")
+	_ = a.WriteJSON(wsMsg{Type: "ready"})
+	task := next(t, a)
+	_, _ = cr.a.store.db.Exec(`UPDATE contrib_tasks SET progress_at = ?`, time.Now().Add(-leaseIdle-time.Minute).Unix())
+	cr.h.expire()
+	if m := next(t, a); m.Type != "task_revoke" || m.TaskID != task.TaskID {
+		t.Fatalf("want task_revoke, got %+v", m)
+	}
+	if cr.a.store.Leased("o/r#7") {
+		t.Fatal("the lease outlived its expiry")
+	}
+}
+
+// A completed task's PR is verified (exists, right base, the contributor
+// wrote it), then joins the bead with the attribution trailer and label; a
+// PR by someone else is refused and earns no credit.
+func TestContributeCompletionAdoptsVerifiedPR(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "newcomer", "tok-a")
+	cr.ready(t, 7)
+	pr := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "fix: the thing", Body: "Closes #7"}, State: "open"}}
+	pr.Head.SHA, pr.Head.Ref, pr.Base.Ref = "abc1234", "alice:fix-7", "main"
+	cr.fk.prs[55] = pr
+	cr.fk.prAuthor = map[int]string{55: "bob"}
+	a, _ := dial(t, cr.url, "tok-a")
+	_ = a.WriteJSON(wsMsg{Type: "ready"})
+	task := next(t, a)
+	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: task.TaskID, TaskGen: 1, PRURL: "https://github.com/o/r/pull/55", Verdict: "shipped"})
+	time.Sleep(200 * time.Millisecond)
+	if b := cr.bead(t, 7); b.PR != 0 {
+		t.Fatalf("a PR by someone else was adopted: %+v", b)
+	}
+	// alice's own PR
+	cr.fk.mu.Lock()
+	cr.fk.prAuthor[55] = "alice"
+	cr.fk.mu.Unlock()
+	_, _ = cr.a.store.db.Exec(`UPDATE beads SET backoff_until = 0`)
+	_ = a.WriteJSON(wsMsg{Type: "ready"})
+	task = next(t, a)
+	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: task.TaskID, TaskGen: 1, PRURL: "https://github.com/o/r/pull/55", Verdict: "shipped"})
+	// adoption is asynchronous: wait for it (a fixed 200ms flaked on a busy host)
+	for i := 0; i < 50 && cr.bead(t, 7).PR != 55; i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
+	b := cr.bead(t, 7)
+	if b.PR != 55 || b.Stage != StPROpen || b.AuthorAgent != "contributor:alice" {
+		t.Fatalf("not adopted into the pipeline: %+v", b)
+	}
+	cr.fk.mu.Lock()
+	body := cr.fk.prs[55].Body
+	labels := cr.fk.prs[55].Labels
+	cr.fk.mu.Unlock()
+	if !strings.Contains(body, "-- hive: agent=contributor backend=claude model=claude-sonnet-5-5") || !hasLabel(labels, "author/clanker") {
+		t.Fatalf("no attribution: body %q labels %v", body, labels)
+	}
+	if c, _ := cr.a.store.Contributor("alice"); c.CompletedPR != 1 {
+		t.Fatalf("credit: %+v", c)
+	}
+}
+
+func TestContributeRateLimitsAndPromotion(t *testing.T) {
+	cr := newContribRig(t)
+	c := cr.contributor(t, "nina", "newcomer", "tok-n")
+	cr.ready(t, 7)
+	now := time.Now().Unix()
+	for i := 0; i < 3; i++ { // a newcomer may take 3 an hour
+		_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at, state) VALUES (?,1,?,?,'issue',?,?,'done')`,
+			randomHex(4), c.ID, "o/r#99", now, now)
+	}
+	n, _ := dial(t, cr.url, "tok-n")
+	_ = n.WriteJSON(wsMsg{Type: "ready"})
+	if m := next(t, n); m.Type != "task_unavailable" || m.Reason != "rate_limited" {
+		t.Fatalf("want rate_limited, got %+v", m)
+	}
+	if _, m := dial(t, cr.url, "tok-x"); m.Type != "auth_failed" {
+		t.Fatal("unknown token accepted")
+	}
+	cr.contributor(t, "adv", "advisor", "tok-adv")
+	v, _ := dial(t, cr.url, "tok-adv")
+	_ = v.WriteJSON(wsMsg{Type: "ready"})
+	if m := next(t, v); m.Type != "task_unavailable" || m.Reason != "tier_not_eligible" {
+		t.Fatalf("an advisor got work: %+v", m)
+	}
+	c.CompletedPR = promoteAt - 1
+	c.setTier("newcomer", "")
+	if c.CompletedPR+1 >= promoteAt && c.Tier == "newcomer" {
+		c.CompletedPR++
+		c.setTier("contributor", "5 verified PRs")
+	}
+	if c.Tier != "contributor" || len(c.History) != 1 || c.History[0].From != "newcomer" {
+		t.Fatalf("promotion: %+v", c)
+	}
+}
+
+// The full hive's profiles import once, token hash included, so a relay
+// registered there authenticates here unchanged.
+func TestContributeImportFromFullHive(t *testing.T) {
+	cr := newContribRig(t)
+	dir := t.TempDir()
+	prof := map[string]any{"github_username": "alice", "contributor_id": "c-123", "registration_token": sha256Hex("hive-token"),
+		"trust_tier": "trusted", "total_tasks_completed": 40, "total_tasks_completed_with_pr": 30, "registered_at": "2026-11-01T00:00:00Z",
+		"tier_history": []map[string]string{{"from": "contributor", "to": "trusted", "at": "2026-12-01T00:00:00Z"}}}
+	b, _ := json.Marshal(prof)
+	os.WriteFile(filepath.Join(dir, "c-123.json"), b, 0o600)
+	os.WriteFile(filepath.Join(dir, "junk.json"), []byte(`{"x":1}`), 0o600)
+	if n, err := importProfiles(cr.a.store, dir); err != nil || n != 1 {
+		t.Fatalf("import: %d %v", n, err)
+	}
+	if n, _ := importProfiles(cr.a.store, dir); n != 0 {
+		t.Fatal("a second import overwrote")
+	}
+	if _, ok := dial(t, cr.url, "hive-token"); ok.Type != "auth_ok" || ok.TrustTier != "trusted" || ok.ContributorID != "c-123" {
+		t.Fatalf("an imported relay could not authenticate: %+v", ok)
+	}
+}
+
+func TestContributeRegister(t *testing.T) {
+	cr := newContribRig(t)
+	srv := httptest.NewServer(http.HandlerFunc(cr.h.register))
+	defer srv.Close()
+	post := func(login, bearer string) *http.Response {
+		req, _ := http.NewRequest("POST", srv.URL, strings.NewReader(`{"github_username":"`+login+`"}`))
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	// the full hive takes the login on faith: anyone could register as anyone
+	// and get an App token. hive-lite needs the GitHub token of that login.
+	if resp := post("newbie", ""); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("registered without proof of identity: %d", resp.StatusCode)
+	}
+	if resp := post("newbie", "gh-mallory"); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("registered as someone else: %d", resp.StatusCode)
+	}
+	resp := post("newbie", "gh-newbie")
+	var out map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	c, _ := cr.a.store.Contributor("newbie")
+	if out["registration_token"] == "" || c == nil || c.Tier != "newcomer" || c.TokenHash != sha256Hex(out["registration_token"]) {
+		t.Fatalf("register: %v %+v", out, c)
+	}
+	if _, ok := dial(t, cr.url, out["registration_token"]); ok.Type != "auth_ok" {
+		t.Fatal("a fresh registration cannot connect")
+	}
+}
+
+// A fix round on a contributor's PR goes back to its author as a fix-pr
+// task (hive-lite may not push to their fork); with the author gone 15
+// minutes, hive-lite adopts the PR into its own branch, crediting them.
+func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "contributor", "tok-a")
+	b := cr.ready(t, 7)
+	b.PR, b.Stage = 55, StPROpen
+	_ = cr.a.store.Save(b)
+	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',55)`)
+	pr := &PRState{PR: PR{Number: 55, Title: "fix: the thing"}}
+	pr.Head.SHA = sh(t, cr.remote, "git", "rev-parse", "main")[:40]
+	a, _ := dial(t, cr.url, "tok-a")
+	if !cr.h.fix(context.Background(), b, pr, &Feedback{Why: "review", Verdict: "add a test"}) {
+		t.Fatal("not handled")
+	}
+	m := next(t, a)
+	if m.Type != "task_assign" || m.Kind != "fix-pr" || len(m.FixPRs) != 1 || m.FixPRs[0].Number != 55 || !strings.Contains(m.FixPRs[0].ReviewAsks[0], "add a test") {
+		t.Fatalf("fix-pr task: %+v", m)
+	}
+	// the author goes away for good
+	a.Close()
+	time.Sleep(100 * time.Millisecond)
+	_, _ = cr.a.store.db.Exec(`UPDATE contrib_tasks SET state = 'expired'`)
+	_, _ = cr.a.store.db.Exec(`UPDATE contributors SET last_active = ?`, time.Now().Add(-offlineAdopt-time.Minute).Unix())
+	sh(t, cr.remote, "git", "update-ref", "refs/pull/55/head", "main")
+	cr.fk.prs[55] = &fakePR{PRState: *pr}
+	cr.fk.prs[55].State = "open"
+	if !cr.h.fix(context.Background(), b, pr, &Feedback{Why: "review", Verdict: "add a test"}) {
+		t.Fatal("not handled")
+	}
+	if b.PR == 55 || b.AuthorAgent != "adopted:alice" {
+		t.Fatalf("not adopted: %+v", b)
+	}
+	np := cr.fk.prs[b.PR]
+	if np == nil || !strings.Contains(np.Body, "Co-authored-by: alice") || !strings.Contains(np.Body, "Continues #55") || cr.fk.prs[55].State != "closed" {
+		t.Fatalf("adoption PR: %+v, old %s", np, cr.fk.prs[55].State)
+	}
+	if _, _, _, adopted, _ := cr.a.store.ContribPR("o/r#7"); !adopted {
+		t.Fatal("not marked adopted")
+	}
+}
+
+// The real thing: the full hive's contributor relay (bin/contributor-relay.js,
+// as shipped in ghcr.io/hivecommons/hive-contributor) against hive-lite. Set
+// HIVE_LITE_RELAY_JS to the relay and NODE_PATH to its node_modules (it needs
+// "ws"); skipped otherwise. A stub agent CLI stands in for the model.
+func TestContributeRealRelay(t *testing.T) {
+	js := os.Getenv("HIVE_LITE_RELAY_JS")
+	node, err := exec.LookPath("node")
+	if js == "" || err != nil {
+		t.Skip("set HIVE_LITE_RELAY_JS (and NODE_PATH) and have node on PATH to run the real relay")
+	}
+	cr := newContribRig(t)
+	cr.contributor(t, "relayuser", "contributor", "tok-relay")
+	cr.ready(t, 7)
+	home, stub := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(stub, "claude"), []byte("#!/bin/sh\necho 'no change needed'\nexit 0\n"), 0o755)
+	hub := strings.TrimSuffix(cr.url, "/api/contribute/ws") + "/contribute"
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, js)
+	cmd.Env = append(os.Environ(), "HIVE_HUB="+hub, "HIVE_REGISTRATION_TOKEN=tok-relay", "AGENT_BACKEND=claude",
+		"AGENT_MODEL=claude-sonnet-5-5", "AGENT_REASONING_EFFORT=high", "CONTRIBUTOR_MODE=headless", "HOME="+home,
+		"PATH="+stub+":"+os.Getenv("PATH"), "HIVE_CONTRIBUTOR_QUOTA_GUARD=off", "HIVE_CONTRIBUTOR_USERNAME=relayuser")
+	out := &lockedBuf{}
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	var state string
+	for time.Now().Before(time.Now().Add(80*time.Second)) && ctx.Err() == nil {
+		_ = cr.a.store.db.QueryRow(`SELECT state FROM contrib_tasks WHERE contributor = 'c_relayuser' ORDER BY assigned_at DESC LIMIT 1`).Scan(&state)
+		if state != "" && state != "leased" {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if state == "" || state == "leased" {
+		t.Fatalf("the relay did not take and finish a task (state %q):\n%s", state, out.String())
+	}
+	if !strings.Contains(out.String(), "Authenticated with") || !strings.Contains(out.String(), "Task assigned") {
+		t.Fatalf("relay log lacks the handshake or the assignment:\n%s", out.String())
+	}
+	t.Logf("real relay: task ended %q", state)
+}
+
+// lockedBuf collects a child's output while the test reads it.
+type lockedBuf struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// 2026-12-18, the night the contributors moved over: a contributor's PR
+// comes from their fork. hive-lite listed only its own hive-lite/* branches
+// and checked out the PR's branch by name from its mirror, where a fork's
+// branch is not, so an adopted contributor PR was never reviewed or merged.
+func TestContributorForkPRIsReviewedAndMerged(t *testing.T) {
+	cr := newContribRig(t)
+	b := cr.ready(t, 7)
+	head := strings.TrimSpace(sh(t, cr.remote, "git", "rev-parse", "main"))
+	sh(t, cr.remote, "git", "update-ref", "refs/pull/55/head", head) // GitHub's ref for a fork PR
+	pr := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "fix: the thing", Body: "Closes #7"}, State: "open"}}
+	pr.Head.SHA, pr.Head.Ref, pr.Base.Ref = head, "fix-7", "main"
+	pr.Head.Repo = &struct {
+		FullName string `json:"full_name"`
+	}{"alice/r"} // the fork
+	cr.fk.prs[55] = pr
+	cr.fk.checks[head] = "success"
+	b.Stage, b.PR, b.HeadSHA, b.AuthorAgent = StPROpen, 55, head, "contributor:alice"
+	if err := cr.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4 && cr.bead(t, 7).Stage != StMerged; i++ {
+		cr.tick(t)
+		_, _ = cr.a.store.db.Exec(`UPDATE beads SET backoff_until = 0`)
+	}
+	if b := cr.bead(t, 7); b.ReviewSHA != head || b.Stage != StMerged {
+		t.Fatalf("the contributor's fork PR was not reviewed and merged: %+v", b)
+	}
+}

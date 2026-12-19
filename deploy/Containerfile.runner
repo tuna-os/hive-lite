@@ -1,0 +1,88 @@
+# hive-lite sandbox runner: the agent CLIs plus the toolchains the tuna-os
+# repos build with, so a worker can build, test and lint its change instead of
+# stopping at "this environment has no cargo".
+#
+# Fedora, not Debian: gtk-office-suite needs GTK 4.20+ and libadwaita 1.8+,
+# which Debian 12 does not have. No ENTRYPOINT: crux's PodmanLauncher runs the
+# step command directly, with a read-only rootfs, keep-id userns and the
+# worktree plus a per-run HOME as the only writable mounts.
+#
+# Rust: the image carries rustup and its proxies (cargo, rustc, ...) in
+# /usr/local/bin. Toolchains, crates and build output live in the shared cache
+# ([sandbox] cache_dir): hive-lite points RUSTUP_HOME, CARGO_HOME and a
+# per-repo CARGO_TARGET_DIR there, so a repo's rust-toolchain.toml pin
+# installs once and later runs build incrementally. Without a cache_dir they
+# fall back to the per-run HOME (correct, but every build starts cold).
+#
+# Not here, on purpose: podman (no nested containers in the sandbox), KVM.
+# Work that needs them is left to CI.
+ARG FEDORA=44
+FROM registry.fedoraproject.org/fedora:${FEDORA}
+
+RUN dnf -y install --setopt=install_weak_deps=False \
+        git git-lfs gh just jq ShellCheck findutils diffutils patch which file \
+        procps-ng xz zstd unzip tar curl ca-certificates \
+        python3 python3-pip python3-pytest \
+        nodejs24 nodejs24-npm golang \
+        gcc gcc-c++ clang clang-devel lld mold make cmake meson ninja-build \
+        pkgconf-pkg-config gettext-devel \
+        rustup \
+        glib2-devel gtk4-devel libadwaita-devel gtk4-layer-shell-devel \
+        gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-good \
+        webkitgtk6.0-devel libgweather4-devel pipewire-devel \
+        openssl-devel sqlite-devel libzstd-devel bzip2-devel systemd-devel \
+        libseat-devel libinput-devel mesa-libgbm-devel libdrm-devel wayland-devel \
+        libxkbcommon-devel dbus-devel \
+        libreoffice-core libreoffice-calc libreoffice-impress libreoffice-writer \
+        poppler-utils ImageMagick xorg-x11-server-Xvfb xvfb-run \
+    && dnf clean all \
+    && for b in node npm npx; do [ -e /usr/bin/$b ] || ln -s /usr/bin/$b-24 /usr/bin/$b; done \
+    && r=$(command -v rustup || command -v rustup-init) \
+    && for b in rustup cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver rust-analyzer; do \
+         [ -e /usr/local/bin/$b ] || ln -s "$r" /usr/local/bin/$b; done
+
+# Agent CLIs, at the versions the hives' contributor image runs.
+RUN npm install -g --no-fund --no-audit \
+        @anthropic-ai/claude-code@2.1.326 \
+        @openai/codex@0.169.0 \
+        @earendil-works/pi-coding-agent@1.5.0 \
+    && npm cache clean --force
+
+# Antigravity (agy) and opencode, at the versions on the host, checksummed.
+# hive-lite runs them through crux's process backend (see README, Inference).
+ARG AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/linux-x64/cli_linux_x64.tar.gz
+ARG AGY_SHA256=fa87f972d284c69cc2dad2ed3f080c7a3ef2293ab49798ac6f338acd7db8b4c6
+ARG OPENCODE_URL=https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz
+ARG OPENCODE_SHA256=44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def
+RUN set -e; t=$(mktemp -d); \
+    curl -fsSL "$AGY_URL" -o $t/agy.tgz; echo "$AGY_SHA256  $t/agy.tgz" | sha256sum -c -; \
+    tar xzf $t/agy.tgz -C $t; install -m 0755 $t/antigravity /usr/local/bin/agy; \
+    curl -fsSL "$OPENCODE_URL" -o $t/oc.tgz; echo "$OPENCODE_SHA256  $t/oc.tgz" | sha256sum -c -; \
+    tar xzf $t/oc.tgz -C $t; install -m 0755 "$(find $t -type f -name opencode | head -1)" /usr/local/bin/opencode; \
+    rm -rf $t; agy --version; opencode --version
+
+# Kiro (Amazon Ergo and Kiro's Claude models) runs as pi + pi-kiro-api, the
+# path the full hive uses: `pi -e /usr/local/lib/node_modules/pi-kiro-api`.
+# The provider hard-codes https://q.<region>.amazonaws.com/; the patch lets
+# KIRO_BASE_URL point it at hive-lite's proxy, so the key stays in the daemon.
+ARG PI_KIRO_API_VERSION=0.3.1
+RUN set -e; npm install -g --no-fund --no-audit "pi-kiro-api@${PI_KIRO_API_VERSION}"; npm cache clean --force; \
+    f=/usr/local/lib/node_modules/pi-kiro-api/extension.ts; \
+    grep -q 'const baseUrl = `https://q.${region}.amazonaws.com/`;' $f; \
+    sed -i 's|const baseUrl = `https://q.${region}.amazonaws.com/`;|const baseUrl = globalThis.process?.env?.KIRO_BASE_URL \|\| `https://q.${region}.amazonaws.com/`;|' $f; \
+    grep -q KIRO_BASE_URL $f
+
+# muse (Meta's muse-code, for muse-spark/muse-ember), pinned to the host's
+# version and its published sha256. hive-lite runs it through the proxy.
+ARG MUSE_URL="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.0-R11039.1&file=muse-x86-linux"
+ARG MUSE_SHA256=7dba01d1065a465f30db9a2042cc257cfd754975f34313e26f4ae8ab5240428d
+RUN set -e; curl -fsSL "$MUSE_URL" -o /usr/local/bin/muse; \
+    echo "$MUSE_SHA256  /usr/local/bin/muse" | sha256sum -c -; chmod 0755 /usr/local/bin/muse; muse --version
+
+ENV NODE_OPTIONS=--use-openssl-ca \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true \
+    OPENCODE_DISABLE_AUTOUPDATE=1 \
+    CARGO_BUILD_JOBS=8 \
+    CARGO_TERM_COLOR=never
+ENTRYPOINT []
+CMD ["sh"]

@@ -1,0 +1,7 @@
+[Unit]
+Description=hive-lite: deploy what landed on its branch (the plumber's fixes)
+
+[Service]
+Type=oneshot
+Environment=PATH=/var/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin
+ExecStart=%h/.local/share/hive-lite/hive-lite-deploy.sh

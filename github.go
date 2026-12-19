@@ -1,0 +1,399 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// GH is a deliberately small GitHub REST client: App or PAT auth, and an
+// ETag cache so unchanged polls come back 304 (free against the rate limit).
+type GH struct {
+	api  string
+	hc   *http.Client
+	cfg  *Config
+	mu   sync.Mutex
+	tok  string
+	exp  time.Time
+	key  *rsa.PrivateKey
+	tags map[string]etagEntry
+
+	// API accounting, and a shared-quota guard: an App installation's rate
+	// limit is shared with whatever else uses it (the full hive), so once it
+	// is exhausted hive-lite stops calling until the reset instead of adding
+	// 403s to the pile.
+	Stats       APIStats
+	pausedUntil time.Time
+}
+
+type APIStats struct {
+	Requests    int64     `json:"requests"`     // sent to GitHub
+	NotModified int64     `json:"not_modified"` // 304s: free against the quota
+	Limited     int64     `json:"rate_limited"` // 403/429 rate-limit responses
+	Skipped     int64     `json:"skipped"`      // not sent: quota exhausted
+	Remaining   int       `json:"quota_remaining"`
+	Limit       int       `json:"quota_limit"`
+	Reset       time.Time `json:"quota_reset"`
+	Since       time.Time `json:"since"`
+}
+
+var errQuota = fmt.Errorf("github: installation quota exhausted, waiting for reset")
+
+func (g *GH) APIStats() APIStats {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.Stats
+}
+
+// account records one response's rate-limit headers.
+func (g *GH) account(resp *http.Response) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.Stats.Requests++
+	if resp.StatusCode == http.StatusNotModified {
+		g.Stats.NotModified++
+	}
+	if v, err := strconv.Atoi(resp.Header.Get("X-RateLimit-Remaining")); err == nil {
+		g.Stats.Remaining = v
+	}
+	if v, err := strconv.Atoi(resp.Header.Get("X-RateLimit-Limit")); err == nil {
+		g.Stats.Limit = v
+	}
+	if v, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+		g.Stats.Reset = time.Unix(v, 0)
+	}
+	if (resp.StatusCode == 403 || resp.StatusCode == 429) && (g.Stats.Remaining == 0 || resp.Header.Get("Retry-After") != "") {
+		g.Stats.Limited++
+		until := g.Stats.Reset
+		if ra, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+			until = time.Now().Add(time.Duration(ra) * time.Second)
+		}
+		if until.Before(time.Now()) {
+			until = time.Now().Add(time.Minute)
+		}
+		g.pausedUntil = until
+	}
+}
+
+func (g *GH) paused() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if time.Now().Before(g.pausedUntil) {
+		g.Stats.Skipped++
+		return true
+	}
+	return false
+}
+
+type etagEntry struct {
+	etag string
+	body []byte
+}
+
+type HTTPError struct {
+	Status int
+	Body   string
+}
+
+func (e *HTTPError) Error() string { return fmt.Sprintf("github: HTTP %d: %s", e.Status, e.Body) }
+
+func newGH(cfg *Config) (*GH, error) {
+	g := &GH{Stats: APIStats{Since: time.Now()}, api: cfg.Forge.BaseURL, cfg: cfg, hc: &http.Client{Timeout: 60 * time.Second}, tags: map[string]etagEntry{}}
+	if cfg.Forge.AppID != 0 {
+		b, err := os.ReadFile(cfg.Forge.KeyFile)
+		if err != nil {
+			return nil, err
+		}
+		if g.key, err = parseRSAKey(b); err != nil {
+			return nil, err
+		}
+	} else if os.Getenv(cfg.Forge.TokenEnv) == "" {
+		return nil, fmt.Errorf("github: env %s is empty", cfg.Forge.TokenEnv)
+	}
+	return g, nil
+}
+
+func parseRSAKey(b []byte) (*rsa.PrivateKey, error) {
+	blk, _ := pem.Decode(b)
+	if blk == nil {
+		return nil, errors.New("github: key file is not PEM")
+	}
+	if k, err := x509.ParsePKCS1PrivateKey(blk.Bytes); err == nil {
+		return k, nil
+	}
+	k, err := x509.ParsePKCS8PrivateKey(blk.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	rk, ok := k.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("github: key is not RSA")
+	}
+	return rk, nil
+}
+
+func appJWT(appID int64, key *rsa.PrivateKey, now time.Time) (string, error) {
+	enc := base64.RawURLEncoding
+	hdr := enc.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	claims, _ := json.Marshal(map[string]any{"iat": now.Add(-60 * time.Second).Unix(), "exp": now.Add(9 * time.Minute).Unix(), "iss": fmt.Sprint(appID)})
+	signing := hdr + "." + enc.EncodeToString(claims)
+	sum := sha256.Sum256([]byte(signing))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	if err != nil {
+		return "", err
+	}
+	return signing + "." + enc.EncodeToString(sig), nil
+}
+
+// Token returns a token valid for at least five more minutes.
+func (g *GH) Token(ctx context.Context) (string, error) {
+	if g.key == nil {
+		return os.Getenv(g.cfg.Forge.TokenEnv), nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.tok != "" && time.Until(g.exp) > 5*time.Minute {
+		return g.tok, nil
+	}
+	jwt, err := appJWT(g.cfg.Forge.AppID, g.key, time.Now())
+	if err != nil {
+		return "", err
+	}
+	req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/app/installations/%d/access_tokens", g.api, g.cfg.Forge.InstallationID), nil)
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := g.hc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 201 {
+		return "", &HTTPError{resp.StatusCode, trunc(string(b), 300)}
+	}
+	var out struct {
+		Token     string    `json:"token"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return "", err
+	}
+	g.tok, g.exp = out.Token, out.ExpiresAt
+	return g.tok, nil
+}
+
+// Do performs one request. GETs go through the ETag cache. out may be nil.
+func (g *GH) Do(ctx context.Context, method, path string, in, out any) error {
+	if g.paused() {
+		return errQuota
+	}
+	tok, err := g.Token(ctx)
+	if err != nil {
+		return err
+	}
+	var body io.Reader
+	if in != nil {
+		b, _ := json.Marshal(in)
+		body = bytes.NewReader(b)
+	}
+	url := path
+	if !strings.HasPrefix(path, "http") {
+		url = g.api + path
+	}
+	req, _ := http.NewRequestWithContext(ctx, method, url, body)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if method == "GET" {
+		g.mu.Lock()
+		if e, ok := g.tags[url]; ok {
+			req.Header.Set("If-None-Match", e.etag)
+		}
+		g.mu.Unlock()
+	}
+	resp, err := g.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	g.account(resp)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if err != nil {
+		return err
+	}
+	if method == "GET" && resp.StatusCode == http.StatusNotModified {
+		g.mu.Lock()
+		b = g.tags[url].body
+		g.mu.Unlock()
+	} else if resp.StatusCode >= 300 {
+		return &HTTPError{resp.StatusCode, trunc(string(b), 500)}
+	} else if method == "GET" {
+		if et := resp.Header.Get("ETag"); et != "" {
+			g.mu.Lock()
+			g.tags[url] = etagEntry{et, b}
+			g.mu.Unlock()
+		}
+	}
+	if out != nil && len(b) > 0 {
+		return json.Unmarshal(b, out)
+	}
+	return nil
+}
+
+// Raw fetches a non-JSON body (job logs), following redirects.
+func (g *GH) Raw(ctx context.Context, path string, max int64) (string, error) {
+	tok, err := g.Token(ctx)
+	if err != nil {
+		return "", err
+	}
+	req, _ := http.NewRequestWithContext(ctx, "GET", g.api+path, nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := g.hc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return "", &HTTPError{Status: resp.StatusCode}
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if int64(len(b)) > max {
+		b = b[int64(len(b))-max:]
+	}
+	return string(b), nil
+}
+
+// ---- the handful of resources hive-lite reads and writes ----
+
+type Label struct {
+	Name string `json:"name"`
+}
+
+type User struct {
+	Login string `json:"login"`
+}
+
+type Issue struct {
+	Number      int       `json:"number"`
+	Title       string    `json:"title"`
+	Body        string    `json:"body"`
+	Labels      []Label   `json:"labels"`
+	User        User      `json:"user"`
+	HTMLURL     string    `json:"html_url"`
+	PullRequest *struct{} `json:"pull_request"`
+	UpdatedAt   string    `json:"updated_at"`
+	Assignees   []User    `json:"assignees"`
+}
+
+type PR struct {
+	NodeID  string  `json:"node_id"`
+	Number  int     `json:"number"`
+	Title   string  `json:"title"`
+	Body    string  `json:"body"`
+	HTMLURL string  `json:"html_url"`
+	Labels  []Label `json:"labels"`
+	// CreatedAt is zero when the forge does not say (treated as "just now").
+	CreatedAt time.Time `json:"created_at"`
+	Head      struct {
+		Ref  string `json:"ref"`
+		SHA  string `json:"sha"`
+		Repo *struct {
+			FullName string `json:"full_name"`
+		} `json:"repo"`
+	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
+}
+
+type Comment struct {
+	ID                int64     `json:"id"`
+	Body              string    `json:"body"`
+	User              User      `json:"user"`
+	AuthorAssociation string    `json:"author_association"`
+	IssueURL          string    `json:"issue_url"`
+	CreatedAt         time.Time `json:"created_at"`
+	Reactions         struct {
+		Rocket int `json:"rocket"`
+	} `json:"reactions"`
+}
+
+type Review struct {
+	ID                int64     `json:"id"`
+	State             string    `json:"state"`
+	Body              string    `json:"body"`
+	User              User      `json:"user"`
+	AuthorAssociation string    `json:"author_association"`
+	SubmittedAt       time.Time `json:"submitted_at"`
+}
+
+type CheckRun struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	DetailsURL string `json:"details_url"`
+	Output     struct {
+		Title   string `json:"title"`
+		Summary string `json:"summary"`
+	} `json:"output"`
+	App *struct {
+		Slug string `json:"slug"`
+	} `json:"app"`
+}
+
+func hasLabel(ls []Label, name string) bool {
+	for _, l := range ls {
+		if strings.EqualFold(l.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func writer(assoc string) bool {
+	switch assoc {
+	case "OWNER", "MEMBER", "COLLABORATOR":
+		return true
+	}
+	return false
+}
+
+func trunc(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return "…" + s[len(s)-n:]
+}
+
+func urlPathEscape(s string) string { return url.PathEscape(s) }

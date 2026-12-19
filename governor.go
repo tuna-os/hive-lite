@@ -1,0 +1,1132 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Governor is the deterministic control loop (spec §7). Plain code selects,
+// orders and assigns work; agents never pick their own.
+type Governor struct {
+	cfg   *Config
+	store *Store
+	forge *Forge
+	roles *Roles
+
+	contrib *ContributeHub // nil unless [contribute] is on
+
+	kick chan struct{}
+	mu   sync.Mutex
+	jobs map[string]*Job // bead id -> running job
+
+	lastTick, tickTook time.Time
+	tickDur            time.Duration
+	load               map[string]string // repo -> idle | busy | drain
+	tickErr            string
+}
+
+type Job struct {
+	Bead    string    `json:"bead"`
+	Role    string    `json:"role"`
+	Why     string    `json:"why"`
+	Started time.Time `json:"started"`
+}
+
+func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
+	return &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
+		jobs: map[string]*Job{}, load: map[string]string{}}
+}
+
+func (g *Governor) Loop(ctx context.Context) {
+	t := time.NewTicker(time.Duration(g.cfg.Forge.PollIntervalSec) * time.Second)
+	defer t.Stop()
+	for {
+		g.Tick(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-g.kick:
+		}
+	}
+}
+
+func (g *Governor) Poke() {
+	select {
+	case g.kick <- struct{}{}:
+	default:
+	}
+}
+
+// candidate is a unit of work the tick decided on.
+type candidate struct {
+	bead  *Bead
+	issue *Issue
+	pr    *PRState
+	role  string
+	fb    *Feedback
+}
+
+func (g *Governor) Tick(ctx context.Context) {
+	start := time.Now()
+	// Repos are polled in parallel (8 at a time); results are merged in
+	// config order so selection stays deterministic.
+	type result struct {
+		c   []candidate
+		err error
+	}
+	results := make([]result, len(g.cfg.Forge.Repos))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for i, repo := range g.cfg.Forge.Repos {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if g.forge.Renamed(ctx, repo) {
+				return
+			}
+			c, err := g.reconcile(ctx, repo)
+			results[i] = result{c, err}
+		}()
+	}
+	wg.Wait()
+	var cands []candidate
+	var errs []string
+	quota := false
+	for i, r := range results {
+		switch {
+		case errors.Is(r.err, errQuota):
+			quota = true
+		case r.err != nil:
+			log.Printf("%s: %v", g.cfg.Forge.Repos[i], r.err)
+			errs = append(errs, g.cfg.Forge.Repos[i]+": "+r.err.Error())
+		}
+		cands = append(cands, r.c...)
+	}
+	if quota {
+		errs = append([]string{"github quota exhausted (shared App installation); waiting for reset"}, errs...)
+	}
+	since, _ := g.store.StageSince()
+	rank(cands, since)
+	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
+	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
+	dispatched := 0
+	for _, c := range cands {
+		if overBudget {
+			break
+		}
+		if g.dispatch(ctx, c) {
+			dispatched++
+		}
+	}
+	g.mergeGate(ctx)
+	g.mu.Lock()
+	g.lastTick, g.tickDur = start, time.Since(start)
+	g.tickErr = ""
+	if len(errs) > 0 {
+		g.tickErr = errs[0]
+	}
+	g.mu.Unlock()
+	if len(cands) > 0 || overBudget {
+		log.Printf("tick: %d candidates, %d dispatched, spend today $%.2f%s (%s)", len(cands), dispatched, spent,
+			map[bool]string{true: " OVER BUDGET", false: ""}[overBudget], time.Since(start).Round(time.Millisecond))
+	}
+}
+
+func (c candidate) kind() string {
+	if c.role == "worker" && c.fb != nil {
+		return "fix"
+	}
+	return c.role
+}
+
+func (g *Governor) running(id string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.jobs[id] != nil
+}
+
+// reconcile reads one repo from the forge and moves beads through the
+// state machine; it returns the runs this tick wants.
+func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, error) {
+	issues, err := g.forge.ActionableIssues(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	prs, all, err := g.forge.OpenPRs(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	// a contributor's PR (from their fork) that an item has adopted is that
+	// item's PR, though it is not on a hive-lite/ branch
+	if adopted, err := g.store.Beads("repo = ? AND pr_number > 0 AND stage IN (?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman); err == nil {
+		for _, b := range adopted {
+			if prs[b.Issue] == nil && all[b.PR] != nil {
+				prs[b.Issue] = all[b.PR]
+			}
+		}
+	}
+	load := "idle"
+	switch {
+	case len(prs) >= g.cfg.openPRCap(repo):
+		load = "drain"
+	case len(prs) > 0:
+		load = "busy"
+	}
+
+	// Admission: a repo takes at most max_queued issues that have not
+	// started. The rest stay labelled on the forge and wait outside the
+	// pipeline, so a backlog cannot pile up behind a repo whose PR slots are
+	// full (tunaOS, capped at 3 PRs, once held 10 queued beads).
+	queued, err := g.store.Beads("repo = ? AND stage IN (?, ?) AND pr_number IS NULL", repo, StActionable, StClaimed)
+	if err != nil {
+		return nil, err
+	}
+	room := g.cfg.queueCap(repo)
+	listed := map[int]*Issue{}
+	for i := range issues {
+		listed[issues[i].Number] = &issues[i]
+	}
+	for _, b := range queued {
+		if g.running(b.ID) {
+			room--
+			continue
+		}
+		is := listed[b.Issue]
+		switch {
+		case is == nil && len(issues) < 100: // closed or unlabelled (the list is one page)
+			b.Stage, b.LastError = StClosed, "the issue is closed or no longer labelled actionable"
+		case is != nil && hasLabel(is.Labels, g.cfg.Labels.NeedsHuman):
+			// a person parked it: it waits on them, not in the queue
+			b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, parkedByLabel
+		default:
+			room--
+			continue
+		}
+		log.Printf("%s: leaves the queue: %s", b.ID, b.Stage)
+		if err := g.store.Save(b); err != nil {
+			return nil, err
+		}
+	}
+	waiting := 0
+
+	var out []candidate
+	seen := map[string]bool{}
+	for i := range issues {
+		is := &issues[i]
+		if hasLabel(is.Labels, g.cfg.Labels.Hold) {
+			continue // hold on the issue: bypass entirely
+		}
+		if known, err := g.store.Bead(beadID(repo, is.Number)); err != nil {
+			return out, err
+		} else if known == nil {
+			if hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) {
+				continue
+			}
+			if room <= 0 {
+				waiting++
+				continue // not admitted yet: no slot in the queue
+			}
+			room--
+		}
+		b, err := g.store.Ensure(repo, is.Number, is.Title, is.HTMLURL)
+		if err != nil {
+			return out, err
+		}
+		seen[b.ID] = true
+		if g.running(b.ID) {
+			continue
+		}
+		pr := prs[is.Number]
+		if c, ok := g.step(ctx, b, is, pr, load); ok {
+			out = append(out, c)
+		}
+		if err := g.store.Save(b); err != nil {
+			return out, err
+		}
+	}
+	// What the status page says about the repo: the load, and why it drains.
+	show := load
+	if load == "drain" {
+		parked := 0
+		for issue := range prs {
+			if b, err := g.store.Bead(beadID(repo, issue)); err == nil && b != nil && b.Stage == StNeedsHuman {
+				parked++
+			}
+		}
+		if parked > 0 {
+			show = fmt.Sprintf("drain: %d of %d PR slots wait on a person", parked, len(prs))
+		}
+	}
+	if waiting > 0 {
+		show += fmt.Sprintf(" · %d waiting for a queue slot", waiting)
+	}
+	g.mu.Lock()
+	g.load[repo] = show
+	g.mu.Unlock()
+
+	// Beads whose PR left the open list: merged or closed by a human.
+	open, err := g.store.Beads("repo = ? AND stage IN (?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman)
+	if err != nil {
+		return out, err
+	}
+	for _, b := range open {
+		if b.PR == 0 || prs[b.Issue] != nil || g.running(b.ID) {
+			continue
+		}
+		p, err := g.forge.GetPR(ctx, repo, b.PR)
+		if err != nil {
+			continue
+		}
+		if p.Merged {
+			b.Stage = StMerged
+		} else if p.State == "closed" || p.Head.SHA == "" {
+			b.Stage, b.LastError, b.PR = StNeedsHuman, "PR closed without merge", 0
+		}
+		_ = g.store.Save(b)
+	}
+	return out, nil
+}
+
+// step derives one bead's stage from the forge and its own record.
+func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
+	gc := g.cfg.Governor
+	if b.Plumb != "" {
+		return g.followRun(ctx, b, is, pr) // a RUN in flight: nothing else moves it
+	}
+	if g.contrib != nil && g.store.Leased(b.ID) {
+		return candidate{}, false // a contributor holds it
+	}
+	needsHuman := hasLabel(is.Labels, g.cfg.Labels.NeedsHuman)
+	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
+		// In the maintainer's queue: frozen until they act. Their comment is
+		// their answer, and the decider takes it from there.
+		if g.cfg.Governor.Maintainer != "" && !g.queued(b) {
+			g.queue(ctx, b, true) // once per start: assignee and board (idempotent)
+		}
+		if c := g.maintainerAnswer(ctx, b, is); c != nil {
+			_ = g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman)
+			g.queue(ctx, b, false)
+			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, 0, 0, 0
+			b.DecideWhy = fmt.Sprintf("the maintainer answered on the issue after it was escalated (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
+			b.LastError = b.DecideWhy
+			if g.deciderOn() {
+				return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+			}
+			needsHuman = false
+		} else if !gateParked(b.LastError) || pr == nil {
+			return candidate{}, false
+		}
+	}
+	if b.Stage == StActionable && pr == nil && !needsHuman && b.Decisions == 0 && b.Direction == "" && b.DecideWhy == "" &&
+		g.deciderOn() && g.cfg.Intake.Decision != "" && hasLabel(is.Labels, g.cfg.Intake.Decision) {
+		// Triage said a person must decide first. The decider decides on
+		// the maintainer's behalf; only what it escalates reaches them
+		// (James, 2026-12-18).
+		b.Stage, b.DecideWhy = StNeedsHuman, triageDecision
+	}
+	if (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady) && pr != nil && !g.running(b.ID) {
+		// The stall sweep: whatever keeps an item in a PR stage this long,
+		// it gets a ruling (or a person). Parking changes the stage, so the
+		// clock restarts and the sweep cannot loop.
+		if d := g.store.InStageFor(b.ID); d > stallAfter {
+			why := fmt.Sprintf("stalled in %s for %s with no progress", b.Stage, d.Round(time.Minute))
+			if b.LastError != "" {
+				why += "; last error: " + b.LastError
+			}
+			log.Printf("%s: %s", b.ID, why)
+			return g.park(ctx, b, is, pr, why)
+		}
+	}
+	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) {
+		// parked for a human before the decider existed (or by an older
+		// build): the decider takes it now
+		b.DecideWhy = "it was parked for a human: " + b.LastError
+	}
+	if b.Stage == StNeedsHuman && b.DecideWhy != "" && g.deciderOn() {
+		if time.Now().Unix() < b.BackoffUntil {
+			return candidate{}, false
+		}
+		return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+	}
+	if b.Stage == StNeedsHuman && b.Escalated && needsHuman && pr != nil && gateParked(b.LastError) && time.Now().Unix() >= b.BackoffUntil {
+		// Parked only because the merge gate could not pass. The PR still
+		// holds one of the repo's PR slots, so a parked PR whose gate now
+		// passes goes back into the pipeline by itself instead of holding
+		// the slot until someone notices (tunaOS PR #5820).
+		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
+		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" {
+			if err := g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman); err == nil {
+				why, _, _ := strings.Cut(b.LastError, "\n")
+				_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf(
+					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why))
+				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
+				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed = 0, false, "", 0, 0, "", 0
+				b.Stage, needsHuman = StPROpen, false
+				g.queue(ctx, b, false)
+			}
+		}
+	}
+	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
+		// A human removed the needs-human label: that is the retry signal.
+		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, "", 0, 0, 0
+		if assigned(is, g.cfg.Governor.Maintainer) {
+			g.queue(ctx, b, false)
+		}
+		b.Stage = StActionable
+		if pr != nil {
+			b.Stage = StPROpen
+		}
+	}
+	if b.Stage == StClosed && !needsHuman && pr == nil && g.store.InStageFor(b.ID) > reopenGrace {
+		// closed, then reopened with the actionable label still on: more
+		// to do, so start again. The grace keeps an issue list read just
+		// before our own close from restarting it.
+		log.Printf("%s: reopened: starting again", b.ID)
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable}
+	}
+	if b.Stage == StMerged && !needsHuman && b.PR != 0 {
+		// The PR merged but the issue is still open (a partial PR, or one
+		// that did not close it): after a grace period for GitHub to close
+		// it, start on the next part instead of holding the issue forever.
+		if !strings.HasPrefix(b.LastError, mergedOpenMark) {
+			b.LastError = fmt.Sprintf("%s%d", mergedOpenMark, b.PR)
+			b.BackoffUntil = time.Now().Add(nextPartGrace).Unix()
+			return candidate{}, false
+		}
+		if time.Now().Unix() < b.BackoffUntil {
+			return candidate{}, false
+		}
+		log.Printf("%s: PR #%d merged and the issue is still open: next part", b.ID, b.PR)
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue,
+			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR)}
+	}
+	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StMerged || b.Stage == StClosed {
+		return candidate{}, false
+	}
+	if time.Now().Unix() < b.BackoffUntil {
+		return candidate{}, false
+	}
+	if pr == nil {
+		if b.PR != 0 {
+			// merged outside the merge gate (from the merge queue) before
+			// GitHub closed the issue: done, not "start over"
+			if p, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil && p.Merged {
+				b.Stage = StMerged
+				return candidate{}, false
+			}
+		}
+		if b.Stage != StActionable && b.Stage != StClaimed {
+			b.Stage = StActionable // PR gone (closed/deleted branch): start over
+			b.PR, b.HeadSHA = 0, ""
+		}
+		// "No change" is the agent saying it does not know what is wanted or
+		// thinks it cannot be done: a ruling helps; a blind retry rarely does.
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
+			return g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError)
+		}
+		if b.Retries >= gc.MaxRetries {
+			return g.park(ctx, b, is, pr, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError)
+		}
+		if load == "drain" {
+			return candidate{}, false
+		}
+		return candidate{bead: b, issue: is, role: "worker"}, true
+	}
+
+	b.PR = pr.Number
+	if g.roles.headLags(b.ID, pr.Head.SHA) {
+		return candidate{}, false // GitHub has not caught up with our push yet
+	}
+	if pr.Head.SHA != b.HeadSHA {
+		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
+	}
+	if b.Stage == StActionable || b.Stage == StClaimed {
+		b.Stage = StPROpen
+	}
+	if b.Stage == StMergeReady && queued(b, pr.Head.SHA) {
+		return candidate{}, false // in the merge queue at this head: GitHub merges it
+	}
+	fix := func(fb *Feedback) (candidate, bool) {
+		if b.Retries >= gc.MaxRetries {
+			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
+			if fb.Why == "review" && fb.Verdict != "" {
+				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
+			}
+			return g.park(ctx, b, is, pr, why)
+		}
+		if g.contrib != nil && g.contrib.fix(ctx, b, pr, fb) {
+			return candidate{}, false // a contributor's PR: its author fixes it
+		}
+		b.Stage = StFixing
+		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
+	}
+	if conflicted(b, pr.Head.SHA) {
+		return fix(&Feedback{Why: "conflict"})
+	}
+	if b.DirectionPending {
+		return fix(&Feedback{Why: "decision", Verdict: b.Direction})
+	}
+	if hr, err := g.forge.HumanChangesRequest(ctx, b.Repo, pr.Number); err == nil && hr != nil && hr.ID != b.HumanReviewID {
+		return fix(&Feedback{Why: "human", Human: hr})
+	}
+	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+	if err != nil {
+		return candidate{}, false
+	}
+	// GitHub runs no pull_request workflows on a PR that conflicts with its
+	// base: nothing reports on the head and CI would read pending forever.
+	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
+		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
+			log.Printf("%s: PR #%d conflicts with its base and has no checks: conflict round", b.ID, pr.Number)
+			b.LastError = conflictMark(pr.Head.SHA)
+			return fix(&Feedback{Why: "conflict"})
+		}
+	}
+	switch ci.State {
+	case "pending":
+		b.Stage = StPROpen
+		if name := missingRequired(ci); name != "" && g.store.InStageFor(b.ID) > requiredGrace {
+			// Every other check finished an hour ago and this one never
+			// came: the branch rule likely names a job no workflow runs.
+			// Only a person can change the rule, so no ruling is spent.
+			g.escalate(ctx, b, fmt.Sprintf("%s %q never reported on %s while every other check finished; the branch rule may name a check no workflow runs any more", parkNoRequired, name, short(pr.Head.SHA)))
+		}
+		return candidate{}, false
+	case "failure":
+		if b.CIHandledSHA != pr.Head.SHA {
+			return fix(&Feedback{Why: "ci", Checks: ci.Failed})
+		}
+		return candidate{}, false
+	}
+	if b.ReviewSHA != pr.Head.SHA {
+		b.Stage = StPROpen
+		if b.Retries >= gc.MaxRetries {
+			return g.park(ctx, b, is, pr, "the review did not complete: "+b.LastError)
+		}
+		return candidate{bead: b, issue: is, pr: pr, role: "reviewer"}, true
+	}
+	if b.Verdict == "REQUEST_CHANGES" {
+		return fix(&Feedback{Why: "review", Verdict: b.VerdictBody})
+	}
+	// Approved, but the repo reports no CI at all: the merge gate needs green
+	// CI, so without this the PR would wait forever. A grace period covers
+	// checks that register a little after the push.
+	if ci.State == "none" {
+		b.Stage = StPROpen
+		if !pr.CreatedAt.IsZero() && time.Since(pr.CreatedAt) > noCIGrace {
+			return g.park(ctx, b, is, pr, parkNoCI+", and hive-lite auto-merges only on green CI: rule whether to merge it")
+		}
+		return candidate{}, false
+	}
+	b.Stage = StMergeReady
+	return candidate{}, false
+}
+
+// queuedMark records "enqueued at this head, at this time" in last_error.
+func queuedMark(sha string) string {
+	return fmt.Sprintf("in merge queue @%s since %d", sha, time.Now().Unix())
+}
+
+// queued: enqueued at this head within the last 45 min. After that it is
+// enqueued again: a queue run that failed drops the PR without telling us.
+func queued(b *Bead, sha string) bool {
+	var at string
+	var ts int64
+	if n, _ := fmt.Sscanf(b.LastError, "in merge queue @%s since %d", &at, &ts); n != 2 || at != sha {
+		return false
+	}
+	return time.Since(time.Unix(ts, 0)) < 45*time.Minute
+}
+
+// conflictMark records "GitHub refused to merge this head: it conflicts with
+// the base" in last_error; step turns it into a conflict round.
+// A merged PR whose issue stays open: the issue gets its next part after a
+// grace period (GitHub closes an issue a few seconds after a closing merge).
+const (
+	mergedOpenMark = "merged, issue still open: PR #"
+	nextPartMark   = "next part after PR #"
+)
+
+var nextPartGrace = 15 * time.Minute
+
+// mergeRetryWait is how long a refused merge waits before it is tried again.
+var mergeRetryWait = 10 * time.Minute
+
+// nextPartAfter is the merged PR a new attempt follows on from, or 0.
+func nextPartAfter(b *Bead) int {
+	n, _ := strconv.Atoi(strings.TrimPrefix(b.LastError, nextPartMark))
+	if !strings.HasPrefix(b.LastError, nextPartMark) {
+		return 0
+	}
+	return n
+}
+
+func conflictMark(sha string) string { return "merge conflict @" + sha }
+
+func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
+
+// noCIGrace is how long an approved PR waits for CI to appear at all.
+var noCIGrace = 30 * time.Minute
+
+func (g *Governor) deciderOn() bool {
+	return g.cfg.mode() != "advisory" && len(g.cfg.Roles.Decider) > 0
+}
+
+// decidable: parked beads the decider may take. A PR a person closed, and
+// advisory proposals, are a person's call.
+// parkedByLabel: the issue carries the needs-human label (a person's, or the
+// decider's own escalation): it waits for the label to come off.
+const parkedByLabel = "parked: the issue is labelled needs-human"
+
+func decidable(b *Bead) bool {
+	return b.LastError != "PR closed without merge" && b.LastError != "advisory proposal posted" && b.LastError != parkedByLabel
+}
+
+// park hands a stuck bead to the decider, which rules on the maintainer's
+// behalf; a human gets it only when the decider is off, out of rulings, or
+// itself escalates.
+func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, why string) (candidate, bool) {
+	if !g.deciderOn() || b.Decisions >= g.cfg.Governor.MaxDecisions {
+		if g.deciderOn() {
+			why = fmt.Sprintf("%s (after %d rulings by the decider)", why, b.Decisions)
+		}
+		g.escalate(ctx, b, why)
+		return candidate{}, false
+	}
+	b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, why
+	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+}
+
+// applyDecision carries out the decider's ruling. One comment records it on
+// the issue: the maintainer reads rulings, not status updates.
+func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *Decision) error {
+	if b.DecideWhy == triageDecision && d.Decision != "ESCALATE" {
+		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
+	}
+	b.Decisions++
+	what := map[string]string{"DIRECT": "go ahead, as directed", "MERGE": "merge", "CLOSE_ISSUE": "close", "RUN": "run CI and rule on the result", "ESCALATE": "a person is needed"}[d.Decision]
+	body := fmt.Sprintf("🐝 **hive-lite ruled, on the maintainer's behalf: %s.** %s", what, d.Rationale)
+	if ev := formatEvidence(d.Evidence); ev != "" {
+		body += "\n\n" + ev
+	}
+	if d.Decision == "DIRECT" {
+		body += "\n\n<details><summary>direction to the worker</summary>\n\n" + d.Direction + "\n</details>"
+	}
+	if d.Decision == "RUN" && d.Run != nil {
+		how := "waits for the next run of"
+		if d.Run.Dispatch {
+			how = "dispatches"
+		}
+		in, _ := json.Marshal(d.Run.Inputs)
+		body += fmt.Sprintf("\n\nhive-lite %s `%s` on `%s`", how, d.Run.Workflow, d.Run.Ref)
+		if len(d.Run.Inputs) > 0 {
+			body += fmt.Sprintf(" with inputs `%s`", in)
+		}
+		body += "."
+	}
+	body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
+	unpark := func() {
+		if b.Escalated {
+			if err := g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Labels.NeedsHuman); err == nil {
+				b.Escalated = false
+			}
+		}
+	}
+	if d.KeepOpen && pr != nil && d.Decision != "CLOSE_ISSUE" && d.Decision != "ESCALATE" {
+		if err := g.forge.KeepIssueOpen(ctx, d.RunID, b.Repo, pr.Number, b.Issue); err != nil {
+			log.Printf("%s: keep issue open: %v", b.ID, err)
+		}
+	}
+	switch d.Decision {
+	case "MERGE":
+		if pr == nil {
+			return errors.New("MERGE without an open PR")
+		}
+		// A ruling to merge supersedes any earlier direction: nothing is left
+		// for the worker unless the merge itself needs a conflict round.
+		b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, 0, 0
+		ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+		if err != nil {
+			return err
+		}
+		if ci.State == "failure" {
+			return errors.New("MERGE refused: CI is failing") // the gate holds even for the decider
+		}
+		// a workflow change merges only past the workflow safety check and
+		// with both reviews' approval of this head: the decider is no bypass
+		if hit, err := g.guardedTouch(ctx, b.Repo, pr); err != nil {
+			return err
+		} else if hit != "" {
+			return fmt.Errorf("MERGE refused: PR #%d changes the guarded path %s; a person merges it", pr.Number, hit)
+		}
+		touched, findings, err := g.roles.WorkflowGate(ctx, b.Repo, pr)
+		if err != nil {
+			return err
+		}
+		if len(findings) > 0 {
+			return errors.New("MERGE refused: workflow safety check: " + strings.Join(findings, "; "))
+		}
+		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
+			return errors.New("MERGE refused: a workflow change needs the reviewer's and the workflow security review's approval of this head")
+		}
+		// The ruling is the maintainer's approval of this head.
+		b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
+		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		unpark()
+		if ci.State == "pending" {
+			b.Stage = StPROpen // the merge gate merges it once CI is green
+			return nil
+		}
+		if g.store.Paused("merge") {
+			// approved and recorded; the merge gate merges it after resume
+			b.Stage, b.LastError = StMergeReady, "merges are paused"
+			return nil
+		}
+		// green, or a repo with no CI at all: the ruling is the gate
+		err = g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod)
+		if errors.Is(err, errQueued) {
+			b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA) // GitHub merges it from the queue
+			log.Printf("%s: decider enqueued PR #%d", b.ID, pr.Number)
+			return nil
+		}
+		if errors.Is(err, errConflict) {
+			// approved, but it conflicts with the base: a conflict round, then
+			// the normal gate (CI and review of the merged head)
+			b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
+			log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, pr.Number)
+			return nil
+		}
+		if err != nil {
+			b.Stage = StPROpen
+			return fmt.Errorf("merge: %w", err)
+		}
+		b.Stage = StMerged
+		log.Printf("%s: decider merged PR #%d", b.ID, pr.Number)
+	case "CLOSE_ISSUE":
+		reason := d.CloseReason
+		if reason != "completed" {
+			reason = "not_planned"
+		}
+		if g.store.Paused("close") {
+			// a person reviews every close while closes are paused: the
+			// ruling and its checked evidence become a proposal
+			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.Replace(body,
+				"hive-lite ruled, on the maintainer's behalf: close.", "hive-lite proposes closing this. Closes are paused, so a person decides.", 1))
+			b.Decisions, b.DecideWhy = g.cfg.Governor.MaxDecisions, ""
+			g.escalate(ctx, b, "closes are paused: the decider proposes closing this ("+reason+"); a person decides")
+			return nil
+		}
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		if pr != nil {
+			if err := g.forge.ClosePR(ctx, d.RunID, b.Repo, pr.Number); err != nil {
+				return err
+			}
+		}
+		if err := g.forge.CloseIssue(ctx, d.RunID, b.Repo, b.Issue, reason); err != nil {
+			return err
+		}
+		unpark()
+		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending = StClosed, "", "", false
+	case "RUN":
+		// a RUN gathers facts for the next ruling: it uses none (gtk-office-suite#3041)
+		b.Decisions--
+		b.RunsUsed++
+		if err := g.startRun(ctx, b, d); err != nil {
+			return err
+		}
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		unpark()
+	case "ESCALATE":
+		b.Decisions = g.cfg.Governor.MaxDecisions // the decider's own call: no more rulings
+		b.DecideWhy = ""
+		g.escalate(ctx, b, "the decider escalated: "+d.Rationale)
+	default: // DIRECT
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		unpark()
+		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError = d.Direction, "", 0, 0, ""
+		b.Stage = StActionable
+		if pr != nil {
+			b.Stage, b.DirectionPending = StPROpen, true
+		}
+	}
+	return nil
+}
+
+// escalate parks a bead for a human: one label and one comment, ever.
+func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
+	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, ""
+	if b.Escalated {
+		return
+	}
+	body := fmt.Sprintf("🐝 hive-lite needs a human here: %s\n\nRemove the `%s` label to let it try again.", why, g.cfg.Labels.NeedsHuman)
+	if m := g.cfg.Governor.Maintainer; m != "" && g.cfg.mode() != "advisory" {
+		board := g.queue(ctx, b, true)
+		body = fmt.Sprintf("@%s 🙋 **hive-lite needs you here.** %s\n\nThis is in your queue", m, why)
+		if board != "" {
+			body += " ([" + g.cfg.Governor.QueueProject + "](" + board + "))"
+		}
+		body += fmt.Sprintf(". No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", g.cfg.Labels.NeedsHuman)
+	}
+	if b.VerdictBody != "" && b.PostedReviewSHA != b.ReviewSHA {
+		body += "\n\n<details><summary>last review</summary>\n\n" + b.VerdictBody + "\n</details>"
+	}
+	// Escalated means "the needs-human label is on the issue": removing it
+	// is the human's retry signal. Advisory mode cannot label, so there a
+	// parked bead stays parked.
+	if g.cfg.mode() != "advisory" && g.forge.AddLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman) == nil {
+		b.Escalated = true
+	}
+	_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, body)
+	if g.cfg.mode() == "advisory" {
+		b.Escalated = false
+	}
+}
+
+func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
+	g.mu.Lock()
+	if len(g.jobs) >= g.cfg.Governor.MaxParallel || g.jobs[c.bead.ID] != nil {
+		g.mu.Unlock()
+		return false
+	}
+	if c.role == "decider" {
+		// rulings rank first: a pile of them must not take every slot from
+		// fixes, reviews and merges (80 decisions fed on 2026-12-18)
+		n := 0
+		for _, j := range g.jobs {
+			if j.Role == "decider" {
+				n++
+			}
+		}
+		if n >= max(1, g.cfg.Governor.MaxParallel/2) {
+			g.mu.Unlock()
+			return false
+		}
+	}
+	j := &Job{Bead: c.bead.ID, Role: c.role, Started: time.Now()}
+	if c.fb != nil {
+		j.Why = c.fb.Why
+	}
+	g.jobs[c.bead.ID] = j
+	g.mu.Unlock()
+
+	b := c.bead
+	prevStage := b.Stage
+	b.OwnerRole, b.Lease = c.role, time.Now().Add(3*g.cfg.runTimeout()).Unix()
+	if c.role == "worker" && c.fb == nil {
+		b.Stage = StClaimed
+	}
+	_ = g.store.Save(b)
+	log.Printf("%s: dispatch %s %s", b.ID, c.kind(), j.Why)
+	go func() {
+		var err error
+		switch c.role {
+		case "reviewer":
+			err = g.roles.Review(ctx, b, c.issue, c.pr)
+		case "decider":
+			var d *Decision
+			if d, err = g.roles.Decide(ctx, b, c.issue, c.pr); err == nil {
+				err = g.applyDecision(ctx, b, c.pr, d)
+			}
+		default:
+			err = g.roles.Work(ctx, b, c.issue, c.pr, c.fb)
+		}
+		b.OwnerRole, b.Lease = "", 0
+		if err != nil && ctx.Err() != nil {
+			// hive-lite is shutting down (a deploy or restart) and cut the
+			// run short: not the item's fault, so it costs no try or ruling.
+			b.LastError = "interrupted by a restart: " + err.Error()
+			if b.Stage == StClaimed {
+				b.Stage = StActionable
+			} else if c.role == "reviewer" {
+				b.Stage = prevStage
+			}
+			log.Printf("%s: %s interrupted by shutdown", b.ID, c.kind())
+		} else if err != nil && c.role == "decider" {
+			// A failed ruling counts (the cap bounds what a stuck item costs);
+			// an outage does not.
+			b.LastError = "decider: " + err.Error()
+			b.BackoffUntil = time.Now().Add(5 * time.Minute).Unix()
+			if until := g.roles.CoolUntil(g.cfg.Roles.Decider); errors.Is(err, errLimit) && !until.IsZero() {
+				b.BackoffUntil = until.Unix() // a subscription ran out: wait for it
+			}
+			if !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
+				b.Decisions++
+			}
+			if b.Decisions >= g.cfg.Governor.MaxDecisions {
+				b.DecideWhy = ""
+				g.escalate(ctx, b, b.LastError)
+			}
+			log.Printf("%s: decider failed: %v", b.ID, err)
+		} else if errors.Is(err, errForgeDown) {
+			// The checkout could not reach the forge; no agent ran.
+			b.LastError, b.BackoffUntil = err.Error(), time.Now().Add(2*time.Minute).Unix()
+			if b.Stage == StClaimed {
+				b.Stage = StActionable
+			} else if c.role == "reviewer" {
+				b.Stage = prevStage
+			}
+			log.Printf("%s: %s waits: %v", b.ID, c.kind(), err)
+		} else if errors.Is(err, errLimit) {
+			// A subscription ran out: wait for it, and do not count a try.
+			b.LastError = err.Error()
+			names := g.cfg.Roles.Worker
+			if c.role == "reviewer" {
+				names = g.cfg.Roles.Reviewer
+			}
+			until := g.roles.CoolUntil(names)
+			if until.IsZero() {
+				until = time.Now().Add(5 * time.Minute)
+			}
+			b.BackoffUntil = until.Unix()
+			if b.Stage == StClaimed {
+				b.Stage = StActionable
+			} else if c.role == "reviewer" {
+				b.Stage = prevStage
+			}
+			log.Printf("%s: %s waits for a usage limit until %s: %v", b.ID, c.kind(), until.UTC().Format("15:04Z"), err)
+		} else if err != nil {
+			b.LastError = err.Error()
+			b.Retries++
+			// exponential backoff: 1, 2, 4 … minutes
+			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(b.Retries-1, 6)) * time.Minute).Unix()
+			if b.Stage == StClaimed {
+				b.Stage = StActionable
+			} else if c.role == "reviewer" {
+				b.Stage = prevStage
+			}
+			log.Printf("%s: %s failed: %v", b.ID, c.kind(), err)
+		}
+		if err := g.store.Save(b); err != nil {
+			log.Printf("%s: save: %v", b.ID, err)
+		}
+		g.mu.Lock()
+		delete(g.jobs, b.ID)
+		g.mu.Unlock()
+		g.Poke()
+	}()
+	return true
+}
+
+// mergeGate merges at most one PR per repo per tick (spec §7.4).
+func (g *Governor) mergeGate(ctx context.Context) {
+	mode := g.cfg.mode()
+	if mode == "advisory" {
+		return
+	}
+	for _, repo := range g.cfg.Forge.Repos {
+		ready, err := g.store.Beads("repo = ? AND stage = ?", repo, StMergeReady)
+		if err != nil || len(ready) == 0 {
+			continue
+		}
+		for _, b := range ready {
+			if g.running(b.ID) {
+				continue
+			}
+			p, err := g.forge.GetPR(ctx, repo, b.PR)
+			if err != nil || p.State != "open" || p.Draft || p.Head.SHA != b.HeadSHA || hasHold(g.cfg, p.Labels) {
+				continue // in pr-hold, waits here until a human removes the hold label
+			}
+			if b.Verdict != "APPROVE" || b.ReviewSHA != p.Head.SHA {
+				continue
+			}
+			if hit, err := g.guardedTouch(ctx, repo, p); err != nil || hit != "" {
+				if hit != "" {
+					g.escalate(ctx, b, fmt.Sprintf("PR #%d changes the guarded path %s: hive-lite never merges a change to its guardrails; a person reviews and merges it", p.Number, hit))
+					_ = g.store.Save(b)
+				}
+				continue
+			}
+			if _, findings, err := g.roles.WorkflowGate(ctx, repo, p); err != nil || len(findings) > 0 {
+				if len(findings) > 0 {
+					b.LastError = "workflow safety check: " + strings.Join(findings, "; ")
+					b.Stage, b.Verdict, b.VerdictBody = StPROpen, "REQUEST_CHANGES", wfFindingsBody(findings)
+					_ = g.store.Save(b)
+				}
+				continue // never merged past the workflow gate
+			}
+			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" {
+				continue
+			}
+			if queued(b, p.Head.SHA) {
+				continue // in the merge queue at this head: GitHub merges it
+			}
+			if g.store.Paused("merge") {
+				continue // a person paused merges: approved PRs wait here
+			}
+			if err := g.forge.Merge(ctx, repo, b.PR, p.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
+				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
+				b.LastError = queuedMark(p.Head.SHA)
+			} else if errors.Is(err, errConflict) {
+				log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, b.PR)
+				b.Stage, b.LastError, b.Retries, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0, 0 // approved: only the conflict is left
+			} else if err != nil {
+				log.Printf("%s: merge: %v", b.ID, err)
+				b.LastError = "merge: " + err.Error()
+				// GitHub refused for a reason the next tick cannot change (a
+				// failing required check, a ruleset): wait instead of asking
+				// again every tick.
+				b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
+			} else {
+				log.Printf("%s: merged PR #%d", b.ID, b.PR)
+				b.Stage = StMerged
+			}
+			_ = g.store.Save(b)
+			break // one merge per repo per tick
+		}
+	}
+}
+
+func (g *Governor) Jobs() []Job {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []Job
+	for _, j := range g.jobs {
+		out = append(out, *j)
+	}
+	sortStable(out, func(a, b Job) bool { return a.Started.Before(b.Started) })
+	return out
+}
+
+func sortStable[T any](s []T, less func(a, b T) bool) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && less(s[j], s[j-1]); j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// formatEvidence lists what a ruling rests on, each item checked by hive-lite.
+func formatEvidence(ev []Evidence) string {
+	if len(ev) == 0 {
+		return ""
+	}
+	var s strings.Builder
+	s.WriteString("<details><summary>evidence (checked by hive-lite)</summary>\n\n")
+	for _, e := range ev {
+		ref := "`" + e.Ref + "`"
+		if e.URL != "" {
+			ref = "[" + e.Ref + "](" + e.URL + ")"
+		}
+		fmt.Fprintf(&s, "- %s %s: %s\n", e.Kind, ref, strings.ReplaceAll(e.Claim, "\n", " "))
+	}
+	s.WriteString("\n</details>")
+	return s.String()
+}
+
+// parkNoCI starts the reason for parking an approved PR in a repo with no CI.
+const parkNoCI = "the reviewer approved, but the repo reports no CI on this PR"
+
+// gateRecheck is how often a PR parked at the merge gate is checked again.
+var gateRecheck = 10 * time.Minute
+
+// parkNoRequired starts the reason for parking a PR whose required check
+// never reports.
+const parkNoRequired = "the required check"
+
+// requiredGrace: how long a PR waits on a required check that never reports.
+const requiredGrace = time.Hour
+
+// missingRequired names a required check that has not reported while
+// nothing else on the head is running.
+func missingRequired(ci CI) string {
+	if !ci.Idle {
+		return ""
+	}
+	for _, c := range ci.Checks {
+		if c.Status == "expected" {
+			return c.Name
+		}
+	}
+	return ""
+}
+
+// gateParked: the bead was parked only because the merge gate could not
+// pass (CI red after the fix rounds, or no CI at all), not for a person's
+// decision. These reasons are hive-lite's own wording.
+func gateParked(lastErr string) bool {
+	return strings.Contains(lastErr, "(last feedback: ci)") || strings.HasPrefix(lastErr, parkNoCI) || strings.HasPrefix(lastErr, parkNoRequired+" ") ||
+		strings.Contains(lastErr, "MERGE refused: CI is failing")
+}
+
+// anyReported: some check has reported on the head, queued or done.
+func anyReported(checks []CheckRun) bool {
+	for _, c := range checks {
+		if c.Status != "expected" {
+			return true
+		}
+	}
+	return false
+}
+
+// triageDecision is why the decider takes an issue triage left for a
+// person's decision.
+const triageDecision = "triage found that this issue needs the maintainer's decision before any work (its question is in the Discussion). Make that decision on their behalf: DIRECT the first slice, CLOSE_ISSUE if it is not wanted or already done, RUN if a CI run would settle it, ESCALATE only if it truly needs the person"
+
+// guardedTouch names the first guarded path a PR changes, or "" (also when
+// the files cannot be read: then the caller does not merge either).
+func (g *Governor) guardedTouch(ctx context.Context, repo string, pr *PRState) (string, error) {
+	var mine []string
+	for _, gp := range g.cfg.Governor.GuardedPaths {
+		if r, path, ok := strings.Cut(gp, ":"); ok && strings.EqualFold(r, repo) {
+			mine = append(mine, path)
+		}
+	}
+	if len(mine) == 0 {
+		return "", nil
+	}
+	files, err := g.forge.PRFiles(ctx, repo, pr.Number)
+	if err != nil {
+		return "", err
+	}
+	for _, f := range files {
+		for _, path := range mine {
+			if strings.HasPrefix(f, path) {
+				return f, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// assigned: the login is among the issue's assignees.
+func assigned(is *Issue, login string) bool {
+	for _, u := range is.Assignees {
+		if login != "" && strings.EqualFold(u.Login, login) {
+			return true
+		}
+	}
+	return false
+}
+
+// stallAfter: how long an item may sit in a PR stage before the stall sweep
+// takes it.
+const stallAfter = 6 * time.Hour
+
+// reopenGrace: how old a close must be before a reopened issue restarts.
+const reopenGrace = 10 * time.Minute
+
+// rank orders a tick's candidates: feedback on open PRs first, since it
+// unblocks work already in review; within a kind, whoever has waited
+// longest in its stage, so no repo or old issue starves when slots are
+// short.
+func rank(cands []candidate, since map[string]int64) {
+	order := map[string]int{"decider": 0, "fix": 1, "reviewer": 2, "worker": 3}
+	sortStable(cands, func(a, b candidate) bool {
+		if ka, kb := order[a.kind()], order[b.kind()]; ka != kb {
+			return ka < kb
+		}
+		return since[a.bead.ID] < since[b.bead.ID]
+	})
+}

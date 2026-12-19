@@ -1,0 +1,457 @@
+package main
+
+// RUN: the CI-run stage. Many items stall only because the next step is a
+// CI run nobody starts (a workflow_dispatch with publish=false) or one
+// nobody waits for (a nightly render on main), and no agent can do either.
+// The decider names the run; hive-lite checks it, starts it or waits for
+// it, and hands the result back to the decider, which rules again.
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// RunSpec is the run a RUN ruling asks for.
+type RunSpec struct {
+	Workflow string            `json:"workflow"` // a file in .github/workflows
+	Ref      string            `json:"ref"`      // the default branch or the PR's head branch
+	Inputs   map[string]string `json:"inputs,omitempty"`
+	Dispatch bool              `json:"dispatch"`        // false: wait for the next run GitHub starts itself
+	Rerun    bool              `json:"rerun,omitempty"` // re-run the failed jobs of the newest run on ref
+}
+
+// plumbing is a bead's RUN in flight.
+type plumbing struct {
+	RunSpec
+	Since   int64 `json:"since"`
+	RunID   int64 `json:"run_id,omitempty"`
+	Attempt int   `json:"attempt,omitempty"` // a rerun: the attempt to wait for
+}
+
+// WorkflowRun is one Actions run.
+type WorkflowRun struct {
+	ID         int64  `json:"id"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	HTMLURL    string `json:"html_url"`
+	Event      string `json:"event"`
+	CreatedAt  string `json:"created_at"`
+	RunAttempt int    `json:"run_attempt"`
+}
+
+var (
+	workflowFileRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+\.ya?ml$`)
+	publishRE      = regexp.MustCompile(`(?i)publish|push|release|deploy|upload`)
+	// steps that publish whatever the inputs say
+	publishStepRE = regexp.MustCompile(`(?i)\b(docker|podman|buildah|oras|skopeo)\s+(push|copy)\b|\bpush:\s*true\b|\bgh\s+release\b|action-gh-release|cosign\s+sign|push-to-registry`)
+	dispatchRE    = regexp.MustCompile(`(?m)^\s*workflow_dispatch\b`)
+	localUsesRE   = regexp.MustCompile(`uses:\s*\./\.github/workflows/([A-Za-z0-9_.-]+\.ya?ml)`)
+)
+
+const (
+	maxRuns    = 2 // RUNs an item may have before a person (they use no ruling)
+	plumbPoll  = 5 * time.Minute
+	plumbStart = 30 * time.Minute // a dispatch must start a run by then
+	plumbWait  = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
+)
+
+// checkRun refuses a RUN that is not safe and sound: the workflow exists, the
+// ref is the default branch or the PR's head, and a dispatch publishes
+// nothing (publishing needs a person). It fills in a missing ref.
+func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) string {
+	if spec == nil {
+		return `RUN needs "run"`
+	}
+	if !workflowFileRE.MatchString(spec.Workflow) {
+		return fmt.Sprintf("workflow %q is not a file name in .github/workflows", spec.Workflow)
+	}
+	src, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", spec.Workflow))
+	if err != nil {
+		return fmt.Sprintf("there is no .github/workflows/%s in this checkout", spec.Workflow)
+	}
+	if spec.Ref == "" {
+		spec.Ref = base
+	}
+	if spec.Ref != base && (pr == nil || spec.Ref != pr.Head.Ref) {
+		return fmt.Sprintf("ref %q is neither the default branch %q nor the PR's head branch", spec.Ref, base)
+	}
+	if spec.Rerun && (spec.Dispatch || len(spec.Inputs) > 0) {
+		return "a rerun takes no dispatch and no inputs"
+	}
+	if !spec.Dispatch {
+		if len(spec.Inputs) > 0 {
+			return "inputs are given, but waiting for a run dispatches nothing"
+		}
+		return ""
+	}
+	if !dispatchRE.Match(src) {
+		return fmt.Sprintf("%s has no workflow_dispatch trigger", spec.Workflow)
+	}
+	declared := dispatchInputs(src)
+	for k := range spec.Inputs {
+		if !declared[k] {
+			return fmt.Sprintf("%s declares no input %q", spec.Workflow, k)
+		}
+	}
+	if allowPublish {
+		return "" // the maintainer allows runs that publish
+	}
+	gated := false
+	for k := range declared {
+		if publishRE.MatchString(k) {
+			gated = true
+			if !falsy(spec.Inputs[k]) {
+				return fmt.Sprintf(`input %q publishes: set it to "false" (a publishing run needs a person)`, k)
+			}
+		}
+	}
+	for k, v := range spec.Inputs {
+		if !declared[k] {
+			return fmt.Sprintf("%s declares no input %q", spec.Workflow, k)
+		}
+		if !publishRE.MatchString(k) && publishRE.MatchString(v) {
+			return fmt.Sprintf("input %q=%q looks like it publishes (a publishing run needs a person)", k, v)
+		}
+	}
+	if !gated {
+		// no publish input: refuse a workflow (or a local one it calls)
+		// whose steps publish anyway
+		all := string(src)
+		for _, m := range localUsesRE.FindAllStringSubmatch(all, -1) {
+			if b, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", m[1])); err == nil {
+				all += "\n" + string(b)
+			}
+		}
+		if publishStepRE.MatchString(all) {
+			return fmt.Sprintf("%s publishes and has no input to turn that off (a publishing run needs a person)", spec.Workflow)
+		}
+	}
+	return ""
+}
+
+func falsy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "false", "no", "0", "off":
+		return true
+	}
+	return false
+}
+
+// dispatchInputs lists the input names under on.workflow_dispatch.inputs.
+func dispatchInputs(src []byte) map[string]bool {
+	out := map[string]bool{}
+	wd, in, key := -1, -1, -1
+	for _, l := range strings.Split(string(src), "\n") {
+		t := strings.TrimSpace(l)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		ind := len(l) - len(strings.TrimLeft(l, " "))
+		switch {
+		case wd < 0:
+			if strings.HasPrefix(t, "workflow_dispatch:") {
+				wd = ind
+			}
+		case in < 0:
+			if ind <= wd {
+				return out
+			}
+			if t == "inputs:" {
+				in = ind
+			}
+		default:
+			if ind <= in {
+				return out
+			}
+			if key < 0 {
+				key = ind
+			}
+			if ind == key {
+				if k, _, ok := strings.Cut(t, ":"); ok {
+					out[strings.Trim(k, `"'`)] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ---- forge ----
+
+// Dispatch starts a workflow_dispatch run.
+func (f *Forge) Dispatch(ctx context.Context, runID, repo string, s RunSpec) error {
+	in := map[string]any{"ref": s.Ref}
+	if len(s.Inputs) > 0 {
+		in["inputs"] = s.Inputs
+	}
+	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/actions/workflows/%s/dispatches", repo, url.PathEscape(s.Workflow)), repo, in, nil)
+}
+
+// FindRun returns the first run of the workflow on ref created at or after
+// since (a dispatched one when dispatched), or nil.
+func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*WorkflowRun, error) {
+	q := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=30&branch=%s", repo, url.PathEscape(p.Workflow), url.QueryEscape(p.Ref))
+	if p.Dispatch {
+		q += "&event=workflow_dispatch"
+	}
+	var r struct {
+		Runs []WorkflowRun `json:"workflow_runs"`
+	}
+	if err := f.gh.Do(ctx, "GET", q, nil, &r); err != nil {
+		return nil, err
+	}
+	if !p.Dispatch {
+		// a wait takes the run still going (the decider saw it running),
+		// else the first one created after the ruling
+		for i := range r.Runs {
+			if r.Runs[i].Status != "completed" {
+				return &r.Runs[i], nil
+			}
+		}
+	}
+	var first *WorkflowRun
+	for i := range r.Runs { // newest first
+		t, err := time.Parse(time.RFC3339, r.Runs[i].CreatedAt)
+		if err == nil && t.Unix() >= p.Since-60 {
+			first = &r.Runs[i]
+		}
+	}
+	return first, nil
+}
+
+// LatestRun is the newest run of the workflow on ref, or nil.
+func (f *Forge) LatestRun(ctx context.Context, repo, workflow, ref string) (*WorkflowRun, error) {
+	var r struct {
+		Runs []WorkflowRun `json:"workflow_runs"`
+	}
+	q := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=10&branch=%s", repo, url.PathEscape(workflow), url.QueryEscape(ref))
+	if err := f.gh.Do(ctx, "GET", q, nil, &r); err != nil {
+		return nil, err
+	}
+	for i := range r.Runs { // newest first; a dispatched run never gates a PR
+		if r.Runs[i].Event != "workflow_dispatch" {
+			return &r.Runs[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// Rerun re-runs a run's failed (and cancelled) jobs.
+func (f *Forge) Rerun(ctx context.Context, runID, repo string, id int64) error {
+	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/actions/runs/%d/rerun-failed-jobs", repo, id), repo, map[string]any{}, nil)
+}
+
+func (f *Forge) Run(ctx context.Context, repo string, id int64) (*WorkflowRun, error) {
+	var r WorkflowRun
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d", repo, id), nil, &r)
+	return &r, err
+}
+
+// RunReport is what the decider needs from a finished run: the conclusion,
+// each job's result, the tail of up to three failed jobs' logs, and the
+// artifacts' names.
+func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) string {
+	var s strings.Builder
+	fmt.Fprintf(&s, "run %d (%s) finished: %s.", run.ID, run.HTMLURL, firstNonEmpty(run.Conclusion, run.Status))
+	var jobs struct {
+		Jobs []struct {
+			ID         int64  `json:"id"`
+			Name       string `json:"name"`
+			Conclusion string `json:"conclusion"`
+		} `json:"jobs"`
+	}
+	if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?per_page=100", repo, run.ID), nil, &jobs) == nil {
+		s.WriteString("\nJobs:")
+		for i, j := range jobs.Jobs {
+			if i == 40 {
+				fmt.Fprintf(&s, "\n- … %d more", len(jobs.Jobs)-40)
+				break
+			}
+			fmt.Fprintf(&s, "\n- %s: %s", j.Name, j.Conclusion)
+		}
+		// log tails of up to three jobs, failed ones first: a successful
+		// run's numbers are often only in its log (tuna-desktop#1542)
+		var order []int
+		for i, j := range jobs.Jobs {
+			if j.Conclusion == "failure" || j.Conclusion == "timed_out" {
+				order = append(order, i)
+			}
+		}
+		for i, j := range jobs.Jobs {
+			if j.Conclusion == "success" {
+				order = append(order, i)
+			}
+		}
+		for n, i := range order {
+			if n == 3 {
+				break
+			}
+			j := jobs.Jobs[i]
+			if l, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, j.ID), 2500); err == nil {
+				fmt.Fprintf(&s, "\n\nLog tail of %s (%s):\n```\n%s\n```", j.Name, j.Conclusion, fence(l))
+			}
+		}
+	}
+	var arts struct {
+		Artifacts []struct {
+			ID   int64  `json:"id"`
+			Name string `json:"name"`
+			Size int64  `json:"size_in_bytes"`
+		} `json:"artifacts"`
+	}
+	if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d/artifacts?per_page=50", repo, run.ID), nil, &arts) == nil && len(arts.Artifacts) > 0 {
+		s.WriteString("\nArtifacts:")
+		for _, a := range arts.Artifacts {
+			s.WriteString(" " + a.Name)
+		}
+		// the text in small artifacts (a report, a table): what a run
+		// measured is often there and nowhere else
+		left := 6000
+		for _, a := range arts.Artifacts {
+			if a.Size == 0 || a.Size > 256<<10 || left <= 0 {
+				continue
+			}
+			b, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", repo, a.ID), 512<<10)
+			if err != nil {
+				continue
+			}
+			for name, text := range zipTexts([]byte(b)) {
+				if left <= 0 {
+					break
+				}
+				t := trunc(text, min(3000, left))
+				left -= len(t)
+				fmt.Fprintf(&s, "\n\n%s / %s:\n```\n%s\n```", a.Name, name, fence(t))
+			}
+		}
+	}
+	return s.String()
+}
+
+// ---- governor ----
+
+// startRun carries out a RUN ruling.
+func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
+	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix()}
+	if p.Rerun {
+		run, err := g.forge.LatestRun(ctx, b.Repo, p.Workflow, p.Ref)
+		if err != nil {
+			return err
+		}
+		if run == nil || run.Status != "completed" {
+			return fmt.Errorf("rerun %s: no finished run on %s to re-run", p.Workflow, p.Ref)
+		}
+		if err := g.forge.Rerun(ctx, d.RunID, b.Repo, run.ID); err != nil {
+			return fmt.Errorf("rerun %s: %w", p.Workflow, err)
+		}
+		p.RunID, p.Attempt = run.ID, run.RunAttempt+1
+	}
+	if p.Dispatch {
+		if err := g.forge.Dispatch(ctx, d.RunID, b.Repo, p.RunSpec); err != nil {
+			return fmt.Errorf("dispatch %s: %w", p.Workflow, err)
+		}
+	}
+	j, _ := json.Marshal(p)
+	b.Plumb, b.DecideWhy, b.Stage, b.BackoffUntil = string(j), "", StNeedsHuman, time.Now().Add(time.Minute).Unix()
+	b.LastError = "waiting for a run of " + p.Workflow
+	log.Printf("%s: RUN %s on %s (dispatch %v)", b.ID, p.Workflow, p.Ref, p.Dispatch)
+	return nil
+}
+
+// followRun watches a bead's RUN; once the run is over (or never came), the
+// result goes back to the decider.
+func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRState) (candidate, bool) {
+	if time.Now().Unix() < b.BackoffUntil {
+		return candidate{}, false
+	}
+	b.BackoffUntil = time.Now().Add(plumbPoll).Unix()
+	var p plumbing
+	if json.Unmarshal([]byte(b.Plumb), &p) != nil {
+		b.Plumb = ""
+		return candidate{}, false
+	}
+	age := time.Since(time.Unix(p.Since, 0))
+	result := ""
+	if p.RunID == 0 {
+		run, err := g.forge.FindRun(ctx, b.Repo, p)
+		switch {
+		case err != nil:
+			return candidate{}, false
+		case run != nil:
+			p.RunID = run.ID
+			j, _ := json.Marshal(p)
+			b.Plumb = string(j)
+		case p.Dispatch && age > plumbStart:
+			result = fmt.Sprintf("the dispatch of %s on %s started no run within %s.", p.Workflow, p.Ref, plumbStart)
+		case age > plumbWait:
+			result = fmt.Sprintf("no run of %s on %s started within %s.", p.Workflow, p.Ref, plumbWait)
+		default:
+			return candidate{}, false
+		}
+	}
+	if result == "" {
+		run, err := g.forge.Run(ctx, b.Repo, p.RunID)
+		if err != nil {
+			return candidate{}, false
+		}
+		if run.Status != "completed" || run.RunAttempt < p.Attempt {
+			if age <= plumbWait {
+				return candidate{}, false
+			}
+			result = fmt.Sprintf("run %d (%s) of %s did not finish within %s.", run.ID, run.HTMLURL, p.Workflow, plumbWait)
+		} else {
+			result = g.forge.RunReport(ctx, b.Repo, run)
+			_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf("🐝 hive-lite: the `%s` run the decider asked for finished: **%s** (%s). The decider rules again with its result.", p.Workflow, run.Conclusion, run.HTMLURL))
+		}
+	}
+	why := fmt.Sprintf("the %s run you asked for (RUN on %s): %s", p.Workflow, p.Ref, result)
+	log.Printf("%s: RUN %s done: %s", b.ID, p.Workflow, firstLine(result))
+	b.Plumb, b.BackoffUntil = "", 0
+	if b.Decisions >= g.cfg.Governor.MaxDecisions {
+		g.escalate(ctx, b, why)
+		return candidate{}, false
+	}
+	b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
+	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+}
+
+// zipTexts is the text files in a zip, by name (binary files skipped).
+func zipTexts(b []byte) map[string]string {
+	out := map[string]string{}
+	zr, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		return out
+	}
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || f.UncompressedSize64 > 1<<20 {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		data, _ := io.ReadAll(io.LimitReader(rc, 1<<20))
+		rc.Close()
+		if utf8.Valid(data) && !bytes.ContainsRune(data, 0) {
+			out[f.Name] = string(data)
+		}
+	}
+	return out
+}
+
+func firstLine(s string) string {
+	l, _, _ := strings.Cut(s, "\n")
+	return l
+}

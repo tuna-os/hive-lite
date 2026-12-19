@@ -1,0 +1,724 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Forge is the GitHub adapter (spec §3). Reads are ETag-cached polls. Every
+// write goes through write(), which records it in audit_log: hive-lite is
+// the only holder of forge credentials, so this is the write broker.
+//
+// The forge carries only what a human acts on. Inputs: the actionable and
+// hold labels people set, human reviews, CI results. Outputs: branches, PRs,
+// one posted review verdict, merges, and a needs-human label + comment when a
+// bead escalates. All other tracking stays in SQLite.
+type Forge struct {
+	gh    *GH
+	cfg   *Config
+	store *Store
+
+	reqMu   sync.Mutex
+	req     map[string]reqEntry // repo -> required checks on its default branch
+	renamed map[string]bool     // repo -> configured under an old name (Renamed)
+
+	queue queueState // the maintainer's queue (queue.go)
+}
+
+type reqEntry struct {
+	names []string
+	at    time.Time
+}
+
+const reqTTL = 10 * time.Minute
+
+// RequiredChecks lists the checks the default branch requires, from its
+// rulesets and its classic branch protection. These are the checks GitHub
+// itself gates a merge on. A repo with none returns an empty list. A failure
+// to read the rules is an error: the caller waits instead of guessing.
+func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, error) {
+	f.reqMu.Lock()
+	if e, ok := f.req[repo]; ok && time.Since(e.at) < reqTTL {
+		f.reqMu.Unlock()
+		return e.names, nil
+	}
+	f.reqMu.Unlock()
+	branch, err := f.DefaultBranch(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var names []string
+	add := func(n string) {
+		if n != "" && !seen[n] {
+			seen[n] = true
+			names = append(names, n)
+		}
+	}
+	var rules []struct {
+		Type       string `json:"type"`
+		Parameters struct {
+			Checks []struct {
+				Context string `json:"context"`
+			} `json:"required_status_checks"`
+		} `json:"parameters"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/rules/branches/%s", repo, urlPathEscape(branch)), nil, &rules); err != nil && !isNotFound(err) {
+		return nil, err
+	}
+	for _, r := range rules {
+		if r.Type == "required_status_checks" {
+			for _, c := range r.Parameters.Checks {
+				add(c.Context)
+			}
+		}
+	}
+	var br struct {
+		Protection struct {
+			Required struct {
+				Contexts []string `json:"contexts"`
+				Checks   []struct {
+					Context string `json:"context"`
+				} `json:"checks"`
+			} `json:"required_status_checks"`
+		} `json:"protection"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/branches/%s", repo, urlPathEscape(branch)), nil, &br); err != nil && !isNotFound(err) {
+		return nil, err
+	}
+	for _, c := range br.Protection.Required.Contexts {
+		add(c)
+	}
+	for _, c := range br.Protection.Required.Checks {
+		add(c.Context)
+	}
+	f.reqMu.Lock()
+	if f.req == nil {
+		f.req = map[string]reqEntry{}
+	}
+	f.req[repo] = reqEntry{names, time.Now()}
+	f.reqMu.Unlock()
+	return names, nil
+}
+
+// BranchPrefix names hive-lite's branches: hive-lite/<issue>.
+const BranchPrefix = "hive-lite/"
+
+func branchFor(issue int) string { return fmt.Sprintf("%s%d", BranchPrefix, issue) }
+
+type PRState struct {
+	PR
+	Draft  bool `json:"draft"`
+	Merged bool `json:"merged"`
+	State  string
+	// MergeableState is set only by a single-PR GET: "dirty" means the PR
+	// conflicts with its base.
+	MergeableState string `json:"mergeable_state"`
+}
+
+func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in, out any) error {
+	if f.cfg.mode() == "advisory" && !strings.HasSuffix(path, "/comments") {
+		f.store.Audit(runID, method, path, repo, "DENY", "advisory mode: comments only")
+		return fmt.Errorf("advisory mode forbids %s %s", method, path)
+	}
+	err := f.gh.Do(ctx, method, path, in, out)
+	reason := "ok"
+	if err != nil {
+		reason = err.Error()
+	}
+	f.store.Audit(runID, method, path, repo, "ALLOW", reason)
+	return err
+}
+
+func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, error) {
+	var is []Issue
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues?state=open&per_page=100&labels=%s", repo, url.QueryEscape(f.cfg.Labels.Actionable)), nil, &is)
+	var out []Issue
+	for _, i := range is {
+		if i.PullRequest == nil {
+			out = append(out, i)
+		}
+	}
+	return out, err
+}
+
+// OpenPRs returns hive-lite's open PRs keyed by issue number, and every
+// open PR keyed by its own number (a contributor's comes from a fork).
+func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map[int]*PRState, error) {
+	var prs []PRState
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100", repo), nil, &prs); err != nil {
+		return nil, nil, err
+	}
+	out, all := map[int]*PRState{}, map[int]*PRState{}
+	for i := range prs {
+		p := &prs[i]
+		all[p.Number] = p
+		if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) || !strings.HasPrefix(p.Head.Ref, BranchPrefix) {
+			continue
+		}
+		var n int
+		if _, err := fmt.Sscanf(strings.TrimPrefix(p.Head.Ref, BranchPrefix), "%d", &n); err == nil && n > 0 {
+			out[n] = p
+		}
+	}
+	return out, all, nil
+}
+
+// PRFiles lists the paths a PR changes (up to 300).
+func (f *Forge) PRFiles(ctx context.Context, repo string, n int) ([]string, error) {
+	var out []string
+	for page := 1; page <= 3; page++ {
+		var fs []struct {
+			Filename string `json:"filename"`
+		}
+		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d/files?per_page=100&page=%d", repo, n, page), nil, &fs); err != nil {
+			return nil, err
+		}
+		for _, x := range fs {
+			out = append(out, x.Filename)
+		}
+		if len(fs) < 100 {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (f *Forge) GetPR(ctx context.Context, repo string, n int) (*PRState, error) {
+	var p PRState
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d", repo, n), nil, &p)
+	return &p, err
+}
+
+func (f *Forge) GetIssue(ctx context.Context, repo string, n int) (*Issue, error) {
+	var is Issue
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues/%d", repo, n), nil, &is)
+	return &is, err
+}
+
+// maxCheckPages bounds the check-run pages read per commit (100 runs each).
+const maxCheckPages = 10
+
+// CheckRuns lists every check run on a sha. It reads every page: a big
+// matrix (tunaOS has 300+ check runs per commit) hides a failing required
+// check past the first 100, and CI then reads green when it is red.
+func (f *Forge) CheckRuns(ctx context.Context, repo, sha string) ([]CheckRun, error) {
+	var all []CheckRun
+	for page := 1; page <= maxCheckPages; page++ {
+		var pg struct {
+			Total     int        `json:"total_count"`
+			CheckRuns []CheckRun `json:"check_runs"`
+		}
+		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100&page=%d", repo, sha, page), nil, &pg); err != nil {
+			return nil, err
+		}
+		all = append(all, pg.CheckRuns...)
+		if len(pg.CheckRuns) < 100 || len(all) >= pg.Total {
+			return all, nil
+		}
+	}
+	// cannot see them all: never let that read as green
+	return append(all, CheckRun{Name: "(more check runs than hive-lite reads)", Status: "queued"}), nil
+}
+
+// latestRuns keeps only the newest run of each check (by app and name), as
+// GitHub does when it gates a merge: a re-run that passed replaces the run it
+// re-ran. Without this a cancelled first attempt reads as a failing check
+// forever (tuna-os/hive PR #370: "ste" was cancelled, re-run green, and
+// hive-lite refused the merge and sent the worker to fix it).
+func latestRuns(runs []CheckRun) []CheckRun {
+	idx := map[string]int{}
+	var out []CheckRun
+	for _, r := range runs {
+		k := r.Name
+		if r.App != nil {
+			k = r.App.Slug + "\x00" + r.Name
+		}
+		if i, ok := idx[k]; ok {
+			if r.ID > out[i].ID {
+				out[i] = r
+			}
+			continue
+		}
+		idx[k] = len(out)
+		out = append(out, r)
+	}
+	return out
+}
+
+// CI is the combined state of check runs and commit statuses on a sha.
+type CI struct {
+	State  string // none | pending | success | failure
+	Failed []CheckRun
+	Checks []CheckRun // the checks that gate the merge, newest run of each
+	Idle   bool       // nothing on the sha is still running
+}
+
+func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
+	var runs struct {
+		CheckRuns []CheckRun
+	}
+	var err error
+	if runs.CheckRuns, err = f.CheckRuns(ctx, repo, sha); err != nil {
+		return CI{}, err
+	}
+	runs.CheckRuns = latestRuns(runs.CheckRuns)
+	var st struct {
+		State    string         `json:"state"`
+		Statuses []commitStatus `json:"statuses"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, sha), nil, &st); err != nil {
+		return CI{}, err
+	}
+	ci := CI{State: "none"}
+	required, err := f.RequiredChecks(ctx, repo)
+	if err != nil {
+		// cannot read what the branch requires: wait, never guess green
+		return CI{State: "pending"}, nil
+	}
+	if len(required) > 0 {
+		ci := gateOnRequired(required, runs.CheckRuns, st.Statuses)
+		ci.Idle = idle(runs.CheckRuns, st.Statuses)
+		if ci.State == "pending" && ci.Idle {
+			// A required check is missing and nothing else runs, so it may
+			// never come (a renamed job). A failure the PR caused is worth
+			// a fix round meanwhile; one main shares is not (bst-ci#205).
+			var red []CheckRun
+			for _, c := range runs.CheckRuns {
+				if c.Conclusion == "failure" || c.Conclusion == "timed_out" {
+					red = append(red, c)
+				}
+			}
+			if red = f.notOnBase(ctx, repo, red); len(red) > 0 {
+				ci.State, ci.Failed = "failure", red
+			}
+		}
+		return ci, nil
+	}
+	ci.Idle = idle(runs.CheckRuns, st.Statuses)
+	ci.Checks = runs.CheckRuns
+	for _, s := range st.Statuses {
+		ci.Checks = append(ci.Checks, CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State})
+	}
+	pending := false
+	for _, c := range runs.CheckRuns {
+		switch {
+		case c.Status != "completed":
+			pending = true
+		case c.Conclusion == "failure" || c.Conclusion == "timed_out" || c.Conclusion == "cancelled":
+			ci.Failed = append(ci.Failed, c)
+		}
+	}
+	for _, s := range st.Statuses {
+		switch s.State {
+		case "pending":
+			pending = true
+		case "failure", "error":
+			c := CheckRun{Name: s.Context, Conclusion: s.State, DetailsURL: s.TargetURL}
+			c.Output.Summary = s.Description
+			ci.Failed = append(ci.Failed, c)
+		}
+	}
+	if len(ci.Failed) > 0 && !pending {
+		ci.Failed = f.notOnBase(ctx, repo, ci.Failed)
+	}
+	switch {
+	case len(ci.Failed) > 0 && !pending:
+		ci.State = "failure"
+	case pending:
+		ci.State = "pending"
+	case len(runs.CheckRuns)+len(st.Statuses) > 0:
+		ci.State = "success"
+	}
+	return ci, nil
+}
+
+// notOnBase drops the failures the default branch has too: with no required
+// checks every check gates the merge, and a check that is red on main
+// (homebrew-tap's "Test casks" since 2026-12-14) is not the PR's to fix.
+// When the base cannot be read, every failure stays.
+func (f *Forge) notOnBase(ctx context.Context, repo string, failed []CheckRun) []CheckRun {
+	base, err := f.DefaultBranch(ctx, repo)
+	if err != nil || base == "" {
+		return failed
+	}
+	runs, err := f.CheckRuns(ctx, repo, base)
+	if err != nil {
+		return failed
+	}
+	red := map[string]bool{}
+	for _, c := range latestRuns(runs) {
+		if c.Status == "completed" && (c.Conclusion == "failure" || c.Conclusion == "timed_out") {
+			red[c.Name] = true
+		}
+	}
+	var out []CheckRun
+	for _, c := range failed {
+		if !red[c.Name] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// HumanChangesRequest returns the newest CHANGES_REQUESTED review from a
+// human writer that no later approval superseded.
+func (f *Forge) HumanChangesRequest(ctx context.Context, repo string, pr int) (*Review, error) {
+	var rs []Review
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", repo, pr), nil, &rs); err != nil {
+		return nil, err
+	}
+	for i := len(rs) - 1; i >= 0; i-- {
+		r := rs[i]
+		if !writer(r.AuthorAssociation) || strings.HasSuffix(r.User.Login, "[bot]") {
+			continue
+		}
+		switch r.State {
+		case "CHANGES_REQUESTED":
+			return &r, nil
+		case "APPROVED", "DISMISSED":
+			return nil, nil
+		}
+	}
+	return nil, nil
+}
+
+type ReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Body string `json:"body"`
+}
+
+func (f *Forge) ReviewComments(ctx context.Context, repo string, pr int, review int64) ([]ReviewComment, error) {
+	var rc []ReviewComment
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d/reviews/%d/comments", repo, pr, review), nil, &rc)
+	return rc, err
+}
+
+func (f *Forge) IssueComments(ctx context.Context, repo string, n int) ([]Comment, error) {
+	var cs []Comment
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=100", repo, n), nil, &cs)
+	return cs, err
+}
+
+// CheckLog returns the tail of an Actions job log (check run id == job id).
+func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
+	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
+		return ""
+	}
+	s, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, c.ID), 12000)
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+// Renamed reports a repo configured under a name GitHub no longer uses.
+// GitHub redirects the old name, so another spoke listing the new one would
+// work the same issues (tuna-os/media-writer was tuna-os/escape-hatch,
+// 2026-12-19). Checked once per process; an unreadable repo is not renamed.
+func (f *Forge) Renamed(ctx context.Context, repo string) bool {
+	f.reqMu.Lock()
+	if f.renamed == nil {
+		f.renamed = map[string]bool{}
+	}
+	v, ok := f.renamed[repo]
+	f.reqMu.Unlock()
+	if ok {
+		return v
+	}
+	var r struct {
+		FullName string `json:"full_name"`
+	}
+	if err := f.gh.Do(ctx, "GET", "/repos/"+repo, nil, &r); err != nil {
+		return false
+	}
+	v = r.FullName != "" && !strings.EqualFold(r.FullName, repo)
+	if v {
+		log.Printf("%s: GitHub calls this repo %s now: skipped; list it under its new name, on one spoke only", repo, r.FullName)
+	}
+	f.reqMu.Lock()
+	f.renamed[repo] = v
+	f.reqMu.Unlock()
+	return v
+}
+
+func (f *Forge) DefaultBranch(ctx context.Context, repo string) (string, error) {
+	var r struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	err := f.gh.Do(ctx, "GET", "/repos/"+repo, nil, &r)
+	return r.DefaultBranch, err
+}
+
+// ---- writes (audited) ----
+
+func (f *Forge) AddLabel(ctx context.Context, runID, repo string, n int, labels ...string) error {
+	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/labels", repo, n), repo, map[string]any{"labels": labels}, nil)
+}
+
+func (f *Forge) RemoveLabel(ctx context.Context, runID, repo string, n int, label string) error {
+	err := f.write(ctx, runID, "DELETE", fmt.Sprintf("/repos/%s/issues/%d/labels/%s", repo, n, urlPathEscape(label)), repo, nil, nil)
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == 404 {
+		return nil // already gone
+	}
+	return err
+}
+
+// CloseIssue closes an issue; reason is completed or not_planned.
+func (f *Forge) CloseIssue(ctx context.Context, runID, repo string, n int, reason string) error {
+	if f.store != nil && f.store.Paused("close") {
+		return errPaused
+	}
+	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/issues/%d", repo, n), repo,
+		map[string]string{"state": "closed", "state_reason": reason}, nil)
+}
+
+func (f *Forge) ClosePR(ctx context.Context, runID, repo string, n int) error {
+	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, n), repo, map[string]string{"state": "closed"}, nil)
+}
+
+// KeepIssueOpen rewrites closing keywords for issue in the PR's description
+// ("Closes #12" -> "Refs #12"), so merging the PR leaves the issue open.
+func (f *Forge) KeepIssueOpen(ctx context.Context, runID, repo string, pr, issue int) error {
+	p, err := f.GetPR(ctx, repo, pr)
+	if err != nil {
+		return err
+	}
+	body := closingRE(issue).ReplaceAllString(p.Body, "Refs #"+strconv.Itoa(issue))
+	if body == p.Body {
+		return nil
+	}
+	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, pr), repo, map[string]string{"body": body}, nil)
+}
+
+// closingRE matches GitHub's closing keywords for issue n.
+func closingRE(n int) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#` + strconv.Itoa(n) + `\b`)
+}
+
+func (f *Forge) Comment(ctx context.Context, runID, repo string, n int, body string) error {
+	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", repo, n), repo, map[string]string{"body": body}, nil)
+}
+
+func (f *Forge) OpenPR(ctx context.Context, runID, repo, head, base, title, body string) (*PRState, error) {
+	var p PRState
+	err := f.write(ctx, runID, "POST", "/repos/"+repo+"/pulls", repo,
+		map[string]any{"title": title, "head": head, "base": base, "body": body, "draft": false}, &p)
+	return &p, err
+}
+
+// PostReview posts a COMMENT review: a GitHub App cannot approve a PR it
+// authored, and approval is the merge gate's call, not the forge's.
+func (f *Forge) PostReview(ctx context.Context, runID, repo string, pr int, sha, body string) error {
+	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, pr), repo,
+		map[string]string{"commit_id": sha, "body": body, "event": "COMMENT"}, nil)
+}
+
+// errQueued: the PR is in the repo's merge queue; GitHub merges it once the
+// queue's checks pass. Callers treat it as "merging", not as a failure.
+var errQueued = errors.New("in the merge queue")
+
+// errConflict: GitHub refused the merge because the branch conflicts with its
+// base. Retrying cannot help; a conflict round on the worker can.
+var errConflict = errors.New("the PR has merge conflicts with its base")
+
+// Merge merges the PR at sha. A repo whose rules require a merge queue
+// refuses a direct merge (405); the PR is then enqueued, pinned to sha.
+func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method string) error {
+	if f.store != nil && f.store.Paused("merge") {
+		return errPaused // the backstop: callers check first and wait
+	}
+	err := f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, pr), repo,
+		map[string]string{"sha": sha, "merge_method": method}, nil)
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == 405 && strings.Contains(strings.ToLower(he.Body), "merge conflict") {
+		return fmt.Errorf("%w: %w", errConflict, err)
+	}
+	if errors.As(err, &he) && he.Status == 405 && strings.Contains(strings.ToLower(he.Body), "base branch was modified") {
+		// main moved between the check and the merge: try again, it is not
+		// a verdict on the PR (spindle#1022 was escalated for this)
+		return fmt.Errorf("%w: %w", errInfra, err)
+	}
+	if errors.As(err, &he) && he.Status == 409 && strings.Contains(strings.ToLower(he.Body), "head branch was modified") {
+		// a push landed after the head was read (a fix round): the new head
+		// is reviewed and gated again; not a verdict (spindle#1069)
+		return fmt.Errorf("%w: %w", errInfra, err)
+	}
+	if !errors.As(err, &he) || he.Status != 405 || !strings.Contains(strings.ToLower(he.Body), "merge queue") {
+		return err
+	}
+	p, err := f.GetPR(ctx, repo, pr)
+	if err != nil {
+		return err
+	}
+	if p.NodeID == "" {
+		return errors.New("merge queue: PR has no node id")
+	}
+	var out struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	q := `mutation($id: ID!, $sha: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $sha}) { mergeQueueEntry { position } } }`
+	if err := f.write(ctx, "", "POST", "/graphql", repo,
+		map[string]any{"query": q, "variables": map[string]string{"id": p.NodeID, "sha": sha}}, &out); err != nil {
+		return fmt.Errorf("merge queue: %w", err)
+	}
+	if len(out.Errors) > 0 && !strings.Contains(strings.ToLower(out.Errors[0].Message), "already") {
+		return fmt.Errorf("merge queue: %s", out.Errors[0].Message)
+	}
+	return errQueued
+}
+
+func hasHold(cfg *Config, ls []Label) bool { return hasLabel(ls, cfg.Labels.Hold) }
+
+func since(t int64) string {
+	if t == 0 {
+		return "-"
+	}
+	return time.Since(time.Unix(t, 0)).Round(time.Second).String()
+}
+
+type commitStatus struct {
+	Context     string `json:"context"`
+	State       string `json:"state"`
+	Description string `json:"description"`
+	TargetURL   string `json:"target_url"`
+}
+
+// idle: every check run and commit status on the sha has finished.
+func idle(runs []CheckRun, statuses []commitStatus) bool {
+	for _, c := range runs {
+		if c.Status != "completed" {
+			return false
+		}
+	}
+	for _, s := range statuses {
+		if s.State == "pending" {
+			return false
+		}
+	}
+	return true
+}
+
+// gateOnRequired is the CI state as GitHub gates the merge: only required
+// checks count. A required check that has not reported, or is still running,
+// is a wait; a failing one is a failure. A failing check that is not required
+// (tunaOS's image matrix, where one known-broken cell would otherwise block
+// every PR) does not block.
+func gateOnRequired(required []string, runs []CheckRun, statuses []commitStatus) CI {
+	ci := CI{State: "success"}
+	pending := false
+	for _, name := range required {
+		var run *CheckRun
+		for i := range runs {
+			if runs[i].Name == name {
+				run = &runs[i]
+				break
+			}
+		}
+		var stat *commitStatus
+		for i := range statuses {
+			if statuses[i].Context == name {
+				stat = &statuses[i]
+				break
+			}
+		}
+		switch {
+		case run != nil:
+			ci.Checks = append(ci.Checks, *run)
+		case stat != nil:
+			ci.Checks = append(ci.Checks, CheckRun{Name: stat.Context, Status: "completed", Conclusion: stat.State})
+		default:
+			ci.Checks = append(ci.Checks, CheckRun{Name: name, Status: "expected"})
+		}
+		switch {
+		case run != nil && run.Status != "completed":
+			pending = true
+		case run != nil && run.Conclusion != "success" && run.Conclusion != "skipped" && run.Conclusion != "neutral":
+			ci.Failed = append(ci.Failed, *run)
+		case run != nil:
+		case stat != nil && stat.State == "pending":
+			pending = true
+		case stat != nil && (stat.State == "failure" || stat.State == "error"):
+			c := CheckRun{Name: stat.Context, Conclusion: stat.State, DetailsURL: stat.TargetURL}
+			c.Output.Summary = stat.Description
+			ci.Failed = append(ci.Failed, c)
+		case stat != nil:
+		default:
+			pending = true // required, but it has not reported yet
+		}
+	}
+	switch {
+	case len(ci.Failed) > 0 && !pending:
+		ci.State = "failure"
+	case pending:
+		ci.State = "pending"
+	}
+	return ci
+}
+
+// errPaused: a person paused this class of write (hive-lite pause). Not a
+// failure of the item: it waits, and no try or ruling is used.
+var errPaused = fmt.Errorf("%w: paused by a person (hive-lite resume to lift)", errInfra)
+
+// OpenIssues lists a repo's open issues, newest first, up to pages*100.
+func (f *Forge) OpenIssues(ctx context.Context, repo string, pages int) ([]Issue, error) {
+	var out []Issue
+	for p := 1; p <= pages; p++ {
+		var is []Issue
+		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues?state=open&per_page=100&sort=created&direction=desc&page=%d", repo, p), nil, &is); err != nil {
+			return out, err
+		}
+		for _, i := range is {
+			if i.PullRequest == nil {
+				out = append(out, i)
+			}
+		}
+		if len(is) < 100 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// OpenPRCovers says whether an open pull request refers to the issue.
+func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, error) {
+	var ev []struct {
+		Event  string `json:"event"`
+		Source struct {
+			Issue *struct {
+				State       string    `json:"state"`
+				PullRequest *struct{} `json:"pull_request"`
+			} `json:"issue"`
+		} `json:"source"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues/%d/timeline?per_page=100", repo, n), nil, &ev); err != nil {
+		return false, err
+	}
+	for _, e := range ev {
+		if e.Event == "cross-referenced" && e.Source.Issue != nil && e.Source.Issue.PullRequest != nil && e.Source.Issue.State == "open" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *Forge) CreateIssue(ctx context.Context, runID, repo, title, body string, labels []string) (int, error) {
+	var is Issue
+	err := f.write(ctx, runID, "POST", "/repos/"+repo+"/issues", repo,
+		map[string]any{"title": title, "body": body, "labels": labels}, &is)
+	return is.Number, err
+}
