@@ -305,7 +305,27 @@ type Issue struct {
 	HTMLURL     string    `json:"html_url"`
 	PullRequest *struct{} `json:"pull_request"`
 	UpdatedAt   string    `json:"updated_at"`
+	State       string    `json:"state"`
 	Assignees   []User    `json:"assignees"`
+	// AuthorAssociation: the author's relation to the repo (OWNER, MEMBER...).
+	AuthorAssociation string `json:"author_association"`
+}
+
+// maintainerFiled is the note for an issue a person with write access
+// filed: their direction, however short, to research rather than send back
+// (the maintainer, 2026-12-19, on compass#564, a one-line title: "If a
+// maintainer opens an issue hive needs to research and see if there is a
+// plausible good idea in there").
+func maintainerFiled(is *Issue) string {
+	if is == nil || !writer(is.AuthorAssociation) || strings.HasSuffix(is.User.Login, "[bot]") {
+		return ""
+	}
+	return fmt.Sprintf("\nA maintainer (%s) filed this issue: it is their direction, however short. Do not send it back "+
+		"for missing detail. Research it first: read the code, docs and decision records, and look up what it names "+
+		"(search the web or GitHub when you can). Find the most plausible good idea in it, say in a sentence how you "+
+		"read it, and take a clear first step that stays reversible: a spike, a prototype behind a flag, or a decision "+
+		"record that weighs it against what is there now. Ask the maintainer only when no plausible reading survives "+
+		"your research, or the readings conflict and the step cannot be undone, and then say what you found.\n", is.User.Login)
 }
 
 type PR struct {
@@ -315,6 +335,9 @@ type PR struct {
 	Body    string  `json:"body"`
 	HTMLURL string  `json:"html_url"`
 	Labels  []Label `json:"labels"`
+	User    User    `json:"user"`
+	// UpdatedAt: zero when the forge does not say (never "left").
+	UpdatedAt time.Time `json:"updated_at"`
 	// CreatedAt is zero when the forge does not say (treated as "just now").
 	CreatedAt time.Time `json:"created_at"`
 	Head      struct {

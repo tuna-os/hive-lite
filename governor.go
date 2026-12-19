@@ -26,6 +26,8 @@ type Governor struct {
 	mu   sync.Mutex
 	jobs map[string]*Job // bead id -> running job
 
+	triedLeft map[string]bool // left PRs already tried this start (stale.go)
+
 	lastTick, tickTook time.Time
 	tickDur            time.Duration
 	load               map[string]string // repo -> idle | busy | drain
@@ -41,7 +43,7 @@ type Job struct {
 
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	return &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
-		jobs: map[string]*Job{}, load: map[string]string{}}
+		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}}
 }
 
 func (g *Governor) Loop(ctx context.Context) {
@@ -168,12 +170,15 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	// a contributor's PR (from their fork) that an item has adopted is that
 	// item's PR, though it is not on a hive-lite/ branch
-	if adopted, err := g.store.Beads("repo = ? AND pr_number > 0 AND stage IN (?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman); err == nil {
+	if adopted, err := g.store.Beads("repo = ? AND pr_number > 0 AND stage IN (?, ?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman, StWaiting); err == nil {
 		for _, b := range adopted {
 			if prs[b.Issue] == nil && all[b.PR] != nil {
 				prs[b.Issue] = all[b.PR]
 			}
 		}
+	}
+	if g.cfg.mode() != "advisory" {
+		g.carryOnLeft(ctx, repo, prs, all)
 	}
 	load := "idle"
 	switch {
@@ -275,7 +280,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	g.mu.Unlock()
 
 	// Beads whose PR left the open list: merged or closed by a human.
-	open, err := g.store.Beads("repo = ? AND stage IN (?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman)
+	open, err := g.store.Beads("repo = ? AND stage IN (?, ?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman, StWaiting)
 	if err != nil {
 		return out, err
 	}
@@ -288,9 +293,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		if p.Merged {
-			b.Stage = StMerged
+			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
 		} else if p.State == "closed" || p.Head.SHA == "" {
-			b.Stage, b.LastError, b.PR = StNeedsHuman, "PR closed without merge", 0
+			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
 		}
 		_ = g.store.Save(b)
 	}
@@ -307,6 +312,21 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false // a contributor holds it
 	}
 	needsHuman := hasLabel(is.Labels, g.cfg.Labels.NeedsHuman)
+	if b.Stage == StWaiting {
+		if needsHuman || time.Now().Unix() < b.WaitUntil {
+			return candidate{}, false
+		}
+		why := fmt.Sprintf("the wait until %s ended; check what you noted:\n%s",
+			time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), b.WaitThen)
+		b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
+		log.Printf("%s: wait ended: back to the decider", b.ID)
+		if b.Decisions >= gc.MaxDecisions || !g.deciderOn() {
+			g.escalate(ctx, b, why)
+			return candidate{}, false
+		}
+		b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
+		return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+	}
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
 		// In the maintainer's queue: frozen until they act. Their comment is
 		// their answer, and the decider takes it from there.
@@ -336,7 +356,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		g.deciderOn() && g.cfg.Intake.Decision != "" && hasLabel(is.Labels, g.cfg.Intake.Decision) {
 		// Triage said a person must decide first. The decider decides on
 		// the maintainer's behalf; only what it escalates reaches them
-		// (James, 2026-12-18).
+		// (the maintainer, 2026-12-18).
 		b.Stage, b.DecideWhy = StNeedsHuman, triageDecision
 	}
 	if (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady) && pr != nil && !g.running(b.ID) {
@@ -416,7 +436,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue,
 			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR)}
 	}
-	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StMerged || b.Stage == StClosed {
+	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StWaiting || b.Stage == StMerged || b.Stage == StClosed {
 		return candidate{}, false
 	}
 	if time.Now().Unix() < b.BackoffUntil {
@@ -463,6 +483,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if pr.Head.SHA != b.HeadSHA {
 		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
+		if strings.Contains(b.LastError, errNoChange.Error()) {
+			b.LastError = "" // an earlier no-change does not carry over to a new head
+		}
 	}
 	if b.Stage == StActionable || b.Stage == StClaimed {
 		b.Stage = StPROpen
@@ -471,6 +494,15 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false // in the merge queue at this head: GitHub merges it
 	}
 	fix := func(fb *Feedback) (candidate, bool) {
+		// A fix round that changed nothing says why: the decider rules on
+		// that instead of the worker being re-dispatched blindly.
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
+			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
+			if fb.Why == "review" && fb.Verdict != "" {
+				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
+			}
+			return g.park(ctx, b, is, pr, why)
+		}
 		if b.Retries >= gc.MaxRetries {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
 			if fb.Why == "review" && fb.Verdict != "" {
@@ -502,6 +534,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
 			log.Printf("%s: PR #%d conflicts with its base and has no checks: conflict round", b.ID, pr.Number)
+			if b.LastError == errBaseMerged && b.Retries >= gc.MaxRetries {
+				return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
+			}
 			b.LastError = conflictMark(pr.Head.SHA)
 			return fix(&Feedback{Why: "conflict"})
 		}
@@ -628,13 +663,23 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
 	b.Decisions++
-	what := map[string]string{"DIRECT": "go ahead, as directed", "MERGE": "merge", "CLOSE_ISSUE": "close", "RUN": "run CI and rule on the result", "ESCALATE": "a person is needed"}[d.Decision]
+	what := map[string]string{
+		"DIRECT":      "go ahead, as directed",
+		"MERGE":       "merge",
+		"CLOSE_ISSUE": "close",
+		"RUN":         "run CI and rule on the result",
+		"WAIT_UNTIL":  "wait until " + waitDate(d.Until),
+		"ESCALATE":    "a person is needed",
+	}[d.Decision]
 	body := fmt.Sprintf("🐝 **hive-lite ruled, on the maintainer's behalf: %s.** %s", what, d.Rationale)
 	if ev := formatEvidence(d.Evidence); ev != "" {
 		body += "\n\n" + ev
 	}
 	if d.Decision == "DIRECT" {
 		body += "\n\n<details><summary>direction to the worker</summary>\n\n" + d.Direction + "\n</details>"
+	}
+	if d.Decision == "WAIT_UNTIL" {
+		body += "\n\n<details><summary>what to check on " + waitDate(d.Until) + "</summary>\n\n" + strings.TrimSpace(d.Then) + "\n</details>"
 	}
 	if d.Decision == "RUN" && d.Run != nil {
 		how := "waits for the next run of"
@@ -648,7 +693,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		}
 		body += "."
 	}
-	body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
+	if d.Decision == "WAIT_UNTIL" {
+		body += fmt.Sprintf("\n\n<sub>decider `%s` · uses no ruling</sub>", d.Agent)
+	} else {
+		body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
+	}
 	unpark := func() {
 		if b.Escalated {
 			if err := g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Labels.NeedsHuman); err == nil {
@@ -769,6 +818,25 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		}
 		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
 		unpark()
+	case "WAIT_UNTIL":
+		until, why := checkWaitUntil(d, time.Now())
+		if why != "" {
+			return errors.New("wait refused: " + why)
+		}
+		// WAIT_UNTIL rests until a date without using a ruling or the maintainer's board.
+		b.Decisions--
+		wasEscalated := b.Escalated
+		unpark()
+		if wasEscalated {
+			g.queue(ctx, b, false)
+		}
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		b.Stage = StWaiting
+		b.WaitUntil = until.Unix()
+		b.WaitThen = strings.TrimSpace(d.Then)
+		b.DecideWhy, b.Direction, b.DirectionPending, b.BackoffUntil = "", "", false, 0
+		b.LastError = "waiting until " + until.UTC().Format("2006-01-02 15:04 UTC") + ": " + trunc(b.WaitThen, 120)
+		log.Printf("%s: WAIT_UNTIL %s", b.ID, until.UTC().Format(time.RFC3339))
 	case "ESCALATE":
 		b.Decisions = g.cfg.Governor.MaxDecisions // the decider's own call: no more rulings
 		b.DecideWhy = ""
@@ -952,8 +1020,8 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			continue
 		}
 		for _, b := range ready {
-			if g.running(b.ID) {
-				continue
+			if g.running(b.ID) || b.BackoffUntil > time.Now().Unix() {
+				continue // a refused merge waits mergeRetryWait before asking again
 			}
 			p, err := g.forge.GetPR(ctx, repo, b.PR)
 			if err != nil || p.State != "open" || p.Draft || p.Head.SHA != b.HeadSHA || hasHold(g.cfg, p.Labels) {
@@ -1137,6 +1205,36 @@ const stallAfter = 6 * time.Hour
 
 // reopenGrace: how old a close must be before a reopened issue restarts.
 const reopenGrace = 10 * time.Minute
+
+const maxWait = 30 * 24 * time.Hour
+
+func checkWaitUntil(d *Decision, now time.Time) (time.Time, string) {
+	u := strings.TrimSpace(d.Until)
+	if u == "" {
+		return time.Time{}, `WAIT_UNTIL needs "until" (RFC 3339)`
+	}
+	t, err := time.Parse(time.RFC3339, u)
+	if err != nil {
+		return time.Time{}, fmt.Sprintf("until %q is not RFC 3339: %v", u, err)
+	}
+	if !t.After(now) {
+		return time.Time{}, fmt.Sprintf("until %s is not in the future", t.UTC().Format(time.RFC3339))
+	}
+	if t.After(now.Add(maxWait)) {
+		return time.Time{}, fmt.Sprintf("until %s is more than 30 days ahead", t.UTC().Format(time.RFC3339))
+	}
+	if strings.TrimSpace(d.Then) == "" {
+		return time.Time{}, `WAIT_UNTIL needs "then" (what to check when the date arrives)`
+	}
+	return t, ""
+}
+
+func waitDate(until string) string {
+	if t, err := time.Parse(time.RFC3339, strings.TrimSpace(until)); err == nil {
+		return t.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	return strings.TrimSpace(until)
+}
 
 // rank orders a tick's candidates: feedback on open PRs first, since it
 // unblocks work already in review; within a kind, whoever has waited
