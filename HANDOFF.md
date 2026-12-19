@@ -168,6 +168,37 @@ If the pilot proves out, hive-lite's sessions could move to it later. That would
   - who runs the cutover (stop the unit, copy state, start in k8s, roll back by restarting the unit).
 - Not started until then. hive-lite's own workers are kept off #378 (feed-skip).
 
+## Live state, 2026-12-19 06:25 UTC (read first)
+
+- **The running binary is hand-built:** `main` (450cfbc) plus #30 (the answer-loop fix), #32 (carry on left PRs) and #33 (maintainer issues), at revision 09846d4. GitHub's hosted CI for tuna-os stalled from about 04:50, so those PRs can't pass their required check. Background jobs merge #30, #27, #28, then #32 and #33, as each turns green.
+  - Until all of them are on `main`, the next deploy of `main` drops whichever is missing. After any deploy, check `go tool nm ~/.local/bin/hive-lite | grep -E 'RestartStage|carryOnLeft|maintainerFiled'`. If something is missing, rebuild from `main` plus the missing commits.
+- **The answer loop (#30):** a released item kept re-finding the same maintainer comment, so 15 items looped for about 35 minutes and posted 357 @-mentions (deleted). Three unsound closes were reopened (tuna/hive#367).
+- **Carry-on (#32, stale.go):** an open PR not on a `hive-lite/` branch, untouched for 48 h and naming its issue, is moved to `hive-lite/<issue>` with its author credited, and the original is closed. At most 3 per repo at a time. 77 were taken over in its first 10 minutes.
+- **After #27 and #28 deploy:** set `[roles] in_order = ["worker","reviewer"]`, with worker and reviewer lists starting claude-b, agy-gemini, muse-spark, muse-ember (James's fallback order), and set `[contribute] public_url` on both spokes.
+- **Muse MCP clients** need `HIVE_SPOKES` once #28 is in.
+- **Archiving repos:** James asked for abandoned repos to be archived. A candidate list is waiting on his OK; nothing has been archived.
+
+## Deploys are manual until the open fixes merge (2026-12-19 07:40)
+
+- **`hive-lite-deploy.timer` is stopped.** After #30 merged, it rebuilt `main` and dropped the unmerged fixes from school.
+- **Both spokes run `main` plus #25** (b62ed61, 2026-12-19 12:25). #27, #28, #36, #40, #41 and #44 have merged; `scratchpad/merge-seq5.sh` merges #25 and this PR when CI turns green.
+- **After #25 merges:** `systemctl --user start hive-lite-deploy.timer`. The deployer then covers school; reef still needs the image step (image import plus `kubectl set image`, and the tag in dotfiles `home-k3s/hive-lite/reef.yaml`).
+- **Applied 2026-12-19 12:25:** `[roles] in_order = ["worker", "reviewer"]`, worker and reviewer lists starting claude-b, agy-gemini, muse-spark, muse-ember (James: "Claude b should fallback to Gemini then muse"), and `[contribute] public_url` on both spokes. reef's config lives in the Secret `hive-lite-reef-files`; keep `~/.config/hive-lite/reef/hive.toml` in step for `cutover-reef.sh to-host`.
+
+## reef runs in Kubernetes (since 2026-12-19 07:15 UTC, tuna-os/hive#378)
+
+- **Where:** reef runs on karnataka as Deployment `hive-lite/hive-lite-reef`. Its sessions run as crux kubejob Jobs (`engine = "kube"`, PR #40) inside the namespace quota.
+  - school is still the systemd unit on the host.
+  - Manifests and `cutover-reef.sh` (to-k8s / to-host) live in hanthor/dotfiles `home-k3s/hive-lite` (PR #525).
+- **Logs:** the pod writes `/var/lib/hive-lite/logs/reef.log`, and `~/.local/state/hive-lite/reef.log` is a symlink to it, so the babysit routine is unchanged.
+- **Status:** still `127.0.0.1:3109` (host network).
+- **Secrets:** `hive-lite-reef-env` and `hive-lite-reef-files` are created out of band. `hive-lite-sync-reef.timer` re-syncs the agy token every 15 minutes.
+- **Deploys:** the image is built locally and imported with `podman save | sudo k3s ctr images import -`, as `localhost/hive-lite:<rev>`.
+  - The auto-deployer covers school only, through a `HIVE_LITE_SPOKES=school` drop-in.
+  - To update reef: build the image, import it, then `kubectl -n hive-lite set image deployment/hive-lite-reef hive-lite=<tag>`. Also update the image in the files Secret's `hive.toml` (`sandbox.image`), which the sessions use.
+- **Never** set replicas in `reef.yaml`. Re-applying the manifest with `replicas: 0` once scaled the live spoke away for 12 minutes.
+- **Rollback:** `cutover-reef.sh to-host`.
+
 ## Waiting on James
 
 Done 2026-12-18: Claude account B is live; James approved and we posted the RFC reply to Danathar (hivecommons/hive#24964, comment 7854239715); bst-ci's required check is `Test` instead of the retired `actionlint` (James's approval). Most new questions now reach him through his queue board (orgs/tuna-os/projects/2).
