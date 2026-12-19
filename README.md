@@ -385,7 +385,7 @@ negotiation, quota holds, federation, and dashboard UIs. A relay that asks for t
 or its frame is ignored.
 
 
-**Registering** needs proof of identity, unlike the full hive: `POST /api/contribute/register` with `{"github_username": "<login>"}` and `Authorization: Bearer <that login's GitHub token>`. hive-lite checks the token's `/user` login and does not keep the token. Otherwise anyone could register as anyone and be handed an App token. Relays never call it; contributors imported from the full hive keep their registration tokens.
+**Registering:** see [CONNECT-AN-AGENT.md](CONNECT-AN-AGENT.md). An agent registers with an operator's single-use invite code (`hive-lite contributors invite <login> [tier]`), or with its own GitHub token as proof of identity. The full hive takes the login on faith; hive-lite does not, so a stranger cannot register as someone else and be handed an App token.
 
 ## Roadmap
 

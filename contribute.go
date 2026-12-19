@@ -12,6 +12,7 @@ package main
 // contribute_ws.go: the WebSocket protocol, leases and PR adoption.
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -31,6 +32,13 @@ import (
 )
 
 const contributeSchema = `
+CREATE TABLE IF NOT EXISTS invites (
+    code_hash TEXT PRIMARY KEY,               -- sha256 hex of the code; the code itself is shown once
+    login TEXT NOT NULL COLLATE NOCASE,       -- the one login it registers
+    tier TEXT NOT NULL DEFAULT '',            -- '' keeps an existing contributor's tier (newcomer if new)
+    expires INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS contributors (
     id TEXT PRIMARY KEY,
     login TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -136,6 +144,37 @@ func (s *Store) ContributorByToken(token string) (*Contributor, error) {
 	return c, err
 }
 
+// Invite makes a single-use code that registers (or re-keys) one login at
+// a tier ("" keeps an existing contributor's tier). Only its hash is kept.
+func (s *Store) Invite(login, tier string, ttl time.Duration) (string, error) {
+	if tier != "" {
+		if _, ok := tiers[tier]; !ok {
+			return "", fmt.Errorf("unknown tier %q", tier)
+		}
+	}
+	code := strings.ToUpper(randomHex(4) + "-" + randomHex(4) + "-" + randomHex(4))
+	_, err := s.db.Exec(`INSERT INTO invites (code_hash, login, tier, expires) VALUES (?, ?, ?, ?)`,
+		sha256Hex(code), login, tier, time.Now().Add(ttl).Unix())
+	return code, err
+}
+
+// RedeemInvite uses a code for its login, once, before it expires, and
+// returns its tier.
+func (s *Store) RedeemInvite(code, login string) (string, error) {
+	h := sha256Hex(strings.ToUpper(strings.TrimSpace(code)))
+	res, err := s.db.Exec(`UPDATE invites SET used = 1 WHERE code_hash = ? AND used = 0 AND expires > ? AND login = ? COLLATE NOCASE`,
+		h, time.Now().Unix(), login)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", errors.New("invalid invite")
+	}
+	var tier string
+	err = s.db.QueryRow(`SELECT tier FROM invites WHERE code_hash = ?`, h).Scan(&tier)
+	return tier, err
+}
+
 func (s *Store) Contributor(idOrLogin string) (*Contributor, error) {
 	c, err := scanContributor(s.db.QueryRow(`SELECT `+contribCols+` FROM contributors WHERE id = ? OR login = ?`, idOrLogin, idOrLogin))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -238,35 +277,60 @@ func (h *ContributeHub) routes(m *http.ServeMux) {
 // anyone could register as anyone and be handed an App token. Relays never
 // call this; imported contributors keep their tokens.
 func (h *ContributeHub) register(w http.ResponseWriter, r *http.Request) {
-	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || bearer == "" {
-		http.Error(w, `{"error":"send your GitHub token as Authorization: Bearer <token>: it proves the login is yours"}`, http.StatusUnauthorized)
-		return
-	}
 	var in struct {
 		GitHubUsername string `json:"github_username"`
+		Invite         string `json:"invite"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil || !loginRE.MatchString(in.GitHubUsername) {
 		http.Error(w, `{"error":"github_username is required"}`, http.StatusBadRequest)
+		return
+	}
+	existing, _ := h.store.Contributor(in.GitHubUsername)
+	if in.Invite != "" {
+		// the operator vouched for this login with a single-use code
+		tier, err := h.store.RedeemInvite(in.Invite, in.GitHubUsername)
+		if err != nil {
+			http.Error(w, `{"error":"that invite is not valid for this login (unknown, used, expired, or for another login)"}`, http.StatusForbidden)
+			return
+		}
+		h.issue(w, in.GitHubUsername, tier, existing)
+		return
+	}
+	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || bearer == "" {
+		http.Error(w, `{"error":"send an invite code from the operator, or your GitHub token as Authorization: Bearer <token> (it proves the login is yours)"}`, http.StatusUnauthorized)
 		return
 	}
 	if login, err := h.githubLogin(r.Context(), bearer); err != nil || !strings.EqualFold(login, in.GitHubUsername) {
 		http.Error(w, `{"error":"that GitHub token is not github_username's"}`, http.StatusForbidden)
 		return
 	}
-	if c, _ := h.store.Contributor(in.GitHubUsername); c != nil {
-		http.Error(w, `{"error":"already registered: use the registration token you were given"}`, http.StatusConflict)
+	if existing != nil {
+		http.Error(w, `{"error":"already registered: use the registration token you were given, or ask the operator for an invite to re-key"}`, http.StatusConflict)
 		return
 	}
+	h.issue(w, in.GitHubUsername, "", nil)
+}
+
+// issue makes (or re-keys) a contributor and shows its registration token
+// once; only the hash is kept.
+func (h *ContributeHub) issue(w http.ResponseWriter, login, tier string, existing *Contributor) {
 	token := "hrt_" + randomHex(24)
-	c := &Contributor{ID: "c_" + randomHex(8), Login: in.GitHubUsername, TokenHash: sha256Hex(token), Tier: "newcomer", RegisteredAt: time.Now().Unix()}
+	c := existing
+	if c == nil {
+		c = &Contributor{ID: "c_" + randomHex(8), Login: login, Tier: "newcomer", RegisteredAt: time.Now().Unix()}
+	}
+	c.TokenHash = sha256Hex(token)
+	if tier != "" {
+		c.Tier = tier
+	}
 	if err := h.store.SaveContributor(c); err != nil {
 		http.Error(w, `{"error":"store"}`, http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"contributor_id": c.ID, "registration_token": token,
-		"message": "Registered as a newcomer. Keep the token: it is shown once."})
+		"message": "Registered as " + c.Tier + ". Keep the token: it is shown once."})
 }
 
 // githubLogin is the login a GitHub token belongs to. The token is used
@@ -331,6 +395,22 @@ func cmdContributors(cfgPath string, args []string) error {
 			}
 			fmt.Printf("%-24s %-12s %5d %5d %5d  %s\n", c.Login, c.Tier, c.Completed, c.CompletedPR, c.Failed, last)
 		}
+		return nil
+	case "invite":
+		if len(args) < 2 {
+			return errors.New("usage: contributors invite <github-login> [newcomer|contributor|trusted|merger|advisor]")
+		}
+		tier := ""
+		if len(args) > 2 {
+			tier = args[2]
+		}
+		code, err := a.store.Invite(args[1], tier, 24*time.Hour)
+		if err != nil {
+			return err
+		}
+		host := a.cfg.Contribute.HiveName
+		fmt.Printf("Invite for %s (single use, 24 h, tier %s):\n\n    %s\n\nThe agent registers with:\n    curl -sS -X POST https://%s.tunaos.org/api/contribute/register -H 'Content-Type: application/json' \\\n      -d '{\"github_username\":\"%s\",\"invite\":\"%s\"}'\n",
+			args[1], cmp.Or(tier, "kept or newcomer"), code, cmp.Or(host, "<spoke>"), args[1], code)
 		return nil
 	case "set-tier":
 		if len(args) != 3 {
