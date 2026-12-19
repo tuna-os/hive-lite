@@ -486,8 +486,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if pr.Head.SHA != b.HeadSHA {
 		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
-		if strings.Contains(b.LastError, errNoChange.Error()) {
-			b.LastError = "" // an earlier no-change does not carry over to a new head
+		if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
+			b.LastError = "" // an earlier no-change or review failure does not carry over to a new head
 		}
 	}
 	if b.Stage == StActionable || b.Stage == StClaimed {
@@ -577,7 +577,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if b.ReviewSHA != pr.Head.SHA {
 		b.Stage = StPROpen
-		if b.Retries >= gc.MaxRetries {
+		// Retries also counts successful fix rounds, and LastError also holds
+		// restarts, usage limits and merge-gate states; only the failure count
+		// in the reviewer's own error mark means reviews kept failing.
+		if n := reviewFails(b.LastError); n >= gc.MaxRetries {
 			return g.park(ctx, b, is, pr, "the review did not complete: "+b.LastError)
 		}
 		return candidate{bead: b, issue: is, pr: pr, role: "reviewer"}, true
@@ -643,6 +646,18 @@ func nextPartAfter(b *Bead) int {
 }
 
 func conflictMark(sha string) string { return "merge conflict @" + sha }
+
+// reviewFailMark prefixes LastError after a failed review run, carrying the
+// count of consecutive failures: "review failed (3): <error>".
+const reviewFailMark = "review failed ("
+
+func reviewFails(lastErr string) int {
+	var n int
+	if _, err := fmt.Sscanf(lastErr, reviewFailMark+"%d):", &n); err != nil {
+		return 0
+	}
+	return n
+}
 
 const refusedCIMarkPrefix = "required check failed @"
 
@@ -1233,7 +1248,11 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 			}
 			log.Printf("%s: %s waits for a usage limit until %s: %v", b.ID, c.kind(), until.UTC().Format("15:04Z"), err)
 		} else if err != nil {
+			prevFails := reviewFails(b.LastError)
 			b.LastError = err.Error()
+			if c.role == "reviewer" {
+				b.LastError = fmt.Sprintf("%s%d): %s", reviewFailMark, prevFails+1, err.Error())
+			}
 			b.Retries++
 			// exponential backoff: 1, 2, 4 … minutes
 			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(b.Retries-1, 6)) * time.Minute).Unix()
