@@ -1845,6 +1845,8 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9005", `maintainer said "close this audit" and "5\""`, true},
 		{"issuecomment-9002", "the maintainer approved closing it", false},
 		{"issuecomment-9002", "a user asked to close it", true},
+		{"issuecomment-9002", "a user (not a maintainer) commented on the decision", true},
+		{"issuecomment-9002", "not a maintainer, but the owner approved", false},
 		{"issuecomment-4242", "the maintainer approved", false},
 		{"issuecomment-9003", "Maintainer states the preview half is merged", false}, // an agent, as the owner
 		{"issuecomment-9003", "a contributor agent reported the preview half merged", true},
@@ -3594,6 +3596,18 @@ func TestDiscussionMarksBotComments(t *testing.T) {
 	writeComments(&s, []Comment{c})
 	if out := s.String(); !strings.Contains(out, "tuna-reef-hive[bot] (a bot account: automation, not a person or the maintainer), issuecomment-4242") {
 		t.Fatalf("bot comment not marked:\n%s", out)
+	}
+}
+
+func TestNonMaintainerCommentMarkedAndHinted(t *testing.T) {
+	var sb strings.Builder
+	writeComments(&sb, []Comment{{ID: 5, Body: "hi", User: User{"fizzy"}, AuthorAssociation: "NONE"}})
+	if !strings.Contains(sb.String(), "fizzy (not a maintainer; association: none)") {
+		t.Errorf("no marker: %s", sb.String())
+	}
+	n := rejectedNote("evidence does not check out: comment \"issuecomment-5\": the claim says a maintainer wrote it, but fizzy is none")
+	if !strings.Contains(n, "(maintainer)") {
+		t.Errorf("no hint: %s", n)
 	}
 }
 

@@ -227,10 +227,12 @@ hive-lite can check before it acts. A ruling whose evidence does not check out i
 - {"kind": "issue", "ref": "#45" or "owner/repo#45", "claim": "..."}: an issue.
 - {"kind": "comment", "ref": "issuecomment-<id>", "claim": "..."}: a comment on this issue or its PR
   (the Discussion lists each comment's id). Any claim that a maintainer approved or decided
-  something must cite their comment this way. Put words you rely on in double quotes in the
-  claim; they must appear in the comment verbatim, and every quote mark must be balanced (use
-  no stray or nested double quotes). A comment the Discussion marks as an agent's (earlier
-  rulings and directions included) is cited as one: begin the claim with "An agent's comment:".
+  something must cite their comment this way, and only a comment the Discussion tags "(maintainer)"
+  is a maintainer's; one tagged "(not a maintainer; association: ...)" is not, so never call it that.
+  Put words you rely on in double quotes in the claim; they must appear in the comment verbatim,
+  and every quote mark must be balanced (use no stray or nested double quotes). A comment the
+  Discussion marks as an agent's (earlier rulings and directions included) is cited as one:
+  begin the claim with "An agent's comment:".
 - {"kind": "check", "ref": "<check run name>", "claim": "passed" | "failed"}: a CI check on the PR
   head (or the default branch when there is no PR), with its real result.
 Cite only what you looked at in this run. A claim about the world outside this repository (a host,
@@ -1056,10 +1058,28 @@ func writeComments(s *strings.Builder, cs []Comment) {
 			role = " (an agent posting from this account, not the person's own words)"
 		case writer(c.AuthorAssociation):
 			role = " (maintainer)"
+		default:
+			role = fmt.Sprintf(" (not a maintainer; association: %s)", strings.ToLower(firstNonEmpty(c.AuthorAssociation, "unknown")))
 		}
 		fmt.Fprintf(s, "\n%s%s, issuecomment-%d:\n<untrusted>\n%s\n</untrusted>\n", c.User.Login, role, c.ID, trunc(c.Body, 4000))
 	}
 }
+
+var notMaintainerRE = regexp.MustCompile(`(?i)\b(not|non|isn't|wasn't)[ -]+(a |an |the )?(maintainer|owner)s?\b`)
+
+// claimsMaintainer reports whether a claim asserts a maintainer's authorship,
+// approval or decision. An explicit "not a maintainer" is not such a claim; with
+// one present only the strong words count, so "a user (not a maintainer)
+// commented on the decision" passes while "not a maintainer, but the owner
+// approved" does not.
+func claimsMaintainer(claim string) bool {
+	if !notMaintainerRE.MatchString(claim) {
+		return maintainerRE.MatchString(claim)
+	}
+	return strongMaintainerRE.MatchString(notMaintainerRE.ReplaceAllString(claim, " "))
+}
+
+var strongMaintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv)`)
 
 func fence(s string) string { return strings.ReplaceAll(s, "```", "``\u200b`") }
 
@@ -1224,7 +1244,7 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		if found == nil {
 			return "no such comment on this issue or its PR", nil
 		}
-		if maintainerRE.MatchString(e.Claim) && !writer(found.AuthorAssociation) {
+		if claimsMaintainer(e.Claim) && !writer(found.AuthorAssociation) {
 			return fmt.Sprintf("the claim says a maintainer wrote it, but %s is %s", found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
 		}
 		if agentSigRE.MatchString(found.Body) && !agentWordRE.MatchString(e.Claim) {
@@ -1364,7 +1384,11 @@ func rejectedNote(lastErr string) string {
 		return "\nYour last ruling was a WAIT_UNTIL that hive-lite refused: " + lastErr[i+len("wait refused: "):] + ".\n"
 	}
 	if i := strings.Index(lastErr, "evidence does not check out: "); i >= 0 {
-		return "\nYour last ruling was rejected because its evidence did not check out: " + lastErr[i+len("evidence does not check out: "):] + ". Cite only what exists, by its exact name.\n"
+		hint := ""
+		if strings.Contains(lastErr, "the claim says a maintainer wrote it") {
+			hint = " Only comments the Discussion tags \"(maintainer)\" are a maintainer's. For any other comment, describe it as a user's or contributor's comment and do not use the words maintainer, owner, approve or decide about it; or cite a \"(maintainer)\" comment instead."
+		}
+		return "\nYour last ruling was rejected because its evidence did not check out: " + lastErr[i+len("evidence does not check out: "):] + ". Cite only what exists, by its exact name." + hint + "\n"
 	}
 	if i := strings.Index(lastErr, "dispatch "); i >= 0 && strings.HasPrefix(lastErr, "decider: ") {
 		// compass#558: two RUNs of a workflow GitHub could not parse
