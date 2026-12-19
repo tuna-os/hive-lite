@@ -544,16 +544,28 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if err != nil {
 		return candidate{}, false
 	}
+	conflictRound := func(why string) (candidate, bool) {
+		log.Printf("%s: PR #%d conflicts with its base%s: conflict round", b.ID, pr.Number, why)
+		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
+			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
+		}
+		b.LastError = conflictMark(pr.Head.SHA)
+		return fix(&Feedback{Why: "conflict"})
+	}
 	// GitHub runs no pull_request workflows on a PR that conflicts with its
 	// base: nothing reports on the head and CI would read pending forever.
 	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
-			log.Printf("%s: PR #%d conflicts with its base and has no checks: conflict round", b.ID, pr.Number)
-			if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
-				return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
-			}
-			b.LastError = conflictMark(pr.Head.SHA)
-			return fix(&Feedback{Why: "conflict"})
+			return conflictRound(" and has no checks")
+		}
+	}
+	// CI that tests the PR merged into its base (Pipelines-as-Code on the
+	// tuna-os cluster) fails every check on a conflicting PR: "does not merge
+	// cleanly". A CI fix round cannot help; the conflict comes first.
+	// tunaOS#5872 had three CI fix rounds for a conflict on 2026-12-19.
+	if ci.State == "failure" && b.CIHandledSHA != pr.Head.SHA {
+		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
+			return conflictRound(" and its checks failed")
 		}
 	}
 	switch ci.State {
