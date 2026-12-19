@@ -317,6 +317,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			_ = g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman)
 			g.queue(ctx, b, false)
 			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
+			// The answer is spent once the decider has it. The bead stays in
+			// its stage, so without a fresh start a re-escalation would
+			// find the same comment "after it was queued" and loop.
+			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, 0, 0, 0
 			b.DecideWhy = fmt.Sprintf("the maintainer answered on the issue after it was escalated (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy

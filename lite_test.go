@@ -3099,7 +3099,7 @@ func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 		t.Fatalf("an agent revisited a queued item: %d decider runs, want %d", n, before)
 	}
 	r.fk.mu.Lock()
-	r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 77, Body: "Use the numbers from my laptop run; table attached.", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: time.Now()})
+	r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 77, Body: "Use the numbers from my laptop run; table attached.", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: time.Now().Add(-2 * time.Second)})
 	r.fk.issues[7].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	r.fk.mu.Unlock()
 	r.clearBackoff(t)
@@ -3110,6 +3110,22 @@ func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(r.fk.writes, "\n"), "DELETE /issues/7/assignees") {
 		t.Fatalf("not taken out of the maintainer's queue: %v", r.fk.writes)
+	}
+	// The decider escalated again. The answer it ruled on is spent: it
+	// must not release the item again (2026-12-19: 25 ESCALATE rulings on
+	// ohio#224 in ten minutes, one per tick, on one answer).
+	if b := r.bead(t, 7); !b.Escalated {
+		t.Fatalf("the decider's ESCALATE did not queue it again: %+v", b)
+	}
+	for i := 0; i < 3; i++ {
+		r.fk.mu.Lock()
+		r.fk.issues[7].UpdatedAt = time.Now().Add(time.Duration(5+i) * time.Minute).UTC().Format(time.RFC3339) // the escalation touched it
+		r.fk.mu.Unlock()
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if n := decides(); n != before+1 {
+		t.Fatalf("one answer released the item again and again: %d decider runs, want %d", n, before+1)
 	}
 }
 
