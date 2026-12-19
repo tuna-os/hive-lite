@@ -534,6 +534,10 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 	return res, run.ID
 }
 
+// errBaseMerged is the last error of a conflict round that found the base
+// already merged in: GitHub says dirty, git has nothing to merge.
+const errBaseMerged = "GitHub reports a conflict but the base is already merged in"
+
 // Work runs the worker: implement an issue (fb == nil) or rework its PR.
 func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback) error {
 	ref, err := r.forge.DefaultBranch(ctx, b.Repo)
@@ -557,7 +561,10 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			// Nothing to do: GitHub has not caught up with the last round.
 			// Try the merge again shortly instead of pushing an empty merge.
 			log.Printf("%s: %s is already merged into PR #%d; retrying the merge", b.ID, pr.Base.Ref, pr.Number)
-			b.LastError, b.BackoffUntil = "", time.Now().Add(2*time.Minute).Unix()
+			// A real lag clears in a round or two; a PR GitHub calls dirty
+			// for good must not cycle forever, so each round counts.
+			b.Retries++
+			b.LastError, b.BackoffUntil = errBaseMerged, time.Now().Add(2*time.Minute).Unix()
 			return nil
 		}
 		if err != nil {

@@ -537,6 +537,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
 			log.Printf("%s: PR #%d conflicts with its base and has no checks: conflict round", b.ID, pr.Number)
+			if b.LastError == errBaseMerged && b.Retries >= gc.MaxRetries {
+				return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
+			}
 			b.LastError = conflictMark(pr.Head.SHA)
 			return fix(&Feedback{Why: "conflict"})
 		}
