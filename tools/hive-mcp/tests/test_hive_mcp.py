@@ -1,0 +1,78 @@
+import json, os, sys, unittest
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import hive_mcp
+
+
+class FakeSession:
+    def __init__(self, spoke):
+        self.spoke, self.task, self.task_token_file = spoke, None, None
+        self.auth = {"type": "auth_ok", "contributor_id": "c-test",
+                     "trust_tier": "merger", "protocol_version": "1.4",
+                     "hive_name": spoke, "managed_repos": ["tuna-os/hive-lite"]}
+        self.calls = []
+
+    def connect(self):
+        return self.auth
+
+    def ready(self):
+        self.task = {"type": "task_assign", "task_id": "hl_1",
+                     "repo": "tuna-os/hive-lite", "number": 19,
+                     "title": "t", "prompt": "do it"}
+        return self.task
+
+    def accept(self):
+        self.calls.append("accept")
+
+    def progress(self):
+        self.calls.append("progress")
+
+    def finish(self, kind, **kw):
+        self.calls.append((kind, kw))
+        self.task = None
+        return None
+
+
+class TestHiveMcp(unittest.TestCase):
+    def setUp(self):
+        self.m = hive_mcp.Manager(session_factory=FakeSession)
+
+    def call(self, name, args=None):
+        r = hive_mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": name, "arguments": args or {}}},
+                            manager=self.m)
+        return r["result"]
+
+    def test_tools_list(self):
+        r = hive_mcp.handle({"id": 1, "method": "tools/list"}, manager=self.m)
+        names = [t["name"] for t in r["result"]["tools"]]
+        self.assertEqual(names, ["hive_whoami", "hive_list_tasks", "hive_claim",
+                                 "hive_progress", "hive_complete",
+                                 "hive_release", "hive_status"])
+
+    def test_claim_progress_complete(self):
+        out = json.loads(self.call("hive_claim", {"spoke": "reef"})["content"][0]["text"])
+        self.assertEqual(out["task_id"], "hl_1")
+        self.assertIn("prompt", out)
+        # second claim returns held task, no double-claim
+        out2 = json.loads(self.call("hive_claim")["content"][0]["text"])
+        self.assertIn("already_holding", out2)
+        self.assertFalse(self.call("hive_progress").get("isError"))
+        out3 = json.loads(self.call("hive_complete", {
+            "pr_url": "https://github.com/tuna-os/hive-lite/pull/1",
+            "summary": "done"})["content"][0]["text"])
+        self.assertIsNone(out3["hub_refusal"])
+        self.assertTrue(self.call("hive_progress").get("isError"))  # no task
+
+    def test_release_and_validation(self):
+        self.call("hive_claim", {"spoke": "school"})
+        out = json.loads(self.call("hive_release", {"spoke": "school",
+                           "reason": "busy"})["content"][0]["text"])
+        self.assertFalse(out["failed"])
+        self.call("hive_claim")
+        bad = self.call("hive_complete", {"pr_url": "x", "verdict": "no_work_needed"})
+        self.assertTrue(bad.get("isError"))
+        self.assertTrue(self.call("hive_claim", {"spoke": "nope"}).get("isError"))
+
+
+if __name__ == "__main__":
+    unittest.main()
