@@ -564,6 +564,7 @@ token_env = "GITHUB_TOKEN"        # or app_id / installation_id / key_file
 actionable  = "hive/actionable"
 hold        = "hive/hold"
 needs_human = "needs-human"
+operator    = "hive-lite/needs-operator" # work a person other than the owner can do
 
 [governor]
 autonomy_mode    = "advisory"     # advisory | pr-hold | auto-merge

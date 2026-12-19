@@ -7,7 +7,8 @@ package main
 // @-mentions them, and puts the issue on one org-wide project board. The
 // item is frozen: no decider, no sweep. It leaves the queue when the
 // maintainer comments (the answer goes to the decider) or removes the
-// needs-human label (try again).
+// needs-human label (try again). Work any maintainer can do (an operator's)
+// carries its own label and never reaches this queue or its board.
 
 import (
 	"context"
@@ -141,57 +142,69 @@ func (g *Governor) queued(b *Bead) bool {
 	return g.forge.queue.boarded[b.ID]
 }
 
-func (g *Governor) queue(ctx context.Context, b *Bead, on bool) string {
+func (g *Governor) queue(ctx context.Context, b *Bead, who string, on bool) string {
 	g.forge.queue.mu.Lock()
 	g.forge.queue.init()
 	g.forge.queue.boarded[b.ID] = on
 	g.forge.queue.mu.Unlock()
 	m := g.cfg.Governor.Maintainer
-	if m == "" {
-		return ""
+	// The owner's queue is his assignment and his board; an operator's item
+	// goes on the operator board only, if there is one. Leaving the queue
+	// clears both.
+	var boards []string
+	if m != "" && (who == whoOwner || !on) {
+		if err := g.forge.Assign(ctx, b.Repo, b.Issue, m, on); err != nil {
+			log.Printf("%s: queue: assign %s: %v", b.ID, m, err)
+		}
+		if g.cfg.Governor.QueueProject != "" {
+			boards = append(boards, g.cfg.Governor.QueueProject)
+		}
 	}
-	if err := g.forge.Assign(ctx, b.Repo, b.Issue, m, on); err != nil {
-		log.Printf("%s: queue: assign %s: %v", b.ID, m, err)
+	if (who == whoOperator || !on) && g.cfg.Governor.OperatorProject != "" {
+		boards = append(boards, g.cfg.Governor.OperatorProject)
 	}
-	title := g.cfg.Governor.QueueProject
-	if title == "" {
-		return ""
-	}
-	pid, url, err := g.forge.queueProject(ctx, b.Repo, title)
-	if err != nil {
-		log.Printf("%s: queue: board: %v", b.ID, err)
+	if len(boards) == 0 {
 		return ""
 	}
 	node, err := g.forge.issueNode(ctx, b.Repo, b.Issue)
 	if err != nil {
-		return url
+		return ""
 	}
-	if on {
-		err = g.forge.gql(ctx, b.Repo, `mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}`,
-			map[string]any{"p": pid, "c": node}, nil)
-	} else {
-		var items struct {
-			Node struct {
-				ProjectItems struct {
-					Nodes []struct {
-						ID      string              `json:"id"`
-						Project struct{ ID string } `json:"project"`
-					} `json:"nodes"`
-				} `json:"projectItems"`
-			} `json:"node"`
+	url := ""
+	for _, title := range boards {
+		pid, u, err := g.forge.queueProject(ctx, b.Repo, title)
+		if err != nil {
+			log.Printf("%s: queue: board: %v", b.ID, err)
+			continue
 		}
-		if err = g.forge.gql(ctx, b.Repo, `query($c:ID!){node(id:$c){... on Issue{projectItems(first:20){nodes{id project{id}}}}}}`,
-			map[string]any{"c": node}, &items); err == nil {
-			for _, it := range items.Node.ProjectItems.Nodes {
-				if it.Project.ID == pid {
-					err = g.forge.gql(ctx, b.Repo, `mutation($p:ID!,$i:ID!){deleteProjectV2Item(input:{projectId:$p,itemId:$i}){deletedItemId}}`,
-						map[string]any{"p": pid, "i": it.ID}, nil)
+		url = u
+		if on {
+			err = g.forge.gql(ctx, b.Repo, `mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}`,
+				map[string]any{"p": pid, "c": node}, nil)
+		} else {
+			var items struct {
+				Node struct {
+					ProjectItems struct {
+						Nodes []struct {
+							ID      string              `json:"id"`
+							Project struct{ ID string } `json:"project"`
+						} `json:"nodes"`
+					} `json:"projectItems"`
+				} `json:"node"`
+			}
+			if err = g.forge.gql(ctx, b.Repo, `query($c:ID!){node(id:$c){... on Issue{projectItems(first:20){nodes{id project{id}}}}}}`,
+				map[string]any{"c": node}, &items); err == nil {
+				for _, it := range items.Node.ProjectItems.Nodes {
+					if it.Project.ID == pid {
+						err = g.forge.gql(ctx, b.Repo, `mutation($p:ID!,$i:ID!){deleteProjectV2Item(input:{projectId:$p,itemId:$i}){deletedItemId}}`,
+							map[string]any{"p": pid, "i": it.ID}, nil)
+					}
 				}
 			}
 		}
-	}
-	if err != nil {
-		log.Printf("%s: queue: board item: %v", b.ID, err)
+		if err != nil {
+			log.Printf("%s: queue: board item: %v", b.ID, err)
+		}
 	}
 	return url
 }
