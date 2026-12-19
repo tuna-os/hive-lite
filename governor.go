@@ -317,6 +317,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			_ = g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman)
 			g.queue(ctx, b, false)
 			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
+			// The answer is spent once the decider has it. The bead stays in
+			// its stage, so without a fresh start a re-escalation would
+			// find the same comment "after it was queued" and loop.
+			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, 0, 0, 0
 			b.DecideWhy = fmt.Sprintf("the maintainer answered on the issue after it was escalated (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
@@ -380,6 +384,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
 		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, "", 0, 0, 0
+		b.Direction, b.DirectionPending = "", false
 		if assigned(is, g.cfg.Governor.Maintainer) {
 			g.queue(ctx, b, false)
 		}
@@ -432,8 +437,16 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		// "No change" is the agent saying it does not know what is wanted or
 		// thinks it cannot be done: a ruling helps; a blind retry rarely does.
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
-			return g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError)
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
+			if b.Direction != "" {
+				// already ruled on, and the worker still has nothing to do: a
+				// further ruling would only loop; only a person can go on
+				g.escalate(ctx, b, "the worker made no change after the decider's ruling: "+b.LastError)
+				return candidate{}, false
+			}
+			if b.Decisions < gc.MaxDecisions {
+				return g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError)
+			}
 		}
 		if b.Retries >= gc.MaxRetries {
 			return g.park(ctx, b, is, pr, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError)
