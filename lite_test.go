@@ -4937,3 +4937,24 @@ func TestRejectedNoteMergeRefused(t *testing.T) {
 		t.Fatalf("note = %q", n)
 	}
 }
+
+// CI that tests a PR merged into its base fails every check on a conflicting
+// PR. The PR gets a conflict round, not a CI fix round: tunaOS#5872 had three
+// CI fix rounds (one hit the 30 min timeout) on 2026-12-19.
+func TestConflictedPRWithFailedChecksGetsConflictRound(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "failure") // every check failed: "does not merge cleanly"
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
+	}
+}
