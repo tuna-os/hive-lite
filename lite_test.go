@@ -5084,3 +5084,33 @@ func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
 		t.Fatalf("commit list covers %d commits, want only the PR's own:\n%s", n, commits)
 	}
 }
+
+// A base that keeps moving makes every merge attempt conflict again. The merge
+// gate zeroes Retries for an approved PR, so only a separate conflict-round
+// counter bounds the loop (hive-lite#87).
+func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	max := r.a.cfg.Governor.MaxRetries
+	r.fk.conflict = true
+	for i := 0; i < max+3; i++ {
+		head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+		r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+		for j := 0; j < 6 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == head; j++ {
+			r.clearBackoff(t)
+			r.tick(t) // merge gate: conflict -> conflict round pushes a new head
+			if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+				if !strings.Contains(b.LastError+b.DecideWhy, fmt.Sprintf("%d conflict rounds", max)) {
+					t.Fatalf("park reason lacks the round count: %+v", b)
+				}
+				if b.ConflictRounds != max {
+					t.Fatalf("conflict rounds = %d, want %d", b.ConflictRounds, max)
+				}
+				return
+			}
+		}
+		r.fk.syncHeads(t, r.remote, "success")
+		r.tick(t) // review of the new head
+	}
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}

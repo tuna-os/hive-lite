@@ -659,12 +659,18 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		return true
 	}
 	b.Retries++ // each round counts toward max_retries, as a worker's would
+	if fb.Why == "conflict" {
+		b.ConflictRounds++
+	}
 	t := &wsMsg{Type: "task_assign", TaskID: id, TaskGen: 1, Kind: "fix-pr", Repo: b.Repo, Number: n, Title: pr.Title,
 		URL: fmt.Sprintf("https://github.com/%s/pull/%d", b.Repo, n), Forge: "github", Host: "github.com", FixPRs: []wsFixPR{fp},
 		Prompt: fmt.Sprintf("Rework your PR %s#%d (head %s) so it can merge: %s. Push to the same branch; do not open a new PR.", b.Repo, n, short(pr.Head.SHA), fb.Why)}
 	if !s.takeIdle(t) {
 		_, _ = h.store.db.Exec(`UPDATE contrib_tasks SET state = 'declined' WHERE task_id = ?`, id)
 		b.Retries--
+		if fb.Why == "conflict" {
+			b.ConflictRounds--
+		}
 		return true // it took other work meanwhile; the next tick tries again
 	}
 	if s.send(*t) != nil {
