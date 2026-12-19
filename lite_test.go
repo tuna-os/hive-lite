@@ -38,30 +38,32 @@ type fakePR struct {
 }
 
 type fakeGH struct {
-	mu        sync.Mutex
-	issues    map[int]*Issue
-	prs       map[int]*fakePR
-	comments  map[int][]Comment
-	checks    map[string]string // sha -> "success" | "failure" | "pending"
-	required  []string          // checks the default branch requires (a ruleset)
-	rulesErr  bool              // reading the rules fails
-	next      int
-	writes    []string         // every non-GET, in order
-	closed    map[int]string   // closed issues -> state_reason
-	mq        bool             // repo requires a merge queue
-	ruleset   string           // merges are refused with this ruleset message
-	merges    int              // merge attempts
-	conflict  bool             // merges are refused: the PR conflicts with its base
-	baseMoved int              // the next merges are refused: "Base branch was modified"
-	headMoved int              // the next merges are refused: 409 "Head branch was modified"
-	queued    []string         // node ids enqueued
-	timeline  map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
-	runs      []WorkflowRun    // Actions runs, newest first
-	boards    []string         // org project boards (ids)
-	fullName  string           // the repo's name on GitHub, if renamed
-	prAuthor  map[int]string   // PR number -> author login (default the App)
-	minted    []map[string]any // scoped installation tokens asked for
-	repos     map[string]*fakeGH
+	mu                               sync.Mutex
+	issues                           map[int]*Issue
+	prs                              map[int]*fakePR
+	comments                         map[int][]Comment
+	checks                           map[string]string // sha -> "success" | "failure" | "pending"
+	required                         []string          // checks the default branch requires (a ruleset)
+	rulesErr                         bool              // reading the rules fails
+	force422, listPRsErr, patchPRErr bool              // the PR list / PATCH answers 500
+	next                             int
+	writes                           []string         // every non-GET, in order
+	closed                           map[int]string   // closed issues -> state_reason
+	mq                               bool             // repo requires a merge queue
+	ruleset                          string           // merges are refused with this ruleset message
+	merges                           int              // merge attempts
+	conflict                         bool             // merges are refused: the PR conflicts with its base
+	issuesOff                        bool             // creating an issue gets 410: the repo has issues turned off
+	baseMoved                        int              // the next merges are refused: "Base branch was modified"
+	headMoved                        int              // the next merges are refused: 409 "Head branch was modified"
+	queued                           []string         // node ids enqueued
+	timeline                         map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
+	runs                             []WorkflowRun    // Actions runs, newest first
+	boards                           []string         // org project boards (ids)
+	fullName                         string           // the repo's name on GitHub, if renamed
+	prAuthor                         map[int]string   // PR number -> author login (default the App)
+	minted                           []map[string]any // scoped installation tokens asked for
+	repos                            map[string]*fakeGH
 }
 
 func newFake() *fakeGH {
@@ -191,6 +193,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		out(rules)
 	case len(seg) == 2 && seg[0] == "branches" && r.Method == "GET":
 		out(map[string]any{"name": seg[1], "protected": false})
+	case p == "/issues" && r.Method == "POST" && f.issuesOff:
+		http.Error(w, `{"message":"Issues has been disabled in this repository."}`, 410)
 	case p == "/issues" && r.Method == "POST":
 		f.next++
 		is := &Issue{Number: f.next, Title: in["title"].(string), Body: in["body"].(string)}
@@ -247,6 +251,13 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		f.closed[num(1)] = in["state_reason"].(string)
 		out(map[string]any{})
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "PATCH":
+		if f.patchPRErr {
+			http.Error(w, `{"message":"boom"}`, 500)
+			return
+		}
+		if b, ok := in["base"].(string); ok {
+			f.prs[num(1)].Base.Ref = b
+		}
 		if st, ok := in["state"].(string); ok {
 			f.prs[num(1)].State = st
 		}
@@ -266,6 +277,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(append([]Comment{}, f.comments[num(1)]...))
 	case p == "/pulls" && r.Method == "GET":
+		if f.listPRsErr {
+			http.Error(w, `{"message":"boom"}`, 500)
+			return
+		}
 		l := []PRState{}
 		for _, pr := range f.prs {
 			if pr.State == "open" {
@@ -274,6 +289,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(l)
 	case p == "/pulls" && r.Method == "POST":
+		if f.force422 {
+			http.Error(w, `{"message":"Validation Failed","errors":[{"message":"A pull request already exists for o:`+in["head"].(string)+`."}]}`, 422)
+			return
+		}
 		for _, o := range f.prs {
 			if o.State == "open" && o.Head.Ref == in["head"] && o.Base.Ref == in["base"] {
 				http.Error(w, `{"message":"Validation Failed","errors":[{"message":"A pull request already exists for o:`+o.Head.Ref+`."}]}`, 422)
@@ -1874,7 +1893,11 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{ID: 9001, Body: "/hive approve\nClose this audit as done.", User: User{"owner"}, AuthorAssociation: "OWNER"},
 		{ID: 9002, Body: "I approve, close it", User: User{"drive-by"}, AuthorAssociation: "NONE"},
 		{ID: 9003, Body: "The preview half is merged.\n\n-- hive: backend=claude model=x\n\n---\n🐝 **Hive Agent**: `contributor`", User: User{"owner"}, AuthorAssociation: "OWNER"},
+		{ID: 9101, Body: "Needs a decision.", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "CONTRIBUTOR"},
+		{ID: 9102, Body: "Ruling: stays open.\n\n<!-- hive-decider -->", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "NONE"},
+		{ID: 9103, Body: "Needs a decision.\n\n-- hive: backend=claude model=x", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "NONE"},
 		{ID: 9005, Body: `Use "ok" on the 5" screen; close this audit.`, User: User{"owner"}, AuthorAssociation: "OWNER"},
+		{ID: 9006, Body: `- comment issuecomment-1: Everything merged (#42, #55, #59); next step "run the filer"`, User: User{"owner"}, AuthorAssociation: "OWNER"},
 	}
 	r.tick(t)
 	b := r.bead(t, 7)
@@ -1902,6 +1925,11 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9001", `maintainer said ""fabricated quote""`, false},
 		{"issuecomment-9001", `maintainer said "foo\\" ; "fabricated quote"`, false},
 		{"issuecomment-9005", `maintainer said "close this audit" and "5\""`, true},
+		{"issuecomment-9006", `maintainer said "comment issuecomment-1: "Everything merged (#42, #55, #59)"; next step "run the filer` + "`" + `""`, false},
+		{"issuecomment-9006", `maintainer said "next step \"run the filer\""`, true},
+		{"issuecomment-9006", `maintainer said "Everything merged ("fabricated` + "`" + `")"`, false},
+		{"issuecomment-9001", `maintainer said ""fabricated.""`, false},
+		{"issuecomment-9001", `maintainer said ""fabricated` + "`" + `""`, false},
 		{"issuecomment-9002", "the maintainer approved closing it", false},
 		{"issuecomment-9002", "a user asked to close it", true},
 		{"issuecomment-9002", "a user (not a maintainer) commented on the decision", true},
@@ -1913,6 +1941,15 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9004", `Standing ruling reaffirmed: "Fix landed in #911"`, false}, // tuna-mail#14: no "maintainer", still an agent
 		{"issuecomment-9004", `the full hive's decider recorded "Fix landed in #911"`, true},
 		{"#7", "x", false},
+		// tuna-reef-hive[bot] (contributor / none), with and without a signature
+		{"issuecomment-9101", "the hive decider's earlier ruling (a bot comment)", true},
+		{"issuecomment-9101", "tuna-reef-hive[bot]'s triage note asking for a decision", true},
+		{"issuecomment-9102", "the hive decider's earlier ruling (a bot comment)", true},
+		{"issuecomment-9102", "tuna-reef-hive[bot]'s triage note asking for a decision", true},
+		{"issuecomment-9103", "tuna-reef-hive[bot]'s triage note asking for a decision", true},
+		{"issuecomment-9101", "the maintainer approved this", false},
+		{"issuecomment-9102", "the maintainer approved this", false},
+		{"issuecomment-9101", `the bot's note: "fabricated quote"`, false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
 		err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
@@ -3581,6 +3618,54 @@ func TestOpenPRAdoptsExisting(t *testing.T) {
 	}
 }
 
+// A PR open on our own branch but targeting another base: the POST still
+// answers 422 (the fake is told so), and the PR is adopted and retargeted.
+func TestOpenPRAdoptsOtherBase(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		list, patch   bool
+		fork          bool
+		wantAdopt     bool
+		wantErrSubstr string
+	}{
+		{name: "adopt", wantAdopt: true},
+		{name: "list fails", list: true, wantErrSubstr: "listing open PRs failed"},
+		{name: "patch fails", patch: true, wantErrSubstr: "updating it failed"},
+		{name: "fork PR", fork: true, wantErrSubstr: "no open PR from"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			old := &fakePR{}
+			old.Number, old.State, old.Title = 51, "open", "old"
+			old.Head.Ref, old.Base.Ref = "hive-lite/7", "dev"
+			name := "o/r"
+			if tc.fork {
+				name = "someone/r"
+			}
+			old.Head.Repo = &struct {
+				FullName string `json:"full_name"`
+			}{name}
+			r.fk.prs[51] = old
+			r.fk.force422 = true
+			r.fk.listPRsErr, r.fk.patchPRErr = tc.list, tc.patch
+			p, err := r.a.forge.OpenPR(context.Background(), "", "o/r", "hive-lite/7", "main", "new", "Refs #7")
+			if tc.wantAdopt {
+				if err != nil || p.Number != 51 || old.Base.Ref != "main" || old.Title != "new" {
+					t.Fatalf("not adopted: %v %v base=%s title=%s", p.Number, err, old.Base.Ref, old.Title)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) || !strings.Contains(err.Error(), "already exists") {
+				t.Fatalf("err should name the cause %q: %v", tc.wantErrSubstr, err)
+			}
+			var he *HTTPError
+			if !errors.As(err, &he) || he.Status != 422 {
+				t.Fatalf("422 not reachable with errors.As: %v", err)
+			}
+		})
+	}
+}
+
 // compass#558 (2026-12-19 02:11, 02:16): the decider ruled RUN of
 // actions-security.yml twice, and GitHub refused both dispatches ("failed
 // to parse workflow: Invalid dependency lockfile"). It never saw why. It is
@@ -4321,5 +4406,49 @@ func TestReviewParkOnlyOnRepeatedReviewFailures(t *testing.T) {
 		if parked := got.Stage == StNeedsHuman; parked != tc.parked {
 			t.Fatalf("%q: parked=%v want %v: %+v", tc.lastErr, parked, tc.parked, got)
 		}
+	}
+}
+
+// A worker that says it made no change (with a reason) is not followed by the
+// fallback agents on the same checkout: the decider rules on the reason.
+func TestNoChangeDoesNotBurnFallbackWorkers(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log))
+	r.a.cfg.Agents["fake2"] = r.a.cfg.Agents["fake"]
+	r.a.cfg.Roles.Worker = []string{"fake", "fake2"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "A or B", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	p, _ := os.ReadFile(log)
+	if n := strings.Count(string(p), "Do the thing"); n != 1 {
+		t.Fatalf("worker prompts after one no-change round: %d, want 1", n)
+	}
+}
+
+// A follow-up for a repo with issues turned off is filed in the source repo,
+// saying where it belongs, and the ruling goes through. brussels#287's ruling
+// failed every tick on tuna-os/athens's 410 on 2026-12-19.
+func TestFollowUpForRepoWithIssuesOffIsFiledInSource(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
+	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
+	other := r.fk.addRepo("o/other")
+	other.issuesOff = true
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Split work", Body: "needs o/other", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Rest belongs in o/other.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"follow_ups":[{"repo":"o/other","title":"Part A","body":"Do A","actionable":true}]}`
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StClosed {
+		t.Fatalf("the ruling did not go through: %+v", b)
+	}
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	var got *Issue
+	for _, is := range r.fk.issues {
+		if is.Title == "Part A" {
+			got = is
+		}
+	}
+	if got == nil || !strings.Contains(got.Body, "This belongs in o/other") {
+		t.Fatalf("follow-up not filed in the source repo with its real home: %+v", got)
 	}
 }

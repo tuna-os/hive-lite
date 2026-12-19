@@ -612,8 +612,10 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if res.Idle {
 				return res.Err // watchdog: back off, do not burn the fallbacks
 			}
-			if fb != nil && errors.Is(res.Err, errNoChange) {
-				return res.Err // a fix round with nothing to change: the decider rules on why, not the next agent
+			if errors.Is(res.Err, errNoChange) && (fb != nil || ans.Summary != "" || strings.HasPrefix(b.LastError, nextPartMark)) {
+				// nothing to change, and the agent said why (or this is a next
+				// part): the decider rules on it, not the next agent
+				return res.Err
 			}
 			continue
 		}
@@ -1146,7 +1148,7 @@ var (
 	failRE      = regexp.MustCompile(`(?i)\b(fail(s|ed|ing|ure)?|red)\b`)
 
 	commentRefRE = regexp.MustCompile(`(?:issuecomment-|^)(\d{3,})$`)
-	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv|decid|decision)`)
+	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv)`)
 	// agentSigRE spots a comment an agent posted from a person's account:
 	// the full hive's contributor footer and its <!-- hive-decider -->,
 	// <!-- hive:… --> markers (docs#906), or hive-lite's own marker.
@@ -1301,7 +1303,7 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		}
 		quotes, ok := claimQuotes(e.Claim)
 		if !ok {
-			return "the claim has unbalanced quotes", nil
+			return "the claim has unbalanced or nested straight quotes; quote a shorter phrase without inner quotes", nil
 		}
 		for _, q := range quotes {
 			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q)) {
@@ -1547,7 +1549,7 @@ func claimQuotes(claim string) ([]string, bool) {
 			}
 			switch r {
 			case '"':
-				if isTrailingWordQuote(claim, i, prev) {
+				if isTrailingWordQuote(claim, i, prev) || strings.ContainsRune(")]}", prev) {
 					return nil, false
 				}
 				mode = inStraight
@@ -1567,6 +1569,20 @@ func claimQuotes(claim string) ([]string, bool) {
 				continue
 			}
 			if r == '"' {
+				// A closing mark right after whitespace is an inner opener of a
+				// nested quote; pairing it would shift every later pair.
+				if prev != 0 && unicode.IsSpace(prev) {
+					return nil, false
+				}
+				// A real closing mark ends the phrase: end of claim, whitespace
+				// or closing punctuation follows. Anything else (a letter, "(",
+				// another quote) means a nested quote opens here.
+				if i+w < len(claim) {
+					next, _ := utf8.DecodeRuneInString(claim[i+w:])
+					if !unicode.IsSpace(next) && !strings.ContainsRune(",.;:!?)]}", next) {
+						return nil, false
+					}
+				}
 				if len(strings.TrimSpace(buf.String())) >= 4 {
 					out = append(out, buf.String())
 				}

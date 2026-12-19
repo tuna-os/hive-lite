@@ -981,6 +981,10 @@ func (g *Governor) fileFollowUps(ctx context.Context, b *Bead, d *Decision) ([]f
 			filed = append(filed, filedFollowUp{Repo: targetRepo, Number: existing, Title: title, Actionable: f.Actionable, Existed: true})
 			continue
 		}
+		if existing := g.store.FollowUp(b.Repo, fp); existing > 0 { // filed here before: targetRepo has issues off
+			filed = append(filed, filedFollowUp{Repo: b.Repo, Number: existing, Title: title, Actionable: f.Actionable, Existed: true})
+			continue
+		}
 
 		fps, ok := openByRepo[targetRepo]
 		if !ok {
@@ -1009,6 +1013,18 @@ func (g *Governor) fileFollowUps(ctx context.Context, b *Bead, d *Decision) ([]f
 			labels = []string{g.cfg.Intake.Actionable}
 		}
 		n, err := g.forge.CreateIssue(ctx, d.RunID, targetRepo, title, body, labels)
+		var he *HTTPError
+		if err != nil && !strings.EqualFold(targetRepo, b.Repo) && errors.As(err, &he) && he.Status == 410 {
+			// The target repo has issues turned off (tuna-os/athens, 2026-12-19:
+			// brussels#287's ruling failed on it every tick). File the work in
+			// the source repo, saying where it belongs, so it is still tracked.
+			body = fmt.Sprintf("This belongs in %s, which has issues turned off, so it is tracked here.\n\n%s", targetRepo, body)
+			if n, err = g.forge.CreateIssue(ctx, d.RunID, b.Repo, title, body, labels); err == nil {
+				g.store.SetFollowUp(b.Repo, fp, n, b.Repo, b.Issue)
+				filed = append(filed, filedFollowUp{Repo: b.Repo, Number: n, Title: title, Actionable: f.Actionable})
+				continue
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("creating follow-up in %s: %w", targetRepo, err)
 		}
