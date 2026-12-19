@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hivecommons/hive/crux/api"
 	"github.com/hivecommons/hive/crux/sandbox"
@@ -1210,7 +1212,11 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 			// Whatever the claim says, it must say an agent wrote it.
 			return fmt.Sprintf("an agent posted this comment from %s's account (it carries an agent signature), and the claim does not say so; say it is an agent's comment, or cite the person's own", found.User.Login), nil
 		}
-		for _, q := range claimQuotes(e.Claim) {
+		quotes, ok := claimQuotes(e.Claim)
+		if !ok {
+			return "the claim has unbalanced quotes", nil
+		}
+		for _, q := range quotes {
 			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q)) {
 				return fmt.Sprintf("the comment does not say %q", q), nil
 			}
@@ -1385,19 +1391,99 @@ func (r *Roles) noteBroken(name string, failed bool) {
 	}
 }
 
-// claimQuotes returns the quoted phrases of a claim worth checking. Quote
-// characters pair strictly in order (the 1st with the 2nd, the 3rd with the
-// 4th), so a short quote is skipped without shifting the pairing and the prose
-// between two quotes is never taken for a quotation. Curly quotes count as
-// straight ones; an unmatched trailing quote is ignored.
-func claimQuotes(claim string) []string {
-	claim = strings.NewReplacer("\u201c", `"`, "\u201d", `"`).Replace(claim)
-	parts := strings.Split(claim, `"`)
+// claimQuotes returns the quoted phrases of a claim worth checking (>= 4
+// trimmed bytes) and reports whether every quote mark is balanced.
+//
+// Straight quotes ("...") and curly quotes (“...”) pair independently: a
+// straight quote inside curly quotes is literal content, and \" / \\ inside
+// straight quotes are unescaped so inner quotes cannot shift later pairings.
+func claimQuotes(claim string) ([]string, bool) {
+	const (
+		outside = iota
+		inStraight
+		inCurly
+	)
+	mode := outside
+	curlyDepth := 0
 	var out []string
-	for i := 1; i+1 < len(parts); i += 2 {
-		if len(strings.TrimSpace(parts[i])) >= 4 {
-			out = append(out, parts[i])
+	var buf strings.Builder
+	var prev rune
+
+	for i := 0; i < len(claim); {
+		r, w := utf8.DecodeRuneInString(claim[i:])
+		switch mode {
+		case outside:
+			if r == '\\' && i+1 < len(claim) && (claim[i+1] == '"' || claim[i+1] == '\\') {
+				prev = rune(claim[i+1])
+				i += 2
+				continue
+			}
+			switch r {
+			case '"':
+				if isTrailingWordQuote(claim, i, prev) {
+					return nil, false
+				}
+				mode = inStraight
+				buf.Reset()
+			case '\u201c':
+				mode = inCurly
+				curlyDepth = 1
+				buf.Reset()
+			case '\u201d':
+				return nil, false
+			}
+		case inStraight:
+			if r == '\\' && i+1 < len(claim) && (claim[i+1] == '"' || claim[i+1] == '\\') {
+				buf.WriteByte(claim[i+1])
+				prev = rune(claim[i+1])
+				i += 2
+				continue
+			}
+			if r == '"' {
+				if len(strings.TrimSpace(buf.String())) >= 4 {
+					out = append(out, buf.String())
+				}
+				mode = outside
+			} else {
+				buf.WriteRune(r)
+			}
+		case inCurly:
+			switch r {
+			case '\u201c':
+				curlyDepth++
+				buf.WriteRune(r)
+			case '\u201d':
+				curlyDepth--
+				if curlyDepth == 0 {
+					if len(strings.TrimSpace(buf.String())) >= 4 {
+						out = append(out, buf.String())
+					}
+					mode = outside
+				} else {
+					buf.WriteRune(r)
+				}
+			default:
+				buf.WriteRune(r)
+			}
 		}
+		prev = r
+		i += w
 	}
-	return out
+	if mode != outside {
+		return nil, false
+	}
+	return out, true
+}
+
+// isTrailingWordQuote reports whether a straight quote outside any open span
+// looks like a stray closing or unit mark (e.g. 5") rather than an opener.
+func isTrailingWordQuote(s string, i int, prev rune) bool {
+	if i == 0 || (!unicode.IsLetter(prev) && !unicode.IsDigit(prev)) {
+		return false
+	}
+	if i+1 == len(s) {
+		return true
+	}
+	next, _ := utf8.DecodeRuneInString(s[i+1:])
+	return unicode.IsSpace(next) || strings.ContainsRune(",.;:!?)]}\"", next)
 }
