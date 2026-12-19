@@ -612,8 +612,10 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if res.Idle {
 				return res.Err // watchdog: back off, do not burn the fallbacks
 			}
-			if fb != nil && errors.Is(res.Err, errNoChange) {
-				return res.Err // a fix round with nothing to change: the decider rules on why, not the next agent
+			if errors.Is(res.Err, errNoChange) && (fb != nil || ans.Summary != "" || strings.HasPrefix(b.LastError, nextPartMark)) {
+				// nothing to change, and the agent said why (or this is a next
+				// part): the decider rules on it, not the next agent
+				return res.Err
 			}
 			continue
 		}

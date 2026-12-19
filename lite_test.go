@@ -4273,3 +4273,18 @@ engine = "local"
 		t.Fatal("unmanaged repo matched")
 	}
 }
+
+// A worker that says it made no change (with a reason) is not followed by the
+// fallback agents on the same checkout: the decider rules on the reason.
+func TestNoChangeDoesNotBurnFallbackWorkers(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log))
+	r.a.cfg.Agents["fake2"] = r.a.cfg.Agents["fake"]
+	r.a.cfg.Roles.Worker = []string{"fake", "fake2"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "A or B", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	p, _ := os.ReadFile(log)
+	if n := strings.Count(string(p), "Do the thing"); n != 1 {
+		t.Fatalf("worker prompts after one no-change round: %d, want 1", n)
+	}
+}
