@@ -1154,11 +1154,11 @@ func (g *Governor) fileFollowUps(ctx context.Context, b *Bead, d *Decision) ([]f
 		}
 		n, err := g.forge.CreateIssue(ctx, d.RunID, targetRepo, title, body, labels)
 		var he *HTTPError
-		if err != nil && !strings.EqualFold(targetRepo, b.Repo) && errors.As(err, &he) && he.Status == 410 {
+		if err != nil && !strings.EqualFold(targetRepo, b.Repo) && errors.As(err, &he) && (he.Status == 410 || (he.Status == 403 && strings.Contains(strings.ToLower(he.Body), "repository was archived"))) {
 			// The target repo has issues turned off (tuna-os/athens, 2026-12-19:
 			// brussels#287's ruling failed on it every tick). File the work in
 			// the source repo, saying where it belongs, so it is still tracked.
-			body = fmt.Sprintf("This belongs in %s, which has issues turned off, so it is tracked here.\n\n%s", targetRepo, body)
+			body = fmt.Sprintf("This belongs in %s, which cannot take issues (issues turned off or repository archived), so it is tracked here.\n\n%s", targetRepo, body)
 			if n, err = g.forge.CreateIssue(ctx, d.RunID, b.Repo, title, body, labels); err == nil {
 				g.store.SetFollowUp(b.Repo, fp, n, b.Repo, b.Issue)
 				filed = append(filed, filedFollowUp{Repo: b.Repo, Number: n, Title: title, Actionable: f.Actionable})

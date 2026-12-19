@@ -53,6 +53,7 @@ type fakeGH struct {
 	ruleset                          string           // merges are refused with this ruleset message
 	merges                           int              // merge attempts
 	conflict                         bool             // merges are refused: the PR conflicts with its base
+	archived                         bool             // creating an issue gets 403: the repo is archived
 	issuesOff                        bool             // creating an issue gets 410: the repo has issues turned off
 	baseMoved                        int              // the next merges are refused: "Base branch was modified"
 	headMoved                        int              // the next merges are refused: 409 "Head branch was modified"
@@ -204,6 +205,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		out(rules)
 	case len(seg) == 2 && seg[0] == "branches" && r.Method == "GET":
 		out(map[string]any{"name": seg[1], "protected": false})
+	case p == "/issues" && r.Method == "POST" && f.archived:
+		w.Header().Set("X-RateLimit-Remaining", "4000") // a permission 403, not a rate limit
+		http.Error(w, `{"message":"Repository was archived so is read-only.","status":"403"}`, 403)
 	case p == "/issues" && r.Method == "POST" && f.issuesOff:
 		http.Error(w, `{"message":"Issues has been disabled in this repository."}`, 410)
 	case p == "/issues" && r.Method == "POST":
@@ -4714,10 +4718,17 @@ func TestNoChangeDoesNotBurnFallbackWorkers(t *testing.T) {
 // saying where it belongs, and the ruling goes through. brussels#287's ruling
 // failed every tick on tuna-os/athens's 410 on 2026-12-19.
 func TestFollowUpForRepoWithIssuesOffIsFiledInSource(t *testing.T) {
+	testFollowUpUnavailableTarget(t, func(f *fakeGH) { f.issuesOff = true })
+}
+
+func TestFollowUpForArchivedRepoIsFiledInSource(t *testing.T) {
+	testFollowUpUnavailableTarget(t, func(f *fakeGH) { f.archived = true })
+}
+
+func testFollowUpUnavailableTarget(t *testing.T, set func(*fakeGH)) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
 	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
-	other := r.fk.addRepo("o/other")
-	other.issuesOff = true
+	set(r.fk.addRepo("o/other"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Split work", Body: "needs o/other", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t) // worker: no change
 	r.clearBackoff(t)
