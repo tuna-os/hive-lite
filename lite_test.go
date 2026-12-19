@@ -426,6 +426,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
 		case "matrix-no-lint-red": // the required check never reports; another check the PR broke failed
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
+		case "pac-old": // a failed Pipelines-as-Code check
+			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
+		case "pac-new": // its re-run, started by /retest
+			runs = append(runs, CheckRun{ID: 9, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "success"},
+				CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
 		case "rerun-red": // passed once, then a re-run failed
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "success"})
@@ -5145,8 +5150,9 @@ func TestJobLogAnnotationsAndTrimmedLog(t *testing.T) {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}
 	c := CheckRun{ID: 7, App: &struct {
+		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
-	}{"github-actions"}}
+	}{0, "github-actions"}}
 	if got := f.CheckLog(context.Background(), "o/r", c); got != want {
 		t.Fatalf("CheckLog got %q", got)
 	}
@@ -5167,12 +5173,78 @@ func TestFailedLogsNoteForDecider(t *testing.T) {
 	f := jobLogForge(t, testAnns, true)
 	r := &Roles{forge: f}
 	app := &struct {
+		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
-	}{"github-actions"}
+	}{0, "github-actions"}
 	got := r.failedLogsNote(context.Background(), "o/r", []CheckRun{
 		{ID: 7, Name: "cosmic-files", Status: "completed", Conclusion: "failure", App: app},
 		{ID: 8, Name: "ok", Status: "completed", Conclusion: "success", App: app}})
 	if !strings.Contains(got, "## Failed job: cosmic-files") || !strings.Contains(got, "emerge cosmic-files failed") || strings.Contains(got, "ok") {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestFailureExcerptKeepsEarlyError(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; i < 50; i++ {
+		fmt.Fprintf(&sb, "setup line %d\n", i)
+	}
+	sb.WriteString("[00:00:28] FAILURE kde-buildstream.bst:qt/qtdeclarative.bst: Running commands\n")
+	sb.WriteString("/usr/lib/libexec/qlalr: error while loading shared libraries: libQt6Core.so.6\n")
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&sb, "cleanup %d\n", i)
+	}
+	log := sb.String()
+	if strings.Contains(tail(log, 2500), "FAILURE") {
+		t.Fatal("fixture: tail should miss the error")
+	}
+	got := failureExcerpt(log, 2500)
+	if !strings.Contains(got, "FAILURE kde-buildstream.bst:qt/qtdeclarative.bst") || !strings.Contains(got, "cleanup 399") {
+		t.Fatalf("excerpt lacks error or tail:\n%s", got)
+	}
+	if len(got) > 2500 {
+		t.Fatalf("over budget: %d", len(got))
+	}
+}
+
+// tunaos-packages#1260: a RUN of .tekton/lint.yaml was refused as "not a file
+// name in .github/workflows". A Pipelines-as-Code check is re-run by a
+// "/retest <pipelinerun>" comment on the PR; hive-lite then waits for a new
+// check run of it to finish on the head.
+func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	b := r.bead(t, 7)
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, ".tekton"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".tekton", "lint.yaml"), []byte("kind: PipelineRun\nmetadata:\n  name: tunaos-lint\n  annotations:\n    a: b\nspec: {}\n"), 0o644)
+	spec := RunSpec{Workflow: ".tekton/lint.yaml"}
+	if why := checkRun(&spec, dir, "main", &pr.PRState, false); why != "" || spec.Check != "tunaos-lint" {
+		t.Fatalf("PaC target: refused %q, check %q", why, spec.Check)
+	}
+	if why := checkRun(&RunSpec{Workflow: ".tekton/missing.yaml"}, dir, "main", &pr.PRState, false); why == "" {
+		t.Fatal("a missing .tekton file was accepted")
+	}
+	ctx := context.Background()
+	r.fk.checks[pr.Head.SHA] = "pac-old"
+	if err := r.a.gov.startRun(ctx, b, &Decision{Run: &spec}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(comments(r, b.PR), "/retest tunaos-lint") {
+		t.Fatalf("no /retest comment on the PR: %s", comments(r, b.PR))
+	}
+	var p plumbing
+	json.Unmarshal([]byte(b.Plumb), &p)
+	if !p.PaC || p.MinID != 5 {
+		t.Fatalf("plumbing %+v", p)
+	}
+	if res := r.a.gov.followPaC(ctx, b, p); res != "" {
+		t.Fatalf("the old failed check ended the wait: %s", res)
+	}
+	r.fk.checks[pr.Head.SHA] = "pac-new"
+	if res := r.a.gov.followPaC(ctx, b, p); !strings.Contains(res, "tunaos-lint: completed success") {
+		t.Fatalf("the re-run's result: %q", res)
 	}
 }

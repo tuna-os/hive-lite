@@ -426,7 +426,8 @@ func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int
 }
 
 // JobLog is a job's annotations followed by the last n bytes of its log, cut
-// before the post-job cleanup steps, which say nothing about a failure.
+// before the post-job cleanup steps, which say nothing about a failure. A
+// long log is cut to its failure lines plus a tail.
 func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string {
 	var anns []struct {
 		Level   string `json:"annotation_level"`
@@ -448,11 +449,11 @@ func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string
 			out.WriteString("\n")
 		}
 	}
-	raw, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, id), 256<<10)
+	raw, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, id), 8<<20)
 	if err != nil && out.Len() == 0 {
 		return ""
 	}
-	l := tail(trimCleanup(raw), n)
+	l := failureExcerpt(trimCleanup(raw), n)
 	if out.Len() == 0 {
 		return l
 	}
