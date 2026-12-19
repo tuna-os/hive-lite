@@ -26,6 +26,8 @@ type Governor struct {
 	mu   sync.Mutex
 	jobs map[string]*Job // bead id -> running job
 
+	triedLeft map[string]bool // left PRs already tried this start (stale.go)
+
 	lastTick, tickTook time.Time
 	tickDur            time.Duration
 	load               map[string]string // repo -> idle | busy | drain
@@ -41,7 +43,7 @@ type Job struct {
 
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	return &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
-		jobs: map[string]*Job{}, load: map[string]string{}}
+		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}}
 }
 
 func (g *Governor) Loop(ctx context.Context) {
@@ -174,6 +176,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 				prs[b.Issue] = all[b.PR]
 			}
 		}
+	}
+	if g.cfg.mode() != "advisory" {
+		g.carryOnLeft(ctx, repo, prs, all)
 	}
 	load := "idle"
 	switch {
