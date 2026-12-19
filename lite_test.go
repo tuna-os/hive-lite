@@ -49,6 +49,8 @@ type fakeGH struct {
 	writes    []string         // every non-GET, in order
 	closed    map[int]string   // closed issues -> state_reason
 	mq        bool             // repo requires a merge queue
+	ruleset   string           // merges are refused with this ruleset message
+	merges    int              // merge attempts
 	conflict  bool             // merges are refused: the PR conflicts with its base
 	baseMoved int              // the next merges are refused: "Base branch was modified"
 	headMoved int              // the next merges are refused: 409 "Head branch was modified"
@@ -287,6 +289,9 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"message":"Head branch was modified. Review and try the merge again."}`, 409)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.conflict:
 		http.Error(w, `{"message":"Pull Request has merge conflicts"}`, 405)
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.ruleset != "":
+		f.merges++
+		http.Error(w, `{"message":"Repository rule violations found\n\n`+f.ruleset+`\n\n"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.mq:
 		http.Error(w, `{"message":"Repository rule violations found\n\nChanges must be made through the merge queue\n\n"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge":
@@ -3981,4 +3986,30 @@ func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
 		}
 	}
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+// GitHub refused the merge for a reason the next tick cannot change (a
+// ruleset counting an older failed run of a required check): the merge
+// waits mergeRetryWait before it asks again. installer#442 was refused 202
+// times on 2026-12-19, every ~45 s, because the merge gate ignored the wait.
+func TestRefusedMergeWaitsBeforeRetrying(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.ruleset = `Required status check \"Recipe compliance\" is failing.`
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t) // review
+	r.tick(t) // merge gate: refused
+	for i := 0; i < 4; i++ {
+		r.tick(t)
+	}
+	r.fk.mu.Lock()
+	n := r.fk.merges
+	r.fk.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d merge attempts within the retry wait, want 1", n)
+	}
+	if b := r.bead(t, 7); !strings.HasPrefix(b.LastError, "merge: ") || b.BackoffUntil <= time.Now().Unix() {
+		t.Fatalf("refusal not recorded with a wait: %+v", b)
+	}
 }

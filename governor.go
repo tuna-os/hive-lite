@@ -1020,8 +1020,8 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			continue
 		}
 		for _, b := range ready {
-			if g.running(b.ID) {
-				continue
+			if g.running(b.ID) || b.BackoffUntil > time.Now().Unix() {
+				continue // a refused merge waits mergeRetryWait before asking again
 			}
 			p, err := g.forge.GetPR(ctx, repo, b.PR)
 			if err != nil || p.State != "open" || p.Draft || p.Head.SHA != b.HeadSHA || hasHold(g.cfg, p.Labels) {
