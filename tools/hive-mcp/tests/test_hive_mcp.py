@@ -76,3 +76,25 @@ class TestHiveMcp(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HTTPAuth(unittest.TestCase):
+    """hive-lite's sandboxes reach the host's loopback (podman's pasta
+    --map-host-loopback), so an unauthenticated --http server on 127.0.0.1
+    let a sandboxed agent claim and complete work as the operator. --http
+    needs a token, compared in constant time."""
+
+    def test_http_needs_a_token(self):
+        with self.assertRaises(SystemExit):
+            hive_mcp.http_token({})
+        self.assertEqual(hive_mcp.http_token({"HIVE_MCP_TOKEN": "s3cret"}), "s3cret")
+
+    def test_authorized(self):
+        self.assertTrue(hive_mcp.authorized("Bearer s3cret", "s3cret"))
+        self.assertFalse(hive_mcp.authorized("Bearer wrong", "s3cret"))
+        self.assertFalse(hive_mcp.authorized("", "s3cret"))
+        self.assertFalse(hive_mcp.authorized("Bearer ", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -90,3 +90,6 @@ required when set — never expose unauthenticated).
 
 Tests: `python3 -m unittest discover -s tools/hive-mcp/tests`
 (fixture sessions; no network, no tokens).
+
+
+**`--http` needs `HIVE_MCP_TOKEN`.** The server refuses to start without it. Set it to a long random secret, which clients send as `Authorization: Bearer <token>`. The server binds 127.0.0.1, but hive-lite's own sandboxes can reach the host's loopback, so an unauthenticated server would let a sandboxed agent act as you. The stdio mode (the default) needs no token.

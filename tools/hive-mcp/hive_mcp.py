@@ -18,7 +18,7 @@ Registration tokens are read from 0600 JSON files, never argv/logged:
 One identity, one client: do not run the relay container (or a second
 copy of this server) with the same registration token at the same time.
 """
-import json, os, sys, threading, urllib.parse, urllib.request
+import hmac, json, os, sys, threading, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -218,13 +218,41 @@ def handle(msg, manager=MANAGER):
             "error": {"code": -32601, "message": "method not found"}}
 
 
+MAX_BODY = 1 << 20
+
+
+def http_token(env):
+    """The bearer token --http requires. hive-lite's sandboxes reach the
+    host's loopback (podman pasta --map-host-loopback), so a server without
+    one would let a sandboxed agent claim and complete work as the operator."""
+    token = env.get("HIVE_MCP_TOKEN", "")
+    if not token:
+        raise SystemExit("hive-mcp: --http needs HIVE_MCP_TOKEN (a long random secret); "
+                         "loopback is reachable from hive-lite's sandboxes")
+    return token
+
+
+def authorized(header, token):
+    """Constant-time check of an Authorization header against the token."""
+    if not token:
+        return False
+    return hmac.compare_digest(header.encode(), f"Bearer {token}".encode())
+
+
 class Handler(BaseHTTPRequestHandler):
+    token = ""
+
     def do_POST(self):
-        token = os.environ.get("HIVE_MCP_TOKEN", "")
-        if token and self.headers.get("Authorization", "") != f"Bearer {token}":
+        if not authorized(self.headers.get("Authorization", ""), self.token):
             self.send_response(401); self.end_headers()
             self.wfile.write(b'{"error":"unauthorized"}'); return
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            n = -1
+        if n < 0 or n > MAX_BODY:
+            self.send_response(413); self.end_headers(); return
+        body = self.rfile.read(n)
         resp = handle(json.loads(body or b"{}"))
         data = json.dumps(resp).encode() if resp else b""
         self.send_response(200 if resp else 202)
@@ -238,6 +266,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     if "--http" in sys.argv:
+        Handler.token = http_token(os.environ)
         HTTPServer((os.environ.get("BIND", "127.0.0.1"),
                     int(os.environ.get("PORT", "8793"))), Handler).serve_forever()
     for line in sys.stdin:
