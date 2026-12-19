@@ -678,30 +678,10 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 // becomes hive-lite/<issue>, a PR from it credits the contributor, and the
 // original is closed with a pointer. The feedback is handled next tick.
 func (h *ContributeHub) adopt(ctx context.Context, b *Bead, pr *PRState, login string) error {
-	mirror, err := h.git.mirror(ctx, b.Repo)
+	np, err := continuePR(ctx, h.git, h.forge, h.gh, b, pr, login, "its author went offline with changes requested", "Closes", "you went offline with changes requested")
 	if err != nil {
 		return err
 	}
-	branch := fmt.Sprintf("hive-lite/%d", b.Issue)
-	if _, err := h.git.run(ctx, mirror, "fetch", "--force", h.git.remote(b.Repo), fmt.Sprintf("+refs/pull/%d/head:refs/heads/%s", pr.Number, branch)); err != nil {
-		return err
-	}
-	if _, err := h.git.run(ctx, mirror, "push", "--force", h.git.remote(b.Repo), "refs/heads/"+branch+":refs/heads/"+branch); err != nil {
-		return err
-	}
-	var u struct {
-		ID int64 `json:"id"`
-	}
-	_ = h.gh.Do(ctx, "GET", "/users/"+login, nil, &u)
-	base, _ := h.forge.DefaultBranch(ctx, b.Repo)
-	body := fmt.Sprintf("Continues #%d by @%s: its author went offline with changes requested, so hive-lite carries it on from the same commits.\n\nCloses #%d\n\nCo-authored-by: %s <%d+%s@users.noreply.github.com>",
-		pr.Number, login, b.Issue, login, u.ID, login)
-	np, err := h.forge.OpenPR(ctx, "", b.Repo, branch, base, pr.Title, body)
-	if err != nil {
-		return err
-	}
-	_ = h.forge.Comment(ctx, "", b.Repo, pr.Number, fmt.Sprintf("🐝 hive-lite continues this in #%d (you went offline with changes requested). Your commits and credit carry over.", np.Number))
-	_ = h.forge.ClosePR(ctx, "", b.Repo, pr.Number)
 	_, _ = h.store.db.Exec(`UPDATE contrib_prs SET adopted = 1 WHERE bead = ?`, b.ID)
 	b.PR, b.HeadSHA, b.AuthorAgent = np.Number, np.Head.SHA, "adopted:"+login
 	log.Printf("contribute: %s adopted %s's PR #%d as #%d", b.ID, login, pr.Number, np.Number)

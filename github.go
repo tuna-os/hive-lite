@@ -305,6 +305,7 @@ type Issue struct {
 	HTMLURL     string    `json:"html_url"`
 	PullRequest *struct{} `json:"pull_request"`
 	UpdatedAt   string    `json:"updated_at"`
+	State       string    `json:"state"`
 	Assignees   []User    `json:"assignees"`
 }
 
@@ -315,6 +316,9 @@ type PR struct {
 	Body    string  `json:"body"`
 	HTMLURL string  `json:"html_url"`
 	Labels  []Label `json:"labels"`
+	User    User    `json:"user"`
+	// UpdatedAt: zero when the forge does not say (never "left").
+	UpdatedAt time.Time `json:"updated_at"`
 	// CreatedAt is zero when the forge does not say (treated as "just now").
 	CreatedAt time.Time `json:"created_at"`
 	Head      struct {
