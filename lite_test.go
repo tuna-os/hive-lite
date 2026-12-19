@@ -4719,3 +4719,15 @@ func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 		t.Fatalf("not escalated at once: %+v", b)
 	}
 }
+
+func TestDeciderToldRunCap(t *testing.T) {
+	if n := runsNote(maxRuns); !strings.Contains(n, "2 of 2") || !strings.Contains(n, "RUN is unavailable") {
+		t.Fatalf("spent note: %q", n)
+	}
+	if n := runsNote(1); !strings.Contains(n, "1 of 2") || strings.Contains(n, "unavailable") {
+		t.Fatalf("open note: %q", n)
+	}
+	if !strings.Contains(deciderRules, "at most 2 RUNs") {
+		t.Fatal("deciderRules omits the RUN cap")
+	}
+}
