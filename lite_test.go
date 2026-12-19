@@ -4292,3 +4292,34 @@ engine = "local"
 		t.Fatal("unmanaged repo matched")
 	}
 }
+
+// At MaxRetries tries, only the reviewer's own failure count parks the item:
+// a restart, usage limit or merge-gate note in LastError must not.
+func TestReviewParkOnlyOnRepeatedReviewFailures(t *testing.T) {
+	for _, tc := range []struct {
+		lastErr string
+		parked  bool
+	}{
+		{"review failed (3): boom", true},
+		{"review failed (2): boom", false},
+		{"interrupted by a restart: context canceled", false},
+		{"merges are paused", false},
+		{"usage limit reached", false},
+	} {
+		r := newRig(t, "auto-merge")
+		r.fk.issues[6] = &Issue{Number: 6, Title: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "success")
+		b := r.bead(t, 6)
+		b.Retries, b.LastError, b.HeadSHA = 3, tc.lastErr, r.fk.onlyPR().Head.SHA
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.clearBackoff(t)
+		r.tick(t)
+		got := r.bead(t, 6)
+		if parked := got.Stage == StNeedsHuman; parked != tc.parked {
+			t.Fatalf("%q: parked=%v want %v: %+v", tc.lastErr, parked, tc.parked, got)
+		}
+	}
+}
