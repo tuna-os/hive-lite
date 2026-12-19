@@ -385,6 +385,7 @@ type CheckRun struct {
 		Summary string `json:"summary"`
 	} `json:"output"`
 	App *struct {
+		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
 	} `json:"app"`
 }
