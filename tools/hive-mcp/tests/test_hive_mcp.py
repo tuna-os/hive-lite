@@ -1,6 +1,7 @@
 import json, os, sys, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import hive_mcp
+os.environ["HIVE_SPOKES"] = "reef=wss://reef.example/api/contribute/ws,school=wss://school.example/api/contribute/ws"
+import hive_direct, hive_mcp
 
 
 class FakeSession:
@@ -72,6 +73,29 @@ class TestHiveMcp(unittest.TestCase):
         bad = self.call("hive_complete", {"pr_url": "x", "verdict": "no_work_needed"})
         self.assertTrue(bad.get("isError"))
         self.assertTrue(self.call("hive_claim", {"spoke": "nope"}).get("isError"))
+
+
+
+class Spokes(unittest.TestCase):
+    """Spokes come from HIVE_SPOKES: the tool assumes no operator's hosts."""
+
+    def test_parse(self):
+        got = hive_direct.parse_spokes({"HIVE_SPOKES": "a=wss://a.example/ws, b-2=wss://b.example/ws",
+                                        "HIVE_B_2_TOKEN_FILE": "/t/b.json"})
+        self.assertEqual(list(got), ["a", "b-2"])
+        self.assertEqual(got["a"][0], "wss://a.example/ws")
+        self.assertTrue(got["a"][1].endswith("/.config/hive-lite/a-registration.json"))
+        self.assertEqual(got["b-2"][1], "/t/b.json")
+
+    def test_empty_and_bad(self):
+        self.assertEqual(hive_direct.parse_spokes({}), {})
+        with self.assertRaises(SystemExit):
+            hive_direct.parse_spokes({"HIVE_SPOKES": "a=https://a.example"})
+
+    def test_no_operator_hosts_in_code(self):
+        for f in ("hive_direct.py", "hive_mcp.py"):
+            src = open(os.path.join(os.path.dirname(__file__), "..", f)).read()
+            self.assertNotIn("tunaos.org", src, f)
 
 
 if __name__ == "__main__":

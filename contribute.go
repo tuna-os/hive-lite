@@ -374,6 +374,12 @@ func (h *ContributeHub) statusEndpoint(w http.ResponseWriter, r *http.Request) {
 
 // ---- CLI: hive-lite contributors list | set-tier <login> <tier> | import <dir> ----
 
+// registerURL is where an invited agent registers: [contribute] public_url,
+// or a placeholder when the operator has not set it.
+func registerURL(c *Config) string {
+	return strings.TrimRight(cmp.Or(c.Contribute.PublicURL, "<public_url>"), "/") + "/api/contribute/register"
+}
+
 func cmdContributors(cfgPath string, args []string) error {
 	a, err := open(cfgPath, false)
 	if err != nil {
@@ -410,9 +416,8 @@ func cmdContributors(cfgPath string, args []string) error {
 		if err != nil {
 			return err
 		}
-		host := a.cfg.Contribute.HiveName
-		fmt.Printf("Invite for %s (single use, 24 h, tier %s):\n\n    %s\n\nThe agent registers with:\n    curl -sS -X POST https://%s.tunaos.org/api/contribute/register -H 'Content-Type: application/json' \\\n      -d '{\"github_username\":\"%s\",\"invite\":\"%s\"}'\n",
-			args[1], cmp.Or(tier, "kept or newcomer"), code, cmp.Or(host, "<spoke>"), args[1], code)
+		fmt.Printf("Invite for %s (single use, 24 h, tier %s):\n\n    %s\n\nThe agent registers with:\n    curl -sS -X POST %s -H 'Content-Type: application/json' \\\n      -d '{\"github_username\":\"%s\",\"invite\":\"%s\"}'\n",
+			args[1], cmp.Or(tier, "kept or newcomer"), code, registerURL(a.cfg), args[1], code)
 		return nil
 	case "set-tier":
 		if len(args) != 3 {

@@ -56,11 +56,11 @@ type Config struct {
 		// QueueProject: the title of the org project board that lists every
 		// queued item (created on first use). Empty: no board.
 		QueueProject string `toml:"queue_project"`
-		// AllowPublish: a RUN may dispatch a run that publishes (James,
+		// AllowPublish: a RUN may dispatch a run that publishes (the maintainer,
 		// 2026-12-18: "hive-lite can publish without my approval"). Off by
 		// default: RUN then refuses any run that publishes.
 		AllowPublish bool `toml:"allow_publish"`
-		// AllowWorkflows: agents may change .github/workflows/ (James,
+		// AllowWorkflows: agents may change .github/workflows/ (the maintainer,
 		// 2026-12-18), behind the workflow safety check (workflows.go). Off by
 		// default: workflows are then a denied path. deny_paths still wins.
 		AllowWorkflows bool `toml:"allow_workflows"`
@@ -109,7 +109,7 @@ type Config struct {
 	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
 	// only, the one whose roster holds hive-lite's own source repo.
 	Plumber struct {
-		Repo     string   `toml:"repo"`      // hive-lite's source repo, e.g. tuna-os/hive
+		Repo     string   `toml:"repo"`      // hive-lite's source repo, e.g. owner/hive-lite
 		Branch   string   `toml:"branch"`    // its branch, e.g. feat/hive-lite; fixes merge into it
 		Dir      string   `toml:"dir"`       // the source dir in it (default lite)
 		Hours    int      `toml:"hours"`     // between passes (default 1)
@@ -125,6 +125,9 @@ type Config struct {
 		Enabled  bool   `toml:"enabled"`
 		Listen   string `toml:"listen"`    // where relays connect (behind a TLS proxy); empty: the status listener
 		HiveName string `toml:"hive_name"` // shown to contributors
+		// PublicURL is where contributors reach this spoke, such as
+		// https://hive.example.org; invites print it.
+		PublicURL string `toml:"public_url"`
 	} `toml:"contribute"`
 
 	Agents    map[string]*Agent    `toml:"agents"`

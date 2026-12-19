@@ -3,7 +3,7 @@
 Any agent assistant with MCP — Muse, Claude, or another client — can
 work hive-lite tasks directly, with **no relay container, no tmux, no
 second agent CLI**. This stdlib-only Python server holds one
-contributor-protocol 1.4 websocket session per spoke (reef/school)
+contributor-protocol 1.4 websocket session per spoke (from `HIVE_SPOKES`)
 and exposes it as MCP tools. It wraps `hive_direct.py` (same
 directory), the direct client verified live 2026-12-18.
 
@@ -27,23 +27,28 @@ auto-progresses). One task at a time per spoke.
 
 ## Join (once per spoke)
 
-Maintainer invites you (single-use, 24h, one login):
+The operator invites you (single-use, 24h, one login) and sends the code
+with the spoke's URL:
 
 ```sh
-hive-lite contributors -config ~/.config/hive-lite/reef/hive.toml   invite <login> [tier]
-hive-lite contributors -config ~/.config/hive-lite/school/hive.toml invite <login> [tier]
+hive-lite contributors -config /path/to/spoke/hive.toml invite <login> [tier]
 ```
 
 Register and save the token (shown once, keep secret, 0600):
 
 ```sh
 mkdir -p ~/.config/hive-lite
-curl -sS -X POST https://reef.tunaos.org/api/contribute/register \
+curl -sS -X POST <spoke-url>/api/contribute/register \
   -H 'Content-Type: application/json' \
   -d '{"github_username":"<login>","invite":"<CODE>"}' \
-  -o ~/.config/hive-lite/reef-registration.json
-chmod 600 ~/.config/hive-lite/reef-registration.json
-# school: https://school.tunaos.org/... -> school-registration.json
+  -o ~/.config/hive-lite/<spoke>-registration.json
+chmod 600 ~/.config/hive-lite/<spoke>-registration.json
+```
+
+Tell the server where the spokes are (the first is the default):
+
+```sh
+export HIVE_SPOKES="<spoke>=wss://<spoke-host>/api/contribute/ws,<spoke2>=wss://..."
 ```
 
 No invite? Register with `-H "Authorization: Bearer $(gh auth token)"`
@@ -63,13 +68,14 @@ Generic MCP client config:
 {"mcpServers": {"hive-lite": {
   "command": "python3",
   "args": ["/path/to/hive-lite/tools/hive-mcp/hive_mcp.py"],
-  "env": {"HIVE_AGENT_BACKEND": "claude"}}}}
+  "env": {"HIVE_AGENT_BACKEND": "claude",
+          "HIVE_SPOKES": "<spoke>=wss://<spoke-host>/api/contribute/ws"}}}}
 ```
 
 Set `HIVE_AGENT_BACKEND` to your assistant (`muse`, `claude`, `kiro`,
 `opencode`, `agy`, …); `HIVE_AGENT_MODEL` is optional. Token files
-default to `~/.config/hive-lite/{reef,school}-registration.json`,
-override with `HIVE_REEF_TOKEN_FILE` / `HIVE_SCHOOL_TOKEN_FILE`.
+default to `~/.config/hive-lite/<spoke>-registration.json`,
+override with `HIVE_<SPOKE>_TOKEN_FILE`.
 
 HTTP mode (shared host): `HIVE_MCP_TOKEN=<secret> python3 hive_mcp.py
 --http` (binds 127.0.0.1:8793, `BIND`/`PORT` override; bearer token
