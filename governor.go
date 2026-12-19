@@ -356,7 +356,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		g.deciderOn() && g.cfg.Intake.Decision != "" && hasLabel(is.Labels, g.cfg.Intake.Decision) {
 		// Triage said a person must decide first. The decider decides on
 		// the maintainer's behalf; only what it escalates reaches them
-		// (James, 2026-12-18).
+		// (the maintainer, 2026-12-18).
 		b.Stage, b.DecideWhy = StNeedsHuman, triageDecision
 	}
 	if (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady) && pr != nil && !g.running(b.ID) {
@@ -534,6 +534,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
 			log.Printf("%s: PR #%d conflicts with its base and has no checks: conflict round", b.ID, pr.Number)
+			if b.LastError == errBaseMerged && b.Retries >= gc.MaxRetries {
+				return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
+			}
 			b.LastError = conflictMark(pr.Head.SHA)
 			return fix(&Feedback{Why: "conflict"})
 		}

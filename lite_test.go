@@ -1861,6 +1861,8 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9005", `maintainer said "close this audit" and "5\""`, true},
 		{"issuecomment-9002", "the maintainer approved closing it", false},
 		{"issuecomment-9002", "a user asked to close it", true},
+		{"issuecomment-9002", "a user (not a maintainer) commented on the decision", true},
+		{"issuecomment-9002", "not a maintainer, but the owner approved", false},
 		{"issuecomment-4242", "the maintainer approved", false},
 		{"issuecomment-9003", "Maintainer states the preview half is merged", false}, // an agent, as the owner
 		{"issuecomment-9003", "a contributor agent reported the preview half merged", true},
@@ -2070,15 +2072,15 @@ func TestAgentOrderSpreadsAndFallsBack(t *testing.T) {
 	ro := r.a.roles
 	names := []string{"a", "b", "c", "d", "free"}
 	ro.used = map[string]time.Time{"a": time.Now(), "c": time.Now().Add(-time.Hour)}
-	if got := strings.Join(ro.order(names), ","); got != "c,a" {
+	if got := strings.Join(ro.order("worker", names), ","); got != "c,a" {
 		t.Errorf("order %q, want c,a (b has no key, d no login, free is a fallback)", got)
 	}
 	ro.cool["a"], ro.cool["c"] = time.Now().Add(time.Hour), time.Now().Add(time.Hour)
-	if got := strings.Join(ro.order(names), ","); got != "free" {
+	if got := strings.Join(ro.order("worker", names), ","); got != "free" {
 		t.Errorf("all main agents cooling: order %q, want free", got)
 	}
 	t.Setenv("LITE_TEST_UNSET_KEY", "k")
-	if got := strings.Join(ro.order(names), ","); got != "b" {
+	if got := strings.Join(ro.order("worker", names), ","); got != "b" {
 		t.Errorf("b set up: order %q, want b", got)
 	}
 	states := map[string]string{}
@@ -3661,6 +3663,18 @@ func TestDiscussionMarksBotComments(t *testing.T) {
 	}
 }
 
+func TestNonMaintainerCommentMarkedAndHinted(t *testing.T) {
+	var sb strings.Builder
+	writeComments(&sb, []Comment{{ID: 5, Body: "hi", User: User{"fizzy"}, AuthorAssociation: "NONE"}})
+	if !strings.Contains(sb.String(), "fizzy (not a maintainer; association: none)") {
+		t.Errorf("no marker: %s", sb.String())
+	}
+	n := rejectedNote("evidence does not check out: comment \"issuecomment-5\": the claim says a maintainer wrote it, but fizzy is none")
+	if !strings.Contains(n, "(maintainer)") {
+		t.Errorf("no hint: %s", n)
+	}
+}
+
 // A fix round that changes nothing parks for the decider at once, keeping
 // the worker's reason and the "(last feedback: ci)" marker.
 func TestFixNoChangeParksForDecider(t *testing.T) {
@@ -4018,6 +4032,40 @@ func TestTriageResearchesMaintainerIssues(t *testing.T) {
 	}
 }
 
+// GitHub keeps calling a PR dirty (stale mergeability, or work that already
+// landed) although the base is already merged into its head. The conflict
+// round finds nothing to merge; those rounds must count toward max_retries and
+// then park the bead instead of cycling forever (hive-lite#34).
+func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "")
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "") // base is in the head now; GitHub still says dirty, no checks
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+6; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if b.Retries < r.a.cfg.Governor.MaxRetries {
+				t.Fatalf("parked after %d retries: %+v", b.Retries, b)
+			}
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason does not say the base is merged in: %+v", b)
+			}
+			return
+		}
+	}
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
 // GitHub refused the merge for a reason the next tick cannot change (a
 // ruleset counting an older failed run of a required check): the merge
 // waits mergeRetryWait before it asks again. installer#442 was refused 202
@@ -4041,5 +4089,30 @@ func TestRefusedMergeWaitsBeforeRetrying(t *testing.T) {
 	}
 	if b := r.bead(t, 7); !strings.HasPrefix(b.LastError, "merge: ") || b.BackoffUntil <= time.Now().Unix() {
 		t.Fatalf("refusal not recorded with a wait: %+v", b)
+	}
+}
+
+// A role named in roles.in_order tries its agents in the order listed,
+// skipping cooling ones, instead of spreading least recently used first
+// (James 2026-12-19: claude-b falls back to Gemini, then Muse).
+func TestAgentOrderInOrderRole(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Agents = map[string]*Agent{
+		"claude-b": {Name: "claude-b"}, "gemini": {Name: "gemini"}, "muse": {Name: "muse"},
+		"free": {Name: "free", Fallback: true},
+	}
+	r.a.cfg.Roles.InOrder = []string{"worker"}
+	ro := r.a.roles
+	names := []string{"claude-b", "gemini", "muse", "free"}
+	ro.used = map[string]time.Time{"claude-b": time.Now(), "gemini": time.Now().Add(-time.Minute)}
+	if got := strings.Join(ro.order("worker", names), ","); got != "claude-b,gemini,muse" {
+		t.Errorf("in order: %q, want claude-b,gemini,muse", got)
+	}
+	if got := strings.Join(ro.order("reviewer", names), ","); got != "muse,gemini,claude-b" {
+		t.Errorf("reviewer is not in_order, spreads LRU: %q", got)
+	}
+	ro.cool["claude-b"] = time.Now().Add(time.Hour)
+	if got := strings.Join(ro.order("worker", names), ","); got != "gemini,muse" {
+		t.Errorf("claude-b cooling: %q, want gemini,muse", got)
 	}
 }
