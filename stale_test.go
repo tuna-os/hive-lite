@@ -34,7 +34,7 @@ func TestLeftPRsAreCarriedOn(t *testing.T) {
 	add(57, "renovate[bot]", "renovate/z", "Closes #9", old)          // a bot's
 	add(58, "boss", "feat/w", "Closes #10", old, r.a.cfg.Labels.Hold) // held
 	add(59, "boss", "feat/v", "no issue named here", old)             // nothing to attach it to
-	r.a.cfg.Governor.MaxOpenPRs = 1                                   // carrying on adds no PR: the cap does not stop it
+	r.a.cfg.Governor.MaxOpenPRs = 1                                   // under the cap: carry on
 	r.tick(t)
 
 	b := r.bead(t, 7)
@@ -73,5 +73,34 @@ func TestLeftPRIssue(t *testing.T) {
 		if got, _ := leftPRIssue(body); got != want {
 			t.Errorf("%q: %d, want %d", body, got, want)
 		}
+	}
+}
+
+// A carried-on PR is one of hive-lite's: at the repo's PR cap nothing more is
+// carried on (tunaOS reached 6 against its cap of 3 on 2026-12-19).
+func TestCarryOnRespectsPRCap(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.MaxOpenPRs = 1
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // hive-lite opens its own PR: the repo is at its cap
+	if r.bead(t, 7).PR == 0 {
+		t.Fatal("setup: no PR of hive-lite's")
+	}
+	sh(t, r.remote, "git", "update-ref", "refs/pull/55/head", "main")
+	p := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "feat: x", Body: "Closes #8"}, State: "open"}}
+	p.Head.Ref, p.Head.SHA, p.Base.Ref = "feat/x", "abc", "main"
+	p.Head.Repo = &struct {
+		FullName string `json:"full_name"`
+	}{"o/r"}
+	p.User, p.UpdatedAt = User{"boss"}, time.Now().Add(-72*time.Hour)
+	r.fk.mu.Lock()
+	r.fk.issues[8] = &Issue{Number: 8, Title: "issue", Body: "x", State: "open"}
+	r.fk.prs[55] = p
+	r.fk.mu.Unlock()
+	r.tick(t)
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	if r.fk.prs[55].State != "open" {
+		t.Fatal("a left PR was carried on at the PR cap")
 	}
 }
