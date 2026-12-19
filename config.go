@@ -134,7 +134,7 @@ type Config struct {
 	Providers map[string]*Provider `toml:"providers"`
 
 	Sandbox struct {
-		Engine    string `toml:"engine"` // podman | local
+		Engine    string `toml:"engine"` // podman | kube | local
 		Image     string `toml:"image"`
 		Network   string `toml:"network"`    // podman --network
 		ProxyHost string `toml:"proxy_host"` // how a sandbox reaches the proxy
@@ -146,6 +146,14 @@ type Config struct {
 		// local engine only: run agents as this uid/gid (0 = unchanged)
 		UID uint32 `toml:"uid"`
 		GID uint32 `toml:"gid"`
+		// Kube: engine "kube" runs each session as a Kubernetes Job in the
+		// daemon's namespace (tuna-os/hive#378), bounded by its quota.
+		Kube struct {
+			Claim          string `toml:"claim"`           // PVC holding data_dir, mounted at data_dir in the daemon
+			CacheClaim     string `toml:"cache_claim"`     // PVC holding cache_dir, mounted at cache_dir
+			Node           string `toml:"node"`            // nodeSelector kubernetes.io/hostname (the claims are node-local)
+			ServiceAccount string `toml:"service_account"` // for the session pods (none: the namespace default)
+		} `toml:"kube"`
 	} `toml:"sandbox"`
 
 	Proxy struct {
@@ -457,9 +465,13 @@ func (c *Config) validate() error {
 		if c.Sandbox.Image == "" {
 			return fmt.Errorf("sandbox.image is required for engine podman")
 		}
+	case "kube":
+		if c.Sandbox.Image == "" || c.Sandbox.Kube.Claim == "" {
+			return fmt.Errorf("sandbox.image and sandbox.kube.claim are required for engine kube")
+		}
 	case "local":
 	default:
-		return fmt.Errorf("sandbox.engine %q: podman | local", c.Sandbox.Engine)
+		return fmt.Errorf("sandbox.engine %q: podman | kube | local", c.Sandbox.Engine)
 	}
 	return nil
 }
@@ -469,6 +481,12 @@ func (c *Config) runTimeout() time.Duration {
 }
 
 func (c *Config) mode() string { return c.Governor.AutonomyMode }
+
+// containerized: agents run in the runner image (podman or a Kubernetes
+// Job), with HOME at sandboxHome.
+func (c *Config) containerized() bool {
+	return c.Sandbox.Engine == "podman" || c.Sandbox.Engine == "kube"
+}
 
 // openPRCap is the PR cap for repo: its own max_open_prs_repo entry, else
 // max_open_prs.
