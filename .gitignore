@@ -1,2 +1,4 @@
 /lite
 /hive-lite
+__pycache__/
+*.pyc

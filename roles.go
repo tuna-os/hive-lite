@@ -908,7 +908,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errInfra, err)
 	}
-	base := ref
+	base := ref // the default branch
 	if pr != nil {
 		if ref, err = r.git.PRRef(ctx, b.Repo, pr); err != nil {
 			return nil, err
@@ -944,8 +944,11 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
 	}
 	if pr != nil {
-		diff, commits := wt.RangeDiff(ctx, base)
-		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, pr.Head.Ref, base, trunc(pr.Body, 4000))
+		// the PR's own change is against its base, which is not always the
+		// default branch (tuna-os/hive#395 targets v4); the mirror fetches
+		// every branch, so the base ref is there
+		diff, commits := wt.RangeDiff(ctx, pr.Base.Ref)
+		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, pr.Head.Ref, base, pr.Base.Ref, trunc(pr.Body, 4000))
 		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil {
 			s.WriteString(ciNote(ci))
 		}
@@ -955,7 +958,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		if b.VerdictBody != "" {
 			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(b.VerdictBody, 6000))
 		}
-		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), base, fence(trunc(diff, 60000)))
+		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), pr.Base.Ref, fence(trunc(diff, 60000)))
 	}
 	var errs []string
 	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling

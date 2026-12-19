@@ -5046,3 +5046,41 @@ func TestCommitLogIsBounded(t *testing.T) {
 		t.Fatal("a short list changed")
 	}
 }
+
+// tuna-os/hive#395 targets v4, not the default branch: the decider's diff and
+// commit list must cover only the PR's own commits.
+func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	// v4 is the PR's current head; the PR then gains one commit of its own
+	dir := filepath.Join(t.TempDir(), "other")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", pr.Head.Ref, r.remote, dir)
+	sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/v4")
+	if err := os.WriteFile(filepath.Join(dir, "own.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "the-prs-own-commit")
+	sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/"+pr.Head.Ref)
+	pr.Base.Ref = "v4"
+	if _, err := r.a.roles.Decide(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(log)
+	var dec string
+	for _, p := range strings.Split(string(b), "=====") {
+		if strings.Contains(p, "You decide on behalf of the maintainer") {
+			dec = p
+		}
+	}
+	if !strings.Contains(dec, "the-prs-own-commit") || !strings.Contains(dec, "own.txt") || !strings.Contains(dec, "## Diff (v4...HEAD)") {
+		t.Fatalf("decider prompt lacks the PR's own change against its base:\n%s", dec)
+	}
+	commits := dec[strings.Index(dec, "## Commits"):strings.Index(dec, "## Diff")]
+	if n := strings.Count(commits, "\n") - 4; n != 1 { // heading, two fences, blank
+		t.Fatalf("commit list covers %d commits, want only the PR's own:\n%s", n, commits)
+	}
+}
