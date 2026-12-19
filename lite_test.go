@@ -4721,11 +4721,32 @@ func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 }
 
 func TestDeciderToldRunCap(t *testing.T) {
-	if n := runsNote(maxRuns); !strings.Contains(n, "2 of 2") || !strings.Contains(n, "RUN is unavailable") {
-		t.Fatalf("spent note: %q", n)
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "matrix")
+	pr := r.fk.onlyPR()
+	prompt := func(used int) string {
+		os.Remove(log)
+		b := r.bead(t, 7)
+		b.RunsUsed = used
+		// The ruling (or its refusal) does not matter here: only the prompt does.
+		_, _ = r.a.roles.Decide(context.Background(), b, r.fk.issues[7], &pr.PRState)
+		raw, _ := os.ReadFile(log)
+		for _, p := range strings.Split(string(raw), "=====") {
+			if strings.Contains(p, "You decide on behalf of the maintainer") {
+				return p
+			}
+		}
+		t.Fatalf("no decider prompt at RunsUsed=%d", used)
+		return ""
 	}
-	if n := runsNote(1); !strings.Contains(n, "1 of 2") || strings.Contains(n, "unavailable") {
-		t.Fatalf("open note: %q", n)
+	if p := prompt(1); !strings.Contains(p, "RUNs used: 1 of 2") || strings.Contains(p, "No RUNs remain") {
+		t.Fatalf("open prompt:\n%s", p)
+	}
+	if p := prompt(maxRuns); !strings.Contains(p, "RUNs used: 2 of 2") || !strings.Contains(p, "No RUNs remain") {
+		t.Fatalf("spent prompt:\n%s", p)
 	}
 	if !strings.Contains(deciderRules, "at most 2 RUNs") {
 		t.Fatal("deciderRules omits the RUN cap")
