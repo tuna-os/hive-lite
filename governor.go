@@ -517,9 +517,6 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		if b.Retries >= gc.MaxRetries {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
-			if fb.Why == "conflict" {
-				why = fmt.Sprintf("%d conflict rounds did not converge; if each found nothing to merge: %s (at %s)", b.Retries, errBaseMerged, short(pr.Head.SHA))
-			}
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
@@ -935,12 +932,6 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			return nil
 		}
 		if errors.Is(err, errConflict) {
-			if b.BaseMergedSHA == pr.Head.SHA && b.Retries >= g.cfg.Governor.MaxRetries {
-				// GitHub keeps calling a head dirty that holds its base: more
-				// rounds change nothing, a person looks at it
-				g.escalate(ctx, b, fmt.Sprintf("%s (%d rounds at %s); GitHub still refuses the merge", errBaseMerged, b.Retries, short(pr.Head.SHA)))
-				return nil
-			}
 			// approved, but it conflicts with the base: a conflict round, then
 			// the normal gate (CI and review of the merged head)
 			if baseMerged {

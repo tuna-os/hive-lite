@@ -67,8 +67,7 @@ CREATE TABLE IF NOT EXISTS beads (
     plumb TEXT NOT NULL DEFAULT '',                 -- a CI run the decider asked for (RUN), as JSON
     runs_used INTEGER NOT NULL DEFAULT 0,           -- RUNs since the last reset (they use no ruling)
     wait_until INTEGER NOT NULL DEFAULT 0,          -- unix time a WAIT_UNTIL ruling wakes
-    wait_then TEXT NOT NULL DEFAULT '',             -- what to check when wait_until arrives
-    base_merged_sha TEXT NOT NULL DEFAULT ''        -- head at which a conflict round found the base already merged in
+    wait_then TEXT NOT NULL DEFAULT ''              -- what to check when wait_until arrives
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -176,7 +175,6 @@ type Bead struct {
 	RunsUsed                         int    // RUNs since the last reset; they use no ruling
 	WaitUntil                        int64  // unix time a WAIT_UNTIL ruling wakes
 	WaitThen                         string // what to check when wait_until arrives
-	BaseMergedSHA                    string // head at which a conflict round found the base already merged in
 }
 
 func openStore(path string) (*Store, error) {
@@ -210,7 +208,7 @@ func migrate(db *sql.DB) error {
 	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='beads'`).Scan(&ddl); err != nil {
 		return err
 	}
-	if strings.Contains(ddl, "wait_until") && strings.Contains(ddl, "base_merged_sha") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") {
+	if strings.Contains(ddl, "wait_until") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") {
 		return nil
 	}
 	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
@@ -286,14 +284,14 @@ func (s *Store) Close() error { return s.db.Close() }
 
 const beadCols = `id, external_ref, title, stage, COALESCE(owner_role,''), COALESCE(lease_expires_at,0), COALESCE(pr_number,0), retries, updated_at,
  repo, issue, head_sha, review_sha, verdict, verdict_body, ci_handled_sha, human_review_id, author_agent, backoff_until, last_error, escalated, posted_review_sha,
- decide_why, decisions, direction, direction_pending, plumb, runs_used, wait_until, wait_then, base_merged_sha`
+ decide_why, decisions, direction, direction_pending, plumb, runs_used, wait_until, wait_then`
 
 func scanBead(r interface{ Scan(...any) error }) (*Bead, error) {
 	b := &Bead{}
 	err := r.Scan(&b.ID, &b.Ref, &b.Title, &b.Stage, &b.OwnerRole, &b.Lease, &b.PR, &b.Retries, &b.Updated,
 		&b.Repo, &b.Issue, &b.HeadSHA, &b.ReviewSHA, &b.Verdict, &b.VerdictBody, &b.CIHandledSHA, &b.HumanReviewID,
 		&b.AuthorAgent, &b.BackoffUntil, &b.LastError, &b.Escalated, &b.PostedReviewSHA,
-		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.WaitUntil, &b.WaitThen, &b.BaseMergedSHA)
+		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.WaitUntil, &b.WaitThen)
 	return b, err
 }
 
@@ -415,10 +413,10 @@ func (s *Store) Save(b *Bead) error {
 	// stage_since moves only when the stage changes (SET reads the old row)
 	_, err := s.db.Exec(`UPDATE beads SET stage_since = CASE WHEN stage != ? THEN ? ELSE stage_since END, title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
-		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, wait_until=?, wait_then=?, base_merged_sha=? WHERE id=?`,
+		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, wait_until=?, wait_then=? WHERE id=?`,
 		b.Stage, b.Updated, b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
-		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.WaitUntil, b.WaitThen, b.BaseMergedSHA, b.ID)
+		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.WaitUntil, b.WaitThen, b.ID)
 	return err
 }
 

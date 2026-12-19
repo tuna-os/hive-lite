@@ -4415,12 +4415,16 @@ func TestMergeGateAlreadyMergedConflictIsBounded(t *testing.T) {
 		r.tick(t)
 	}
 	r.fk.syncHeads(t, r.remote, "success") // base is merged in; CI green; GitHub still refuses
+	mergesBefore := r.fk.merges
 	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
 		r.clearBackoff(t)
 		r.tick(t)
 		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
 			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
 				t.Fatalf("reason does not say the base is merged in: %+v", b)
+			}
+			if n := r.fk.merges - mergesBefore; n > 2*r.a.cfg.Governor.MaxRetries+2 {
+				t.Fatalf("%d merge attempts before parking; want a bounded number", n)
 			}
 			return
 		}
