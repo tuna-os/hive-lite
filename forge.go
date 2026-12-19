@@ -410,16 +410,16 @@ func (f *Forge) IssueComments(ctx context.Context, repo string, n int) ([]Commen
 	return cs, err
 }
 
-// CheckLog returns the tail of an Actions job log (check run id == job id).
+// CheckLog returns an excerpt of an Actions job log (check run id == job id).
 func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
 		return ""
 	}
-	s, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, c.ID), 12000)
+	s, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, c.ID), 8<<20)
 	if err != nil {
 		return ""
 	}
-	return s
+	return failureExcerpt(s, 12000)
 }
 
 // Renamed reports a repo configured under a name GitHub no longer uses.

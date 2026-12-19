@@ -5084,3 +5084,26 @@ func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
 		t.Fatalf("commit list covers %d commits, want only the PR's own:\n%s", n, commits)
 	}
 }
+
+func TestFailureExcerptKeepsEarlyError(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; i < 50; i++ {
+		fmt.Fprintf(&sb, "setup line %d\n", i)
+	}
+	sb.WriteString("[00:00:28] FAILURE kde-buildstream.bst:qt/qtdeclarative.bst: Running commands\n")
+	sb.WriteString("/usr/lib/libexec/qlalr: error while loading shared libraries: libQt6Core.so.6\n")
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&sb, "cleanup %d\n", i)
+	}
+	log := sb.String()
+	if strings.Contains(tail(log, 2500), "FAILURE") {
+		t.Fatal("fixture: tail should miss the error")
+	}
+	got := failureExcerpt(log, 2500)
+	if !strings.Contains(got, "FAILURE kde-buildstream.bst:qt/qtdeclarative.bst") || !strings.Contains(got, "cleanup 399") {
+		t.Fatalf("excerpt lacks error or tail:\n%s", got)
+	}
+	if len(got) > 2500 {
+		t.Fatalf("over budget: %d", len(got))
+	}
+}
