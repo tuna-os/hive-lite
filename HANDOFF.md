@@ -181,10 +181,9 @@ If the pilot proves out, hive-lite's sessions could move to it later. That would
 ## Deploys are manual until the open fixes merge (2026-12-19 07:40)
 
 - **`hive-lite-deploy.timer` is stopped.** After #30 merged, it rebuilt `main` and dropped the unmerged fixes from school.
-- **Both spokes run the `combined` branch** (00da217, 2026-12-19 11:25): `main` (which now has #36 and #41, and #24, #26 and #37 written by hive-lite itself) plus #25, #27, #28, #40 and #44 (carry-on counts against the PR cap). `scratchpad/merge-seq5.sh` merges them in order as CI turns green, rebasing a PR when the one before it leaves `lite_test.go` conflicting.
-- **After each merge:** rebuild `combined` from `origin/main` plus whatever is still unmerged, then deploy it (school: `~/.local/bin/hive-lite`; reef: image import plus `kubectl set image`).
-- **When all of them are in `main`:** `systemctl --user start hive-lite-deploy.timer`. The deployer then covers school; reef still needs the image step.
-- **Then set:** `[roles] in_order = ["worker", "reviewer"]` with lists starting claude-b, agy-gemini, muse-spark, muse-ember (#27), and `[contribute] public_url` on both spokes (#28).
+- **Both spokes run `main` plus #25** (b62ed61, 2026-12-19 12:25). #27, #28, #36, #40, #41 and #44 have merged; `scratchpad/merge-seq5.sh` merges #25 and this PR when CI turns green.
+- **After #25 merges:** `systemctl --user start hive-lite-deploy.timer`. The deployer then covers school; reef still needs the image step (image import plus `kubectl set image`, and the tag in dotfiles `home-k3s/hive-lite/reef.yaml`).
+- **Applied 2026-12-19 12:25:** `[roles] in_order = ["worker", "reviewer"]`, worker and reviewer lists starting claude-b, agy-gemini, muse-spark, muse-ember (James: "Claude b should fallback to Gemini then muse"), and `[contribute] public_url` on both spokes. reef's config lives in the Secret `hive-lite-reef-files`; keep `~/.config/hive-lite/reef/hive.toml` in step for `cutover-reef.sh to-host`.
 
 ## reef runs in Kubernetes (since 2026-12-19 07:15 UTC, tuna-os/hive#378)
 
