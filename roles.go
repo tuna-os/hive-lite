@@ -103,7 +103,7 @@ podman, KVM or GPU, and no CI artifacts.
 // envNote describes the runner image (deploy/Containerfile.runner) to an
 // agent that runs in it; a local-engine agent gets nothing, as its host varies.
 func (r *Roles) envNote() string {
-	if r.cfg.Sandbox.Engine != "podman" {
+	if !r.cfg.containerized() {
 		return ""
 	}
 	return "\n" + sandboxEnv
