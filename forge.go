@@ -410,16 +410,60 @@ func (f *Forge) IssueComments(ctx context.Context, repo string, n int) ([]Commen
 	return cs, err
 }
 
-// CheckLog returns the tail of an Actions job log (check run id == job id).
+// CheckLog returns what a failed Actions job (check run id == job id) tells:
+// its annotations (the ::error lines, which can be far from the log's end),
+// then the tail of its log without the trailing post-job cleanup.
 func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
 		return ""
 	}
-	s, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, c.ID), 12000)
-	if err != nil {
+	return f.JobLog(ctx, repo, c.ID, 12000)
+}
+
+// JobLog is a job's annotations followed by the last n bytes of its log, cut
+// before the post-job cleanup steps, which say nothing about a failure.
+func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string {
+	var anns []struct {
+		Level   string `json:"annotation_level"`
+		Title   string `json:"title"`
+		Message string `json:"message"`
+		Path    string `json:"path"`
+		Line    int    `json:"start_line"`
+	}
+	var out strings.Builder
+	if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/check-runs/%d/annotations?per_page=30", repo, id), nil, &anns) == nil {
+		for _, a := range anns {
+			if a.Level == "notice" {
+				continue
+			}
+			fmt.Fprintf(&out, "[%s] %s", a.Level, trunc(strings.TrimSpace(a.Title+" "+a.Message), 1000))
+			if a.Path != "" && a.Path != ".github" {
+				fmt.Fprintf(&out, " (%s:%d)", a.Path, a.Line)
+			}
+			out.WriteString("\n")
+		}
+	}
+	raw, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, id), 256<<10)
+	if err != nil && out.Len() == 0 {
 		return ""
 	}
-	return s
+	l := tail(trimCleanup(raw), n)
+	if out.Len() == 0 {
+		return l
+	}
+	return "Annotations:\n" + out.String() + "\nLog:\n" + l
+}
+
+// trimCleanup drops the post-job steps ("Post job cleanup", "Post Run ...")
+// at the end of a job log, so a tail of it reaches the failing step.
+func trimCleanup(log string) string {
+	lines := strings.Split(log, "\n")
+	for i, l := range lines {
+		if strings.Contains(l, "Post job cleanup") || strings.Contains(l, "##[group]Post Run ") {
+			return strings.TrimRight(strings.Join(lines[:i], "\n"), "\n")
+		}
+	}
+	return log
 }
 
 // Renamed reports a repo configured under a name GitHub no longer uses.

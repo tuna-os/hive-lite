@@ -5084,3 +5084,14 @@ func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
 		t.Fatalf("commit list covers %d commits, want only the PR's own:\n%s", n, commits)
 	}
 }
+
+func TestTrimCleanupDropsPostJobLines(t *testing.T) {
+	in := "2026 build\n2026 ::error::emerge failed\n2026 ##[group]Post Run actions/checkout\n2026 x\n2026 ##[group]Post job cleanup.\n2026 y\n"
+	got := trimCleanup(in)
+	if got != "2026 build\n2026 ::error::emerge failed" {
+		t.Fatalf("got %q", got)
+	}
+	if trimCleanup("a\nb") != "a\nb" {
+		t.Fatal("log without cleanup must be unchanged")
+	}
+}
