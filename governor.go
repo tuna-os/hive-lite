@@ -678,7 +678,15 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			return errors.New("MERGE refused: workflow safety check: " + strings.Join(findings, "; "))
 		}
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
-			return errors.New("MERGE refused: a workflow change needs the reviewer's and the workflow security review's approval of this head")
+			// the gate passed but this head lacks both reviews: send it to
+			// them, and the merge gate merges it once both approve. Refusing
+			// spent two rulings on escape-hatch#238 (2026-12-19).
+			b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
+			b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, 0, 0
+			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body+"\n\nIt changes a workflow, so it merges once the reviewer and the workflow security review approve this head.")
+			unpark()
+			log.Printf("%s: decider MERGE of a workflow change: to the reviews first", b.ID)
+			return nil
 		}
 		// The ruling is the maintainer's approval of this head.
 		b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""

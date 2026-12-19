@@ -196,3 +196,44 @@ func TestWorkflowLowRiskScopesGoToTheReview(t *testing.T) {
 		}
 	}
 }
+
+// escape-hatch#238 (2026-12-19 04:05, 04:11): the decider ruled MERGE on a
+// workflow PR whose head had passed the gate but not yet both reviews, and
+// the MERGE was refused, twice, each time a ruling spent. A MERGE ruling
+// on such a head sends it to the reviews; the merge gate merges it once
+// both approve.
+func TestWorkflowMergeRulingGoesToTheReviews(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".github", "workflows", "ci.yml"), []byte(wfBase), 0o644)
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "ci")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	good := strings.Replace(wfBase, "          echo hi\n", "          echo hi\n          pytest -n auto\n", 1)
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat)
+case "$p" in
+*"You are the security reviewer"*) echo '{"verdict":"APPROVE","summary":"no workflow risk"}' ;;
+*"You are the independent reviewer"*) echo '{"verdict":"APPROVE","summary":"looks right"}' ;;
+*) printf '%s' "$GOOD" > .github/workflows/ci.yml; echo '{"summary":"Changed the CI workflow."}' ;;
+esac`}
+	r.a.cfg.Agents["fake"].Env["GOOD"] = good
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Run pytest in parallel", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker
+	r.fk.syncHeads(t, r.remote, "success")
+	b := r.bead(t, 7)
+	pr := r.fk.onlyPR()
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "ship it"}); err != nil {
+		t.Fatalf("a MERGE ruling on an unreviewed workflow head failed instead of going to the reviews: %v", err)
+	}
+	r.a.store.Save(b)
+	for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("not merged after both reviews: %+v", b)
+	}
+}
