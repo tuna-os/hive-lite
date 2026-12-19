@@ -54,6 +54,7 @@ type fakeGH struct {
 	merges                           int              // merge attempts
 	conflict                         bool             // merges are refused: the PR conflicts with its base
 	issuesOff                        bool             // creating an issue gets 410: the repo has issues turned off
+	archived                         bool             // the repo is archived: writes get 403
 	baseMoved                        int              // the next merges are refused: "Base branch was modified"
 	headMoved                        int              // the next merges are refused: 409 "Head branch was modified"
 	queued                           []string         // node ids enqueued
@@ -204,6 +205,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		out(rules)
 	case len(seg) == 2 && seg[0] == "branches" && r.Method == "GET":
 		out(map[string]any{"name": seg[1], "protected": false})
+	case p == "/issues" && r.Method == "POST" && f.archived:
+		w.Header().Set("X-RateLimit-Remaining", "4999") // a real 403, not a rate limit
+		http.Error(w, `{"message":"Repository was archived so is read-only."}`, 403)
 	case p == "/issues" && r.Method == "POST" && f.issuesOff:
 		http.Error(w, `{"message":"Issues has been disabled in this repository."}`, 410)
 	case p == "/issues" && r.Method == "POST":
@@ -4936,4 +4940,30 @@ func TestRejectedNoteMergeRefused(t *testing.T) {
 	if !strings.Contains(n, "MERGE that hive-lite refused") || !strings.Contains(n, "grants new write permission: actions") {
 		t.Fatalf("note = %q", n)
 	}
+}
+
+// An archived target repo answers 403 to new issues; the follow-up goes to the
+// source repo and the ruling goes through (hive#197 -> tuna-os/lifafa failed
+// three rulings on 2026-12-19).
+func TestFollowUpForArchivedRepoIsFiledInSource(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
+	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
+	other := r.fk.addRepo("o/other")
+	other.archived = true
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Split work", Body: "needs o/other", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.clearBackoff(t)
+	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Rest belongs in o/other.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"follow_ups":[{"repo":"o/other","title":"Part A","body":"Do A","actionable":true}]}`
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StClosed {
+		t.Fatalf("the ruling did not go through: %+v", b)
+	}
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	for _, is := range r.fk.issues {
+		if is.Title == "Part A" && strings.Contains(is.Body, "This belongs in o/other") {
+			return
+		}
+	}
+	t.Fatal("follow-up not filed in the source repo")
 }

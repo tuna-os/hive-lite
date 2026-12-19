@@ -1142,11 +1142,12 @@ func (g *Governor) fileFollowUps(ctx context.Context, b *Bead, d *Decision) ([]f
 		}
 		n, err := g.forge.CreateIssue(ctx, d.RunID, targetRepo, title, body, labels)
 		var he *HTTPError
-		if err != nil && !strings.EqualFold(targetRepo, b.Repo) && errors.As(err, &he) && he.Status == 410 {
-			// The target repo has issues turned off (tuna-os/athens, 2026-12-19:
-			// brussels#287's ruling failed on it every tick). File the work in
-			// the source repo, saying where it belongs, so it is still tracked.
-			body = fmt.Sprintf("This belongs in %s, which has issues turned off, so it is tracked here.\n\n%s", targetRepo, body)
+		if err != nil && !strings.EqualFold(targetRepo, b.Repo) && errors.As(err, &he) && (he.Status == 410 || he.Status == 403 && strings.Contains(strings.ToLower(he.Body), "archived")) {
+			// The target repo takes no issues: issues turned off (410,
+			// tuna-os/athens: brussels#287's ruling failed every tick) or the
+			// repo is archived (403, tuna-os/lifafa: hive#197). File the work
+			// in the source repo, saying where it belongs, so it is tracked.
+			body = fmt.Sprintf("This belongs in %s, which takes no issues (turned off or archived), so it is tracked here.\n\n%s", targetRepo, body)
 			if n, err = g.forge.CreateIssue(ctx, d.RunID, b.Repo, title, body, labels); err == nil {
 				g.store.SetFollowUp(b.Repo, fp, n, b.Repo, b.Issue)
 				filed = append(filed, filedFollowUp{Repo: b.Repo, Number: n, Title: title, Actionable: f.Actionable})
