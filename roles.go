@@ -1047,12 +1047,13 @@ type Evidence struct {
 }
 
 var (
-	refRE      = regexp.MustCompile(`^(?:([\w.-]+/[\w.-]+))?#(\d+)$`)
-	fileLineRE = regexp.MustCompile(`^(.+?)(?::(\d+)(?:-\d+)?)?$`)
-	mergedRE   = regexp.MustCompile(`(?i)\bmerged\b`)
-	unmergedRE = regexp.MustCompile(`(?i)\b(not|never|un)[ -]?merged\b`)
-	passRE     = regexp.MustCompile(`(?i)\b(pass(es|ed)?|green|succe(ss|eded|eds))\b`)
-	failRE     = regexp.MustCompile(`(?i)\b(fail(s|ed|ing|ure)?|red)\b`)
+	allDigitsRE = regexp.MustCompile(`^\d+$`)
+	refRE       = regexp.MustCompile(`^(?:([\w.-]+/[\w.-]+))?#(\d+)$`)
+	fileLineRE  = regexp.MustCompile(`^(.+?)(?::(\d+)(?:-\d+)?)?$`)
+	mergedRE    = regexp.MustCompile(`(?i)\bmerged\b`)
+	unmergedRE  = regexp.MustCompile(`(?i)\b(not|never|un)[ -]?merged\b`)
+	passRE      = regexp.MustCompile(`(?i)\b(pass(es|ed)?|green|succe(ss|eded|eds))\b`)
+	failRE      = regexp.MustCompile(`(?i)\b(fail(s|ed|ing|ure)?|red)\b`)
 
 	commentRefRE = regexp.MustCompile(`(?:issuecomment-|^)(\d{3,})$`)
 	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv|decid|decision)`)
@@ -1139,6 +1140,9 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		}
 		e.URL = fmt.Sprintf("%s/%s/commit/%s", gh, b.Repo, e.Ref)
 	case "pr", "issue":
+		if allDigitsRE.MatchString(e.Ref) {
+			e.Ref = "#" + e.Ref
+		}
 		m := refRE.FindStringSubmatch(e.Ref)
 		if m == nil {
 			return `not a reference like "#123" or "owner/repo#123"`, nil
