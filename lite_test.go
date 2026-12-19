@@ -4463,8 +4463,8 @@ func TestMergedOpenIssueNeverBlindlyDispatchesWorker(t *testing.T) {
 			if name == "budget-exhausted" && (b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions) {
 				t.Fatalf("not escalated with the budget kept: %+v", b)
 			}
-			if name == "after-direct" && b.Direction != "" && b.Decisions == 0 && b.DecideWhy == "" {
-				t.Fatalf("the decider was not asked: %+v", b)
+			if name == "after-direct" && (b.PR != 0 || b.Stage == StPROpen || (b.Decisions == 0 && b.DecideWhy == "")) {
+				t.Fatalf("a worker opened a PR or the decider was not asked: %+v", b)
 			}
 		})
 	}
