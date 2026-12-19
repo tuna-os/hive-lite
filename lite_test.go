@@ -3546,3 +3546,37 @@ func TestDiscussionMarksBotComments(t *testing.T) {
 		t.Fatalf("bot comment not marked:\n%s", out)
 	}
 }
+
+// A fix round that changes nothing parks for the decider at once, keeping
+// the worker's reason and the "(last feedback: ci)" marker.
+func TestFixNoChangeParksForDecider(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.checks[pr.Head.SHA] = "failure"
+	b := r.bead(t, 7)
+	b.Retries, b.BackoffUntil, b.HeadSHA, b.CIHandledSHA = 1, 0, pr.Head.SHA, "none"
+	b.LastError = errNoChange.Error() + "; the agent said: the failing check is unrelated"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	b = r.bead(t, 7)
+	p, _ := os.ReadFile(plog)
+	if b.Decisions != 1 || !strings.Contains(string(p), "the failing check is unrelated") || !strings.Contains(string(p), "(last feedback: ci)") {
+		t.Fatalf("decider not asked at once with the worker's reason: %+v", b)
+	}
+	// a new head clears a stale no-change
+	b.Stage, b.HeadSHA, b.DecideWhy = StPROpen, "old", ""
+	b.LastError = errNoChange.Error()
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.checks[pr.Head.SHA] = "success"
+	r.tick(t)
+	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) {
+		t.Fatalf("stale no-change kept: %q", b.LastError)
+	}
+}
