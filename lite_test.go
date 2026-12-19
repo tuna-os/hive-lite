@@ -2137,6 +2137,8 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{ID: 9101, Body: "Needs a decision.", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "CONTRIBUTOR"},
 		{ID: 9102, Body: "Ruling: stays open.\n\n<!-- hive-decider -->", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "NONE"},
 		{ID: 9103, Body: "Needs a decision.\n\n-- hive: backend=claude model=x", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "NONE"},
+		{ID: 9104, Body: "🐝 **hive-lite ruled, on the maintainer's behalf: DIRECT.** Do X.", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "CONTRIBUTOR"},
+		{ID: 9105, Body: "🐝 hive-lite triage: this needs the maintainer's decision, A or B?", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "NONE"},
 		{ID: 9005, Body: `Use "ok" on the 5" screen; close this audit.`, User: User{"owner"}, AuthorAssociation: "OWNER"},
 		{ID: 9006, Body: `- comment issuecomment-1: Everything merged (#42, #55, #59); next step "run the filer"`, User: User{"owner"}, AuthorAssociation: "OWNER"},
 	}
@@ -2191,6 +2193,12 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9101", "the maintainer approved this", false},
 		{"issuecomment-9102", "the maintainer approved this", false},
 		{"issuecomment-9101", `the bot's note: "fabricated quote"`, false},
+		// hive-lite's own comments talk about the maintainer; a claim crediting the bot passes
+		{"issuecomment-9104", "hive-lite's earlier ruling, on the maintainer's behalf, directed the worker to X", true},
+		{"issuecomment-9105", "hive-lite's triage bot asked the maintainer to choose between A and B", true},
+		{"issuecomment-9104", "the maintainer approved X", false},
+		{"issuecomment-9104", "the maintainer approved X, as the hive bot noted", false},
+		{"issuecomment-9003", "the owner decided X", false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
 		err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)

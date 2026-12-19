@@ -1126,6 +1126,20 @@ func claimsMaintainer(claim string) bool {
 	return strongMaintainerRE.MatchString(notMaintainerRE.ReplaceAllString(claim, " "))
 }
 
+var (
+	botLoginRE = regexp.MustCompile(`(?i)\[bot\]$`)
+	// maintainerActsRE: the maintainer as the one who acted or spoke.
+	maintainerActsRE = regexp.MustCompile(`(?i)\b(maintainer|owner)s?(['’]s (own )?(word|approval|decision|comment|ruling))?\s+(has |had |also )?(approved|decided|wrote|said|commented|ruled|confirmed|agreed|directed|chose|asked|posted)\b`)
+)
+
+// creditsBot reports whether a claim about a bot account's comment says the
+// bot or an agent wrote it, without presenting it as the maintainer's own word.
+// Mentioning the maintainer is then fine: hive-lite's own comments are about
+// the maintainer's decision.
+func creditsBot(claim, login string) bool {
+	return botLoginRE.MatchString(login) && agentWordRE.MatchString(claim) && !maintainerActsRE.MatchString(claim)
+}
+
 var strongMaintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv)`)
 
 func fence(s string) string { return strings.ReplaceAll(s, "```", "``\u200b`") }
@@ -1291,7 +1305,7 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		if found == nil {
 			return "no such comment on this issue or its PR", nil
 		}
-		if claimsMaintainer(e.Claim) && !writer(found.AuthorAssociation) {
+		if claimsMaintainer(e.Claim) && !writer(found.AuthorAssociation) && !creditsBot(e.Claim, found.User.Login) {
 			return fmt.Sprintf("the claim says a maintainer wrote it, but %s is %s", found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
 		}
 		if agentSigRE.MatchString(found.Body) && !agentWordRE.MatchString(e.Claim) {
