@@ -1,0 +1,4 @@
+go test fuzz v1
+string("GET /v1/models")
+string("GET")
+string("/v1/models")

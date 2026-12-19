@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("on: workflow_call\njobs:\n  p:\n    steps:\n      - uses: docker/build-push-action@v6\n        with:\n          push: true\n")
