@@ -216,7 +216,8 @@ hive-lite can check before it acts. A ruling whose evidence does not check out i
 - {"kind": "comment", "ref": "issuecomment-<id>", "claim": "..."}: a comment on this issue or its PR
   (the Discussion lists each comment's id). Any claim that a maintainer approved or decided
   something must cite their comment this way. Put words you rely on in double quotes in the
-  claim; they must appear in the comment. A comment the Discussion marks as an agent's (earlier
+  claim; they must appear in the comment verbatim, and every quote mark must be balanced (use
+  no stray or nested double quotes). A comment the Discussion marks as an agent's (earlier
   rulings and directions included) is cited as one: begin the claim with "An agent's comment:".
 - {"kind": "check", "ref": "<check run name>", "claim": "passed" | "failed"}: a CI check on the PR
   head (or the default branch when there is no PR), with its real result.
@@ -1062,7 +1063,6 @@ var (
 	// <!-- hive:… --> markers (docs#906), or hive-lite's own marker.
 	agentWordRE = regexp.MustCompile(`(?i)\b(agent|bot|hive|decider|automat)`)
 	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]`)
-	quoteRE     = regexp.MustCompile(`"([^"]{4,})"`)
 )
 
 func prNumber(pr *PRState) int {
@@ -1210,9 +1210,9 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 			// Whatever the claim says, it must say an agent wrote it.
 			return fmt.Sprintf("an agent posted this comment from %s's account (it carries an agent signature), and the claim does not say so; say it is an agent's comment, or cite the person's own", found.User.Login), nil
 		}
-		for _, q := range quoteRE.FindAllStringSubmatch(e.Claim, -1) {
-			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q[1])) {
-				return fmt.Sprintf("the comment does not say %q", q[1]), nil
+		for _, q := range claimQuotes(e.Claim) {
+			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q)) {
+				return fmt.Sprintf("the comment does not say %q", q), nil
 			}
 		}
 	case "check":
@@ -1383,4 +1383,21 @@ func (r *Roles) noteBroken(name string, failed bool) {
 		r.broken[name] = 0
 		log.Printf("agent %s: %d backend failures in a row, resting until %s", name, brokenAfter, r.cool[name].UTC().Format(time.RFC3339))
 	}
+}
+
+// claimQuotes returns the quoted phrases of a claim worth checking. Quote
+// characters pair strictly in order (the 1st with the 2nd, the 3rd with the
+// 4th), so a short quote is skipped without shifting the pairing and the prose
+// between two quotes is never taken for a quotation. Curly quotes count as
+// straight ones; an unmatched trailing quote is ignored.
+func claimQuotes(claim string) []string {
+	claim = strings.NewReplacer("\u201c", `"`, "\u201d", `"`).Replace(claim)
+	parts := strings.Split(claim, `"`)
+	var out []string
+	for i := 1; i+1 < len(parts); i += 2 {
+		if len(strings.TrimSpace(parts[i])) >= 4 {
+			out = append(out, parts[i])
+		}
+	}
+	return out
 }
