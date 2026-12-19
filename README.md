@@ -542,6 +542,20 @@ LITE_REAL_PODMAN_IMAGE=localhost/hive-lite-runner:poc CLAUDE_CODE_OAUTH_TOKEN=..
 The suite asserts the exact list of forge writes on the happy path (one PR,
 one review, one merge) so status spam cannot creep back in.
 
+**The decider eval set** (`testdata/decider-eval/`) holds real items the decider fumbled, each
+as the prompt inputs hive-lite builds (issue, comments with their author tags, why it is stuck,
+PR and checks, runs used) and the rulings that would have been right. The model's judgement
+cannot be tested with a fake agent, so the eval runs a real one and costs model calls:
+
+```
+HIVE_LITE_DECIDER_EVAL=1 HIVE_LITE_EVAL_AGENT='claude -p --model claude-opus-5-5 --tools ""' \
+  go test -run 'TestDeciderEval$' -v -timeout 2h
+```
+
+It prints each case's ruling and a score. `HIVE_LITE_EVAL_RULES_FILE` swaps in other rules text
+to compare prompts. `TestDeciderEvalFixtures` runs in the normal suite: every case loads and
+builds a prompt that carries the rules it tests. Add a case when the decider fumbles a new way.
+
 ## Deploy (karnataka, rootless)
 
 See `deploy/hive-lite.service` and `deploy/hive.toml.tuna-os`. It runs as a

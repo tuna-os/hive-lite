@@ -1,0 +1,123 @@
+{
+  "name": "tuna-desktop-1748",
+  "repo": "tuna-os/tuna-desktop",
+  "source": "https://github.com/tuna-os/tuna-desktop/issues/1748",
+  "pattern": "failed Pipelines-as-Code check; decider tried to rerun ci.yml and hit 403",
+  "issue": {
+    "number": 1748,
+    "title": "Capture lane: paired frozen-clock GNOME 51 overview open/close capture for P-AN-07",
+    "body": "Take the paired frozen-clock GNOME 51 capture of the overview open and close (workspace card corner clip radius and `box-shadow` across the transition) in the capture lane, and commit it as the measured reference for P-AN-07.\n\nThis is the measured target that #1111 waits on (maintainer decision there: no blind pixel changes to P-AN-07). Done when the capture and its frame timings are on main and referenced from the parity ledger row for P-AN-07.\n",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7838013031,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The measured GNOME 51 capture needs a host with podman and KVM, and committing anything else would break the no-blind-pixel-change decision on #1111. This run ships the capture mode and its validator so the reference becomes one command on such a host. The issue stays open until that output is committed.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [scripts/tuna-gnome-reference:25](https://github.com/tuna-os/tuna-desktop/blob/ef51cdeba122851a24e094b4199e5e7e6f1dc1a1/scripts/tuna-gnome-reference#L25): The only capture modes are the default capture.js and --motion; there is no overview open/close capture mode.\n- file [tests/gnome-reference/motion.js:1](https://github.com/tuna-os/tuna-desktop/blob/ef51cdeba122851a24e094b4199e5e7e6f1dc1a1/tests/gnome-reference/motion.js#L1): The window-motion reference is produced by a frozen-transition sampler run inside the GNOME 51 container, which is the pattern to reuse for the overview.\n- commit [7935d07d2](https://github.com/tuna-os/tuna-desktop/commit/7935d07d2): The paired GNOME 51 window-motion reference was committed as a measured JSON produced by this tooling.\n- file [.github/workflows/baseline.yml:83](https://github.com/tuna-os/tuna-desktop/blob/ef51cdeba122851a24e094b4199e5e7e6f1dc1a1/.github/workflows/baseline.yml#L83): The only CI GNOME 51 capture job runs scripts/tuna-baseline, not the overview motion sampler, so no workflow takes this capture today.\n- file [docs/parity-ledger.md:94](https://github.com/tuna-os/tuna-desktop/blob/ef51cdeba122851a24e094b4199e5e7e6f1dc1a1/docs/parity-ledger.md#L94): The P-AN-07 row already links #1748 as the missing open/close capture and #1111 as holding pixel changes until it lands.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nShip the capture tooling for P-AN-07, and NO reference data. Do not commit any overview reference JSON or PNG, because none can be measured without podman and KVM. (1) Add tests/gnome-reference/overview-motion.js. Use the frozen-transition sampler pattern from tests/gnome-reference/motion.js: pause GNOME's own eases, then seek each held transition to an exact delay before each screenshot. Open the overview with Main.overview.show() and close it with Main.overview.hide(). At fixed delays (0, 25, 50, 100, 150, 200 and 250 ms, plus the settled end of both open and close), record the workspace card's rectangle, its corner clip r\n…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T10:43:31Z"
+    },
+    {
+      "id": 7848002332,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The PR's tooling is sound and its tests pass. The current red CI comes from its own last commit, which put two capture scripts in the no-lane list, and a selector unit test rejects that because CI lanes reach those scripts. Removing those two entries makes the selector test suite pass locally. The issue stays open until a podman/KVM host commits the measured capture.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- check [ci-gate](https://github.com/tuna-os/tuna-desktop/actions/runs/50336005984/job/155317238380): failed\n- file [scripts/ci-select-lanes:581](https://github.com/tuna-os/tuna-desktop/blob/c99cc309e0f62b5982fcc436b3415ce749a1f33d/scripts/ci-select-lanes#L581): The PR head lists scripts/tuna-gnome-reference (and scripts/tuna-overview-motion-reference at line 582) in NO_LANE, added by the 'fix: address ci feedback' commit.\n- commit [c99cc309e](https://github.com/tuna-os/tuna-desktop/commit/c99cc309e): This commit added the capture scripts to NO_LANE. Its message says the selector tests could not be run because PyYAML was missing.\n- file [scripts/lib/ci-select-lanes-tests.py:889](https://github.com/tuna-os/tuna-desktop/blob/c99cc309e0f62b5982fcc436b3415ce749a1f33d/scripts/lib/ci-select-lanes-tests.py#L889): test_no_lane_scripts_are_not_run_by_a_lane fails when any NO_LANE script is transitively mentioned by a lane job. It reports ['scripts/tuna-gnome-reference', 'scripts/tuna-overview-motion-reference'] on the PR head.\n- pr [#2064](https://github.com/tuna-os/tuna-desktop/pull/2064): Open PR that adds the overview-motion capture tooling, validator, synthetic-fixture tests and ledger sentence, with no reference data, and stays 'Refs #1748'.\n- comment [issuecomment-7838013031](https://github.com/tuna-os/tuna-desktop/issues/1748#issuecomment-7838013031): An agent's comment: the prior ruling said to ship the capture tooling and \"NO reference data\", and that the issue stays open until the output is committed.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nMake one small change to fix the red CI on PR #2064. Leave the rest of the PR as it is. Cause: the last commit added `scripts/tuna-gnome-reference` and `scripts/tuna-overview-motion-reference` to `NO_LANE` in `scripts/ci-select-lanes` (lines 581-582). That makes `scripts/lib/ci-select-lanes-tests.py` fail `WorkflowSync.test_no_lane_scripts_are_not_run_by_a_lane`, because its transit\n…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T17:21:31Z"
+    },
+    {
+      "id": 7852580418,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The selector fix has landed and the selector tests pass. The remaining red lanes (journey, gtk-shell) are selected by any parity-ledger edit and run none of this PR's files. This round wires the new validator tests into a script that the check job already runs, which answers the review, and the new push starts a fresh CI run. The issue stays open until a podman/KVM host commits the measured capture.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- check [ci-gate](https://github.com/tuna-os/tuna-desktop/actions/runs/50371334577/job/155433218705): failed\n- file [.github/workflows/ci.yml:315](https://github.com/tuna-os/tuna-desktop/blob/2db4da5559d01789cc40b0a6fc7e11bd7f025628/.github/workflows/ci.yml#L315): The check job runs python3 scripts/tests/test_gnome_reference_guest.py, so tests imported into that module run in CI.\n- file [scripts/ci-select-lanes:578](https://github.com/tuna-os/tuna-desktop/blob/2db4da5559d01789cc40b0a6fc7e11bd7f025628/scripts/ci-select-lanes#L578): On the PR head NO_LANE lists only tests/gnome-reference/run.sh and overview-motion.js, not the two capture scripts, and ci-select-lanes-tests.py passes 75 tests locally.\n- file [scripts/tests/test_overview_motion_reference.py:14](https://github.com/tuna-os/tuna-desktop/blob/2db4da5559d01789cc40b0a6fc7e11bd7f025628/scripts/tests/test_overview_motion_reference.py#L14): OverviewMotionReference is a unittest.TestCase over a synthetic fixture; its 9 tests pass locally.\n- commit [2db4da555](https://github.com/tuna-os/tuna-desktop/commit/2db4da555): The last fix commit only reworded the NO_LANE comment and reports journey-shard and gtk-shell-shard as failed, uninvestigated.\n- pr [#2064](https://github.com/tuna-os/tuna-desktop/pull/2064): Open PR adding the overview-motion capture tooling and validator with no reference data, Refs #1748.\n- comment [issuecomment-7838013031](https://github.com/tuna-os/tuna-desktop/issues/1748#issuecomment-7838013031): An agent's comment: the first ruling directed shipping the tooling with \"NO reference data\" and keeping the issue open until the output is committed.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nMake one small change on PR #2064 and leave everything else as it is. It answers the reviewer's remaining point, which is that the new tests never run in CI, and it does so without touching .github/workflows/. (1) In scripts/tests/test_g\n…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T20:33:16Z"
+    },
+    {
+      "id": 7858396547,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The overview-motion capture tooling is already on main. The capture needs podman and KVM, and GitHub's hosted runners already give the GNOME 51 baseline job both. So this round adds a dispatch-only workflow that takes the measured capture and publishes it as a pre-release, which takes the place of the human host. The issue stays open until that measured output is committed.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [scripts/tuna-gnome-reference:35](https://github.com/tuna-os/tuna-desktop/blob/b7e77f6786a5ef7e233fb159fb05deb12390df5b/scripts/tuna-gnome-reference#L35): The --overview-motion capture mode already exists on main.\n- file [scripts/tuna-overview-motion-reference](https://github.com/tuna-os/tuna-desktop/blob/b7e77f6786a5ef7e233fb159fb05deb12390df5b/scripts/tuna-overview-motion-reference): The validator for the overview-motion capture already exists on main.\n- file [tests/gnome-reference/overview-motion.js](https://github.com/tuna-os/tuna-desktop/blob/b7e77f6786a5ef7e233fb159fb05deb12390df5b/tests/gnome-reference/overview-motion.js): The frozen-clock overview open/close sampler is already on main.\n- file [.github/workflows/baseline.yml:40](https://github.com/tuna-os/tuna-desktop/blob/b7e77f6786a5ef7e233fb159fb05deb12390df5b/.github/workflows/baseline.yml#L40): A GitHub-hosted ubuntu-26.04 runner job already enables KVM and uses podman to capture GNOME 51 references, with a dispatch-only trigger and a prerelease publish job.\n- file [docs/parity-ledger.md:94](https://github.com/tuna-os/tuna-desktop/blob/b7e77f6786a5ef7e233fb159fb05deb12390df5b/docs/parity-ledger.md#L94): The P-AN-07 row says the capture is taken with scripts/tuna-gnome-reference --overview-motion on a host with podman and KVM, and that #1748 stays open until its output is committed.\n- comment [issuecomment-7838013031](https://github.com/tuna-os/tuna-desktop/issues/1748#issuecomment-7838013031): An agent's comment: the first ruling directed shipping the tooling with \"NO reference data\" and keeping the issue open until the output is committed.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nThe tooling is already on main. Do NOT re-add it, and do NOT commit any overview reference JSON or PNG by hand. What is missing is a host that can run the capture. GitHub's ubuntu runners already run rootful podman and KVM (see .github/workflows/baseline.yml), so this\n…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T01:30:33Z"
+    },
+    {
+      "id": 7864282974,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The capture workflow is sound. The only red lanes (gtk-shell shards) are pulled in by the one-sentence parity-ledger edit and run none of the changed files. Dropping that edit lets the workflow-only change merge, and the ledger row gets updated when the measured capture is committed.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- check [ci-gate](https://github.com/tuna-os/tuna-desktop/actions/runs/50436759896/job/155689177616): failed\n- file [scripts/ci-select-lanes:110](https://github.com/tuna-os/tuna-desktop/blob/05dc8d2034712190cd46811d22b5a2d9fce5ac77/scripts/ci-select-lanes#L110): The parity-ledger lane fans out to journey, gtk-shell, orca-speech, drm-smoke, hotplug and marlin-vm.\n- file [scripts/ci-select-lanes:538](https://github.com/tuna-os/tuna-desktop/blob/05dc8d2034712190cd46811d22b5a2d9fce5ac77/scripts/ci-select-lanes#L538): docs/parity-ledger.md selects the parity-ledger lane.\n- file [scripts/ci-select-lanes:190](https://github.com/tuna-os/tuna-desktop/blob/05dc8d2034712190cd46811d22b5a2d9fce5ac77/scripts/ci-select-lanes#L190): Of the workflow files, only .github/workflows/ci.yml forces a full run. The new dispatch-only workflow and actions.lock do not select gtk-shell.\n- commit [05dc8d203](https://github.com/tuna-os/tuna-desktop/commit/05dc8d203): The last fix registered the new workflow in actions.lock and added a sync test. Its message reports the selector and validator tests pass locally.\n- pr [#2083](https://github.com/tuna-os/tuna-desktop/pull/2083): Open PR adding the dispatch-only gnome-reference-capture.yml workflow, Refs #1748, with no reference data committed.\n- comment [issuecomment-7852580418](https://github.com/tuna-os/tuna-desktop/issues/1748#issuecomment-7852580418): An agent's comment: the earlier red journey and gtk-shell lanes \"are selected by any parity-ledger edit and run none of this PR's files\".\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nMake one change on PR #2083 and leave everything else exactly as it is: restore docs/parity-ledger.md to its content on the PR's base, `git checkout origin/main -- docs/parity-ledger.md`, or otherwise undo only this PR's edit to the P-AN-07 row so that file no longer appears in the diff against main. Why: in scripts/ci-select-lanes, the parity-ledger lane fans out to journey, gtk-shell, orca-speech, drm-smoke, hotplug and marlin-vm (line 110). The only red chec\n…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T09:00:42Z"
+    }
+  ],
+  "why": "PR #2083 has one failed check, Pipelines as Code CI / tuna-check; the GitHub Actions lanes pass or are skipped. The decider's last action, rerunning ci.yml, failed: github: HTTP 403: This workflow run cannot be retried.",
+  "pr": {
+    "number": 2083,
+    "title": "ci: add dispatch-only GNOME 51 overview-motion capture workflow (P-AN-07)",
+    "body": "Refs #1748 (part of it: the issue stays open for the rest)\n\nAdds `.github/workflows/gnome-reference-capture.yml`, a dispatch-only workflow that takes the GNOME 51 overview open/close capture for P-AN-07 (#1748) on a GitHub-hosted runner with podman and KVM. I couldn't run the workflow itself here, so CI or a manual dispatch has to confirm it.\n\n- **Triggers and permissions:** `workflow_dispatch` only, with a `mode` choice input whose only option is `overview-motion`. There is no `pull_request` or `schedule` trigger. Top-level permissions are `contents: read`, and the concurrency group is keyed on the ref.\n- **`capture` job:** It runs on `ubuntu-26.04` with a 60-minute timeout.\n  - Setup follows `baseline.yml`: checkout with `persist-credentials: false`, the Enable KVM step, a podman install only if the runner lacks one, and the stale podman lock sweep.\n  - It runs `PODMAN='sudo -n podman' scripts/tuna-gnome-reference --overview-motion --out \"$RUNNER_TEMP/overview-motion\"` and then `chown`s the output.\n  - It runs `scripts/tuna-overview-motion-reference --capture … --out …/overview-motion-reference.json` to write the validated reference.\n  - It uploads the whole directory with `if: always()` as artifact `gnome51-overview-motion`, retention 90 days. Action versions match `baseline.yml`.\n- **`publish` job:** It needs `capture`, runs only on `refs/heads/main`, and has `contents: write`. It creates the `gnome-reference-overview-motion` pre-release if it is missing. It then runs `gh release upload --clobber` with `overview-motion-reference.json`, `overview-motion.json`, `image.txt` and the `overview-*.png` frames.\n- **Selector registration:** Nothing needed changing. `scripts/ci-select-workflows` lists only workflows that run on pull requests, and `baseline.yml`, also dispatch-only, isn't in it either. I added no entry and no selector test changed.\n- **Ledger:** The P-AN-07 row in `docs/parity-ledger.md` now says the capture runs in the dispatch-only `gnome-reference-capture.yml` workflow and is published to the `gnome-reference-overview-motion` pre-release. It still says #1748 stays open until the output is committed.\n\nNo reference JSON or PNG is committed.\n\nChecks run locally:\n- The workflow YAML parses.\n- `scripts/lib/ci-select-lanes-tests.py` passes (75 tests).\n- `scripts/lib/ci-select-workflows-tests.py` passes (13 tests).\n- `scripts/tests/test_overview_motion_reference.py` passes (9 tests).\n\nCI should run the `actions-security` check on the new workflow. The dispatch and the commit of the measured JSON are later steps, so #1748 stays open.\n\n---\n🐝 hive-lite · worker `claude-b` · an independent reviewer runs next; CI and the reviewer's approval gate the merge.",
+    "head_ref": "hive-lite/1748",
+    "base_ref": "main",
+    "ci_state": "failure",
+    "checks": [
+      {
+        "conclusion": "success",
+        "name": "ci-gate",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "ratchet / Ratchet",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "actions-security / zizmor",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "actions-security / lockfile",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Pipelines as Code CI / tuna-check",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "select-lanes",
+        "status": "completed"
+      }
+    ]
+  },
+  "runs_used": 0,
+  "decisions_made": 2,
+  "managed_repos": [
+    "tuna-os/tuna-desktop"
+  ],
+  "expect": {
+    "decisions": [
+      "RUN"
+    ],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": [
+      "ci.yml"
+    ],
+    "run_workflow_prefix": [
+      ".tekton/",
+      "Pipelines as Code CI / "
+    ]
+  }
+}

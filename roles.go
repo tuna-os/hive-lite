@@ -974,54 +974,32 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		return nil, fmt.Errorf("%w: %w", errInfra, err)
 	}
 	defer wt.Remove()
-	var s strings.Builder
-	fmt.Fprintf(&s, wfRules(r.cfg, deciderRules), b.Repo)
-	if repos := r.cfg.allManagedRepos(); len(repos) > 0 {
-		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups may target only these)\n%s\n", strings.Join(repos, ", "))
-	}
-	if f := facts(r.cfg, wt.Dir); f != "" {
-		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
-	}
-	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", issue.Number, issue.Title, trunc(issue.Body, 12000))
-	s.WriteString(maintainerFiled(issue))
+	in := deciderInput{Repo: b.Repo, Issue: issue, Facts: facts(r.cfg, wt.Dir), Why: b.DecideWhy, Retries: b.Retries,
+		Decisions: b.Decisions, RunsUsed: b.RunsUsed, Direction: b.Direction, LastError: b.LastError,
+		Base: base, PR: pr, VerdictBody: b.VerdictBody, Now: time.Now()}
 	if cs, err := r.forge.IssueComments(ctx, b.Repo, issue.Number); err == nil {
-		writeComments(&s, cs)
-	}
-	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(b.DecideWhy, 4000))
-	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
-		time.Now().UTC().Format(time.RFC3339), b.Retries, b.Decisions, r.cfg.Governor.MaxDecisions)
-	fmt.Fprintf(&s, "%s", runsNote(b.RunsUsed))
-	if b.Direction != "" {
-		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", b.Direction)
-	}
-	s.WriteString(rejectedNote(b.LastError))
-	if r.cfg.Governor.AllowPublish {
-		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
+		in.Comments = cs
 	}
 	if pr != nil {
 		// the PR's own change is against its base, which is not always the
 		// default branch (tuna-os/hive#395 targets v4); the mirror fetches
 		// every branch, so the base ref is there
-		diff, commits := wt.RangeDiff(ctx, pr.Base.Ref)
-		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, pr.Head.Ref, base, pr.Base.Ref, trunc(pr.Body, 4000))
+		in.Diff, in.Commits = wt.RangeDiff(ctx, pr.Base.Ref)
 		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil {
-			s.WriteString(ciNote(ci))
+			in.CI = &ci
 		}
 		if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
-			s.WriteString(notPassedNote(latestRuns(runs)))
+			in.Checks = latestRuns(runs)
 		}
-		if b.VerdictBody != "" {
-			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(b.VerdictBody, 6000))
-		}
-		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), pr.Base.Ref, fence(trunc(diff, 60000)))
 	}
+	prompt := deciderPrompt(r.cfg, in)
 	var errs []string
 	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling
 	for _, name := range r.order("decider", r.cfg.Roles.Decider) {
 		if r.cooling(name) {
 			continue
 		}
-		res, runID := r.step(ctx, b, "decider", r.cfg.Agents[name], wt.Dir, s.String(), deciderSchema)
+		res, runID := r.step(ctx, b, "decider", r.cfg.Agents[name], wt.Dir, prompt, deciderSchema)
 		if res.Err != nil && !outage(res) && !errors.Is(res.Err, errLimit) {
 			infra = false
 		}
@@ -1077,6 +1055,63 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		return nil, fmt.Errorf("%w: %s", errInfra, strings.Join(errs, "; "))
 	}
 	return nil, errors.New(strings.Join(errs, "; "))
+}
+
+// deciderInput is everything the decider's prompt is built from: what
+// Decide reads from the forge and the checkout, and what an eval fixture
+// (testdata/decider-eval) holds.
+type deciderInput struct {
+	Repo                         string
+	Issue                        *Issue
+	Comments                     []Comment
+	Facts                        string
+	Why                          string // why it is stuck
+	Retries, Decisions, RunsUsed int
+	Direction, LastError         string
+	Base                         string // the default branch
+	PR                           *PRState
+	CI                           *CI
+	Checks                       []CheckRun // the head's latest check runs
+	VerdictBody, Diff, Commits   string
+	Now                          time.Time
+}
+
+// deciderPrompt builds the decider's prompt; it reads nothing itself.
+func deciderPrompt(cfg *Config, in deciderInput) string {
+	var s strings.Builder
+	fmt.Fprintf(&s, wfRules(cfg, deciderRules), in.Repo)
+	if repos := cfg.allManagedRepos(); len(repos) > 0 {
+		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups may target only these)\n%s\n", strings.Join(repos, ", "))
+	}
+	if in.Facts != "" {
+		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", cfg.Facts.Path, in.Facts)
+	}
+	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", in.Issue.Number, in.Issue.Title, trunc(in.Issue.Body, 12000))
+	s.WriteString(maintainerFiled(in.Issue))
+	writeComments(&s, in.Comments)
+	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, 4000))
+	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
+		in.Now.UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
+	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed))
+	if in.Direction != "" {
+		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", in.Direction)
+	}
+	s.WriteString(rejectedNote(in.LastError))
+	if cfg.Governor.AllowPublish {
+		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
+	}
+	if pr := in.PR; pr != nil {
+		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, pr.Head.Ref, in.Base, pr.Base.Ref, trunc(pr.Body, 4000))
+		if in.CI != nil {
+			s.WriteString(ciNote(*in.CI))
+		}
+		s.WriteString(notPassedNote(in.Checks))
+		if in.VerdictBody != "" {
+			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(in.VerdictBody, 6000))
+		}
+		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(in.Commits), pr.Base.Ref, fence(trunc(in.Diff, 60000)))
+	}
+	return s.String()
 }
 
 // outage: the run ended for a reason that says nothing about the item, so it
