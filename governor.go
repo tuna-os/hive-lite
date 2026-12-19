@@ -549,6 +549,18 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		return candidate{}, false
 	case "failure":
+		// A required check that failed only because a leg was cancelled
+		// is not the PR's to fix: re-run the run's failed jobs once per
+		// head and wait (hive-lite#45). A second cancellation at the
+		// same head goes to the decider rather than looping.
+		if ids, err := g.forge.CancelledOnlyRuns(ctx, b.Repo, pr.Head.SHA); err == nil && len(ids) > 0 {
+			if strings.HasPrefix(b.LastError, cancelledRerunMark(pr.Head.SHA)) {
+				return g.park(ctx, b, is, pr, fmt.Sprintf("CI on %s failed only through cancelled jobs again after one re-run of run %d; rule whether to re-run, fix, or merge", short(pr.Head.SHA), ids[0]))
+			}
+			if g.rerunCancelled(ctx, b, pr.Head.SHA, ids) {
+				return candidate{}, false
+			}
+		}
 		if b.CIHandledSHA != pr.Head.SHA {
 			return fix(&Feedback{Why: "ci", Checks: ci.Failed})
 		}
@@ -576,6 +588,26 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	b.Stage = StMergeReady
 	return candidate{}, false
+}
+
+// cancelledRerunMark records "the cancelled-only run at this head was
+// already re-run once" in last_error (hive-lite#45).
+func cancelledRerunMark(sha string) string { return "cancelled-only CI re-run @" + sha }
+
+// rerunCancelled re-runs the failed (cancelled) jobs of ids once, records
+// the mark for this head, and waits mergeRetryWait for the result.
+func (g *Governor) rerunCancelled(ctx context.Context, b *Bead, sha string, ids []int64) bool {
+	for _, id := range ids {
+		if err := g.forge.Rerun(ctx, "", b.Repo, id); err != nil {
+			log.Printf("%s: re-run cancelled-only run %d: %v", b.ID, id, err)
+			return false
+		}
+		log.Printf("%s: re-ran cancelled-only CI run %d on %s", b.ID, id, short(sha))
+	}
+	b.Stage = StPROpen
+	b.LastError = fmt.Sprintf("%s (run %d)", cancelledRerunMark(sha), ids[0])
+	b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
+	return true
 }
 
 // queuedMark records "enqueued at this head, at this time" in last_error.
@@ -1059,6 +1091,23 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				b.Stage, b.LastError, b.Retries, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0, 0 // approved: only the conflict is left
 			} else if err != nil {
 				log.Printf("%s: merge: %v", b.ID, err)
+				// Refused over a required check that failed only through
+				// cancelled jobs: re-run once per head instead of
+				// retrying the merge (hive-lite#45). A second refusal
+				// after that re-run escalates rather than looping.
+				if strings.Contains(err.Error(), "Required status check") {
+					if ids, cerr := g.forge.CancelledOnlyRuns(ctx, repo, p.Head.SHA); cerr == nil && len(ids) > 0 {
+						if strings.HasPrefix(b.LastError, cancelledRerunMark(p.Head.SHA)) {
+							g.escalate(ctx, b, fmt.Sprintf("merge refused over a required check on %s that failed only through cancelled jobs, again after one re-run of run %d: %v", short(p.Head.SHA), ids[0], err))
+							_ = g.store.Save(b)
+							break
+						}
+						if g.rerunCancelled(ctx, b, p.Head.SHA, ids) {
+							_ = g.store.Save(b)
+							break
+						}
+					}
+				}
 				b.LastError = "merge: " + err.Error()
 				// GitHub refused for a reason the next tick cannot change (a
 				// failing required check, a ruleset): wait instead of asking

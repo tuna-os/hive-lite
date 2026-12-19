@@ -46,21 +46,22 @@ type fakeGH struct {
 	required  []string          // checks the default branch requires (a ruleset)
 	rulesErr  bool              // reading the rules fails
 	next      int
-	writes    []string         // every non-GET, in order
-	closed    map[int]string   // closed issues -> state_reason
-	mq        bool             // repo requires a merge queue
-	ruleset   string           // merges are refused with this ruleset message
-	merges    int              // merge attempts
-	conflict  bool             // merges are refused: the PR conflicts with its base
-	baseMoved int              // the next merges are refused: "Base branch was modified"
-	headMoved int              // the next merges are refused: 409 "Head branch was modified"
-	queued    []string         // node ids enqueued
-	timeline  map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
-	runs      []WorkflowRun    // Actions runs, newest first
-	boards    []string         // org project boards (ids)
-	fullName  string           // the repo's name on GitHub, if renamed
-	prAuthor  map[int]string   // PR number -> author login (default the App)
-	minted    []map[string]any // scoped installation tokens asked for
+	writes    []string                   // every non-GET, in order
+	closed    map[int]string             // closed issues -> state_reason
+	mq        bool                       // repo requires a merge queue
+	ruleset   string                     // merges are refused with this ruleset message
+	merges    int                        // merge attempts
+	conflict  bool                       // merges are refused: the PR conflicts with its base
+	baseMoved int                        // the next merges are refused: "Base branch was modified"
+	headMoved int                        // the next merges are refused: 409 "Head branch was modified"
+	queued    []string                   // node ids enqueued
+	timeline  map[int]string             // issue -> state of a PR that refers to it ("open" | "closed")
+	runs      []WorkflowRun              // Actions runs, newest first
+	boards    []string                   // org project boards (ids)
+	fullName  string                     // the repo's name on GitHub, if renamed
+	prAuthor  map[int]string             // PR number -> author login (default the App)
+	minted    []map[string]any           // scoped installation tokens asked for
+	runJobs   map[int64][]map[string]any // run id -> jobs, when a test sets them
 }
 
 func newFake() *fakeGH {
@@ -120,6 +121,9 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(http.StatusCreated)
+	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "jobs" && f.runJobs != nil:
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		out(map[string]any{"total_count": len(f.runJobs[id]), "jobs": f.runJobs[id]})
 	case len(seg) >= 3 && seg[0] == "actions" && seg[1] == "runs":
 		id, _ := strconv.ParseInt(seg[2], 10, 64)
 		for _, run := range f.runs {
@@ -339,6 +343,12 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
 		case "matrix-no-lint-red": // the required check never reports; another check the PR broke failed
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
+		case "cancelled-leg": // aggregate required check failed only because a leg was cancelled (hive-lite#45)
+			url := "https://github.com/o/r/actions/runs/42/job/"
+			runs = append(runs,
+				CheckRun{ID: 11, Name: "Recipe compliance", Status: "completed", Conclusion: "failure", DetailsURL: url + "11"},
+				CheckRun{ID: 12, Name: "Recipe compliance (gnome)", Status: "completed", Conclusion: "success", DetailsURL: url + "12"},
+				CheckRun{ID: 13, Name: "Recipe compliance (niri)", Status: "completed", Conclusion: "cancelled", DetailsURL: url + "13"})
 		case "rerun-red": // passed once, then a re-run failed
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "success"})
@@ -3991,6 +4001,39 @@ func TestRefusedMergeWaitsBeforeRetrying(t *testing.T) {
 	}
 	if b := r.bead(t, 7); !strings.HasPrefix(b.LastError, "merge: ") || b.BackoffUntil <= time.Now().Unix() {
 		t.Fatalf("refusal not recorded with a wait: %+v", b)
+	}
+}
+
+// hive-lite#45: a required check whose aggregate failed only because a
+// leg was cancelled gets one re-run of the run's failed jobs per head,
+// not a CI fix round; a second cancellation at the same head parks for
+// the decider instead of re-running again.
+func TestCancelledLegRerunOncePerHead(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.required = []string{"Recipe compliance"}
+	r.fk.runJobs = map[int64][]map[string]any{42: {
+		{"id": 11, "name": "Recipe compliance", "status": "completed", "conclusion": "failure"},
+		{"id": 12, "name": "Recipe compliance (gnome)", "status": "completed", "conclusion": "success"},
+		{"id": 13, "name": "Recipe compliance (niri)", "status": "completed", "conclusion": "cancelled"},
+	}}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker
+	r.fk.syncHeads(t, r.remote, "cancelled-leg")
+	r.tick(t) // cancelled-only: re-run, no fix round
+	reruns := strings.Count(strings.Join(r.fk.writes, "\n"), "POST /actions/runs/42/rerun-failed-jobs")
+	if reruns != 1 {
+		t.Fatalf("%d re-runs, want 1; writes: %v", reruns, r.fk.writes)
+	}
+	if b := r.bead(t, 7); b.Stage == StFixing || b.Retries != 0 || !strings.HasPrefix(b.LastError, "cancelled-only CI re-run @") {
+		t.Fatalf("cancelled leg sent to a fix round or unrecorded: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t) // still cancelled-only at the same head: decider, no second re-run
+	if reruns := strings.Count(strings.Join(r.fk.writes, "\n"), "POST /actions/runs/42/rerun-failed-jobs"); reruns != 1 {
+		t.Fatalf("%d re-runs after second cancellation, want 1", reruns)
+	}
+	if b := r.bead(t, 7); b.Decisions == 0 && b.Stage != StNeedsHuman {
+		t.Fatalf("second cancellation did not park for the decider: %+v", b)
 	}
 }
 
