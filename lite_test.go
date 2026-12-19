@@ -3480,3 +3480,54 @@ func TestDeciderSeesWhyItsRunCouldNotStart(t *testing.T) {
 		t.Fatalf("note: %q", n)
 	}
 }
+
+// tuna-os/hive-lite#1 (filed by hive-lite's own scan): the allowlist was a
+// plain prefix match on the raw path, and the proxy (a bare http.Server)
+// cleans nothing, so `/v1/messages/../../admin/keys` passed as
+// `/v1/messages` and reached the upstream with the daemon's real key.
+// A path that is not canonical is refused before the allowlist.
+func TestProxyRefusesPathTraversal(t *testing.T) {
+	hits := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		io.WriteString(w, `{}`)
+	}))
+	defer up.Close()
+	r := newRig(t, "auto-merge", "X_KEY=k")
+	prov := &Provider{Name: "x", Upstream: up.URL, KeyEnv: "X_KEY", Auth: "bearer", Allow: []string{"POST /v1/messages"}}
+	px := httptest.NewServer(r.a.proxy)
+	defer px.Close()
+	r.a.store.Ensure("o/r", 1, "x", "u")
+	r.a.store.StartRun(&Run{ID: "run1", Bead: "o/r#1", Role: "worker", Agent: "x"})
+	tok, _, revoke := r.a.proxy.Grant("run1", "o/r", prov)
+	defer revoke()
+	status := func(path string) int {
+		req, _ := http.NewRequest("POST", px.URL+path, strings.NewReader("{}"))
+		req.URL.Opaque = path // send the path exactly as written
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, p := range []string{
+		"/p/x/v1/messages/../../admin/keys",
+		"/p/x/v1/messages/..%2f..%2fadmin",
+		"/p/x/v1/messages%2F..%2F..%2Fadmin",
+		"/p/x/v1/messages/./../admin",
+		"/p/x/v1//messages",
+		"/p/x/v1/messages/..",
+	} {
+		if s := status(p); s != http.StatusForbidden {
+			t.Errorf("%s: %d, want 403", p, s)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("%d traversal requests reached the upstream", hits)
+	}
+	if s := status("/p/x/v1/messages"); s != 200 || hits != 1 {
+		t.Fatalf("the allowed path: %d, hits %d", s, hits)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	pathpkg "path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,6 +111,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny(g.runID, g.repo, "run is not granted provider "+provName)
 		return
 	}
+	if !canonical(path, r.URL.RawPath) {
+		// tuna-os/hive-lite#1: /v1/messages/../../admin passed a prefix
+		// allowlist and reached the upstream with the real key
+		deny(g.runID, g.repo, "path is not canonical (.., ., //, or an encoded slash)")
+		return
+	}
 	if !allowed(g.prov.Allow, r.Method, path) {
 		deny(g.runID, g.repo, "not in allowlist")
 		return
@@ -174,6 +181,23 @@ func (a activityReader) Read(b []byte) (int, error) {
 		a.g.last.Store(time.Now().UnixNano())
 	}
 	return n, err
+}
+
+// canonical: the path is what path.Clean makes of it (no "..", ".", or
+// empty segments; one trailing slash allowed) and carries no encoded slash
+// or dot, so the path the allowlist checks is the path the upstream serves.
+func canonical(p, raw string) bool {
+	if p == "" || p[0] != '/' {
+		return false
+	}
+	if l := strings.ToLower(raw); strings.Contains(l, "%2f") || strings.Contains(l, "%2e") || strings.Contains(l, "%5c") {
+		return false
+	}
+	q := p
+	if len(q) > 1 {
+		q = strings.TrimSuffix(q, "/")
+	}
+	return pathpkg.Clean(q) == q
 }
 
 func allowed(rules []string, method, path string) bool {
