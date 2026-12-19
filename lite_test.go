@@ -4428,3 +4428,44 @@ func TestMergedOpenIssueGoesToDeciderFirst(t *testing.T) {
 		t.Fatalf("the decider was not asked: %+v", b)
 	}
 }
+
+// Whatever the bead carries into a merged-open state (an earlier DIRECT
+// ruling, or an exhausted ruling budget), it goes to the decider or a person,
+// never to a blind next-part worker.
+func TestMergedOpenIssueNeverBlindlyDispatchesWorker(t *testing.T) {
+	for _, name := range []string{"after-direct", "budget-exhausted"} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", "WORKER_PARTIAL=1"))
+			defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
+			nextPartGrace = 0
+			approvedPR(t, r)
+			for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
+				r.tick(t)
+			}
+			b := r.bead(t, 7)
+			if b.Stage != StMerged {
+				t.Fatalf("not merged: %+v", b)
+			}
+			if name == "after-direct" {
+				b.Direction = "do the rest"
+			} else {
+				b.Decisions = r.a.cfg.Governor.MaxDecisions
+			}
+			r.a.store.Save(b)
+			for i := 0; i < 2; i++ {
+				r.tick(t)
+				r.clearBackoff(t)
+			}
+			b = r.bead(t, 7)
+			if strings.HasPrefix(b.LastError, nextPartMark) {
+				t.Fatalf("a worker was dispatched blindly: %+v", b)
+			}
+			if name == "budget-exhausted" && (b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions) {
+				t.Fatalf("not escalated with the budget kept: %+v", b)
+			}
+			if name == "after-direct" && b.Direction != "" && b.Decisions == 0 && b.DecideWhy == "" {
+				t.Fatalf("the decider was not asked: %+v", b)
+			}
+		})
+	}
+}

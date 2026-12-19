@@ -435,12 +435,13 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if time.Now().Unix() < b.BackoffUntil {
 			return candidate{}, false
 		}
-		if g.deciderOn() && b.Decisions < gc.MaxDecisions && b.Direction == "" {
+		if g.deciderOn() {
 			// The issue may be left open on purpose (post-merge steps, a
 			// wait, acceptance) or be done already: the decider rules before
 			// any worker starts on a repo where the work may have merged.
 			merged := b.PR
 			b.PR, b.HeadSHA = 0, ""
+			b.Direction, b.DirectionPending = "", false
 			return g.park(ctx, b, is, nil, fmt.Sprintf("PR #%d merged and the issue is still open: is anything left to do (DIRECT), something to run or wait for, or is it done (CLOSE_ISSUE)?", merged))
 		}
 		log.Printf("%s: PR #%d merged and the issue is still open: next part", b.ID, b.PR)
