@@ -517,6 +517,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		if b.Retries >= gc.MaxRetries {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
+			if fb.Why == "conflict" {
+				why = fmt.Sprintf("%d conflict rounds did not converge; if each found nothing to merge: %s (at %s)", b.Retries, errBaseMerged, short(pr.Head.SHA))
+			}
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
@@ -875,7 +878,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 	case "MERGE":
 		// A ruling to merge supersedes any earlier direction: nothing is left
 		// for the worker unless the merge itself needs a conflict round.
-		b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, 0, 0
+		keep := b.Retries
+		if b.LastError != errBaseMerged {
+			keep = 0 // only rounds that found the base already merged survive a ruling
+		}
+		b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, keep, 0
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
 			// the gate passed but this head lacks both reviews: send it to
 			// them, and the merge gate merges it once both approve. Refusing
@@ -1334,7 +1341,14 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				b.LastError = queuedMark(p.Head.SHA)
 			} else if errors.Is(err, errConflict) {
 				log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, b.PR)
-				b.Stage, b.LastError, b.Retries, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0, 0 // approved: only the conflict is left
+				// approved: only the conflict is left. Rounds that found the base
+				// already merged keep counting, or GitHub's stale "dirty" cycles
+				// merge -> conflict round forever.
+				keep := b.Retries
+				if b.LastError != errBaseMerged {
+					keep = 0
+				}
+				b.Stage, b.LastError, b.Retries, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), keep, 0
 			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
 				// handled (re-run, wait, decider park, or CI fix round)
 			} else if err != nil {

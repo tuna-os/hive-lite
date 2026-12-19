@@ -4401,6 +4401,40 @@ func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
+// The same cycle through the merge gate: green and approved, GitHub still
+// refuses with a conflict although the head holds the base (hive-lite#69).
+func TestAlreadyMergedConflictRoundsAreBoundedAtMergeGate(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "")
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+6; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason does not say the base is merged in: %+v", b)
+			}
+			r.fk.mu.Lock()
+			n := r.fk.merges
+			r.fk.mu.Unlock()
+			if n > 3*r.a.cfg.Governor.MaxRetries+3 {
+				t.Fatalf("%d merge attempts", n)
+			}
+			return
+		}
+	}
+	t.Fatalf("never parked: %+v", r.bead(t, 7))
+}
+
 // GitHub refused the merge for a reason the next tick cannot change (a
 // ruleset counting an older failed run of a required check): the merge
 // waits mergeRetryWait before it asks again. installer#442 was refused 202
