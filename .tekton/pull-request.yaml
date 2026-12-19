@@ -1,0 +1,88 @@
+# Pipelines-as-Code: the same checks as .github/workflows/ci.yml's "test" job,
+# run on the tuna-os k3s cluster (namespace pac-tuna-os) instead of a
+# GitHub-hosted runner. PaC reports them as the check "hive-lite-test".
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  name: hive-lite-test
+  annotations:
+    pipelinesascode.tekton.dev/on-event: "[pull_request, push]"
+    pipelinesascode.tekton.dev/on-target-branch: "[main]"
+    pipelinesascode.tekton.dev/cancel-in-progress: "true"
+    pipelinesascode.tekton.dev/max-keep-runs: "5"
+spec:
+  params:
+    - {name: repo_url, value: "{{ repo_url }}"}
+    - {name: revision, value: "{{ revision }}"}
+  taskRunTemplate:
+    serviceAccountName: pac-runner
+  timeouts:
+    pipeline: 40m
+  workspaces:
+    - name: source
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources: {requests: {storage: 2Gi}}
+    - name: cache
+      persistentVolumeClaim: {claimName: go-cache}
+  pipelineSpec:
+    params:
+      - {name: repo_url}
+      - {name: revision}
+    workspaces:
+      - {name: source}
+      - {name: cache}
+    tasks:
+      - name: test
+        workspaces:
+          - {name: source, workspace: source}
+          - {name: cache, workspace: cache}
+        params:
+          - {name: repo_url, value: $(params.repo_url)}
+          - {name: revision, value: $(params.revision)}
+        taskSpec:
+          params:
+            - {name: repo_url}
+            - {name: revision}
+          workspaces:
+            - {name: source}
+            - {name: cache}
+          stepTemplate:
+            workingDir: $(workspaces.source.path)
+            env:
+              - {name: GOMODCACHE, value: $(workspaces.cache.path)/mod}
+              - {name: GOCACHE, value: $(workspaces.cache.path)/build}
+              - {name: GOFLAGS, value: -buildvcs=false}
+              - {name: GOTOOLCHAIN, value: local}
+          steps:
+            - name: clone
+              image: mirror.gcr.io/library/golang:1.26
+              env:
+                - {name: REPO, value: $(params.repo_url)}
+                - {name: REV, value: $(params.revision)}
+              script: |
+                set -eu
+                git init -q .
+                git fetch -q --depth 1 "$REPO" "$REV"
+                git checkout -q FETCH_HEAD
+                git log -1 --oneline
+            - name: gofmt
+              image: mirror.gcr.io/library/golang:1.26
+              script: |
+                set -eu
+                git config --global --add safe.directory "$PWD"
+                out=$(gofmt -l $(git ls-files '*.go' | grep -v '^crux/'))
+                if [ -n "$out" ]; then echo "not gofmt-clean:"; echo "$out"; exit 1; fi
+            - name: vet
+              image: mirror.gcr.io/library/golang:1.26
+              script: go vet ./...
+            - name: test-race
+              image: mirror.gcr.io/library/golang:1.26
+              computeResources:
+                requests: {cpu: "2", memory: 2Gi}
+                limits: {cpu: "6", memory: 6Gi}
+              script: go test -race -count=1 -timeout 25m ./...
+            - name: hive-mcp-tests
+              image: mirror.gcr.io/library/python:3.12-slim
+              script: python3 -m unittest discover -s tools/hive-mcp/tests

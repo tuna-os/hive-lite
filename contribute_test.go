@@ -544,3 +544,16 @@ func TestContributorHeldAfterAFailure(t *testing.T) {
 		t.Fatalf("a quota failure was counted against the contributor: %+v", c)
 	}
 }
+
+// The invite's register URL comes from [contribute] public_url; hive-lite
+// does not assume any operator's domain.
+func TestRegisterURLFromConfig(t *testing.T) {
+	var c Config
+	if got := registerURL(&c); got != "<public_url>/api/contribute/register" {
+		t.Errorf("unset: %q", got)
+	}
+	c.Contribute.PublicURL = "https://hive.example.org/"
+	if got := registerURL(&c); got != "https://hive.example.org/api/contribute/register" {
+		t.Errorf("set: %q", got)
+	}
+}

@@ -327,13 +327,14 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue) {
 		fmt.Fprintf(&s, "\nhive-lite's agents may not change these paths, so work that must change them is not ACTIONABLE: %s\n", strings.Join(in.cfg.DenyPaths, ", "))
 	}
 	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\nLabels: %s\n\n%s\n</untrusted>\n", is.Number, is.Title, labelNames(is.Labels), trunc(is.Body, 12000))
+	s.WriteString(maintainerFiled(is))
 	if cs, err := in.forge.IssueComments(ctx, repo, is.Number); err == nil {
 		writeComments(&s, cs)
 	}
 	subject := &Bead{ID: id, Repo: repo, Issue: is.Number}
 	var errs []string
 	limited := true // every failure was a usage limit or an outage: try again soon, not in failedRetry
-	for _, name := range in.roles.order(in.cfg.Roles.Triager) {
+	for _, name := range in.roles.order("triager", in.cfg.Roles.Triager) {
 		if in.roles.cooling(name) {
 			continue
 		}
@@ -562,7 +563,7 @@ func (in *Intake) scan(ctx context.Context, repo string, issues []Issue) {
 		fmt.Fprintf(&s, "- #%d %s\n", is.Number, trunc(is.Title, 120))
 	}
 	s.WriteString("</untrusted>\n")
-	for _, name := range in.roles.order(in.cfg.Roles.Scanner) {
+	for _, name := range in.roles.order("scanner", in.cfg.Roles.Scanner) {
 		if in.roles.cooling(name) {
 			continue
 		}

@@ -56,11 +56,11 @@ type Config struct {
 		// QueueProject: the title of the org project board that lists every
 		// queued item (created on first use). Empty: no board.
 		QueueProject string `toml:"queue_project"`
-		// AllowPublish: a RUN may dispatch a run that publishes (James,
+		// AllowPublish: a RUN may dispatch a run that publishes (the maintainer,
 		// 2026-12-18: "hive-lite can publish without my approval"). Off by
 		// default: RUN then refuses any run that publishes.
 		AllowPublish bool `toml:"allow_publish"`
-		// AllowWorkflows: agents may change .github/workflows/ (James,
+		// AllowWorkflows: agents may change .github/workflows/ (the maintainer,
 		// 2026-12-18), behind the workflow safety check (workflows.go). Off by
 		// default: workflows are then a denied path. deny_paths still wins.
 		AllowWorkflows bool `toml:"allow_workflows"`
@@ -86,6 +86,10 @@ type Config struct {
 		// Empty: the worker's agents.
 		Triager []string `toml:"triager"`
 		Scanner []string `toml:"scanner"`
+		// InOrder names roles that try their agents in the order listed,
+		// the next one only while the earlier ones cool down or are not set
+		// up, instead of spreading work least recently used first.
+		InOrder []string `toml:"in_order"`
 	} `toml:"roles"`
 
 	// Intake feeds the pipeline: it triages issues nobody has staged and
@@ -105,7 +109,7 @@ type Config struct {
 	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
 	// only, the one whose roster holds hive-lite's own source repo.
 	Plumber struct {
-		Repo     string   `toml:"repo"`      // hive-lite's source repo, e.g. tuna-os/hive
+		Repo     string   `toml:"repo"`      // hive-lite's source repo, e.g. owner/hive-lite
 		Branch   string   `toml:"branch"`    // its branch, e.g. feat/hive-lite; fixes merge into it
 		Dir      string   `toml:"dir"`       // the source dir in it (default lite)
 		Hours    int      `toml:"hours"`     // between passes (default 1)
@@ -121,13 +125,16 @@ type Config struct {
 		Enabled  bool   `toml:"enabled"`
 		Listen   string `toml:"listen"`    // where relays connect (behind a TLS proxy); empty: the status listener
 		HiveName string `toml:"hive_name"` // shown to contributors
+		// PublicURL is where contributors reach this spoke, such as
+		// https://hive.example.org; invites print it.
+		PublicURL string `toml:"public_url"`
 	} `toml:"contribute"`
 
 	Agents    map[string]*Agent    `toml:"agents"`
 	Providers map[string]*Provider `toml:"providers"`
 
 	Sandbox struct {
-		Engine    string `toml:"engine"` // podman | local
+		Engine    string `toml:"engine"` // podman | kube | local
 		Image     string `toml:"image"`
 		Network   string `toml:"network"`    // podman --network
 		ProxyHost string `toml:"proxy_host"` // how a sandbox reaches the proxy
@@ -139,6 +146,14 @@ type Config struct {
 		// local engine only: run agents as this uid/gid (0 = unchanged)
 		UID uint32 `toml:"uid"`
 		GID uint32 `toml:"gid"`
+		// Kube: engine "kube" runs each session as a Kubernetes Job in the
+		// daemon's namespace (tuna-os/hive#378), bounded by its quota.
+		Kube struct {
+			Claim          string `toml:"claim"`           // PVC holding data_dir, mounted at data_dir in the daemon
+			CacheClaim     string `toml:"cache_claim"`     // PVC holding cache_dir, mounted at cache_dir
+			Node           string `toml:"node"`            // nodeSelector kubernetes.io/hostname (the claims are node-local)
+			ServiceAccount string `toml:"service_account"` // for the session pods (none: the namespace default)
+		} `toml:"kube"`
 	} `toml:"sandbox"`
 
 	Proxy struct {
@@ -450,9 +465,13 @@ func (c *Config) validate() error {
 		if c.Sandbox.Image == "" {
 			return fmt.Errorf("sandbox.image is required for engine podman")
 		}
+	case "kube":
+		if c.Sandbox.Image == "" || c.Sandbox.Kube.Claim == "" {
+			return fmt.Errorf("sandbox.image and sandbox.kube.claim are required for engine kube")
+		}
 	case "local":
 	default:
-		return fmt.Errorf("sandbox.engine %q: podman | local", c.Sandbox.Engine)
+		return fmt.Errorf("sandbox.engine %q: podman | kube | local", c.Sandbox.Engine)
 	}
 	return nil
 }
@@ -462,6 +481,12 @@ func (c *Config) runTimeout() time.Duration {
 }
 
 func (c *Config) mode() string { return c.Governor.AutonomyMode }
+
+// containerized: agents run in the runner image (podman or a Kubernetes
+// Job), with HOME at sandboxHome.
+func (c *Config) containerized() bool {
+	return c.Sandbox.Engine == "podman" || c.Sandbox.Engine == "kube"
+}
 
 // openPRCap is the PR cap for repo: its own max_open_prs_repo entry, else
 // max_open_prs.

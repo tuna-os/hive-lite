@@ -1,7 +1,7 @@
 package main
 
 // The maintainer's queue: work only a person can do (a physical machine, a
-// workflow edit, a publishing run, a call only they can make). James,
+// workflow edit, a publishing run, a call only they can make). The maintainer,
 // 2026-12-18: it must reach him, out of the noise of watched repos, and no
 // agent may revisit it until he acts. An escalation assigns the maintainer,
 // @-mentions them, and puts the issue on one org-wide project board. The

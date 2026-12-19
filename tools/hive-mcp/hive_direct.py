@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Direct hive-lite contributor client — no relay container.
 
-Speaks contributor protocol 1.4 (tuna-os/hive-lite contribute_ws.go)
-directly over wss://{reef,school}.tunaos.org/api/contribute/ws using
-only the Python standard library.
+Speaks contributor protocol 1.4 (hive-lite contribute_ws.go) directly
+to each spoke in HIVE_SPOKES, using only the Python standard library:
+
+  HIVE_SPOKES="name=wss://host/api/contribute/ws[,name2=wss://...]"
+
+The first spoke is the default. Each spoke's registration is read from
+HIVE_<NAME>_TOKEN_FILE (default ~/.config/hive-lite/<name>-registration.json).
 
 Registration tokens are read from 0600 JSON files (never argv, never
 logged): {"contributor_id": ..., "registration_token": ...}
@@ -23,12 +27,35 @@ Modes:
 import argparse, base64, hashlib, json, os, socket, ssl, struct, sys, threading, time
 from urllib.parse import urlparse
 
-SPOKES = {
-    "reef": ("wss://reef.tunaos.org/api/contribute/ws",
-             os.environ.get("HIVE_REEF_TOKEN_FILE", os.path.expanduser("~/.config/hive-lite/reef-registration.json"))),
-    "school": ("wss://school.tunaos.org/api/contribute/ws",
-               os.environ.get("HIVE_SCHOOL_TOKEN_FILE", os.path.expanduser("~/.config/hive-lite/school-registration.json"))),
-}
+def parse_spokes(env):
+    """Spokes from HIVE_SPOKES: name -> (websocket URL, registration file)."""
+    out = {}
+    for part in env.get("HIVE_SPOKES", "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, url = part.partition("=")
+        name, url = name.strip(), url.strip()
+        if not name or not url.startswith(("wss://", "ws://")):
+            raise SystemExit(f"hive-mcp: bad HIVE_SPOKES entry {part!r}; want name=wss://host/api/contribute/ws")
+        key = "HIVE_" + name.upper().replace("-", "_") + "_TOKEN_FILE"
+        out[name] = (url, env.get(key, os.path.expanduser(f"~/.config/hive-lite/{name}-registration.json")))
+    return out
+
+
+SPOKES = parse_spokes(os.environ)
+DEFAULT_SPOKE = next(iter(SPOKES), None)
+
+
+def spoke_or_default(spoke):
+    spoke = spoke or DEFAULT_SPOKE
+    if not SPOKES:
+        raise ValueError("no spokes: set HIVE_SPOKES=name=wss://host/api/contribute/ws,...")
+    if spoke not in SPOKES:
+        raise ValueError(f"unknown spoke {spoke!r}; use one of {sorted(SPOKES)}")
+    return spoke
+
+
 REDACT = {"registration_token", "github_token"}
 
 
@@ -172,6 +199,7 @@ class WS:
 
 class Session:
     def __init__(self, spoke, token_file=None, backend=None, model=None):
+        spoke = spoke_or_default(spoke)
         url, default_file = SPOKES[spoke]
         self.spoke, self.url = spoke, url
         self.token = load_token(token_file or default_file)
@@ -375,7 +403,7 @@ if __name__ == "__main__":
     sub.add_parser("auth-check")
     for name in ("claim", "run"):
         sp = sub.add_parser(name)
-        sp.add_argument("--spoke", choices=list(SPOKES), default="reef")
+        sp.add_argument("--spoke", choices=list(SPOKES), default=DEFAULT_SPOKE)
         if name == "claim":
             sp.add_argument("--hold-seconds", type=int, default=0)
             sp.add_argument("--keep", action="store_true",
