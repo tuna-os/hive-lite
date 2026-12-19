@@ -1301,7 +1301,7 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		}
 		quotes, ok := claimQuotes(e.Claim)
 		if !ok {
-			return "the claim has unbalanced quotes", nil
+			return "the claim has unbalanced or nested straight quotes; quote a shorter phrase without inner quotes", nil
 		}
 		for _, q := range quotes {
 			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q)) {
@@ -1547,7 +1547,7 @@ func claimQuotes(claim string) ([]string, bool) {
 			}
 			switch r {
 			case '"':
-				if isTrailingWordQuote(claim, i, prev) {
+				if isTrailingWordQuote(claim, i, prev) || strings.ContainsRune(")]}", prev) {
 					return nil, false
 				}
 				mode = inStraight
@@ -1567,6 +1567,11 @@ func claimQuotes(claim string) ([]string, bool) {
 				continue
 			}
 			if r == '"' {
+				// A closing mark right after whitespace is an inner opener of a
+				// nested quote; pairing it would shift every later pair.
+				if prev != 0 && unicode.IsSpace(prev) {
+					return nil, false
+				}
 				if len(strings.TrimSpace(buf.String())) >= 4 {
 					out = append(out, buf.String())
 				}
