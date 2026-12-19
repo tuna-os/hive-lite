@@ -23,8 +23,10 @@ import (
 const leftAfter = 48 * time.Hour
 
 // leftInFlight: how many carried-on PRs a repo works at once (1: each one
-// costs a full CI run per push, and CI minutes are the scarce thing). Carrying one
-// on closes a PR as it opens one, so the PR cap does not apply.
+// costs a full CI run per push, and CI minutes are the scarce thing). A
+// carried-on PR counts against the repo's PR cap like any of hive-lite's:
+// the cap limits the CI hive-lite drives, and tunaOS went to 6 open PRs
+// against its cap of 3 on 2026-12-19 when carry-on skipped it.
 const leftInFlight = 1
 
 var (
@@ -65,8 +67,12 @@ func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
 }
 
 // carryOnLeft takes over at most one left PR in repo per tick, while fewer
-// than leftInFlight carried-on PRs are open there.
+// than leftInFlight carried-on PRs are open there and the repo is under its
+// PR cap.
 func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[int]*PRState) {
+	if len(ours) >= g.cfg.openPRCap(repo) {
+		return
+	}
 	busy, err := g.store.Beads("repo = ? AND author_agent LIKE 'adopted:%' AND stage IN (?, ?, ?)", repo, StPROpen, StFixing, StMergeReady)
 	if err != nil || len(busy) >= leftInFlight {
 		return
