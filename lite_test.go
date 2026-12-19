@@ -53,6 +53,7 @@ type fakeGH struct {
 	ruleset                          string           // merges are refused with this ruleset message
 	merges                           int              // merge attempts
 	conflict                         bool             // merges are refused: the PR conflicts with its base
+	issuesOff                        bool             // creating an issue gets 410: the repo has issues turned off
 	baseMoved                        int              // the next merges are refused: "Base branch was modified"
 	headMoved                        int              // the next merges are refused: 409 "Head branch was modified"
 	queued                           []string         // node ids enqueued
@@ -192,6 +193,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		out(rules)
 	case len(seg) == 2 && seg[0] == "branches" && r.Method == "GET":
 		out(map[string]any{"name": seg[1], "protected": false})
+	case p == "/issues" && r.Method == "POST" && f.issuesOff:
+		http.Error(w, `{"message":"Issues has been disabled in this repository."}`, 410)
 	case p == "/issues" && r.Method == "POST":
 		f.next++
 		is := &Issue{Number: f.next, Title: in["title"].(string), Body: in["body"].(string)}
@@ -4362,5 +4365,34 @@ func TestNoChangeDoesNotBurnFallbackWorkers(t *testing.T) {
 	p, _ := os.ReadFile(log)
 	if n := strings.Count(string(p), "Do the thing"); n != 1 {
 		t.Fatalf("worker prompts after one no-change round: %d, want 1", n)
+	}
+}
+
+// A follow-up for a repo with issues turned off is filed in the source repo,
+// saying where it belongs, and the ruling goes through. brussels#287's ruling
+// failed every tick on tuna-os/athens's 410 on 2026-12-19.
+func TestFollowUpForRepoWithIssuesOffIsFiledInSource(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
+	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
+	other := r.fk.addRepo("o/other")
+	other.issuesOff = true
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Split work", Body: "needs o/other", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Rest belongs in o/other.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"follow_ups":[{"repo":"o/other","title":"Part A","body":"Do A","actionable":true}]}`
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StClosed {
+		t.Fatalf("the ruling did not go through: %+v", b)
+	}
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	var got *Issue
+	for _, is := range r.fk.issues {
+		if is.Title == "Part A" {
+			got = is
+		}
+	}
+	if got == nil || !strings.Contains(got.Body, "This belongs in o/other") {
+		t.Fatalf("follow-up not filed in the source repo with its real home: %+v", got)
 	}
 }
