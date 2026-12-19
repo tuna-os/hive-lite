@@ -3948,3 +3948,37 @@ func TestTriageResearchesMaintainerIssues(t *testing.T) {
 		t.Fatal("an outsider's or a bot's issue counts as the maintainer's")
 	}
 }
+
+// GitHub keeps calling a PR dirty (stale mergeability, or work that already
+// landed) although the base is already merged into its head. The conflict
+// round finds nothing to merge; those rounds must count toward max_retries and
+// then park the bead instead of cycling forever (hive-lite#34).
+func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "")
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "") // base is in the head now; GitHub still says dirty, no checks
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+6; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if b.Retries < r.a.cfg.Governor.MaxRetries {
+				t.Fatalf("parked after %d retries: %+v", b.Retries, b)
+			}
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason does not say the base is merged in: %+v", b)
+			}
+			return
+		}
+	}
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
