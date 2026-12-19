@@ -420,7 +420,7 @@ case "$p" in
    echo '{"summary":"Kept both sides."}' ;;
 *) [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
    [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
-   case "$p" in *"Maintainer's ruling"*) ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
+   case "$p" in *"Maintainer's ruling"*) [ -n "$WORKER_NOCHANGE_ALWAYS" ] && { echo '{"summary":"already merged in #41"}'; exit 0; } ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
    echo "line $(date +%N)" >> README.md
    if [ -n "$WORKER_PARTIAL" ]; then echo '{"summary":"Appended a line.","title":"docs: append a line","partial":true}'; else echo '{"summary":"Appended a line.","title":"docs: append a line"}'; fi ;;
 esac
@@ -467,7 +467,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Roles.Worker = []string{"fake"}
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
 		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
-		"DECISION_JSON": os.Getenv("DECISION_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
+		"DECISION_JSON": os.Getenv("DECISION_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
 		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
@@ -3111,7 +3111,7 @@ func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 		t.Fatalf("an agent revisited a queued item: %d decider runs, want %d", n, before)
 	}
 	r.fk.mu.Lock()
-	r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 77, Body: "Use the numbers from my laptop run; table attached.", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: time.Now()})
+	r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 77, Body: "Use the numbers from my laptop run; table attached.", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: time.Now().Add(-2 * time.Second)})
 	r.fk.issues[7].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	r.fk.mu.Unlock()
 	r.clearBackoff(t)
@@ -3122,6 +3122,22 @@ func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(r.fk.writes, "\n"), "DELETE /issues/7/assignees") {
 		t.Fatalf("not taken out of the maintainer's queue: %v", r.fk.writes)
+	}
+	// The decider escalated again. The answer it ruled on is spent: it
+	// must not release the item again (2026-12-19: 25 ESCALATE rulings on
+	// ohio#224 in ten minutes, one per tick, on one answer).
+	if b := r.bead(t, 7); !b.Escalated {
+		t.Fatalf("the decider's ESCALATE did not queue it again: %+v", b)
+	}
+	for i := 0; i < 3; i++ {
+		r.fk.mu.Lock()
+		r.fk.issues[7].UpdatedAt = time.Now().Add(time.Duration(5+i) * time.Minute).UTC().Format(time.RFC3339) // the escalation touched it
+		r.fk.mu.Unlock()
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if n := decides(); n != before+1 {
+		t.Fatalf("one answer released the item again and again: %d decider runs, want %d", n, before+1)
 	}
 }
 
@@ -3774,6 +3790,48 @@ func TestWaitUntilWithOpenPRAndMigration(t *testing.T) {
 	mb.Stage, mb.WaitUntil, mb.WaitThen = StWaiting, time.Now().Add(time.Hour).Unix(), "check later"
 	if err := st.Save(mb); err != nil {
 		t.Fatalf("save migrated waiting bead: %v", err)
+	}
+}
+
+// A worker that has nothing left to do (already merged) after a DIRECT ruling
+// must go to a person, not loop through the remaining rulings.
+func TestNoChangeAfterRulingEscalates(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "WORKER_NOCHANGE_ALWAYS=1"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider: DIRECT
+	if b := r.bead(t, 7); b.Decisions != 1 || b.Stage != StActionable {
+		t.Fatalf("after ruling: %+v", b)
+	}
+	r.tick(t) // worker: no change again
+	r.clearBackoff(t)
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 1 {
+		t.Fatalf("not escalated without a further ruling: %+v", b)
+	}
+}
+
+// A DIRECT on the last allowed ruling must not leave MaxRetries blind reruns,
+// and a human retry must not carry the stale ruling.
+func TestNoChangeAfterLastRulingEscalates(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "WORKER_NOCHANGE_ALWAYS=1"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t) // decider: DIRECT
+	b := r.bead(t, 7)
+	if b.Direction == "" {
+		t.Fatalf("no direction: %+v", b)
+	}
+	b.Decisions = r.a.cfg.Governor.MaxDecisions
+	r.a.store.Save(b)
+	r.tick(t) // worker: no change again
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated {
+		t.Fatalf("not escalated on the last ruling: %+v", b)
 	}
 }
 
