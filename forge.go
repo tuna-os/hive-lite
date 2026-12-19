@@ -511,10 +511,37 @@ func (f *Forge) Comment(ctx context.Context, runID, repo string, n int, body str
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", repo, n), repo, map[string]string{"body": body}, nil)
 }
 
+// OpenPR opens a PR from head into base. When GitHub answers 422 "a pull
+// request already exists" (a crashed run opened it, or a retry after a lost
+// response), it adopts the open PR with the same head and base and rewrites its
+// title and body to this call's: the earlier run's summary and closing keyword
+// no longer describe the branch (tuna-os/media-writer#264 failed 12 times).
 func (f *Forge) OpenPR(ctx context.Context, runID, repo, head, base, title, body string) (*PRState, error) {
 	var p PRState
 	err := f.write(ctx, runID, "POST", "/repos/"+repo+"/pulls", repo,
 		map[string]any{"title": title, "head": head, "base": base, "body": body, "draft": false}, &p)
+	var he *HTTPError
+	if !errors.As(err, &he) || he.Status != 422 || !strings.Contains(strings.ToLower(he.Body), "already exists") {
+		return &p, err
+	}
+	owner, _, _ := strings.Cut(repo, "/")
+	var open []PRState
+	q := fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100&head=%s", repo, url.QueryEscape(owner+":"+head))
+	if gerr := f.gh.Do(ctx, "GET", q, nil, &open); gerr != nil {
+		return &p, err
+	}
+	for i := range open {
+		o := &open[i]
+		if o.Head.Ref != head || o.Base.Ref != base {
+			continue
+		}
+		if perr := f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, o.Number), repo,
+			map[string]string{"title": title, "body": body}, nil); perr != nil {
+			return &p, err
+		}
+		o.Title, o.Body = title, body
+		return o, nil
+	}
 	return &p, err
 }
 
