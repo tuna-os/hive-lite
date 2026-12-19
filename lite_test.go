@@ -3623,3 +3623,23 @@ func TestTriageRulesStateRefFormat(t *testing.T) {
 		t.Error("triage rules do not state the pr/issue ref format")
 	}
 }
+
+// An issue a maintainer filed is their direction, however short: triage is
+// told to research it and find the plausible good idea, not send it back
+// (compass#564, "switch gui framework from iced to rune", title only).
+func TestTriageResearchesMaintainerIssues(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := newRig(t, "auto-merge", "PROMPT_LOG="+log,
+		`TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"an ADR compares rune with iced","rationale":"spike first"}`)
+	r.a.cfg.Intake.Triage = true
+	r.fk.issues[5] = &Issue{Number: 5, Title: "switch gui framework from iced to rune", User: User{"boss"}, AuthorAssociation: "OWNER", UpdatedAt: "t1"}
+	r.intake(t)
+	p, _ := os.ReadFile(log)
+	if !strings.Contains(string(p), "A maintainer (boss) filed this issue: it is their direction") {
+		t.Fatal("triage was not told a maintainer filed it")
+	}
+	if maintainerFiled(&Issue{User: User{"drive-by"}, AuthorAssociation: "NONE"}) != "" ||
+		maintainerFiled(&Issue{User: User{"renovate[bot]"}, AuthorAssociation: "MEMBER"}) != "" {
+		t.Fatal("an outsider's or a bot's issue counts as the maintainer's")
+	}
+}

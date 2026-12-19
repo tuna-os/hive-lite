@@ -867,6 +867,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
 	}
 	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", issue.Number, issue.Title, trunc(issue.Body, 12000))
+	s.WriteString(maintainerFiled(issue))
 	if cs, err := r.forge.IssueComments(ctx, b.Repo, issue.Number); err == nil {
 		writeComments(&s, cs)
 	}
