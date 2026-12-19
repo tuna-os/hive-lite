@@ -460,3 +460,55 @@ func TestContributorForkPRIsReviewedAndMerged(t *testing.T) {
 		t.Fatalf("the contributor's fork PR was not reviewed and merged: %+v", b)
 	}
 }
+
+// James, 2026-12-19: "give me instructions I can give to an agent to get
+// connected; ideally I can give a code." The full hive's register already
+// takes {github_username, invite}: an operator's invite stands in for the
+// GitHub-token proof. Single use, 24h, for one login; it re-keys a login
+// that is already registered (a lost token).
+func TestContributeInvite(t *testing.T) {
+	cr := newContribRig(t)
+	code, err := cr.a.store.Invite("agentsmith", "contributor", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(cr.h.register))
+	defer srv.Close()
+	reg := func(login, invite string) (int, string) {
+		resp, err := http.Post(srv.URL, "application/json", strings.NewReader(`{"github_username":"`+login+`","invite":"`+invite+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out["registration_token"]
+	}
+	if st, _ := reg("mallory", code); st != http.StatusForbidden {
+		t.Fatalf("an invite for one login registered another: %d", st)
+	}
+	st, tok := reg("agentsmith", code)
+	if st != 200 || tok == "" {
+		t.Fatalf("invite refused: %d", st)
+	}
+	if c, _ := cr.a.store.Contributor("agentsmith"); c == nil || c.Tier != "contributor" || c.TokenHash != sha256Hex(tok) {
+		t.Fatalf("not registered at the invite's tier: %+v", c)
+	}
+	if st, _ := reg("agentsmith", code); st != http.StatusForbidden {
+		t.Fatalf("an invite worked twice: %d", st)
+	}
+	if _, ok := dial(t, cr.url, tok); ok.Type != "auth_ok" {
+		t.Fatal("the invited agent cannot connect")
+	}
+	// a fresh invite re-keys a login that lost its token
+	code2, _ := cr.a.store.Invite("agentsmith", "", 24*time.Hour)
+	st, tok2 := reg("agentsmith", code2)
+	if c, _ := cr.a.store.Contributor("agentsmith"); st != 200 || c.TokenHash != sha256Hex(tok2) || c.Tier != "contributor" {
+		t.Fatalf("re-key: %d %+v", st, c)
+	}
+	// an expired invite is refused
+	code3, _ := cr.a.store.Invite("late", "", -time.Minute)
+	if st, _ := reg("late", code3); st != http.StatusForbidden {
+		t.Fatalf("an expired invite worked: %d", st)
+	}
+}
