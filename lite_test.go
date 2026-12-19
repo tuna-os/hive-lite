@@ -4401,6 +4401,32 @@ func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
+// The merge gate is refused as conflicting, yet the base is already in the
+// head: each round resets nothing and the rounds count until the bead parks
+// (hive-lite#34, merge-gate path).
+func TestMergeGateAlreadyMergedConflictIsBounded(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	oldHead := pr.Head.SHA
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "success") // base is merged in; CI green; GitHub still refuses
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason does not say the base is merged in: %+v", b)
+			}
+			return
+		}
+	}
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
 // GitHub refused the merge for a reason the next tick cannot change (a
 // ruleset counting an older failed run of a required check): the merge
 // waits mergeRetryWait before it asks again. installer#442 was refused 202
@@ -4705,6 +4731,72 @@ func TestFollowUpForRepoWithIssuesOffIsFiledInSource(t *testing.T) {
 	}
 	if got == nil || !strings.Contains(got.Body, "This belongs in o/other") {
 		t.Fatalf("follow-up not filed in the source repo with its real home: %+v", got)
+	}
+}
+
+// A bead parked because the base is already merged in must not get a fresh
+// round budget from a decider MERGE ruling that GitHub still refuses as
+// conflicting: it goes to a person (hive-lite#34, decider path).
+func TestDeciderMergeAlreadyMergedConflictEscalates(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	r.fk.conflict = true
+	b := r.bead(t, 7)
+	b.LastError = errBaseMerged + " (3 rounds at abc)" // as park leaves it
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "already merged in") {
+		t.Fatalf("not escalated: %+v", b)
+	}
+}
+
+// With the decider on, the merge gate hands a base-merged conflict loop to the
+// decider instead of paging a person (hive-lite#34).
+func TestMergeGateAlreadyMergedConflictParksForDecider(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	pr := approvedPR(t, r)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	oldHead := pr.Head.SHA
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if b.Escalated {
+				t.Fatalf("paged a person with the decider on: %+v", b)
+			}
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason missing: %+v", b)
+			}
+			return
+		}
+	}
+	t.Fatalf("never parked: %+v", r.bead(t, 7))
+}
+
+// A MERGE ruling that returns early (CI pending) must not give a base-merged
+// bead a fresh round budget.
+func TestDeciderMergePendingKeepsBaseMergedRounds(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pending")
+	pr := r.fk.onlyPR()
+	b := r.bead(t, 7)
+	b.LastError, b.Retries = errBaseMerged+" (3 rounds at abc)", r.a.cfg.Governor.MaxRetries
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Retries != r.a.cfg.Governor.MaxRetries || !strings.HasPrefix(b.LastError, errBaseMerged) {
+		t.Fatalf("round budget reset: %+v", b)
 	}
 }
 
