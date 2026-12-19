@@ -132,6 +132,13 @@ type Config struct {
 		PublicURL string `toml:"public_url"`
 	} `toml:"contribute"`
 
+	// Security: private fixes for draft security advisories (secfix.go).
+	// Needs auto-merge and the App permission repository_advisories: write.
+	Security struct {
+		Enabled    bool `toml:"enabled"`
+		RequestCVE bool `toml:"request_cve"` // ask GitHub for a CVE once published
+	} `toml:"security"`
+
 	Agents    map[string]*Agent    `toml:"agents"`
 	Providers map[string]*Provider `toml:"providers"`
 
@@ -475,6 +482,9 @@ func (c *Config) validate() error {
 	case "advisory", "pr-hold", "auto-merge":
 	default:
 		return fmt.Errorf("governor.autonomy_mode %q: advisory | pr-hold | auto-merge", c.Governor.AutonomyMode)
+	}
+	if c.Security.Enabled && c.Governor.AutonomyMode != "auto-merge" {
+		return fmt.Errorf("security.enabled needs governor.autonomy_mode = \"auto-merge\": a private fix must not wait in public on a hold label")
 	}
 	switch c.Governor.PostReviews {
 	case "final", "all":

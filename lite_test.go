@@ -65,8 +65,9 @@ type fakeGH struct {
 	prAuthor                         map[int]string   // PR number -> author login (default the App)
 	minted                           []map[string]any // scoped installation tokens asked for
 	repos                            map[string]*fakeGH
-	jobs                             map[int64][]map[string]any // a run's jobs, when a test sets them
-	mergeRefuse                      string                     // if set, merges are refused over this required check
+	jobs                             map[int64][]map[string]any                                  // a run's jobs, when a test sets them
+	mergeRefuse                      string                                                      // if set, merges are refused over this required check
+	extra                            func(w http.ResponseWriter, r *http.Request, p string) bool // a test's own routes, tried first
 }
 
 func newFake() *fakeGH {
@@ -119,6 +120,9 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p string) {
+	if f.extra != nil && f.extra(w, r, p) {
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if r.Method != "GET" {
