@@ -2351,6 +2351,18 @@ func TestTriageCloseNeedsEvidence(t *testing.T) {
 	}
 }
 
+// A bare number as a pr/issue ref is normalized to "#N"; the issue must still exist.
+func TestTriageCloseBareIssueRef(t *testing.T) {
+	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"CLOSE","close_reason":"completed","rationale":"done","evidence":[{"kind":"issue","ref":"7","claim":"covered"}]}`)
+	r.a.cfg.Intake.Triage = true
+	r.fk.issues[5] = &Issue{Number: 5, Title: "x", UpdatedAt: "t1"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "y", UpdatedAt: "t1", Labels: []Label{{"stage/010-actionable"}}}
+	r.intake(t)
+	if r.fk.closed[5] != "completed" {
+		t.Fatalf("closed: %v", r.fk.closed)
+	}
+}
+
 // A scan files each new finding once, skips one an open issue already has,
 // and only scans a repo short of work.
 func TestScanFilesNewFindingsOnce(t *testing.T) {
@@ -3558,5 +3570,12 @@ func TestNonMaintainerCommentMarkedAndHinted(t *testing.T) {
 	n := rejectedNote("evidence does not check out: comment \"issuecomment-5\": the claim says a maintainer wrote it, but fizzy is none")
 	if !strings.Contains(n, "(maintainer)") {
 		t.Errorf("no hint: %s", n)
+	}
+}
+
+// Triage must state the ref format the evidence check enforces.
+func TestTriageRulesStateRefFormat(t *testing.T) {
+	if !strings.Contains(triageRules, `"#123" or "owner/repo#123"`) {
+		t.Error("triage rules do not state the pr/issue ref format")
 	}
 }
