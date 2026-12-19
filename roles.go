@@ -1126,6 +1126,26 @@ func claimsMaintainer(claim string) bool {
 	return strongMaintainerRE.MatchString(notMaintainerRE.ReplaceAllString(claim, " "))
 }
 
+var (
+	botLoginRE = regexp.MustCompile(`(?i)\[bot\]$`)
+	// botAuthorRE: the claim names a bot or agent as the one who wrote,
+	// asked, ruled or noted - not merely as a topic.
+	botAuthorRE = regexp.MustCompile(`(?i)\b(hive(-lite)?|(the )?(triage |decider |hive )?bot|decider|triage|agent|automation|[\w.-]+\[bot\])(['’]s)?(\s+[\w'’-]+,?){0,4}?\s+(wrote|posted|asked|ruled|ruling|directed|said|noted|stated|recorded|reported|comment|note|question)\b`)
+	// botMaintainerOKRE: ways a bot's comment may refer to the maintainer
+	// without being the maintainer's word.
+	botMaintainerOKRE = regexp.MustCompile(`(?i)\bon (the )?(maintainer|owner)s?['’]s? behalf\b|\b(asked|asks|ask|told|requested|needs?|for) (the )?(maintainer|owner)(['’]s (decision|call|input))?`)
+)
+
+// creditsBot reports whether a claim about a bot account's comment says the
+// bot or an agent wrote it, without presenting it as the maintainer's own word.
+// hive-lite's own comments are about the maintainer's decision, so the claim
+// may say "on the maintainer's behalf" or "asked the maintainer"; any other
+// mention of a maintainer, owner or approval fails, whatever the voice.
+func creditsBot(claim, login string) bool {
+	return botLoginRE.MatchString(login) && botAuthorRE.MatchString(claim) &&
+		!maintainerRE.MatchString(botMaintainerOKRE.ReplaceAllString(claim, " "))
+}
+
 var strongMaintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv)`)
 
 func fence(s string) string { return strings.ReplaceAll(s, "```", "``\u200b`") }
@@ -1291,7 +1311,7 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		if found == nil {
 			return "no such comment on this issue or its PR", nil
 		}
-		if claimsMaintainer(e.Claim) && !writer(found.AuthorAssociation) {
+		if claimsMaintainer(e.Claim) && !writer(found.AuthorAssociation) && !creditsBot(e.Claim, found.User.Login) {
 			return fmt.Sprintf("the claim says a maintainer wrote it, but %s is %s", found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
 		}
 		if agentSigRE.MatchString(found.Body) && !agentWordRE.MatchString(e.Claim) {
