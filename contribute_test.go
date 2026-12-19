@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -555,5 +556,296 @@ func TestRegisterURLFromConfig(t *testing.T) {
 	c.Contribute.PublicURL = "https://hive.example.org/"
 	if got := registerURL(&c); got != "https://hive.example.org/api/contribute/register" {
 		t.Errorf("set: %q", got)
+	}
+}
+
+// ---- the hub calls Forager makes (contribute_hub.go) ----
+
+// foragerRig is a contribute rig named and described as a spoke, with one
+// peer, the way an operator's [contribute] section sets it.
+func foragerRig(t *testing.T) (*contribRig, string) {
+	t.Helper()
+	cr := newContribRig(t)
+	c := &cr.a.cfg.Contribute
+	c.HiveName, c.PublicURL, c.Description = "school", "https://school.example/", "Small fixes, one issue at a time"
+	c.Peers = []ContributePeer{{Name: "reef", URL: "https://reef.example"}, {Name: "school-again", URL: "https://school.example"}, {Name: "", URL: "https://x.example"}}
+	return cr, "http" + strings.TrimSuffix(strings.TrimPrefix(cr.url, "ws"), "/api/contribute/ws")
+}
+
+func getJSON(t *testing.T, url, bearer string, into any) int {
+	t.Helper()
+	req, _ := http.NewRequest("GET", url, nil)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(into); err != nil {
+		t.Fatalf("%s: %v", url, err)
+	}
+	return resp.StatusCode
+}
+
+// foragerRegistryEntry is an entry of Forager's own fixture
+// (crates/forager-core/tests/hive_fixtures/hub_registry.json, a real
+// hive.hivecommons.dev/api/registry answer), cut to the fields
+// parse_registry reads. Each field hive-lite sends must have its type.
+const foragerRegistryEntry = `{"id": "hosted-available-lke648397-260827-9eks", "name": "docling-project/docling-pipelines",
+ "org": "docling-project", "projectName": "IBM docling", "description": "x",
+ "dashboardUrl": "https://availableslotlke648397260827-9eks-wc4j.lke.hive.hivecommons.dev",
+ "actionableIssues": 30, "actionablePRs": 32, "hiveType": "hosted", "isPublic": true, "online": true}`
+
+// GET /api/registry lists this spoke and its peers as the full hive's hub
+// does; Forager turns dashboardUrl into the relay address
+// wss://<host>/contribute and open work into actionableIssues + PRs.
+func TestForagerRegistry(t *testing.T) {
+	cr, base := foragerRig(t)
+	cr.ready(t, 7)
+	cr.ready(t, 8)
+	var want map[string]any
+	_ = json.Unmarshal([]byte(foragerRegistryEntry), &want)
+	var got struct {
+		Hives []map[string]any `json:"hives"`
+	}
+	if st := getJSON(t, base+"/api/registry", "", &got); st != 200 || len(got.Hives) != 2 {
+		t.Fatalf("registry %d: %+v (want this spoke and one peer; the duplicate and the nameless peer left out)", st, got.Hives)
+	}
+	for _, e := range got.Hives {
+		for k, v := range e {
+			if w, ok := want[k]; ok && fmt.Sprintf("%T", w) != fmt.Sprintf("%T", v) {
+				t.Errorf("%s: %s is %T, Forager reads %T", e["id"], k, v, w)
+			}
+		}
+		if e["isPublic"] != true || e["hiveType"] == "hosted" || !strings.HasPrefix(e["dashboardUrl"].(string), "https://") {
+			t.Errorf("Forager would skip or gate %+v", e)
+		}
+	}
+	self, peer := got.Hives[0], got.Hives[1]
+	if self["projectName"] != "school" || self["dashboardUrl"] != "https://school.example" || self["name"] != "o/r" || self["org"] != "o" ||
+		self["actionableIssues"] != float64(2) || self["actionablePRs"] != float64(0) || self["online"] != true ||
+		self["description"] != "Small fixes, one issue at a time" {
+		t.Errorf("this spoke: %+v", self)
+	}
+	if peer["projectName"] != "reef" || peer["dashboardUrl"] != "https://reef.example" || peer["actionableIssues"] != nil {
+		t.Errorf("peer: %+v", peer)
+	}
+}
+
+// GET /api/hives is the older list hivectl's DiscoverHubHives reads, and
+// Forager on a hub without /api/registry: hub_url is the relay address.
+func TestForagerHivesList(t *testing.T) {
+	cr, base := foragerRig(t)
+	cr.ready(t, 7)
+	var got struct {
+		Hives []struct {
+			ProjectName string `json:"project_name"`
+			Org         string `json:"org"`
+			HubURL      string `json:"hub_url"`
+			Description string `json:"description"`
+			OpenWork    *struct {
+				Count int    `json:"count"`
+				AsOf  string `json:"as_of"`
+			} `json:"open_work"`
+		} `json:"hives"`
+	}
+	getJSON(t, base+"/api/hives", "", &got)
+	if len(got.Hives) != 2 {
+		t.Fatalf("hives: %+v", got.Hives)
+	}
+	s, p := got.Hives[0], got.Hives[1]
+	if s.ProjectName != "school" || s.HubURL != "wss://school.example/contribute" || s.Org != "o" || s.OpenWork == nil || s.OpenWork.Count != 1 || s.Description == "" {
+		t.Errorf("this spoke: %+v", s)
+	}
+	if p.ProjectName != "reef" || p.HubURL != "wss://reef.example/contribute" || p.OpenWork != nil {
+		t.Errorf("peer: %+v", p)
+	}
+}
+
+// GET /api/contribute/check admits any model (hive-lite has no model rules:
+// Forager's model_check_allowed.json fixture is {"allowed": true}); with a
+// registration token it is that contributor's standing. GET
+// /api/contribute/status carries api_version, the description, and with a
+// token the tier, quotas and whether its relay is connected.
+func TestForagerCheckAndStatus(t *testing.T) {
+	cr, base := foragerRig(t)
+	cr.contributor(t, "alice", "newcomer", "tok-a")
+	cr.contributor(t, "gone", "revoked", "tok-gone")
+	q := "/api/contribute/check?backend=claude&model=claude-opus-5-5&effort=high"
+	var anon map[string]any
+	if getJSON(t, base+q, "", &anon); anon["allowed"] != true || anon["contributor"] != nil {
+		t.Fatalf("anonymous check: %+v", anon)
+	}
+	var mine struct {
+		Allowed     bool           `json:"allowed"`
+		Note        string         `json:"note"`
+		Contributor map[string]any `json:"contributor"`
+	}
+	getJSON(t, base+q, "tok-a", &mine)
+	if !mine.Allowed || mine.Note != "newcomer: 3/hour, 10/day, 1 at once" || mine.Contributor["trust_tier"] != "newcomer" || mine.Contributor["connected"] != false {
+		t.Fatalf("contributor check: %+v", mine)
+	}
+	var revoked map[string]any
+	if getJSON(t, base+q, "tok-gone", &revoked); revoked["allowed"] != false || revoked["reason"] == nil {
+		t.Fatalf("a revoked contributor was admitted: %+v", revoked)
+	}
+
+	var st map[string]any
+	if getJSON(t, base+"/api/contribute/status", "", &st); st["api_version"] != contribProtocol || st["description"] != "Small fixes, one issue at a time" || st["contributor"] != nil {
+		t.Fatalf("status: %+v", st)
+	}
+	if _, ok := dial(t, cr.url, "tok-a"); ok.Type != "auth_ok" {
+		t.Fatal("no auth")
+	}
+	var me struct {
+		Contributor struct {
+			Tier      string         `json:"trust_tier"`
+			Connected bool           `json:"connected"`
+			Limits    map[string]int `json:"limits"`
+			Used      map[string]int `json:"used"`
+		} `json:"contributor"`
+	}
+	getJSON(t, base+"/api/contribute/status", "tok-a", &me)
+	if c := me.Contributor; c.Tier != "newcomer" || !c.Connected || c.Limits["per_hour"] != 3 || c.Used == nil {
+		t.Fatalf("status for a contributor: %+v", c)
+	}
+}
+
+// Joining from Forager runs `hivectl hives add`, which registers with no
+// credentials by design; hive-lite needs proof of the login, so it answers
+// 401 (Forager shows the hive as waiting for access) and names the call
+// that sends the GitHub token: `hivectl hives reissue`, which saves the
+// profile Forager then lists as joined. Reissue re-keys a known login at
+// its tier and refuses a revoked one.
+func TestForagerJoinThroughReissue(t *testing.T) {
+	cr, base := foragerRig(t)
+	post := func(path, bearer, body string) (int, map[string]string) {
+		req, _ := http.NewRequest("POST", base+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	// hivectl's Register body: github_username and client, no Authorization
+	st, out := post("/api/contribute/register", "", `{"github_username":"newbie","client":{"name":"hivectl"}}`)
+	if st != http.StatusUnauthorized || !strings.Contains(out["error"], "hivectl hives reissue school --hub wss://school.example/contribute") {
+		t.Fatalf("unauthenticated register: %d %v", st, out)
+	}
+	if st, _ := post("/api/contribute/reissue-token", "", ""); st != http.StatusUnauthorized {
+		t.Fatalf("reissue without a token: %d", st)
+	}
+	if st, _ := post("/api/contribute/reissue-token", "not-a-github-token", ""); st != http.StatusForbidden {
+		t.Fatalf("reissue with a bad token: %d", st)
+	}
+	st, out = post("/api/contribute/reissue-token", "gh-newbie", "")
+	c, _ := cr.a.store.Contributor("newbie")
+	if st != 200 || out["registration_token"] == "" || out["contributor_id"] != c.ID || c.Tier != "newcomer" {
+		t.Fatalf("first reissue registers: %d %+v", st, c)
+	}
+	first := out["registration_token"]
+	c.setTier("contributor", "test")
+	_ = cr.a.store.SaveContributor(c)
+	_, out = post("/api/contribute/reissue-token", "gh-newbie", "")
+	c, _ = cr.a.store.Contributor("newbie")
+	if out["registration_token"] == first || c.TokenHash != sha256Hex(out["registration_token"]) || c.Tier != "contributor" {
+		t.Fatalf("reissue re-keys at the tier: %+v", c)
+	}
+	if old, _ := cr.a.store.ContributorByToken(first); old != nil {
+		t.Fatal("the old token still works")
+	}
+	if _, ok := dial(t, cr.url, out["registration_token"]); ok.Type != "auth_ok" {
+		t.Fatal("a reissued token cannot connect")
+	}
+	cr.contributor(t, "gone", "revoked", "tok-gone")
+	if st, out := post("/api/contribute/reissue-token", "gh-gone", ""); st != http.StatusForbidden || !strings.Contains(out["error"], "revoked") {
+		t.Fatalf("a revoked login was re-keyed: %d %v", st, out)
+	}
+}
+
+// The stock clients, end to end: a stock hivectl (HIVE_LITE_HIVECTL, built
+// from hivecommons/hive cmd/hivectl) joins as Forager drives it, and, when
+// HIVE_LITE_FORAGER_HARNESS names one, a small program on Forager's own
+// forager-core reads the lists and joins through its HivectlClient (args:
+// <http base> <relay hub> <hivectl> <phase>). Loopback HTTP stands in for
+// the spoke's TLS proxy. A fake gh gives hivectl the GitHub token gh-newbie.
+func TestForagerStockClients(t *testing.T) {
+	hivectl := os.Getenv("HIVE_LITE_HIVECTL")
+	if hivectl == "" {
+		t.Skip("set HIVE_LITE_HIVECTL (and optionally HIVE_LITE_FORAGER_HARNESS) to run the stock clients")
+	}
+	cr, base := foragerRig(t)
+	cr.ready(t, 7)
+	cr.ready(t, 8)
+	hub := "ws" + strings.TrimPrefix(base, "http") + "/contribute"
+	home, stub := t.TempDir(), t.TempDir()
+	_ = os.WriteFile(filepath.Join(stub, "gh"), []byte("#!/bin/sh\ncase \"$1 $2\" in\n'auth token') echo gh-newbie ;;\n'api user') echo newbie ;;\n*) exit 1 ;;\nesac\n"), 0o755)
+	env := append(os.Environ(), "HOME="+home, "PATH="+stub+":"+os.Getenv("PATH"), "XDG_CONFIG_HOME="+filepath.Join(home, ".config"))
+	run := func(name string, args ...string) (string, error) {
+		cmd := exec.Command(name, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	harness := os.Getenv("HIVE_LITE_FORAGER_HARNESS")
+	if harness != "" {
+		out, err := run(harness, base, hub, hivectl, "list")
+		t.Logf("forager-core lists:\n%s", out)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Forager's Join: hivectl hives add, which hive-lite answers 401
+	out, err := run(hivectl, "hives", "add", "school", "--hub", hub)
+	if err == nil || !strings.Contains(out, "returned HTTP 401") || !strings.Contains(out, "hivectl hives reissue school") {
+		t.Fatalf("hives add: %v\n%s", err, out)
+	}
+	if harness != "" {
+		out, err := run(harness, base, hub, hivectl, "join-pending")
+		t.Logf("forager-core join:\n%s", out)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// the one authenticated step, then Forager sees the hive joined
+	if out, err := run(hivectl, "hives", "reissue", "school", "--hub", hub); err != nil {
+		t.Fatalf("hives reissue: %v\n%s", err, out)
+	}
+	out, err = run(hivectl, "hives", "list", "-o", "json")
+	if err != nil || !strings.Contains(out, `"school"`) {
+		t.Fatalf("hives list: %v\n%s", err, out)
+	}
+	if harness != "" {
+		out, err := run(harness, base, hub, hivectl, "join-done")
+		t.Logf("forager-core join after reissue:\n%s", out)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// the credential hivectl saved for the relay authenticates
+	b, err := os.ReadFile(filepath.Join(home, ".config", "hive", "contributor.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tok string
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "HIVE_REGISTRATION_TOKEN="); ok {
+			tok = strings.Trim(v, `"'`)
+		}
+	}
+	if c, _ := cr.a.store.Contributor("newbie"); c == nil || c.TokenHash != sha256Hex(tok) {
+		t.Fatal("hivectl's saved token is not the one hive-lite issued")
+	}
+	if _, ok := dial(t, cr.url, tok); ok.Type != "auth_ok" || ok.TrustTier != "newcomer" {
+		t.Fatalf("the saved credential does not connect: %+v", ok.Type)
 	}
 }

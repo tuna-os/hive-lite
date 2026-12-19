@@ -130,6 +130,11 @@ type Config struct {
 		// PublicURL is where contributors reach this spoke, such as
 		// https://hive.example.org; invites print it.
 		PublicURL string `toml:"public_url"`
+		// Description: one line shown in hive lists (Forager, hivectl).
+		Description string `toml:"description"`
+		// Peers: the operator's other spokes, listed beside this one by
+		// GET /api/registry and /api/hives, so one hub URL shows them all.
+		Peers []ContributePeer `toml:"peers"`
 	} `toml:"contribute"`
 
 	Agents    map[string]*Agent    `toml:"agents"`
@@ -592,4 +597,11 @@ func (c *Config) allManagedRepos() []string {
 		out = append(out, r)
 	}
 	return out
+}
+
+// ContributePeer is another spoke of the same operator: its hive_name and
+// public_url.
+type ContributePeer struct {
+	Name string `toml:"name"`
+	URL  string `toml:"url"`
 }
