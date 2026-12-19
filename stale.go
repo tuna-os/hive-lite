@@ -22,9 +22,10 @@ import (
 // leftAfter: how long a PR sits untouched before hive-lite takes it over.
 const leftAfter = 48 * time.Hour
 
-// leftInFlight: how many carried-on PRs a repo works at once. Carrying one
+// leftInFlight: how many carried-on PRs a repo works at once (1: each one
+// costs a full CI run per push, and CI minutes are the scarce thing). Carrying one
 // on closes a PR as it opens one, so the PR cap does not apply.
-const leftInFlight = 3
+const leftInFlight = 1
 
 var (
 	leftClosesRE = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b`)
