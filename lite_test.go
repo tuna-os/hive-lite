@@ -4448,3 +4448,49 @@ func TestDeciderMergeAlreadyMergedConflictEscalates(t *testing.T) {
 		t.Fatalf("not escalated: %+v", b)
 	}
 }
+
+// With the decider on, the merge gate hands a base-merged conflict loop to the
+// decider instead of paging a person (hive-lite#34).
+func TestMergeGateAlreadyMergedConflictParksForDecider(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	pr := approvedPR(t, r)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	oldHead := pr.Head.SHA
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if b.Escalated {
+				t.Fatalf("paged a person with the decider on: %+v", b)
+			}
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason missing: %+v", b)
+			}
+			return
+		}
+	}
+	t.Fatalf("never parked: %+v", r.bead(t, 7))
+}
+
+// A MERGE ruling that returns early (CI pending) must not give a base-merged
+// bead a fresh round budget.
+func TestDeciderMergePendingKeepsBaseMergedRounds(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pending")
+	pr := r.fk.onlyPR()
+	b := r.bead(t, 7)
+	b.LastError, b.Retries = errBaseMerged+" (3 rounds at abc)", r.a.cfg.Governor.MaxRetries
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Retries != r.a.cfg.Governor.MaxRetries || !strings.HasPrefix(b.LastError, errBaseMerged) {
+		t.Fatalf("round budget reset: %+v", b)
+	}
+}

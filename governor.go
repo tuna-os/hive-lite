@@ -537,7 +537,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
 			log.Printf("%s: PR #%d conflicts with its base and has no checks: conflict round", b.ID, pr.Number)
-			if b.LastError == errBaseMerged && b.Retries >= gc.MaxRetries {
+			if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
 				return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
 			}
 			b.LastError = conflictMark(pr.Head.SHA)
@@ -589,10 +589,16 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 // bead goes to a person instead of cycling again. It reports
 // whether it parked the bead.
 func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead) bool {
-	if b.LastError != errBaseMerged || b.Retries < g.cfg.Governor.MaxRetries {
+	if !strings.HasPrefix(b.LastError, errBaseMerged) || b.Retries < g.cfg.Governor.MaxRetries {
 		return false
 	}
-	g.escalate(ctx, b, fmt.Sprintf("%s (%d rounds)", errBaseMerged, b.Retries))
+	why := fmt.Sprintf("%s (%d rounds)", errBaseMerged, b.Retries)
+	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+		// the decider can close a PR whose work already landed, merge it, or escalate
+		b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, why
+		return true
+	}
+	g.escalate(ctx, b, why)
 	return true
 }
 
@@ -776,7 +782,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		// A bead parked because the base is already merged in must not get a
 		// fresh round budget: park left that reason in last_error.
 		baseMerged := strings.HasPrefix(b.LastError, errBaseMerged)
-		b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, 0, 0
+		b.Direction, b.DirectionPending, b.BackoffUntil = "", false, 0
+		if !baseMerged {
+			b.Retries = 0
+		}
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
 			// the gate passed but this head lacks both reviews: send it to
 			// them, and the merge gate merges it once both approve. Refusing
@@ -1241,7 +1250,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				}
 				// approved: only the conflict is left. Rounds that found the
 				// base already merged in keep their count.
-				if b.LastError != errBaseMerged {
+				if !strings.HasPrefix(b.LastError, errBaseMerged) {
 					b.Retries = 0
 				}
 				b.Stage, b.LastError, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0
