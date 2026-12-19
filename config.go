@@ -86,6 +86,10 @@ type Config struct {
 		// Empty: the worker's agents.
 		Triager []string `toml:"triager"`
 		Scanner []string `toml:"scanner"`
+		// InOrder names roles that try their agents in the order listed,
+		// the next one only while the earlier ones cool down or are not set
+		// up, instead of spreading work least recently used first.
+		InOrder []string `toml:"in_order"`
 	} `toml:"roles"`
 
 	// Intake feeds the pipeline: it triages issues nobody has staged and
