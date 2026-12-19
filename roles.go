@@ -122,6 +122,7 @@ Rules:
 - Make the smallest change that fully resolves the task.
 - Test first, red then green. For a bug fix or a change in behaviour, write the test before the fix, run it and see it fail on the current code, then make it pass. If the repo has no test setup, add the smallest one its language supports. In the summary, name the test and say it failed before the change and passes after.
 - Run the repo's static analysis and linters (its CI config, Justfile or Makefile shows them) on what you change, and fix what they report in your lines.
+- Before you finish, run here what the PR's CI will run on your change: read .github/workflows for the jobs that cover the paths you touched, and run their build, test and lint commands until they pass. A CI round trip takes an hour and a full suite of runner minutes; a local run takes minutes. Name the commands you ran in the summary.
 - When a check needs what this environment lacks (podman, KVM, a CI artifact), still do the part you can (the code, a fixture, a test), say in the summary what CI must confirm, and let the PR's CI run it. Make no change only when the work is already done or cannot start without a decision only a maintainer can make.
 - Do not commit, push, open PRs, or call the forge: the control plane does that after you exit. You have no forge credentials.
 - Do not touch .github/workflows/.
@@ -714,7 +715,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	fmt.Fprintf(&s, "\n## Objective\nThe branch already holds the earlier attempt (PR #%d). Address this feedback with new changes.\n", pr.Number)
 	switch fb.Why {
 	case "ci":
-		s.WriteString("\n### Failing CI\n")
+		s.WriteString("\n### Failing CI\nReproduce each failure here first: find the failing step in .github/workflows, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here, say which and why in the summary.\n")
 		for _, c := range fb.Checks {
 			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s\n%s\n", c.Name, c.Conclusion, c.Output.Title, trunc(c.Output.Summary, 3000))
 			if lg := r.forge.CheckLog(ctx, b.Repo, c); lg != "" {
