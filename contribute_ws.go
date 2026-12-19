@@ -104,6 +104,7 @@ type ContributeHub struct {
 
 	mu       sync.Mutex
 	sessions map[string]*contribSession // connection id -> session
+	holds    map[string]time.Time       // contributor id -> no work until (after a failure)
 	seq      atomic.Int64
 	up       websocket.Upgrader
 }
@@ -256,6 +257,9 @@ func (s *contribSession) handle(m wsMsg) bool {
 		if s.cur() != nil {
 			return true // still on a task; its end frees the relay
 		}
+		if h.heldUntil(s.c.ID).After(time.Now()) {
+			return s.send(wsMsg{Type: "task_unavailable", Reason: "cooling_down"}) == nil
+		}
 		if ok, why := mayTake(h.store, s.c); !ok {
 			return s.send(wsMsg{Type: "task_unavailable", Reason: why}) == nil
 		}
@@ -287,8 +291,21 @@ func (s *contribSession) handle(m wsMsg) bool {
 			state := "declined"
 			if m.Type == "task_failed" {
 				state = "failed"
-				s.c.Failed++
-				_ = h.store.SaveContributor(s.c)
+				// hold the contributor back: an agent out of quota failed in a
+				// second and was re-offered the same item at once, 6 times in
+				// 30s (2026-12-19). A quota failure is not its fault.
+				why := m.Reason + " " + m.FailureReason
+				if quotaRE.MatchString(why) {
+					until := limitReset(why, time.Now())
+					if until.IsZero() {
+						until = time.Now().Add(time.Hour)
+					}
+					h.hold(s.c.ID, until)
+				} else {
+					h.hold(s.c.ID, time.Now().Add(10*time.Minute))
+					s.c.Failed++
+					_ = h.store.SaveContributor(s.c)
+				}
 			}
 			h.endTask(m.TaskID, state, 0)
 			s.setTask(nil)
@@ -302,6 +319,21 @@ func (s *contribSession) handle(m wsMsg) bool {
 		return true
 	}
 	return true // other frames (quota_hold, knowledge_state, ...): nothing to do here
+}
+
+func (h *ContributeHub) hold(id string, until time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.holds == nil {
+		h.holds = map[string]time.Time{}
+	}
+	h.holds[id] = until
+}
+
+func (h *ContributeHub) heldUntil(id string) time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.holds[id]
 }
 
 // refreshToken mints the task's credential, scoped to its repository and the
