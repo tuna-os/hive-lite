@@ -460,10 +460,11 @@ func firstLine(s string) string {
 var runURLRE = regexp.MustCompile(`/actions/runs/(\d+)`)
 
 // CancelledOnly returns the runs behind failed checks when every one of them
-// failed only through cancelled jobs: the run has a cancelled job and at most
-// one job that concluded failure (the aggregate that needs the cancelled
-// leg). Any other failure, or a check with no run, returns nil: that is a
-// real failure and goes to a fix round.
+// failed only through cancelled jobs: the run has a cancelled job, and either
+// no job concluded failure/timed_out or a single aggregate job concluded
+// failure because its matrix leg ("<name> (...)") was cancelled. Any other
+// failure, or a check with no run, returns nil: that is a real failure and
+// goes to a fix round.
 func (f *Forge) CancelledOnly(ctx context.Context, repo string, failed []CheckRun) []int64 {
 	var ids []int64
 	seen := map[int64]bool{}
@@ -477,27 +478,68 @@ func (f *Forge) CancelledOnly(ctx context.Context, repo string, failed []CheckRu
 			continue
 		}
 		seen[id] = true
-		var jobs struct {
-			Jobs []struct {
-				Conclusion string `json:"conclusion"`
-			} `json:"jobs"`
-		}
-		if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?per_page=100", repo, id), nil, &jobs) != nil {
-			return nil
-		}
-		cancelled, red := 0, 0
-		for _, j := range jobs.Jobs {
-			switch j.Conclusion {
-			case "cancelled":
-				cancelled++
-			case "failure", "timed_out":
-				red++
-			}
-		}
-		if cancelled == 0 || red > 1 {
+		jobs, ok := f.runJobs(ctx, repo, id)
+		if !ok || !runCancelledOnly(jobs) {
 			return nil
 		}
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+type runJob struct {
+	Name       string `json:"name"`
+	Conclusion string `json:"conclusion"`
+}
+
+func (f *Forge) runJobs(ctx context.Context, repo string, id int64) ([]runJob, bool) {
+	var all []runJob
+	for page := 1; page <= maxCheckPages; page++ {
+		var pg struct {
+			Total int      `json:"total_count"`
+			Jobs  []runJob `json:"jobs"`
+		}
+		if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?per_page=100&page=%d", repo, id, page), nil, &pg) != nil {
+			return nil, false
+		}
+		all = append(all, pg.Jobs...)
+		if len(pg.Jobs) < 100 || (pg.Total > 0 && len(all) >= pg.Total) {
+			return all, true
+		}
+	}
+	// cannot see all jobs: never assume cancelled-only
+	return nil, false
+}
+
+func runCancelledOnly(jobs []runJob) bool {
+	var cancelled []string
+	var red []runJob
+	for _, j := range jobs {
+		switch j.Conclusion {
+		case "cancelled":
+			cancelled = append(cancelled, j.Name)
+		case "failure", "timed_out":
+			red = append(red, j)
+		}
+	}
+	if len(cancelled) == 0 {
+		return false
+	}
+	if len(red) == 0 {
+		return true
+	}
+	// An aggregate job failing only for a cancelled leg has a single failure
+	// job whose name prefixes the cancelled matrix leg ("<name> (<leg>)").
+	// A non-aggregate fail-fast workflow (e.g. "test (gnome)" failed and
+	// "test (niri)" was cancelled) or a timed_out job never matches.
+	if len(red) > 1 || red[0].Conclusion != "failure" || red[0].Name == "" {
+		return false
+	}
+	prefix := red[0].Name + " ("
+	for _, name := range cancelled {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }

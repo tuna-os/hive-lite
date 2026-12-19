@@ -522,6 +522,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if conflicted(b, pr.Head.SHA) {
 		return fix(&Feedback{Why: "conflict"})
 	}
+	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
+		return fix(&Feedback{Why: "ci", Checks: g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names)})
+	}
 	if b.DirectionPending {
 		return fix(&Feedback{Why: "decision", Verdict: b.Direction})
 	}
@@ -555,29 +558,19 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		return candidate{}, false
 	case "failure":
-		if b.CIHandledSHA != pr.Head.SHA && !rerunTried(b, pr.Head.SHA) {
+		if b.CIHandledSHA != pr.Head.SHA {
 			// a required check red only because a leg was cancelled needs a
 			// re-run of the failed jobs, once per head, not a fix round
 			if ids := g.forge.CancelledOnly(ctx, b.Repo, ci.Failed); len(ids) > 0 {
-				ok := true
-				for _, id := range ids {
-					if err := g.forge.Rerun(ctx, "", b.Repo, id); err != nil {
-						log.Printf("%s: re-run of run %d: %v", b.ID, id, err)
-						ok = false
+				if rerunTried(b, pr.Head.SHA) {
+					if g.deciderOn() && b.Decisions < gc.MaxDecisions {
+						b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
+						return g.park(ctx, b, is, pr, "CI failed again after hive-lite re-ran the cancelled jobs on this head")
 					}
-				}
-				if ok {
-					b.CIHandledSHA = rerunMark(pr.Head.SHA)
-					log.Printf("%s: PR #%d: CI failed only through cancelled jobs: re-ran %v", b.ID, pr.Number, ids)
+				} else if g.rerunRuns(ctx, b, pr, ids, "CI failed only through cancelled jobs") {
 					return candidate{}, false
 				}
 			}
-		}
-		if rerunTried(b, pr.Head.SHA) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
-			b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
-			return g.park(ctx, b, is, pr, "CI failed again after hive-lite re-ran the cancelled jobs on this head")
-		}
-		if b.CIHandledSHA != pr.Head.SHA {
 			return fix(&Feedback{Why: "ci", Checks: ci.Failed})
 		}
 		return candidate{}, false
@@ -600,6 +593,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if !pr.CreatedAt.IsZero() && time.Since(pr.CreatedAt) > noCIGrace {
 			return g.park(ctx, b, is, pr, parkNoCI+", and hive-lite auto-merges only on green CI: rule whether to merge it")
 		}
+		return candidate{}, false
+	}
+	if rerunTried(b, pr.Head.SHA) && !ci.Idle {
+		b.Stage = StPROpen
 		return candidate{}, false
 	}
 	b.Stage = StMergeReady
@@ -646,6 +643,70 @@ func nextPartAfter(b *Bead) int {
 }
 
 func conflictMark(sha string) string { return "merge conflict @" + sha }
+
+const refusedCIMarkPrefix = "required check failed @"
+
+func refusedCIMark(sha string, names []string) string {
+	return refusedCIMarkPrefix + sha + ": " + strings.Join(names, "; ")
+}
+
+func refusedChecks(b *Bead, sha string) []string {
+	rest, ok := strings.CutPrefix(b.LastError, refusedCIMarkPrefix+sha+": ")
+	if !ok || rest == "" {
+		return nil
+	}
+	return strings.Split(rest, "; ")
+}
+
+func (g *Governor) rerunRuns(ctx context.Context, b *Bead, pr *PRState, ids []int64, why string) bool {
+	ok := true
+	for _, id := range ids {
+		if err := g.forge.Rerun(ctx, "", b.Repo, id); err != nil {
+			log.Printf("%s: re-run of run %d: %v", b.ID, id, err)
+			ok = false
+		}
+	}
+	if !ok {
+		return false
+	}
+	b.CIHandledSHA = rerunMark(pr.Head.SHA)
+	log.Printf("%s: PR #%d: %s: re-ran %v", b.ID, pr.Number, why, ids)
+	return true
+}
+
+func (g *Governor) refusedCheckRuns(ctx context.Context, repo, sha string, names []string) (failed []CheckRun, pending bool, err error) {
+	runs, err := g.forge.CheckRuns(ctx, repo, sha)
+	if err != nil {
+		return nil, false, err
+	}
+	want := map[string]bool{}
+	for _, n := range names {
+		want[n] = true
+	}
+	for _, c := range latestRuns(runs) {
+		if !want[c.Name] {
+			continue
+		}
+		switch {
+		case c.Status != "completed":
+			pending = true
+		case c.Conclusion == "failure" || c.Conclusion == "timed_out" || c.Conclusion == "cancelled":
+			failed = append(failed, c)
+		}
+	}
+	return failed, pending, nil
+}
+
+func (g *Governor) matchingFailedChecks(ctx context.Context, repo, sha string, names []string) []CheckRun {
+	if out, _, err := g.refusedCheckRuns(ctx, repo, sha, names); err == nil && len(out) > 0 {
+		return out
+	}
+	out := make([]CheckRun, 0, len(names))
+	for _, n := range names {
+		out = append(out, CheckRun{Name: n, Status: "completed", Conclusion: "failure"})
+	}
+	return out
+}
 
 // rerunMark records "the failed jobs of a cancelled CI run were re-run on this
 // head" in ci_handled_sha: one re-run per head, and a fix
@@ -1230,7 +1291,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				}
 				continue // never merged past the workflow gate
 			}
-			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" {
+			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
 			}
 			if queued(b, p.Head.SHA) {
@@ -1245,6 +1306,8 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			} else if errors.Is(err, errConflict) {
 				log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, b.PR)
 				b.Stage, b.LastError, b.Retries, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0, 0 // approved: only the conflict is left
+			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
+				// handled (re-run, wait, decider park, or CI fix round)
 			} else if err != nil {
 				log.Printf("%s: merge: %v", b.ID, err)
 				b.LastError = "merge: " + err.Error()
@@ -1260,6 +1323,94 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			break // one merge per repo per tick
 		}
 	}
+}
+
+var requiredCheckRefusalRE = regexp.MustCompile(`(?i)required status check "([^"]+)" is failing`)
+
+func refusedRequiredChecks(err error) []string {
+	var he *HTTPError
+	if !errors.As(err, &he) || (he.Status != 405 && he.Status != 422) {
+		return nil
+	}
+	msg := he.Body
+	var body struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal([]byte(he.Body), &body) == nil && body.Message != "" {
+		msg = body.Message
+	} else {
+		msg = strings.ReplaceAll(msg, `\"`, `"`)
+	}
+	var names []string
+	seen := map[string]bool{}
+	for _, m := range requiredCheckRefusalRE.FindAllStringSubmatch(msg, -1) {
+		if m[1] != "" && !seen[m[1]] {
+			seen[m[1]] = true
+			names = append(names, m[1])
+		}
+	}
+	return names
+}
+
+// handleMergeRefusal checks whether a refused merge was caused by a required
+// check failing outside CIState's view (e.g. an unlisted ruleset check or a
+// check dropped by notOnBase). Cancelled-only checks get one re-run per head
+// (and go to the decider on a second cancellation); real failures go to a CI
+// fix round instead of retrying the merge.
+func (g *Governor) handleMergeRefusal(ctx context.Context, b *Bead, p *PRState, err error) bool {
+	names := refusedRequiredChecks(err)
+	if len(names) == 0 {
+		return false
+	}
+	failed, pending, cerr := g.refusedCheckRuns(ctx, b.Repo, p.Head.SHA, names)
+	if cerr != nil {
+		return false
+	}
+	if pending {
+		b.Stage = StPROpen
+		b.LastError = "waiting for re-run of " + strings.Join(names, ", ")
+		if rerunTried(b, p.Head.SHA) {
+			b.BackoffUntil = 0
+		} else {
+			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
+		}
+		return true
+	}
+	if len(failed) == 0 {
+		return false
+	}
+	if ids := g.forge.CancelledOnly(ctx, b.Repo, failed); len(ids) > 0 {
+		if b.CIHandledSHA != p.Head.SHA && !rerunTried(b, p.Head.SHA) {
+			if g.rerunRuns(ctx, b, p, ids, "merge refused over cancelled check") {
+				b.Stage, b.LastError, b.BackoffUntil = StPROpen, "", 0
+				return true
+			}
+			return false
+		}
+		if rerunTried(b, p.Head.SHA) {
+			if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+				b.CIHandledSHA = p.Head.SHA
+				b.BackoffUntil = 0
+				g.park(ctx, b, nil, p, "CI failed again after hive-lite re-ran the cancelled jobs on this head")
+				return true
+			}
+			if b.CIHandledSHA != p.Head.SHA {
+				b.Stage, b.LastError, b.BackoffUntil = StPROpen, refusedCIMark(p.Head.SHA, names), 0
+				return true
+			}
+		}
+		return false
+	}
+	if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+		b.BackoffUntil = 0
+		g.park(ctx, b, nil, p, "the fix round made no change (last feedback: ci): "+b.LastError)
+		return true
+	}
+	if b.CIHandledSHA != p.Head.SHA {
+		b.Stage, b.LastError, b.BackoffUntil = StPROpen, refusedCIMark(p.Head.SHA, names), 0
+		return true
+	}
+	return false
 }
 
 func (g *Governor) Jobs() []Job {
