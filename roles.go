@@ -573,6 +573,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if res.Idle {
 				return res.Err // watchdog: back off, do not burn the fallbacks
 			}
+			if fb != nil && errors.Is(res.Err, errNoChange) {
+				return res.Err // a fix round with nothing to change: the decider rules on why, not the next agent
+			}
 			continue
 		}
 		if ans.Summary == "" {
@@ -627,7 +630,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		if f.Why == "human" && f.Human != nil {
 			b.HumanReviewID = f.Human.ID
 		}
-		b.HeadSHA, b.Stage = wt.Head(ctx), StPROpen
+		b.HeadSHA, b.Stage, b.LastError = wt.Head(ctx), StPROpen, ""
 		return nil
 	}
 	if err := wt.Push(ctx, b.Repo, branchFor(b.Issue), true); err != nil {
@@ -658,7 +661,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			log.Printf("%s: PR labels: %v", b.ID, err)
 		}
 	}
-	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage = p.Number, wt.Head(ctx), agent, StPROpen
+	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
 	return nil
 }

@@ -1045,7 +1045,7 @@ func TestDeciderRulesInsteadOfParking(t *testing.T) {
 	r.clearBackoff(t)
 	r.tick(t) // decider rules DIRECT at once, no blind retries
 	b := r.bead(t, 7)
-	if b.Decisions != 1 || b.Direction == "" || b.Stage != StActionable || b.Retries != 0 {
+	if b.Decisions != 1 || b.Direction == "" || b.Stage != StActionable {
 		t.Fatalf("after ruling: %+v", b)
 	}
 	if c := comments(r, 7); !strings.Contains(c, "hive-lite ruled, on the maintainer's behalf: go ahead") || !strings.Contains(c, "Append one line") {
@@ -3589,6 +3589,76 @@ func TestDiscussionMarksBotComments(t *testing.T) {
 	writeComments(&s, []Comment{c})
 	if out := s.String(); !strings.Contains(out, "tuna-reef-hive[bot] (a bot account: automation, not a person or the maintainer), issuecomment-4242") {
 		t.Fatalf("bot comment not marked:\n%s", out)
+	}
+}
+
+// A fix round that changes nothing parks for the decider at once, keeping
+// the worker's reason and the "(last feedback: ci)" marker.
+func TestFixNoChangeParksForDecider(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.checks[pr.Head.SHA] = "failure"
+	// the next worker run exits cleanly having changed nothing; a fallback
+	// agent must not be tried after it
+	r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = "1"
+	marker := filepath.Join(t.TempDir(), "second-ran")
+	// "second" has not run yet, so it is tried first; "fake" is the fallback
+	second := *r.a.cfg.Agents["fake"]
+	second.Name = "second"
+	r.a.cfg.Agents["second"] = &second
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", "cat >/dev/null; touch " + marker + `; echo more >> README.md; echo '{"summary":"x"}'`}
+	r.a.cfg.Roles.Worker = []string{"fake", "second"}
+	b := r.bead(t, 7)
+	b.BackoffUntil, b.CIHandledSHA = 0, "none"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t) // fix round: no change
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("fallback worker ran after a no-change fix round")
+	}
+	b = r.bead(t, 7)
+	if b.Retries != 1 || !strings.Contains(b.LastError, "A or B?") {
+		t.Fatalf("worker's reason not kept: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t) // parked for the decider on the first no-change, not re-dispatched
+	b = r.bead(t, 7)
+	p, _ := os.ReadFile(plog)
+	if b.Decisions != 1 || b.Direction == "" || !strings.Contains(string(p), "A or B?") || !strings.Contains(string(p), "(last feedback: ci)") {
+		t.Fatalf("decider not asked at once with the worker's reason: %+v", b)
+	}
+	// a new head clears a stale no-change
+	b.Stage, b.HeadSHA, b.DecideWhy = StPROpen, "old", ""
+	b.LastError = errNoChange.Error()
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.checks[pr.Head.SHA] = "success"
+	r.tick(t)
+	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) {
+		t.Fatalf("stale no-change kept: %q", b.LastError)
+	}
+}
+
+// a successful fix push clears an earlier no-change from the bead
+func TestFixPushClearsNoChange(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.syncHeads(t, r.remote, "failure") // pr.Head.SHA == b.HeadSHA, so only publish can clear it
+	b := r.bead(t, 7)
+	b.BackoffUntil, b.CIHandledSHA, b.LastError = 0, "none", errNoChange.Error()
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) || b.HeadSHA == pr.Head.SHA {
+		t.Fatalf("fix push did not clear LastError: %+v", b)
 	}
 }
 
