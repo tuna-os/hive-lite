@@ -145,6 +145,27 @@ CREATE TABLE IF NOT EXISTS follow_ups (
     PRIMARY KEY (repo, fp)
 );
 
+CREATE TABLE IF NOT EXISTS secfixes (
+    ghsa TEXT PRIMARY KEY,           -- a draft security advisory being fixed privately (secfix.go)
+    repo TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    issue INTEGER NOT NULL DEFAULT 0,
+    pr INTEGER NOT NULL DEFAULT 0,
+    sha TEXT NOT NULL DEFAULT '',
+    reviewed TEXT NOT NULL DEFAULT '',
+    pushed TEXT NOT NULL DEFAULT '',
+    merged_sha TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    feedback TEXT NOT NULL DEFAULT '',
+    conflict INTEGER NOT NULL DEFAULT 0,
+    rounds INTEGER NOT NULL DEFAULT 0,
+    owner_steps TEXT NOT NULL DEFAULT '',
+    notified TEXT NOT NULL DEFAULT '',
+    notified_at INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    updated INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_beads_stage ON beads(stage);
 CREATE INDEX IF NOT EXISTS idx_runs_bead ON runs(bead_id);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);

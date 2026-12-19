@@ -123,9 +123,14 @@ type PRState struct {
 	// MergeableState is set only by a single-PR GET: "dirty" means the PR
 	// conflicts with its base.
 	MergeableState string `json:"mergeable_state"`
+	MergeCommitSHA string `json:"merge_commit_sha"`
 }
 
 func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in, out any) error {
+	if why := advisoryWriteDenied(method, path, in); why != "" {
+		f.store.Audit(runID, method, path, repo, "DENY", why)
+		return fmt.Errorf("hive-lite refuses %s %s: %s", method, path, why)
+	}
 	if f.cfg.mode() == "advisory" && !strings.HasSuffix(path, "/comments") {
 		f.store.Audit(runID, method, path, repo, "DENY", "advisory mode: comments only")
 		return fmt.Errorf("advisory mode forbids %s %s", method, path)
@@ -137,6 +142,31 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 	}
 	f.store.Audit(runID, method, path, repo, "ALLOW", reason)
 	return err
+}
+
+// advisoryWriteRE: the only security-advisory paths hive-lite writes to.
+var advisoryWriteRE = regexp.MustCompile(`^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security-advisories/GHSA(?:-[a-z0-9]{4}){3}(/cve|/comments)?$`)
+
+// advisoryWriteDenied is the write allow-list for security advisories
+// (secfix.go): publish an advisory, request its CVE, comment on it. It never
+// creates, edits, forks, closes or adds collaborators to one. "" allows.
+func advisoryWriteDenied(method, path string, in any) string {
+	if !strings.Contains(path, "/security-advisories") {
+		return ""
+	}
+	m := advisoryWriteRE.FindStringSubmatch(path)
+	switch {
+	case m == nil:
+		return "not an advisory path hive-lite may write"
+	case m[1] == "" && method == "PATCH":
+		if body, ok := in.(map[string]string); ok && len(body) == 1 && body["state"] == "published" {
+			return ""
+		}
+		return "an advisory may only be published, never edited"
+	case m[1] != "" && method == "POST":
+		return ""
+	}
+	return "method not allowed on an advisory"
 }
 
 func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, error) {

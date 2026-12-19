@@ -93,6 +93,7 @@ type app struct {
 	roles   *Roles
 	gov     *Governor
 	intake  *Intake
+	secfix  *SecFixer // nil unless [security] enabled
 	contrib *ContributeHub
 	start   time.Time
 }
@@ -125,6 +126,7 @@ func (a *app) wire() {
 	a.roles = &Roles{cfg: a.cfg, store: a.store, forge: a.forge, git: &Git{cfg: a.cfg, gh: a.gh}, sb: sb, cool: a.store.Cooling()}
 	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
 	a.intake = newIntake(a.cfg, a.store, a.forge, a.roles)
+	a.secfix = newSecFixer(a.cfg, a.store, a.forge, a.roles)
 	if a.contrib = newContributeHub(a.cfg, a.store, a.forge, a.gh, a.roles.git); a.contrib != nil {
 		a.gov.contrib = a.contrib
 		a.contrib.kick = a.gov.Poke
@@ -169,6 +171,9 @@ func cmdRun(cfgPath string) error {
 	go a.roles.sb.ReapLoop(ctx)
 	log.Printf("hive-lite: mode=%s engine=%s repos=%d status=%s proxy=%s", a.cfg.mode(), a.cfg.Sandbox.Engine, len(a.cfg.Forge.Repos), a.cfg.Listen, a.cfg.Proxy.Listen)
 	go a.intake.Loop(ctx)
+	if a.secfix != nil {
+		go a.secfix.Loop(ctx)
+	}
 	go (&Plumber{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}).Loop(ctx)
 	a.gov.Loop(ctx)
 	for _, s := range servers {

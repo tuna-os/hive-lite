@@ -303,6 +303,43 @@ The item leaves the queue when the maintainer acts:
   fresh rulings.
 - **They remove the needs-human label:** hive-lite tries again from the start.
 
+## Private security fixes (`[security]`, off by default)
+
+`[security] enabled = true` (auto-merge only) has hive-lite fix draft repository security
+advisories and publish them, without the maintainer (`secfix.go`).
+
+GitHub cannot merge a temporary private fork's pull requests through the API: only the
+"Merge pull requests" button on the advisory page does it. No CI runs in those forks either. So
+hive-lite does not use the fork. It takes the usual coordinated route:
+
+1. **Intake:** each draft advisory with no item yet becomes one. An open public issue that names
+   its GHSA id is linked, and it gets one neutral line: "Private fix in progress".
+2. **Work:** a worker fixes it in a private worktree, with the advisory in its prompt. The commit
+   stays in the local mirror (`refs/hive-lite/private/<ghsa>`) and is never pushed. A diff that
+   cites the advisory (its GHSA id, any GHSA or CVE id, "security advisory", its summary) is
+   refused.
+3. **Review:** the daemon runs `verify` again on that exact commit. An independent reviewer, not
+   the author, re-runs the tests and the red-green check. Request changes, and the worker goes
+   another round.
+4. **Land:** the approved commit is pushed to an opaque `hive-lite/m-<hash>` branch. Its PR is
+   titled `chore: maintenance fix`, and the commit message is the same. CI runs, and the merge is
+   pinned to the reviewed sha. A red CI, a conflict or a stranger's push means another private
+   round, never a merge.
+5. **Publish:** only once the merge commit is on the default branch, hive-lite publishes the
+   advisory, requests a CVE (`request_cve = true`) and posts on the linked issue that the fix
+   landed. It also removes `needs-human` from that issue, so the pipeline looks at it again.
+
+What goes to the maintainer, as a private comment on the advisory (never in public):
+- a fix that needs something only the owner can do, such as rotating a real credential (the
+  worker's `owner_steps`). hive-lite holds the publish; the owner publishes when done.
+- an advisory with no severity. hive-lite publishes once one is set.
+- rounds that did not converge. The owner's reply on the advisory starts a fresh round.
+
+The write broker (`forge.write`) lets hive-lite do three things to an advisory: publish it
+(`PATCH` with exactly `{"state":"published"}`), request its CVE, and comment on it. Anything else
+under `/security-advisories` is denied and audited: creating, editing, forking, closing, or adding
+collaborators. The App needs the **Repository security advisories: write** permission.
+
 ## Workflow edits and their safety check
 
 By default agents may not change `.github/workflows/`, so CI work goes to a person. With `governor.allow_workflows = true`, agents may change workflows and composite actions (James, 2026-12-18). Every PR that touches `.github/workflows/` or `.github/actions/` then passes two extra checks on its exact head SHA, besides the normal review (`workflows.go`).
