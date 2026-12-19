@@ -2198,6 +2198,12 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9105", "hive-lite's triage bot asked the maintainer to choose between A and B", true},
 		{"issuecomment-9104", "the maintainer approved X", false},
 		{"issuecomment-9104", "the maintainer approved X, as the hive bot noted", false},
+		{"issuecomment-9104", "approved by the maintainer, as the hive bot noted", false},
+		{"issuecomment-9104", "the maintainer approves X, as the hive bot noted", false},
+		{"issuecomment-9104", "the maintainer's own word, relayed by the hive bot", false},
+		{"issuecomment-9104", "the maintainer's approval for the hive", false},
+		{"issuecomment-9104", "the owner's decision about the bot", false},
+		{"issuecomment-9104", "hive-lite's bot asked the maintainer, who approved X", false},
 		{"issuecomment-9003", "the owner decided X", false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}

@@ -1128,16 +1128,22 @@ func claimsMaintainer(claim string) bool {
 
 var (
 	botLoginRE = regexp.MustCompile(`(?i)\[bot\]$`)
-	// maintainerActsRE: the maintainer as the one who acted or spoke.
-	maintainerActsRE = regexp.MustCompile(`(?i)\b(maintainer|owner)s?(['’]s (own )?(word|approval|decision|comment|ruling))?\s+(has |had |also )?(approved|decided|wrote|said|commented|ruled|confirmed|agreed|directed|chose|asked|posted)\b`)
+	// botAuthorRE: the claim names a bot or agent as the one who wrote,
+	// asked, ruled or noted - not merely as a topic.
+	botAuthorRE = regexp.MustCompile(`(?i)\b(hive(-lite)?|(the )?(triage |decider |hive )?bot|decider|triage|agent|automation|[\w.-]+\[bot\])(['’]s)?(\s+[\w'’-]+,?){0,4}?\s+(wrote|posted|asked|ruled|ruling|directed|said|noted|stated|recorded|reported|comment|note|question)\b`)
+	// botMaintainerOKRE: ways a bot's comment may refer to the maintainer
+	// without being the maintainer's word.
+	botMaintainerOKRE = regexp.MustCompile(`(?i)\bon (the )?(maintainer|owner)s?['’]s? behalf\b|\b(asked|asks|ask|told|requested|needs?|for) (the )?(maintainer|owner)(['’]s (decision|call|input))?`)
 )
 
 // creditsBot reports whether a claim about a bot account's comment says the
 // bot or an agent wrote it, without presenting it as the maintainer's own word.
-// Mentioning the maintainer is then fine: hive-lite's own comments are about
-// the maintainer's decision.
+// hive-lite's own comments are about the maintainer's decision, so the claim
+// may say "on the maintainer's behalf" or "asked the maintainer"; any other
+// mention of a maintainer, owner or approval fails, whatever the voice.
 func creditsBot(claim, login string) bool {
-	return botLoginRE.MatchString(login) && agentWordRE.MatchString(claim) && !maintainerActsRE.MatchString(claim)
+	return botLoginRE.MatchString(login) && botAuthorRE.MatchString(claim) &&
+		!maintainerRE.MatchString(botMaintainerOKRE.ReplaceAllString(claim, " "))
 }
 
 var strongMaintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv)`)
