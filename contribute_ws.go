@@ -471,6 +471,10 @@ func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 	if b != nil && m.PRURL != "" {
 		if n, err := h.verifyPR(b, c, m.PRURL); err != nil {
 			log.Printf("contribute: %s's PR %s refused: %v", c.Login, m.PRURL, err)
+			// tell the contributor: only logging it let a client's submit
+			// report success (hivecommons/hive#25301's pilot). A relay that
+			// has moved on ignores a revoke for a task it finished.
+			_ = s.send(wsMsg{Type: "task_revoke", TaskID: task.TaskID, Reason: "PR refused: " + err.Error()})
 		} else {
 			pr = n
 		}

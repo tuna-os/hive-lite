@@ -198,7 +198,11 @@ func TestContributeCompletionAdoptsVerifiedPR(t *testing.T) {
 	_ = a.WriteJSON(wsMsg{Type: "ready"})
 	task := next(t, a)
 	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: task.TaskID, TaskGen: 1, PRURL: "https://github.com/o/r/pull/55", Verdict: "shipped"})
-	time.Sleep(200 * time.Millisecond)
+	// hivecommons/hive#25301's pilot (2026-12-19): the refusal was only
+	// logged, so the client's Submit reported success. It is told now.
+	if m := next(t, a); m.Type != "task_revoke" || m.TaskID != task.TaskID || !strings.Contains(m.Reason, "PR refused") || !strings.Contains(m.Reason, "bob") {
+		t.Fatalf("the contributor was not told its PR was refused: %+v", m)
+	}
 	if b := cr.bead(t, 7); b.PR != 0 {
 		t.Fatalf("a PR by someone else was adopted: %+v", b)
 	}
