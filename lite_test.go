@@ -61,10 +61,23 @@ type fakeGH struct {
 	fullName  string           // the repo's name on GitHub, if renamed
 	prAuthor  map[int]string   // PR number -> author login (default the App)
 	minted    []map[string]any // scoped installation tokens asked for
+	repos     map[string]*fakeGH
 }
 
 func newFake() *fakeGH {
 	return &fakeGH{issues: map[int]*Issue{}, prs: map[int]*fakePR{}, comments: map[int][]Comment{}, checks: map[string]string{}, closed: map[int]string{}, next: 100}
+}
+
+func (f *fakeGH) addRepo(repo string) *fakeGH {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.repos == nil {
+		f.repos = map[string]*fakeGH{}
+	}
+	sub := newFake()
+	sub.fullName = repo
+	f.repos[strings.ToLower(repo)] = sub
+	return sub
 }
 
 func (f *fakeGH) labels(n int) *[]Label {
@@ -75,9 +88,34 @@ func (f *fakeGH) labels(n int) *[]Label {
 }
 
 func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	repo, p := "o/r", strings.TrimPrefix(r.URL.Path, "/repos/o/r")
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/repos/"); ok {
+		parts := strings.SplitN(rest, "/", 3)
+		if len(parts) >= 2 {
+			repo = parts[0] + "/" + parts[1]
+			p = ""
+			if len(parts) == 3 {
+				p = "/" + parts[2]
+			}
+			f.mu.Lock()
+			sub := f.repos[strings.ToLower(repo)]
+			f.mu.Unlock()
+			if sub != nil {
+				sub.servePath(w, r, repo, p)
+				return
+			}
+			if !strings.EqualFold(repo, "o/r") {
+				http.Error(w, `{"message":"Not Found"}`, 404)
+				return
+			}
+		}
+	}
+	f.servePath(w, r, repo, p)
+}
+
+func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	p := strings.TrimPrefix(r.URL.Path, "/repos/o/r")
 	if r.Method != "GET" {
 		f.writes = append(f.writes, r.Method+" "+p)
 	}
@@ -95,7 +133,7 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		out(map[string]string{"login": login})
 	case p == "" && r.Method == "GET":
-		out(map[string]string{"default_branch": "main", "full_name": cmp.Or(f.fullName, "o/r")})
+		out(map[string]string{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo)})
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
 		f.runs = append([]WorkflowRun{{ID: int64(500 + len(f.runs)), Status: "in_progress", Event: "workflow_dispatch",
 			HTMLURL: "https://example/run", CreatedAt: time.Now().UTC().Format(time.RFC3339)}}, f.runs...)
@@ -156,8 +194,10 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/issues" && r.Method == "POST":
 		f.next++
 		is := &Issue{Number: f.next, Title: in["title"].(string), Body: in["body"].(string)}
-		for _, l := range in["labels"].([]any) {
-			is.Labels = append(is.Labels, Label{l.(string)})
+		if ls, ok := in["labels"].([]any); ok {
+			for _, l := range ls {
+				is.Labels = append(is.Labels, Label{l.(string)})
+			}
 		}
 		f.issues[is.Number] = is
 		w.WriteHeader(201)
@@ -248,7 +288,7 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		pr.Head.Ref, pr.Base.Ref = in["head"].(string), in["base"].(string)
 		pr.Head.Repo = &struct {
 			FullName string `json:"full_name"`
-		}{"o/r"}
+		}{repo}
 		f.prs[pr.Number] = pr
 		w.WriteHeader(201)
 		out(pr.PRState)
@@ -274,7 +314,7 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m["user"] = map[string]any{"login": login}
 		m["state"] = m["State"]
 		if base, ok := m["base"].(map[string]any); ok {
-			base["repo"] = map[string]any{"full_name": "o/r"}
+			base["repo"] = map[string]any{"full_name": repo}
 		}
 		out(m)
 	case len(seg) == 4 && seg[0] == "app" && seg[1] == "installations" && seg[3] == "access_tokens":
@@ -4050,5 +4090,186 @@ func TestAgentOrderInOrderRole(t *testing.T) {
 	ro.cool["claude-b"] = time.Now().Add(time.Hour)
 	if got := strings.Join(ro.order("worker", names), ","); got != "gemini,muse" {
 		t.Errorf("claude-b cooling: %q, want gemini,muse", got)
+	}
+}
+
+func TestDeciderFilesCrossRepoFollowUps(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
+	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
+	other := r.fk.addRepo("o/other")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Split work", Body: "needs o/other", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+
+	// Unmanaged repo must be refused without creating anything.
+	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Move to unmanaged.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"follow_ups":[{"repo":"o/unmanaged","title":"Bad","body":"nope","actionable":true}]}`
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage == StClosed || !strings.Contains(b.LastError, "o/unmanaged") {
+		t.Fatalf("unmanaged repo was not refused: %+v", b)
+	}
+	if len(other.issues) != 0 {
+		t.Fatalf("unexpected issues in o/other: %d", len(other.issues))
+	}
+	r.clearBackoff(t)
+
+	// Evidence check must not be weakened even with follow_ups.
+	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"No evidence.","follow_ups":[{"repo":"o/other","title":"Part A","body":"Do A","actionable":true}]}`
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage == StClosed || !strings.Contains(b.LastError, "no evidence") {
+		t.Fatalf("missing evidence was not refused: %+v", b)
+	}
+	if len(other.issues) != 0 {
+		t.Fatalf("unexpected issues in o/other: %d", len(other.issues))
+	}
+	r.clearBackoff(t)
+
+	// Cap of 10 follow-up issues per ruling must be enforced.
+	var eleven []FollowUp
+	for i := 0; i < 11; i++ {
+		eleven = append(eleven, FollowUp{Repo: "o/other", Title: fmt.Sprintf("Item %d", i), Body: "body"})
+	}
+	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), nil, &Decision{
+		Decision: "CLOSE_ISSUE", CloseReason: "completed", Rationale: "Too many.", FollowUps: eleven, Agent: "fake",
+	}); err == nil || len(other.issues) != 0 {
+		t.Fatalf("11 follow-ups were not refused: err=%v issues=%d", err, len(other.issues))
+	}
+
+	// Managed repo (2 issues: one actionable, one for a person) files once and links both ways.
+	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Work moved to o/other.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"follow_ups":[{"repo":"o/other","title":"Part A","body":"Do A","actionable":true},{"repo":"o/other","title":"Part B","body":"Do B","actionable":false}]}`
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StClosed {
+		t.Fatalf("source issue not closed: %+v", b)
+	}
+	if len(other.issues) != 2 {
+		t.Fatalf("want 2 follow-up issues in o/other, got %d", len(other.issues))
+	}
+	var gotA, gotB *Issue
+	for _, is := range other.issues {
+		if is.Title == "Part A" {
+			gotA = is
+		} else if is.Title == "Part B" {
+			gotB = is
+		}
+	}
+	if gotA == nil || gotB == nil {
+		t.Fatalf("missing filed issues: %+v", other.issues)
+	}
+	if !hasLabel(gotA.Labels, r.a.cfg.Intake.Actionable) {
+		t.Fatalf("Part A missing %s: %+v", r.a.cfg.Intake.Actionable, gotA.Labels)
+	}
+	if len(gotB.Labels) != 0 {
+		t.Fatalf("Part B should have no labels: %+v", gotB.Labels)
+	}
+	for _, is := range []*Issue{gotA, gotB} {
+		if !strings.Contains(is.Body, "o/r#7") {
+			t.Fatalf("follow-up #%d does not link back to source: %q", is.Number, is.Body)
+		}
+		if !strings.Contains(is.Body, "hive-lite:follow-up fp=") {
+			t.Fatalf("follow-up #%d missing fingerprint marker: %q", is.Number, is.Body)
+		}
+	}
+	srcComments := comments(r, 7)
+	for _, want := range []string{fmt.Sprintf("o/other#%d", gotA.Number), fmt.Sprintf("o/other#%d", gotB.Number)} {
+		if !strings.Contains(srcComments, want) {
+			t.Fatalf("source comment missing %q:\n%s", want, srcComments)
+		}
+	}
+
+	// Retry (even with an empty follow_ups cache) creates no duplicates thanks to the marker on the forge.
+	if _, err := r.a.store.db.Exec(`DELETE FROM follow_ups`); err != nil {
+		t.Fatal(err)
+	}
+	retry := &Decision{
+		Decision:  "DIRECT",
+		Direction: "noop",
+		Rationale: "Retry same follow-ups.",
+		FollowUps: []FollowUp{
+			{Repo: "o/other", Title: "Part A", Body: "Do A", Actionable: true},
+			{Repo: "o/other", Title: "Part B", Body: "Do B", Actionable: false},
+		},
+		Agent: "fake",
+	}
+	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), nil, retry); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	if len(other.issues) != 2 {
+		t.Fatalf("retry created duplicate issues: got %d, want 2", len(other.issues))
+	}
+}
+
+func TestDeciderFollowUpsWithKeepOpenAndEscalate(t *testing.T) {
+	// MERGE with keep_issue_open: true keeps the PR referencing the source issue ("Refs #7") and files in peer repo.
+	r := withDecider(newRig(t, "auto-merge"))
+	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
+	other := r.fk.addRepo("o/other")
+	pr := approvedPR(t, r)
+	b := r.bead(t, 7)
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{
+		Decision:  "MERGE",
+		KeepOpen:  true,
+		Rationale: "Land this part and track the rest in o/other.",
+		FollowUps: []FollowUp{{Repo: "o/other", Title: "Other half", Body: "Do rest", Actionable: true}},
+		Agent:     "fake",
+	}); err != nil {
+		t.Fatalf("merge with follow_ups: %v", err)
+	}
+	if !pr.Merged || !strings.Contains(pr.Body, "Refs #7") || strings.Contains(pr.Body, "Closes #7") {
+		t.Fatalf("PR did not stay Refs #7 on merge: merged=%v body=%q", pr.Merged, pr.Body)
+	}
+	if len(other.issues) != 1 {
+		t.Fatalf("want 1 follow-up in o/other, got %d", len(other.issues))
+	}
+
+	// ESCALATE with follow_ups still puts the source issue in the maintainer's queue.
+	r2 := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
+		`DECISION_JSON={"decision":"ESCALATE","rationale":"Needs maintainer sign-off.","follow_ups":[{"repo":"o/other","title":"Follow-on","body":"Do after","actionable":false}]}`))
+	r2.a.cfg.Forge.PeerRepos = []string{"o/other"}
+	r2.a.cfg.Governor.Maintainer = "hanthor"
+	other2 := r2.fk.addRepo("o/other")
+	r2.fk.issues[8] = &Issue{Number: 8, Title: "Cross-repo", Body: "body", Labels: []Label{{"hive/actionable"}}}
+	r2.tick(t) // worker: no change
+	r2.clearBackoff(t)
+	r2.tick(t) // decider: ESCALATE + follow_up
+	b2 := r2.bead(t, 8)
+	if b2.Stage != StNeedsHuman || !b2.Escalated || !hasLabel(r2.fk.issues[8].Labels, r2.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("maintainer queue bypassed: %+v", b2)
+	}
+	if len(other2.issues) != 1 {
+		t.Fatalf("want 1 follow-up from ESCALATE, got %d", len(other2.issues))
+	}
+	c := comments(r2, 8)
+	if !strings.Contains(c, "@hanthor") || !strings.Contains(c, "o/other#101") {
+		t.Fatalf("escalation comment missing queue mention or follow-up link:\n%s", c)
+	}
+}
+
+func TestConfigLoadsPeerRoster(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "hive-lite")
+	schoolDir := filepath.Join(dir, "school")
+	reefDir := filepath.Join(dir, "reef")
+	os.MkdirAll(schoolDir, 0o755)
+	os.MkdirAll(reefDir, 0o755)
+	common := `
+[labels]
+[roles]
+worker = ["fake"]
+[agents.fake]
+cmd = ["true"]
+[sandbox]
+engine = "local"
+`
+	os.WriteFile(filepath.Join(reefDir, "hive.toml"), []byte("[forge]\ntoken_env = \"T\"\nrepos = [\"o/reef-repo\"]\n"+common), 0o644)
+	schoolCfg := filepath.Join(schoolDir, "hive.toml")
+	os.WriteFile(schoolCfg, []byte("[forge]\ntoken_env = \"T\"\nrepos = [\"o/school-repo\"]\n"+common), 0o644)
+
+	c, err := loadConfig(schoolCfg)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if r, ok := c.managedRepo("o/Reef-Repo"); !ok || r != "o/reef-repo" {
+		t.Fatalf("sibling spoke repo not loaded: got %q %v (peer=%v)", r, ok, c.Forge.PeerRepos)
+	}
+	if _, ok := c.managedRepo("o/stranger"); ok {
+		t.Fatal("unmanaged repo matched")
 	}
 }

@@ -26,6 +26,7 @@ repos = [
   "tuna-os/bluefin-cli",
   "tuna-os/tuna-desktop",
 ]
+peer_configs = ["/var/home/james/.config/hive-lite/reef/hive.toml"]
 poll_interval_sec = 120          # opt-in labels: polls are ETag 304s, free
 # Reuses the school hive's GitHub App: work shows as its [bot].
 app_id = 3942065
