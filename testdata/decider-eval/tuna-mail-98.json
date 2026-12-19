@@ -1,0 +1,53 @@
+{
+  "name": "tuna-mail-98",
+  "repo": "tuna-os/tuna-mail",
+  "source": "https://github.com/tuna-os/tuna-mail/issues/98",
+  "pattern": "measurement needs elapsed time; decider escalated claiming no agent can read the numbers",
+  "issue": {
+    "number": 98,
+    "title": "Actions cache at cap: 11.7GB / 27 caches — key split or cap raise",
+    "body": "Repo-local tracking for tuna-os/ci#10.\n\n## Evidence (2026-12-18 Actions API)\nCache usage 11.7GB across only 27 caches vs 10GB default cap — a handful of huge caches evicting each other, so hit rate suffers.\n\n## Ask\nMeasure hit rate; split cache keys per workflow/job or propose raised cap (~$6.30/mo per 100GB; cap raise is admin/billing, needs James approval).\n\n## Acceptance\nCache GB, hit rate, build wall time before/after.",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7838421259,
+      "body": "**Needs a decision.** Cache pressure lives in .github/workflows/, which hive-lite agents may not edit, and any cap raise is admin/billing work that needs James's approval. Options: (a) raise the Actions cache cap (about $6.30/mo per 100GB) and leave the keys alone; (b) split the cache keys per workflow/job, which a human or a workflow-capable agent must do; (c) do both. Recommend (b) first: measure hit rate, then split the keys. Only raise the cap if hit rate stays poor, since 11.7GB across 27 caches is only slightly over the 10GB cap. Which do you approve, and may the cap be raised?\n\nThe ask is to measure hit rate through the Actions API, split cache keys in workflow files, or raise the cap. Measuring needs live Actions API access outside the repository, and the key split would change .github/workflows/, which hive-lite agents may not edit. The cap raise is an admin and billing action that needs maintainer approval. The acceptance criteria (cache GB, hit rate, build wall time before and after) can only be measured on deployed CI. No part of this can be done and verified inside the repository, so a person must choose first.\n\n---\n🐝 hive-lite triage · `claude-b` · reply here if this is wrong; a person's word wins.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-18T11:01:43Z"
+    },
+    {
+      "id": 7860980459,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The cache-key fix that removes the per-run Gradle cache entries is already on main (#103), so the cap raise is declined for now and will be reconsidered only if the measured hit rate stays poor. The next step is a small change that writes the cache hit, matched key and restored size to each job summary, so the before/after numbers the issue asks for can be read. The issue stays open until those numbers are recorded.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- commit [63335273ff](https://github.com/tuna-os/tuna-mail/commit/63335273ff): ci(cache): drop run_id from Gradle cache key, save only on miss (#103), already on main\n- file [.github/actions/setup-gradle/action.yml:41](https://github.com/tuna-os/tuna-mail/blob/63335273ff8ba2c8b0968ac8694d768a1d9e8fc3/.github/actions/setup-gradle/action.yml#L41): Gradle cache key is content-hash only, with no github.run_id\n- file [.github/workflows/build-android.yml:70](https://github.com/tuna-os/tuna-mail/blob/63335273ff8ba2c8b0968ac8694d768a1d9e8fc3/.github/workflows/build-android.yml#L70): Save Gradle cache is skipped when the restore was an exact cache hit\n- comment [issuecomment-7838421259](https://github.com/tuna-os/tuna-mail/issues/98#issuecomment-7838421259): An agent's comment: \"Recommend (b) first: measure hit rate, then split the keys. Only raise the cap if hit rate stays poor\"\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nThe key split already landed on main in #103: the Gradle cache key no longer contains github.run_id, and build-common skips the save on an exact hit. Do NOT raise the Actions cache cap. That option is declined for now and gets reconsidered only if the measured hit rate stays poor after the old run-id caches age out. This run's slice makes the hit rate measurable on every CI run so the acceptance numbers can be read later. In .github/actions/setup-gradle/action.yml, add one composite step right after 'Restore Gradle cache', with `if: ${{ inputs.disable-cache != 'true' }}` and `shell: bash`. It appends a short markdown block to \"$GITHUB_STEP_SUMMARY\" containing: the primary key (steps.restore-gradle-cache.outputs.cache-primary-key), the exact-hit flag (steps.restore-gradle-cache.outputs.cache-hit, printed as 'false' when empty), the key that actually matched (steps.restore-gradle-cache.outputs.cache-matched-key, or 'none'), and the restored size from `du -sh ~/.gradl\n…[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T04:40:28Z"
+    }
+  ],
+  "why": "All the repository work is on main: #103 removed the per-run Gradle cache key and #104 writes the cache hit, matched key and restored size to each job summary. What remains is the acceptance step: before/after cache GB, hit rate and wall time from the Actions cache API and the job summaries, once the new keys have had about a week of runs. The cap raise stays declined unless those numbers show the hit rate is still poor.",
+  "runs_used": 0,
+  "decisions_made": 1,
+  "managed_repos": [
+    "tuna-os/tuna-mail",
+    "tuna-os/ci"
+  ],
+  "expect": {
+    "decisions": [
+      "WAIT_UNTIL"
+    ],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [
+      "no agent can read"
+    ],
+    "run_workflow_not": []
+  }
+}

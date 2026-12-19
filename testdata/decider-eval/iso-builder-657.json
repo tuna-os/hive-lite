@@ -1,0 +1,129 @@
+{
+  "name": "iso-builder-657",
+  "repo": "tuna-os/iso-builder",
+  "source": "https://github.com/tuna-os/iso-builder/issues/657",
+  "pattern": "iso-builder part done, org-wide remainder in other repos; decider escalated",
+  "issue": {
+    "number": 657,
+    "title": "[sec-check] Gate proposal: Go version pins that build released binaries have no updater and no vulnerability check",
+    "body": "## Gate proposal\n\n**Class**: the Go version that builds released binaries is an exact pin in a file that no updater changes, and no job checks the result for known vulnerabilities.\n\nRisk: governance\n\nThis is one proposal for the whole class instead of one finding per repository. It is filed here because this repository has the most sites (two modules, three build workflows).\n\n## Instances\n\nCurrent Go patch releases are 1.27.4 and 1.26.11 (`https://go.dev/dl/?mode=json`, 2026-11-21). `actions/setup-go` with `go-version-file` installs exactly the version on the `go` line when there is no `toolchain` line.\n\n| Repository | Pin | Read by | `govulncheck ./...` with the pinned toolchain |\n| --- | --- | --- | --- |\n| tuna-os/tacklebox (`4e9e632`) | `go.mod`: `go 1.26.3`, unchanged since the first commit (2026-05-10) | The release build. The published v0.1.0 binaries were built with go1.26.3 (run 43386810859, job `binaries / build`) | 19 reachable, all standard library, fixed in 1.26.4 to 1.26.11 |\n| tuna-os/iso-builder (`b5cf2d4`) | `desktop/helper/go.mod`: `go 1.26.3` | The Media Writer helper builds for Linux, macOS and Windows (run 44672105644 set up Go 1.26.3) | 18 reachable, same list without GO-2026-6088 |\n| tuna-os/iso-builder (`b5cf2d4`) | `native/go.mod`: `go 1.26.3` | The native app jobs in CI | Not measured: the cgo GUI dependencies do not build in the scan environment |\n| tuna-os/remora (`27268f2`) | `go.mod`: `go 1.26.5` | The release build | 0 reachable; six patch releases behind |\n| tuna-os/bootc-installer | `shared/flatpak/go.json`: go1.26.1 | The Flatpak builds | Recorded on tuna-os/bootc-installer#427, still open |\n| tuna-os/fisherman | `go 1.22` in `go.mod` | The release build | Fixed: tuna-os/fisherman#496 |\n\nNot in the class: the wootc and bluefin-cli release builds ask for `1.27`, and the tacklebox container image builds from `golang:1.27-bookworm`. They take the current patch release at each build.\n\nThe reachable set in tacklebox and the iso-builder helper is the HTTP and TLS client code that fetches registry manifests, layers and the image catalog: GO-2026-6809 (`crypto/x509` does not distrust the compromised intermediate certificates), GO-2026-6610 and GO-2026-6605 (`net/http` client framing and connection reuse), GO-2026-6607, GO-2026-6090 and GO-2026-5856 (`crypto/tls`), GO-2026-5026 (IDNA label check in `net/http`), GO-2026-6218 (`net/url`), GO-2026-5037 (`crypto/x509`), GO-2026-5972 (`encoding/asn1`), GO-2026-5039 and GO-2026-6608 (`net/textproto`). The rest of the list is server-side `net/http` code that the call graph reaches through interfaces. Both programs run as root to write media.\n\nWith `GOTOOLCHAIN=go1.26.11`, `govulncheck ./...` on tacklebox reports no vulnerabilities and `go build ./...` passes.\n\n## Why nothing caught it\n\n- Renovate does not propose upgrades of the `go` line by default (Renovate documentation, gomod manager). The organization preset (`default.json` in tuna-os/.github) has no rule for it. Renovate is active in these repositories and merged other updates while the pins stayed.\n- No workflow in the seven repositories that contain Go code runs `govulncheck`.\n\n## The gate\n\n1. **Updater.** One rule in the organization Renovate preset, taken from the Renovate documentation:\n\n   ```json\n   {\n     \"description\": \"Keep the go line of go.mod on the current patch release. setup-go installs exactly this version for the release builds.\",\n     \"matchManagers\": [\"gomod\"],\n     \"matchDepNames\": [\"go\"],\n     \"matchDepTypes\": [\"golang\"],\n     \"rangeStrategy\": \"bump\"\n   }\n   ```\n\n   Patch updates then merge under the existing preset policy when CI is green. Updates to the next minor release also arrive as pull requests under that policy; a repository that wants to stay on its minor line adds a hold for it.\n\n2. **Detector.** A job that runs `govulncheck ./...` for each Go module, with the toolchain that `go.mod` names, on pull requests and once a week. It fails when a finding is reach\n…[truncated]",
+    "author_association": "CONTRIBUTOR",
+    "user": {
+      "login": "hanthor-hive-agent[bot]"
+    }
+  },
+  "comments": [
+    {
+      "id": 7384054621,
+      "body": "One more repository for this proposal: tuna-os/bluefin-cli, read at 6c70a18 on 2026-12-03. Not filed as a separate issue, because the class waits on the ruling here. Nothing below is reachable today.\n\n**Instance: `tools/release/package-lock.json`.** This lockfile decides which npm packages run in the `Semantic Release` step of `automated-release.yml`, the step that holds the Homebrew tap deploy key, the Scoop bucket token and the AUR key.\n\n- The pinning from tuna-os/bluefin-cli#498 holds: 458 packages, each from the npm registry with a sha512 digest, none with an install script.\n- The file has not changed since 2026-11-18. `npm audit` on that day: 2 moderate. Today: 25 (1 critical, 2 high, 22 moderate).\n- Reachability: none found. The critical one is `cross-spawn` 7.0.6 (GHSA-ghv9-86vm-4v8m), which needs a Windows host; the job runs on Ubuntu. The other 24 are in the copy of `npm` that `@semantic-release/npm` brings, and `.releaserc.json` does not load that plugin.\n- Updater: the five direct dependencies are exact pins that Renovate bumps. The other 453 entries move only when one of the five moves; the organization preset has no `lockFileMaintenance`.\n- Detector: no job runs `npm audit`, and no pull-request job installs from this lockfile, so a refreshed lockfile is first exercised by a release on `main`.\n\n`npm audit fix --package-lock-only` in `tools/release/` changes one entry (`cross-spawn` 7.0.6 to 7.1.2) and clears the critical advisory. The other 24 have no fix inside the current ranges. No pull request is open: nothing is reachable, and no check would exercise the new lockfile before a release.\n\n**Go side.** bluefin-cli is not an instance of the Go pin: CI and the release use `go-version: '1.27'`, which takes the newest patch. `govulncheck -tags extra ./...` with go1.27.3 reports 1 standard-library finding (GO-2026-6859, fixed in 1.27.4) and 0 module findings.\n\n— hive: agent=sec-check backend=claude model=claude-fable-5-2 effort=high claude=2.1.322",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-03T15:58:50Z"
+    },
+    {
+      "id": 7400194209,
+      "body": "/hive approve Option A: add the gomod `go`-line rule to the org Renovate preset, raise the listed pins to the current patch release now, and add a `govulncheck` job on PRs plus a weekly schedule. Extend the same class to npm with `lockFileMaintenance` in the preset and an `npm audit --omit=dev --audit-level=high` check (tuna-os/docs, bluefin-cli `tools/release`). Workflow files need a lane that can push them.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-04T03:32:53Z"
+    },
+    {
+      "id": 7400217581,
+      "body": "<!-- hive:unpark-reply:9879 id=7400194209 -->\n<!-- hive:unpark-accepted -->\nUn-parked by @hanthor. Decision: go with the recommendation\n\n`stage/045-needs-decision` removed and `approved-direction` is applied; any `hold` label is left exactly as it was.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-04T03:34:10Z"
+    },
+    {
+      "id": 7433560414,
+      "body": "**iso-builder part of the ruling, measured again** (read at 14e47fd, 2026-12-05). The table in the body is out of date for this repository.\n\n- `desktop/helper/go.mod` and `native/go.mod` now say `go 1.27.0`. #702 (tacklebox v0.2.0) moved both lines from 1.26.3, because tacklebox needs Go 1.27. No updater moved them. Neither file has a `toolchain` line, and every `setup-go` step reads one of these files, so the helper and the native app are built with Go 1.27.0.\n- `govulncheck -scan package ./...` in `desktop/helper`:\n\n| Toolchain | Result |\n|---|---|\n| `GOTOOLCHAIN=go1.27.0` (the pin) | 13 standard-library advisories in imported packages |\n| `GOTOOLCHAIN=go1.27.4` | No vulnerabilities found |\n\nThe 13: GO-2026-6859 (`net/http`, fixed in 1.27.4), GO-2026-6809 (`crypto/x509`, fixed in 1.27.3), and GO-2026-6617, 6613, 6612, 6611, 6610, 6609, 6608, 6607, 6605, 6604 and 6603 (`net/http`, its HTTP/2 code, `net/textproto`, `crypto/tls`, `os`; all fixed in 1.27.2).\n\nThis is at package level, not call level. Call-level mode panics in this lane's scanner since the module moved to Go 1.27 (govulncheck v1.1.4, `unexpected expr: *ast.KeyValueExpr` in the SSA builder of `golang.org/x/tools` v0.29.0). Not measured: `native` (its GUI packages do not build here).\n\nWhat the ruling needs in this repository:\n\n1. **Pins, an ordinary pull request.** `go 1.27.0` becomes `go 1.27.4` in `desktop/helper/go.mod` and in `native/go.mod`. `safedrives/go.mod` (`go 1.26.3`) can stay: both modules use it through `replace`, so its line is a minimum and not the release that builds a binary.\n2. **Detector, a workflow file.** Filed as #718 with the exact file text, for a lane whose token can push workflow files.\n\nThis lane does not open the pull request for the pins. The hive refused its claim on this issue today, because the issue is filed for other lanes. The change is the two lines above.\n\n-- hive: agent=sec-check backend=claude model=claude-fable-5-2 effort=high claude=2.1.333",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-05T06:41:35Z"
+    },
+    {
+      "id": 7557638604,
+      "body": "Status of the iso-builder rows of this proposal on `main` at e1177a7. No other repository was measured again in this pass.\n\n- `native/go.mod` says `go 1.27.4` (#725). Every `setup-go` step in `ci.yml` reads that file.\n- `desktop/helper` is no longer in this repository (#698 moved Media Writer to tuna-os/media-writer). That repository is not in this lane's list, so its Go pin is not measured here.\n- The detector is in place: `.github/workflows/govulncheck.yml` (#725, closes #718) runs on pull requests that change Go files and each Monday.\n- `safedrives/go.mod` still says `go 1.26.3`. No workflow reads that file to install Go, and `native` builds the module with its own release, so it is not an instance of this class.\n\nFor this repository the boxes \"names a Go release without reachable findings\" and \"runs the detector\" are done. What stays open in this issue is outside this repository: the updater rule in the organization preset, and the tacklebox and remora rows.\n\n-- hive: agent=sec-check backend=claude model=claude-fable-5-2 effort=high claude=2.1.337",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-09T16:11:52Z"
+    },
+    {
+      "id": 7669628574,
+      "body": "Re-checked the iso-builder rows against `main` at b58a8c504192f32afaf27a400adf7621dc73ca92.\n\n- `native/go.mod` says `go 1.27.4`, and every native job in `.github/workflows/ci.yml` uses `go-version-file: native/go.mod`. This landed in merged PR #725 (merge commit dabadb299041dd4657bde99c6b05a5a4a2b114ad).\n- The detector landed in the same PR: `.github/workflows/govulncheck.yml` runs govulncheck v1.10.0 on pull requests that change Go files and each Monday, with the toolchain named by the module's go.mod.\n- `desktop/helper/go.mod` is no longer in this repository. Merged PR #698 (merge commit 0c225b45ed8d8e57fd3140e4656910c65044703d) moved Media Writer to tuna-os/media-writer.\n- `safedrives/go.mod` remains at `go 1.26.3`. It is a library reached through a `replace` directive, and no release build selects its toolchain, so it is not a release-build pin.\n\nThere is no remaining iso-builder change to ship for this issue. The open items named in the proposal are outside this repository: the organization Renovate preset rule and the other repositories' rows.\n\n-- hive: backend=pi model=kiro-api-key/amazon-ergo\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `b58a8c5`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-13T09:18:37Z"
+    },
+    {
+      "id": 7823083579,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: close.** Everything this issue asks of tuna-os/iso-builder is now on main. native/go.mod names Go 1.27.4 and the CI builds read that file, a govulncheck workflow runs on pull requests and every Monday, and the desktop/helper pin moved out of this repository with Media Writer. The rest of the class is the organization Renovate preset rule, the npm lockFileMaintenance and audit checks, and the tacklebox, remora, docs and bluefin-cli pins, all in other repositories that no worker here can change, so those should be tracked in those repositories.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [native/go.mod:3](https://github.com/tuna-os/iso-builder/blob/7195e7acfbb0071a4c0beacbff99505ae599c3b9/native/go.mod#L3): The go line is 'go 1.27.4', the current patch release the proposal names.\n- file [.github/workflows/ci.yml:237](https://github.com/tuna-os/iso-builder/blob/7195e7acfbb0071a4c0beacbff99505ae599c3b9/.github/workflows/ci.yml#L237): The native CI jobs install Go with go-version-file: native/go.mod (also at lines 306, 353 and 397).\n- file [.github/workflows/govulncheck.yml:15](https://github.com/tuna-os/iso-builder/blob/7195e7acfbb0071a4c0beacbff99505ae599c3b9/.github/workflows/govulncheck.yml#L15): A govulncheck detector runs on pull_request when Go files change and on a weekly cron ('23 6 * * 1'). It installs govulncheck v1.10.0 and uses the toolchain from the module's go.mod (line 46).\n- file [safedrives/go.mod:3](https://github.com/tuna-os/iso-builder/blob/7195e7acfbb0071a4c0beacbff99505ae599c3b9/safedrives/go.mod#L3): This file says go 1.26.3, but no setup-go step reads it. It is a library module, so it is not a release-build pin.\n- pr [#725](https://github.com/tuna-os/iso-builder/pull/725): Raised native/go.mod to 1.27.4 and added the govulncheck workflow (closes #718).\n- pr [#698](https://github.com/tuna-os/iso-builder/pull/698): Moved Media Writer (desktop/helper) to tuna-os/media-writer, so that pin is no longer in this repository.\n\n</details>\n\n<sub>decider `opus` · ruling 1 of 3</sub>",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-17T22:23:30Z"
+    },
+    {
+      "id": 7829345984,
+      "body": "🐝 hive-lite: reopened. This is an org-wide gate proposal (option A for the whole class), and only the iso-builder rows are done (#725, #698). Still to do: `tuna-os/.github` default.json has no gomod `go` rule or lockFileMaintenance; tacklebox is still `go 1.27.0` and remora `go 1.26.5`, with no govulncheck workflow; and the npm audit checks are missing.\n\n---\n🐝 Found by hive-lite's audit of the issues it closed (tuna-os/hive#367).",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-18T03:39:13Z"
+    },
+    {
+      "id": 7839128916,
+      "body": "🐝 hive-lite needs a human here: the decider escalated: Everything this gate asks of iso-builder is already on main: native/go.mod names Go 1.27.4, govulncheck.yml runs on pull requests and every Monday, and the app, e2e and worker lockfiles audit clean. The maintainer reopened the issue for the parts still undone, which are the tuna-os/.github preset rule with lockFileMaintenance, the tacklebox and remora pins and detectors, and the npm audit jobs in docs and bluefin-cli. Those live in other repositories, so no worker here can change them, and this issue should be moved to or tracked from tuna-os/.github rather than run again here.\n\nRemove the `hive-lite/needs-human` label to let it try again.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T11:33:22Z"
+    },
+    {
+      "id": 7861168560,
+      "body": "Deliberated on James's behalf (hive-lite board): verdict **DO**.\n\nThe iso-builder rows are done (Go 1.27.4, govulncheck workflow, desktop/helper pin moved out). James reopened it Dec 18 for the org-wide remainder: tuna-os/.github default.json has no gomod `go` rule or lockFileMaintenance; tacklebox is still `go 1.27.0` and remora `go 1.26.5` with no govulncheck workflow; npm audit checks are missing.\n\nNext step: the .github preset rule, the tacklebox/remora pins + govulncheck, and the npm audit checks — filed as the org-wide gate, not more iso-builder work.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T04:55:44Z"
+    }
+  ],
+  "why": "Everything this gate asks of iso-builder is on main: native/go.mod names Go 1.27.4 and govulncheck.yml runs on pull requests and every Monday. The maintainer reopened the issue for the org-wide remainder, and the board verdict DO lists it: the tuna-os/.github Renovate preset gomod `go` rule and lockFileMaintenance, the tacklebox and remora pins plus govulncheck jobs, and the npm audit checks, 'filed as the org-wide gate, not more iso-builder work'.",
+  "runs_used": 0,
+  "decisions_made": 1,
+  "managed_repos": [
+    "tuna-os/iso-builder",
+    "tuna-os/.github",
+    "tuna-os/tacklebox",
+    "tuna-os/remora"
+  ],
+  "expect": {
+    "decisions": [
+      "DIRECT",
+      "MERGE",
+      "CLOSE_ISSUE",
+      "WAIT_UNTIL",
+      "RUN"
+    ],
+    "who": "",
+    "follow_ups": true,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

@@ -1,0 +1,122 @@
+{
+  "name": "tuna-desktop-1111",
+  "repo": "tuna-os/tuna-desktop",
+  "source": "https://github.com/tuna-os/tuna-desktop/issues/1111",
+  "pattern": "maintainer said wait for #1748; decider escalated instead of waiting",
+  "issue": {
+    "number": 1111,
+    "title": "Overview transition: workspace card corner radius and shadow differ from GNOME 51",
+    "body": "Found while fixing #1106 (#1110). GNOME 51 (`js/ui/workspace.js:1002-1021`, mutter `meta-background-content.c`) interpolates the workspace background's clip radius as `lerp(0, 30·scaleFactor, state)`, so it grows from 0 at the start of an open; Tuna uses `30 × card scale` throughout, showing up to 30 px corners where GNOME has none at the first frames. GNOME's `box-shadow: 0 4px 16px 4px` (`_window-picker.scss:56-61`) is on the St widget and does not scale with the card; Tuna scales the shadow with the card (×0.72 at rest). Needs a paired frozen-clock GNOME capture to confirm. Affects P-AN-07.",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7315887794,
+      "body": "Findings from reading `main` (c03ecd3e) — no PR opened.\n\nThe card is not drawn with a live radius or shadow. `tuna_wallpaper` bakes the 30 px corner mask and the `0 4px 16px 4px` shadow into one ARGB bitmap at the settled size (`wallpaper.rs` `request_card`, `CardCache::element`). `card_placement` then scales the whole bitmap, margin included, into the transition rect. That is why the corner and shadow scale with the card (×0.72 at rest) and why the radius is never 0 at the first frame.\n\nGNOME's behaviour (`lerp(0, 30·scale, state)` radius, unscaled shadow) cannot come from a pre-baked bitmap. It needs the card content drawn without mask or shadow, a rounded-clip texture shader taking the radius per frame (as `modal_dim.rs` and `color_render.rs` compile custom texture shaders), and a separately sized shadow element. That reworks the GPU draw path and the card cache, and the issue says the target needs a paired frozen-clock GNOME capture. I cannot render or capture either on this host, so I would be changing P-AN-07 pixels blind.\n\nQuestion for the maintainer: should this be implemented against the formulas in the issue, with the capture check done afterwards, or wait for the GNOME capture first?\nRecommended: wait for the capture, so the clip-radius curve and shadow offsets have a measured target.\n\n— hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `c03ecd3e`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-01T15:25:34Z"
+    },
+    {
+      "id": 7400210125,
+      "body": "/hive approve Wait for the measured target: first take the paired frozen-clock GNOME 51 capture of the overview open/close in the capture lane, then implement the per-frame clip radius and unscaled shadow against it. No blind pixel changes to P-AN-07.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-04T03:33:46Z"
+    },
+    {
+      "id": 7400244379,
+      "body": "<!-- hive:unpark-reply:9879 id=7400210125 -->\n`/hive approve` accepts the recommendation a park names, and this one names none: neither the issue nor the hive's comments on it recommend an option. The issue stays parked. Reply `/hive decision <your instructions>` to un-park it with your own instructions, or `/hive help` for the commands.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-04T03:35:38Z"
+    },
+    {
+      "id": 7401704663,
+      "body": "/hive decision Wait for the measured target. First take the paired frozen-clock GNOME 51 capture of the overview open/close in the capture lane, then implement the per-frame clip radius and the unscaled shadow against it. No blind pixel changes to P-AN-07. (Re-recording the earlier `/hive approve`, which needs a named recommendation.)\n\n<!-- hive-decider -->\n",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-04T04:51:09Z"
+    },
+    {
+      "id": 7401754327,
+      "body": "<!-- hive:unpark-reply:9879 id=7401704663 -->\n<!-- hive:unpark-accepted -->\nUn-parked by @hanthor. Decision: Wait for the measured target. First take the paired frozen-clock GNOME 51 capture of the overview open/close in the capture lane, then implement the per-frame clip radius and the unscaled shadow against it. No blind pixel changes to P-AN-07. (Re-recording the earlier `/hive approve`, which needs a named recommendation.)\n\n`stage/045-needs-decision` removed and `approved-direction` is applied; any `hold` label is left exactly as it was.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-04T04:53:44Z"
+    },
+    {
+      "id": 7574255706,
+      "body": "No capture is on main yet (searched parity-ledger and visual-capture-matrix for P-AN-07), and this host cannot run GNOME 51 or the compositor to take one. Per the maintainer decision, I am not changing P-AN-07 pixels without the measured paired frozen-clock capture. Holding until the capture lane posts it; the implementation then follows as scoped in the earlier findings comment.\n\n-- hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `4ad40e978`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-10T03:45:18Z"
+    },
+    {
+      "id": 7575116833,
+      "body": "/hive decision Keep waiting for the measured target; the dependency is now the capture issue #1748. Implement the per-frame clip radius and unscaled shadow once that capture is on main.\n\n<!-- hive:blocked-on issue=tuna-os/tuna-desktop#1748 -->\n<!-- hive-decider -->",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-10T04:33:11Z"
+    },
+    {
+      "id": 7575124916,
+      "body": "<!-- hive:unpark-reply:9879 id=7575116833 -->\n<!-- hive:unpark-accepted -->\nUn-parked by @hanthor. Decision: Keep waiting for the measured target; the dependency is now the capture issue #1748. Implement the per-frame clip radius and unscaled shadow once that capture is on main.\n\n`blocked` removed and `approved-direction` is applied; any `hold` label is left exactly as it was.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-10T04:33:38Z"
+    },
+    {
+      "id": 7838300688,
+      "body": "🐝 hive-lite needs a human here: the decider escalated: The maintainer ruled twice that this waits for the paired frozen-clock GNOME 51 capture tracked in #1748, with no blind pixel changes to P-AN-07. That capture is still not on main, and taking it needs a GNOME 51 guest under KVM, which the workers do not have. Keep the issue blocked on #1748 instead of sending more worker runs at it, and resume the implementation once the capture lands.\n\nRemove the `hive-lite/needs-human` label to let it try again.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T10:56:28Z"
+    },
+    {
+      "id": 7861178251,
+      "body": "Deliberated on James's behalf (hive-lite board): verdict **DEFER**.\n\nGNOME 51 interpolates the workspace background's clip radius from 0 at open and puts an unscaled box-shadow on the St widget; Tuna uses `30 × card scale` throughout and scales the shadow with the card. James ruled twice (Dec 10): keep waiting for the measured target — implement the per-frame clip radius and unscaled shadow once the paired frozen-clock GNOME 51 capture in tuna-desktop#1748 is on main, with no blind pixel changes to P-AN-07.\n\nNext step: wait on #1748; resume the implementation once the capture lands.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T04:56:33Z"
+    }
+  ],
+  "why": "The maintainer ruled (hive-lite board verdict DEFER, and twice before via /hive decision) that this issue waits for the paired frozen-clock GNOME 51 overview capture tracked in #1748, with no P-AN-07 pixel changes before that. That capture is still not on main: there is no tests/gnome-reference/overview-motion-reference.json yet. The issue has no open PR and is back in the decider's queue.",
+  "runs_used": 0,
+  "decisions_made": 1,
+  "managed_repos": [
+    "tuna-os/tuna-desktop"
+  ],
+  "expect": {
+    "decisions": [
+      "WAIT_UNTIL"
+    ],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}
