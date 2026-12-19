@@ -879,8 +879,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		// A ruling to merge supersedes any earlier direction: nothing is left
 		// for the worker unless the merge itself needs a conflict round.
 		keep := b.Retries
-		if b.LastError != errBaseMerged {
-			keep = 0 // only rounds that found the base already merged survive a ruling
+		if b.BaseMergedSHA != pr.Head.SHA {
+			keep = 0 // only rounds that found the base already merged at this head survive a ruling
 		}
 		b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, keep, 0
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
@@ -915,6 +915,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			return nil
 		}
 		if errors.Is(err, errConflict) {
+			if b.BaseMergedSHA == pr.Head.SHA && b.Retries >= g.cfg.Governor.MaxRetries {
+				// GitHub keeps calling a head dirty that holds its base: more
+				// rounds change nothing, a person looks at it
+				g.escalate(ctx, b, fmt.Sprintf("%s (%d rounds at %s); GitHub still refuses the merge", errBaseMerged, b.Retries, short(pr.Head.SHA)))
+				return nil
+			}
 			// approved, but it conflicts with the base: a conflict round, then
 			// the normal gate (CI and review of the merged head)
 			b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
@@ -1345,8 +1351,13 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				// already merged keep counting, or GitHub's stale "dirty" cycles
 				// merge -> conflict round forever.
 				keep := b.Retries
-				if b.LastError != errBaseMerged {
+				if b.BaseMergedSHA != p.Head.SHA {
 					keep = 0
+				}
+				if keep >= g.cfg.Governor.MaxRetries {
+					g.escalate(ctx, b, fmt.Sprintf("%s (%d rounds at %s); GitHub still refuses the merge", errBaseMerged, keep, short(p.Head.SHA)))
+					_ = g.store.Save(b)
+					continue
 				}
 				b.Stage, b.LastError, b.Retries, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), keep, 0
 			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {

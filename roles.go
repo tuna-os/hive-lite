@@ -564,6 +564,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			// A real lag clears in a round or two; a PR GitHub calls dirty
 			// for good must not cycle forever, so each round counts.
 			b.Retries++
+			b.BaseMergedSHA = pr.Head.SHA
 			b.LastError, b.BackoffUntil = errBaseMerged, time.Now().Add(2*time.Minute).Unix()
 			return nil
 		}

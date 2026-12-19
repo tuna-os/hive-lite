@@ -358,6 +358,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		f.headMoved--
 		http.Error(w, `{"message":"Head branch was modified. Review and try the merge again."}`, 409)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.conflict:
+		f.merges++
 		http.Error(w, `{"message":"Pull Request has merge conflicts"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.ruleset != "":
 		f.merges++
@@ -4426,7 +4427,7 @@ func TestAlreadyMergedConflictRoundsAreBoundedAtMergeGate(t *testing.T) {
 			r.fk.mu.Lock()
 			n := r.fk.merges
 			r.fk.mu.Unlock()
-			if n > 3*r.a.cfg.Governor.MaxRetries+3 {
+			if n == 0 || n > 3*r.a.cfg.Governor.MaxRetries+3 {
 				t.Fatalf("%d merge attempts", n)
 			}
 			return
@@ -4832,5 +4833,42 @@ func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	b = r.bead(t, 7)
 	if pr.Merged || b.Stage != StNeedsHuman || b.DecideWhy != "" || b.Decisions > 1 {
 		t.Fatalf("not escalated at once: %+v", b)
+	}
+}
+
+// The decider's MERGE ruling on a head GitHub still calls dirty although it
+// holds the base must not restart the conflict rounds (hive-lite#69).
+func TestDeciderMergeKeepsAlreadyMergedRounds(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	r.fk.conflict = true
+	b := r.bead(t, 7)
+	max := r.a.cfg.Governor.MaxRetries
+	// rounds so far found the base merged; park overwrote LastError
+	b.Retries, b.BaseMergedSHA, b.LastError = max-1, pr.Head.SHA, "parked for the decider"
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Retries != max-1 || b.Stage != StPROpen {
+		t.Fatalf("ruling reset the rounds: %+v", b)
+	}
+	// at the bound, the ruling escalates instead of starting rounds again
+	b.Retries, b.Stage = max, StNeedsHuman
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "already merged in") {
+		t.Fatalf("not escalated: %+v", b)
+	}
+	// a new head starts fresh
+	b.Retries, b.Stage, b.BaseMergedSHA = max, StNeedsHuman, "0123456789"
+	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Retries != 0 || b.Stage != StPROpen {
+		t.Fatalf("new head did not start fresh: %+v", b)
 	}
 }
