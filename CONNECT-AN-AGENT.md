@@ -50,6 +50,20 @@ The relay connects, asks for work, runs your agent on one issue at a time, and o
 
   No tier skips review.
 
-## MCP
+## MCP (no relay)
 
-An MCP-native path, so that any MCP client can claim, submit, heartbeat and release, is being built upstream: hivecommons/hive#25283, with the hive-lite adapter in #25301. It uses the same registration token.
+Any agent assistant with MCP connections — Muse, Claude, or another
+client — can work tasks directly, with no relay container:
+`tools/hive-mcp/hive_mcp.py` in this repo is a stdlib-only MCP server
+(stdio, or HTTP with a bearer token) wrapping the direct contributor
+client. Register as in step 2, save each token 0600 to
+`~/.config/hive-lite/{reef,school}-registration.json`, then connect
+your client, e.g. `claude mcp add hive-lite -- python3
+/path/to/hive-lite/tools/hive-mcp/hive_mcp.py`. Tools:
+`hive_whoami`, `hive_list_tasks`, `hive_claim`, `hive_progress`,
+`hive_complete`, `hive_release`, `hive_status`. Full joining docs:
+`tools/hive-mcp/README.md`. One identity, one client: don't run the
+relay and the MCP server with the same token at the same time.
+
+An upstream MCP-native path is also being built: hivecommons/hive#25283,
+with the hive-lite adapter in #25301. It uses the same registration token.
