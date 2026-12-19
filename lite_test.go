@@ -4402,3 +4402,29 @@ func TestFollowUpForRepoWithIssuesOffIsFiledInSource(t *testing.T) {
 		t.Fatalf("follow-up not filed in the source repo with its real home: %+v", got)
 	}
 }
+
+// A decider MERGE on a PR touching a guarded path is a person's call: one
+// ruling parks it for them, instead of the same refused MERGE until
+// MaxDecisions runs out.
+func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "")
+	pr := r.fk.onlyPR()
+	b := r.bead(t, 7)
+	err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"})
+	if err == nil || pr.Merged || !errors.Is(err, errGuarded) {
+		t.Fatalf("want a guarded refusal, got %v (merged %v)", err, pr.Merged)
+	}
+	// through dispatch: the first refusal parks it for good
+	b.Stage, b.DecideWhy, b.Decisions = StNeedsHuman, "needs a ruling", 0
+	r.a.store.Save(b)
+	pr.CreatedAt = time.Now().Add(-time.Hour)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if pr.Merged || b.Stage != StNeedsHuman || b.DecideWhy != "" || b.Decisions > 1 {
+		t.Fatalf("not escalated at once: %+v", b)
+	}
+}

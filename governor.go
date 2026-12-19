@@ -688,7 +688,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		if hit, err := g.guardedTouch(ctx, b.Repo, pr); err != nil {
 			return err
 		} else if hit != "" {
-			return fmt.Errorf("MERGE refused: PR #%d changes the guarded path %s; a person merges it", pr.Number, hit)
+			return fmt.Errorf("MERGE refused: PR #%d changes the guarded path %s; a person merges it: %w", pr.Number, hit, errGuarded)
 		}
 		var findings []string
 		touched, findings, err = g.roles.WorkflowGate(ctx, b.Repo, pr)
@@ -1109,7 +1109,8 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 			if !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
 				b.Decisions++
 			}
-			if b.Decisions >= g.cfg.Governor.MaxDecisions {
+			if b.Decisions >= g.cfg.Governor.MaxDecisions || errors.Is(err, errGuarded) {
+				// a guarded PR is a person's to merge: asking again repeats the MERGE
 				b.DecideWhy = ""
 				g.escalate(ctx, b, b.LastError)
 			}
@@ -1318,6 +1319,9 @@ func anyReported(checks []CheckRun) bool {
 // triageDecision is why the decider takes an issue triage left for a
 // person's decision.
 const triageDecision = "triage found that this issue needs the maintainer's decision before any work (its question is in the Discussion). Make that decision on their behalf: DIRECT the first slice, CLOSE_ISSUE if it is not wanted or already done, RUN if a CI run would settle it, ESCALATE only if it truly needs the person"
+
+// errGuarded: a MERGE ruling on a PR that only a person may merge.
+var errGuarded = errors.New("guarded path")
 
 // guardedTouch names the first guarded path a PR changes, or "" (also when
 // the files cannot be read: then the caller does not merge either).
