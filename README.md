@@ -348,8 +348,16 @@ unchanged. The repository's tests run the real relay against it when `HIVE_LITE_
 `NODE_PATH` are set.
 
 - **Endpoints:**
-  - `POST /api/contribute/register`: a self-asserted login becomes a newcomer; the token is shown once.
-  - `GET /api/contribute/status`: what an idle relay polls.
+  - `POST /api/contribute/register`: with an operator's invite code, or the login's own GitHub
+    token as proof, a login becomes a newcomer; the token is shown once.
+  - `POST /api/contribute/reissue-token`: the same proof by GitHub token, for `hivectl hives
+    reissue`: a new login registers, a known one gets a new token at its tier.
+  - `GET /api/contribute/status`: what an idle relay polls; `api_version` and `description`;
+    with a registration token as the bearer, that contributor's tier, quotas and connection.
+  - `GET /api/contribute/check`: the model check hivectl and Forager ask before a relay starts.
+    hive-lite has no model rules, so it admits any model.
+  - `GET /api/registry` and `GET /api/hives`: this spoke and its `[contribute] peers`, in the
+    full hive hub's shapes, so Forager (`FORAGER_HUB_URL`) and `hivectl` list them.
   - `GET /api/contribute/ws`: the relay protocol. A relay configured with `wss://<host>/contribute`
     connects here by itself.
 - **Work:** hive-lite's own ready queue, longest waiting first. It never offers an item that is

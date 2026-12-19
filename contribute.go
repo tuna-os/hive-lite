@@ -269,6 +269,7 @@ func (h *ContributeHub) routes(m *http.ServeMux) {
 	m.HandleFunc("POST /api/contribute/register", h.register)
 	m.HandleFunc("GET /api/contribute/status", h.statusEndpoint)
 	m.HandleFunc("GET /api/contribute/ws", h.serveWS)
+	h.hubRoutes(m)
 }
 
 // register makes a login a newcomer and shows its registration token once
@@ -300,7 +301,11 @@ func (h *ContributeHub) register(w http.ResponseWriter, r *http.Request) {
 	}
 	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || bearer == "" {
-		http.Error(w, `{"error":"send an invite code from the operator, or your GitHub token as Authorization: Bearer <token> (it proves the login is yours)"}`, http.StatusUnauthorized)
+		// hivectl (and so Forager's Join) registers with no credentials by
+		// design; point it at the call that sends the GitHub token.
+		msg, _ := json.Marshal(map[string]string{"error": "send an invite code from the operator, or your GitHub token as Authorization: Bearer <token> (it proves the login is yours). With hivectl: hivectl hives reissue " +
+			cmp.Or(h.cfg.Contribute.HiveName, "<name>") + " --hub " + hubWSS(h.publicURL(r))})
+		http.Error(w, string(msg), http.StatusUnauthorized)
 		return
 	}
 	if login, err := h.githubLogin(r.Context(), bearer); err != nil || !strings.EqualFold(login, in.GitHubUsername) {
@@ -366,10 +371,18 @@ func (h *ContributeHub) statusEndpoint(w http.ResponseWriter, r *http.Request) {
 	active := len(h.sessions)
 	h.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	out := map[string]any{
 		"actionable_items": len(h.offerable()), "candidate_items": 0, "umbrella_items": 0, "human_only_items": 0,
 		"active_contributors": active, "total_registered": len(all),
-	})
+		"api_version": contribProtocol, "hive_name": h.cfg.Contribute.HiveName,
+	}
+	if d := h.cfg.Contribute.Description; d != "" {
+		out["description"] = d
+	}
+	if c := h.bearerContributor(r); c != nil {
+		out["contributor"] = h.standing(c)
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 // ---- CLI: hive-lite contributors list | set-tier <login> <tier> | import <dir> ----

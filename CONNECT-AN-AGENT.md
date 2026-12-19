@@ -49,6 +49,33 @@ The relay connects, asks for work, runs your agent on one issue at a time, and o
 
   No tier skips review.
 
+## Forager (desktop app)
+
+[Forager](https://github.com/hivecommons/forager) works against hive-lite unchanged. A spoke serves the hub calls it makes (`GET /api/registry`, `/api/hives`, `/api/contribute/check`, `/api/contribute/status`), so point it at any one spoke:
+
+```sh
+FORAGER_HUB_URL=<spoke-url> forager
+```
+
+It lists that spoke and the operator's other spokes (`[contribute] peers`). Joining needs one extra step. Forager's **Join** runs `hivectl hives add`, which registers without credentials, and hive-lite asks for proof that the login is yours. The hive then shows as waiting for access. Run this once per spoke; it uses the GitHub sign-in you gave Forager, or `gh`:
+
+```sh
+hivectl hives reissue <hive-name> --hub wss://<spoke-host>/contribute
+```
+
+Forager then shows the hive as joined, and its relay runs against it as in step 3. The same command gives you a new token if you lose yours.
+
+The operator sets this in each spoke's `hive.toml`, and proxies `/api/registry`, `/api/hives` and `/api/contribute/*` to the contribute listener:
+
+```toml
+[contribute]
+enabled     = true
+hive_name   = "school"
+public_url  = "https://school.example.org"
+description = "One line for the hive list"
+peers       = [{ name = "reef", url = "https://reef.example.org" }]
+```
+
 ## MCP (no relay)
 
 Any agent assistant with MCP connections — Muse, Claude, or another
