@@ -600,7 +600,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
-			if errors.Is(res.Err, errNoChange) && fb != nil && pr != nil && (ans.Partial || keepsOpen(ans.Summary, b.Issue)) && closingRE(b.Issue).MatchString(pr.Body) {
+			if errors.Is(res.Err, errNoChange) && fb != nil && pr != nil && metadataFixable(fb.Why) && (ans.Partial || keepsOpen(ans.Summary, b.Issue)) && closingRE(b.Issue).MatchString(pr.Body) {
 				// the fix is metadata only: the PR must stop closing the
 				// issue. Workers have no forge access; the control plane
 				// rewrites the description.
@@ -612,6 +612,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				if fb.Why == "decision" {
 					b.DirectionPending = false
 				}
+				if fb.Why == "human" && fb.Human != nil {
+					b.HumanReviewID = fb.Human.ID
+				}
+				// the description changed at the same head: review it again
+				b.Verdict, b.ReviewSHA, b.VerdictBody = "", "", ""
 				b.Stage, b.LastError = StPROpen, ""
 				return nil
 			}
@@ -645,6 +650,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		return r.publish(ctx, b, issue, pr, fb, wt, a.Name, runID, ans)
 	}
 	return limitedErr(errs, limited, "every worker agent is cooling down")
+}
+
+// metadataFixable: feedback a rewritten PR description can satisfy (not CI or conflicts).
+func metadataFixable(why string) bool {
+	return why == "review" || why == "decision" || why == "human"
 }
 
 func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) error {

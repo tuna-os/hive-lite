@@ -5176,4 +5176,49 @@ func TestFixRoundWithoutDiffRewritesClosesToRefs(t *testing.T) {
 	if strings.Contains(r.fk.onlyPR().Body, "Closes #7") || !strings.Contains(r.fk.onlyPR().Body, "Refs #7") {
 		t.Fatalf("still closes: %s (bead %+v)", r.fk.onlyPR().Body, r.bead(t, 7))
 	}
+	// the rewritten description is reviewed again, not sent back to a worker
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat); case "$p" in *"independent reviewer"*) echo '{"verdict":"APPROVE","summary":"ok"}';; *) echo '{"summary":"x"}';; esac`}
+	r.tick(t)
+	if b := r.bead(t, 7); b.Verdict != "APPROVE" || strings.Contains(b.LastError, "no change") {
+		t.Fatalf("not re-reviewed: %+v", b)
+	}
+}
+
+// The same rewrite when the fix round also changes code goes through publish.
+func TestFixRoundWithDiffRewritesClosesToRefs(t *testing.T) {
+	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"partial: use Refs #7"}`)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo "more $(date +%N)" >> README.md; echo '{"summary":"Refs #7 (does not close it).","partial":true}'`}
+	b := r.bead(t, 7)
+	b.Stage, b.ReviewSHA, b.Verdict, b.VerdictBody = StPROpen, pr.Head.SHA, "REQUEST_CHANGES", "say Refs #7"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if strings.Contains(r.fk.onlyPR().Body, "Closes #7") || !strings.Contains(r.fk.onlyPR().Body, "Refs #7") {
+		t.Fatalf("still closes: %s (bead %+v)", r.fk.onlyPR().Body, r.bead(t, 7))
+	}
+}
+
+// With no rulings left, a fix round that changed nothing escalates instead of
+// dispatching the worker again.
+func TestFixNoChangeEscalatesWhenRulingsExhausted(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"fix it"}`))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	b := r.bead(t, 7)
+	b.Stage, b.ReviewSHA, b.Verdict, b.VerdictBody = StPROpen, pr.Head.SHA, "REQUEST_CHANGES", "fix it"
+	b.HeadSHA, b.Retries, b.LastError, b.Decisions = pr.Head.SHA, 1, "the agent made no change", r.a.cfg.Governor.MaxDecisions
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated {
+		t.Fatalf("not escalated: %+v", b)
+	}
 }
