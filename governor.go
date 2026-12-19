@@ -433,6 +433,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// "No change" is the agent saying it does not know what is wanted or
 		// thinks it cannot be done: a ruling helps; a blind retry rarely does.
 		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
+			if b.Direction != "" {
+				// already ruled on, and the worker still has nothing to do: a
+				// further ruling would only loop; only a person can go on
+				g.escalate(ctx, b, "the worker made no change after the decider's ruling: "+b.LastError)
+				return candidate{}, false
+			}
 			return g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError)
 		}
 		if b.Retries >= gc.MaxRetries {
