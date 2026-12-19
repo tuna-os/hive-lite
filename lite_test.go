@@ -38,30 +38,31 @@ type fakePR struct {
 }
 
 type fakeGH struct {
-	mu        sync.Mutex
-	issues    map[int]*Issue
-	prs       map[int]*fakePR
-	comments  map[int][]Comment
-	checks    map[string]string // sha -> "success" | "failure" | "pending"
-	required  []string          // checks the default branch requires (a ruleset)
-	rulesErr  bool              // reading the rules fails
-	next      int
-	writes    []string         // every non-GET, in order
-	closed    map[int]string   // closed issues -> state_reason
-	mq        bool             // repo requires a merge queue
-	ruleset   string           // merges are refused with this ruleset message
-	merges    int              // merge attempts
-	conflict  bool             // merges are refused: the PR conflicts with its base
-	baseMoved int              // the next merges are refused: "Base branch was modified"
-	headMoved int              // the next merges are refused: 409 "Head branch was modified"
-	queued    []string         // node ids enqueued
-	timeline  map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
-	runs      []WorkflowRun    // Actions runs, newest first
-	boards    []string         // org project boards (ids)
-	fullName  string           // the repo's name on GitHub, if renamed
-	prAuthor  map[int]string   // PR number -> author login (default the App)
-	minted    []map[string]any // scoped installation tokens asked for
-	repos     map[string]*fakeGH
+	mu                               sync.Mutex
+	issues                           map[int]*Issue
+	prs                              map[int]*fakePR
+	comments                         map[int][]Comment
+	checks                           map[string]string // sha -> "success" | "failure" | "pending"
+	required                         []string          // checks the default branch requires (a ruleset)
+	rulesErr                         bool              // reading the rules fails
+	force422, listPRsErr, patchPRErr bool              // the PR list / PATCH answers 500
+	next                             int
+	writes                           []string         // every non-GET, in order
+	closed                           map[int]string   // closed issues -> state_reason
+	mq                               bool             // repo requires a merge queue
+	ruleset                          string           // merges are refused with this ruleset message
+	merges                           int              // merge attempts
+	conflict                         bool             // merges are refused: the PR conflicts with its base
+	baseMoved                        int              // the next merges are refused: "Base branch was modified"
+	headMoved                        int              // the next merges are refused: 409 "Head branch was modified"
+	queued                           []string         // node ids enqueued
+	timeline                         map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
+	runs                             []WorkflowRun    // Actions runs, newest first
+	boards                           []string         // org project boards (ids)
+	fullName                         string           // the repo's name on GitHub, if renamed
+	prAuthor                         map[int]string   // PR number -> author login (default the App)
+	minted                           []map[string]any // scoped installation tokens asked for
+	repos                            map[string]*fakeGH
 }
 
 func newFake() *fakeGH {
@@ -247,6 +248,13 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		f.closed[num(1)] = in["state_reason"].(string)
 		out(map[string]any{})
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "PATCH":
+		if f.patchPRErr {
+			http.Error(w, `{"message":"boom"}`, 500)
+			return
+		}
+		if b, ok := in["base"].(string); ok {
+			f.prs[num(1)].Base.Ref = b
+		}
 		if st, ok := in["state"].(string); ok {
 			f.prs[num(1)].State = st
 		}
@@ -266,6 +274,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(append([]Comment{}, f.comments[num(1)]...))
 	case p == "/pulls" && r.Method == "GET":
+		if f.listPRsErr {
+			http.Error(w, `{"message":"boom"}`, 500)
+			return
+		}
 		l := []PRState{}
 		for _, pr := range f.prs {
 			if pr.State == "open" {
@@ -274,6 +286,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(l)
 	case p == "/pulls" && r.Method == "POST":
+		if f.force422 {
+			http.Error(w, `{"message":"Validation Failed","errors":[{"message":"A pull request already exists for o:`+in["head"].(string)+`."}]}`, 422)
+			return
+		}
 		for _, o := range f.prs {
 			if o.State == "open" && o.Head.Ref == in["head"] && o.Base.Ref == in["base"] {
 				http.Error(w, `{"message":"Validation Failed","errors":[{"message":"A pull request already exists for o:`+o.Head.Ref+`."}]}`, 422)
@@ -3559,6 +3575,54 @@ func TestOpenPRAdoptsExisting(t *testing.T) {
 	}
 	if _, err := r.a.forge.OpenPR(ctx, "", "o/r", "hive-lite/7", "release", "x", "y"); err != nil {
 		t.Fatalf("a new base is a new PR: %v", err)
+	}
+}
+
+// A PR open on our own branch but targeting another base: the POST still
+// answers 422 (the fake is told so), and the PR is adopted and retargeted.
+func TestOpenPRAdoptsOtherBase(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		list, patch   bool
+		fork          bool
+		wantAdopt     bool
+		wantErrSubstr string
+	}{
+		{name: "adopt", wantAdopt: true},
+		{name: "list fails", list: true, wantErrSubstr: "listing open PRs failed"},
+		{name: "patch fails", patch: true, wantErrSubstr: "updating it failed"},
+		{name: "fork PR", fork: true, wantErrSubstr: "no open PR from"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			old := &fakePR{}
+			old.Number, old.State, old.Title = 51, "open", "old"
+			old.Head.Ref, old.Base.Ref = "hive-lite/7", "dev"
+			name := "o/r"
+			if tc.fork {
+				name = "someone/r"
+			}
+			old.Head.Repo = &struct {
+				FullName string `json:"full_name"`
+			}{name}
+			r.fk.prs[51] = old
+			r.fk.force422 = true
+			r.fk.listPRsErr, r.fk.patchPRErr = tc.list, tc.patch
+			p, err := r.a.forge.OpenPR(context.Background(), "", "o/r", "hive-lite/7", "main", "new", "Refs #7")
+			if tc.wantAdopt {
+				if err != nil || p.Number != 51 || old.Base.Ref != "main" || old.Title != "new" {
+					t.Fatalf("not adopted: %v %v base=%s title=%s", p.Number, err, old.Base.Ref, old.Title)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) || !strings.Contains(err.Error(), "already exists") {
+				t.Fatalf("err should name the cause %q: %v", tc.wantErrSubstr, err)
+			}
+			var he *HTTPError
+			if !errors.As(err, &he) || he.Status != 422 {
+				t.Fatalf("422 not reachable with errors.As: %v", err)
+			}
+		})
 	}
 }
 
