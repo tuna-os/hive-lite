@@ -30,6 +30,7 @@ repos = [
   "tuna-os/media-writer",
   "tuna-os/ohio",
 ]
+peer_configs = ["/var/home/james/.config/hive-lite/school/hive.toml"]
 poll_interval_sec = 120          # opt-in labels: polls are ETag 304s, free
 # Reuses the reef hive's GitHub App: work shows as its [bot].
 app_id = 5546574

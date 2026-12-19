@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -659,6 +662,49 @@ func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, wh
 // applyDecision carries out the decider's ruling. One comment records it on
 // the issue: the maintainer reads rulings, not status updates.
 func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *Decision) error {
+	if why := checkFollowUps(g.cfg, d); why != "" {
+		return errors.New("follow_ups refused: " + why)
+	}
+	var (
+		ci       CI
+		touched  bool
+		filed    []filedFollowUp
+		closeNow = d.Decision != "CLOSE_ISSUE" || !g.store.Paused("close")
+	)
+	if d.Decision == "MERGE" {
+		if pr == nil {
+			return errors.New("MERGE without an open PR")
+		}
+		var err error
+		ci, err = g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+		if err != nil {
+			return err
+		}
+		if ci.State == "failure" {
+			return errors.New("MERGE refused: CI is failing") // the gate holds even for the decider
+		}
+		// a workflow change merges only past the workflow safety check and
+		// with both reviews' approval of this head: the decider is no bypass
+		if hit, err := g.guardedTouch(ctx, b.Repo, pr); err != nil {
+			return err
+		} else if hit != "" {
+			return fmt.Errorf("MERGE refused: PR #%d changes the guarded path %s; a person merges it", pr.Number, hit)
+		}
+		var findings []string
+		touched, findings, err = g.roles.WorkflowGate(ctx, b.Repo, pr)
+		if err != nil {
+			return err
+		}
+		if len(findings) > 0 {
+			return errors.New("MERGE refused: workflow safety check: " + strings.Join(findings, "; "))
+		}
+	}
+	if closeNow {
+		var err error
+		if filed, err = g.fileFollowUps(ctx, b, d); err != nil {
+			return err
+		}
+	}
 	if b.DecideWhy == triageDecision && d.Decision != "ESCALATE" {
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
@@ -693,6 +739,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		}
 		body += "."
 	}
+	body += formatFollowUps(filed)
 	if d.Decision == "WAIT_UNTIL" {
 		body += fmt.Sprintf("\n\n<sub>decider `%s` · uses no ruling</sub>", d.Agent)
 	} else {
@@ -712,39 +759,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 	}
 	switch d.Decision {
 	case "MERGE":
-		if pr == nil {
-			return errors.New("MERGE without an open PR")
-		}
 		// A ruling to merge supersedes any earlier direction: nothing is left
 		// for the worker unless the merge itself needs a conflict round.
 		b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, 0, 0
-		ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
-		if err != nil {
-			return err
-		}
-		if ci.State == "failure" {
-			return errors.New("MERGE refused: CI is failing") // the gate holds even for the decider
-		}
-		// a workflow change merges only past the workflow safety check and
-		// with both reviews' approval of this head: the decider is no bypass
-		if hit, err := g.guardedTouch(ctx, b.Repo, pr); err != nil {
-			return err
-		} else if hit != "" {
-			return fmt.Errorf("MERGE refused: PR #%d changes the guarded path %s; a person merges it", pr.Number, hit)
-		}
-		touched, findings, err := g.roles.WorkflowGate(ctx, b.Repo, pr)
-		if err != nil {
-			return err
-		}
-		if len(findings) > 0 {
-			return errors.New("MERGE refused: workflow safety check: " + strings.Join(findings, "; "))
-		}
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
 			// the gate passed but this head lacks both reviews: send it to
 			// them, and the merge gate merges it once both approve. Refusing
 			// spent two rulings on escape-hatch#238 (2026-12-19).
 			b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
-			b.Direction, b.DirectionPending, b.Retries, b.BackoffUntil = "", false, 0, 0
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body+"\n\nIt changes a workflow, so it merges once the reviewer and the workflow security review approve this head.")
 			unpark()
 			log.Printf("%s: decider MERGE of a workflow change: to the reviews first", b.ID)
@@ -765,7 +787,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 			return nil
 		}
 		// green, or a repo with no CI at all: the ruling is the gate
-		err = g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod)
+		err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod)
 		if errors.Is(err, errQueued) {
 			b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA) // GitHub merges it from the queue
 			log.Printf("%s: decider enqueued PR #%d", b.ID, pr.Number)
@@ -840,7 +862,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 	case "ESCALATE":
 		b.Decisions = g.cfg.Governor.MaxDecisions // the decider's own call: no more rulings
 		b.DecideWhy = ""
-		g.escalate(ctx, b, "the decider escalated: "+d.Rationale)
+		wasEscalated := b.Escalated
+		g.escalateWith(ctx, b, "the decider escalated: "+d.Rationale, formatFollowUps(filed))
+		if wasEscalated && len(filed) > 0 {
+			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
+		}
 	default: // DIRECT
 		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
 		unpark()
@@ -855,6 +881,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 
 // escalate parks a bead for a human: one label and one comment, ever.
 func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
+	g.escalateWith(ctx, b, why, "")
+}
+
+func (g *Governor) escalateWith(ctx context.Context, b *Bead, why, extra string) {
 	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, ""
 	if b.Escalated {
 		return
@@ -867,6 +897,9 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 			body += " ([" + g.cfg.Governor.QueueProject + "](" + board + "))"
 		}
 		body += fmt.Sprintf(". No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", g.cfg.Labels.NeedsHuman)
+	}
+	if extra != "" {
+		body += extra
 	}
 	if b.VerdictBody != "" && b.PostedReviewSHA != b.ReviewSHA {
 		body += "\n\n<details><summary>last review</summary>\n\n" + b.VerdictBody + "\n</details>"
@@ -881,6 +914,113 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 	if g.cfg.mode() == "advisory" {
 		b.Escalated = false
 	}
+}
+
+const followUpMarker = "<!-- hive-lite:follow-up fp=%s -->"
+
+var (
+	followUpFpRE    = regexp.MustCompile(`<!-- hive-lite:follow-up fp=([a-z0-9._:-]+) -->`)
+	followUpCleanRE = regexp.MustCompile(`[^a-z0-9._:-]+`)
+)
+
+type filedFollowUp struct {
+	Repo       string
+	Number     int
+	Title      string
+	Actionable bool
+	Existed    bool
+}
+
+func followUpFP(srcRepo string, srcIssue int, targetRepo string, f FollowUp) string {
+	if raw := strings.TrimSpace(f.Fingerprint); raw != "" {
+		if fp := trunc(followUpCleanRE.ReplaceAllString(strings.ToLower(raw), "-"), 120); fp != "" {
+			return fp
+		}
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(srcRepo) + "#" + strconv.Itoa(srcIssue) + "\x00" + strings.ToLower(targetRepo) + "\x00" + strings.TrimSpace(f.Title)))
+	prefix := followUpCleanRE.ReplaceAllString(strings.ToLower(srcRepo), "-")
+	return trunc(fmt.Sprintf("%s-%d-%s", prefix, srcIssue, hex.EncodeToString(sum[:6])), 120)
+}
+
+func (g *Governor) fileFollowUps(ctx context.Context, b *Bead, d *Decision) ([]filedFollowUp, error) {
+	if len(d.FollowUps) == 0 {
+		return nil, nil
+	}
+	openByRepo := map[string]map[string]int{}
+	seen := map[string]bool{}
+	var filed []filedFollowUp
+	for _, f := range d.FollowUps {
+		targetRepo, ok := g.cfg.managedRepo(f.Repo)
+		if !ok {
+			return nil, fmt.Errorf("follow_ups refused: repo %q is not in this spoke's or a peer spoke's roster", f.Repo)
+		}
+		title := trunc(strings.TrimSpace(f.Title), 200)
+		fp := followUpFP(b.Repo, b.Issue, targetRepo, f)
+		key := strings.ToLower(targetRepo) + "\x00" + fp
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+
+		if existing := g.store.FollowUp(targetRepo, fp); existing > 0 {
+			filed = append(filed, filedFollowUp{Repo: targetRepo, Number: existing, Title: title, Actionable: f.Actionable, Existed: true})
+			continue
+		}
+
+		fps, ok := openByRepo[targetRepo]
+		if !ok {
+			is, err := g.forge.OpenIssues(ctx, targetRepo, 2)
+			if err != nil {
+				return nil, fmt.Errorf("%w: listing open issues in %s: %w", errInfra, targetRepo, err)
+			}
+			fps = map[string]int{}
+			for _, item := range is {
+				for _, m := range followUpFpRE.FindAllStringSubmatch(item.Body, -1) {
+					fps[m[1]] = item.Number
+				}
+			}
+			openByRepo[targetRepo] = fps
+		}
+		if existing := fps[fp]; existing > 0 {
+			g.store.SetFollowUp(targetRepo, fp, existing, b.Repo, b.Issue)
+			filed = append(filed, filedFollowUp{Repo: targetRepo, Number: existing, Title: title, Actionable: f.Actionable, Existed: true})
+			continue
+		}
+
+		body := fmt.Sprintf("%s\n\n---\n🐝 Follow-up from %s#%d (filed by hive-lite decider `%s`).\n"+followUpMarker,
+			strings.TrimSpace(f.Body), b.Repo, b.Issue, d.Agent, fp)
+		var labels []string
+		if f.Actionable && g.cfg.Intake.Actionable != "" {
+			labels = []string{g.cfg.Intake.Actionable}
+		}
+		n, err := g.forge.CreateIssue(ctx, d.RunID, targetRepo, title, body, labels)
+		if err != nil {
+			return nil, fmt.Errorf("creating follow-up in %s: %w", targetRepo, err)
+		}
+		fps[fp] = n
+		g.store.SetFollowUp(targetRepo, fp, n, b.Repo, b.Issue)
+		filed = append(filed, filedFollowUp{Repo: targetRepo, Number: n, Title: title, Actionable: f.Actionable})
+	}
+	return filed, nil
+}
+
+func formatFollowUps(filed []filedFollowUp) string {
+	if len(filed) == 0 {
+		return ""
+	}
+	var s strings.Builder
+	s.WriteString("\n\n**Follow-up issues filed:**\n")
+	for _, f := range filed {
+		note := "for a person"
+		if f.Actionable {
+			note = "actionable"
+		}
+		if f.Existed {
+			note += ", already filed"
+		}
+		fmt.Fprintf(&s, "- %s#%d — %s (%s)\n", f.Repo, f.Number, f.Title, note)
+	}
+	return strings.TrimRight(s.String(), "\n")
 }
 
 func (g *Governor) dispatch(ctx context.Context, c candidate) bool {

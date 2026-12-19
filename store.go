@@ -134,6 +134,15 @@ CREATE TABLE IF NOT EXISTS scanned (
     at INTEGER NOT NULL,
     filed INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS follow_ups (
+    repo TEXT NOT NULL,
+    fp TEXT NOT NULL,
+    issue INTEGER NOT NULL DEFAULT 0,
+    source_repo TEXT NOT NULL DEFAULT '',
+    source_issue INTEGER NOT NULL DEFAULT 0,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo, fp)
+);
 
 CREATE INDEX IF NOT EXISTS idx_beads_stage ON beads(stage);
 CREATE INDEX IF NOT EXISTS idx_runs_bead ON runs(bead_id);
@@ -623,4 +632,18 @@ func (s *Store) Pauses() []string {
 		}
 	}
 	return out
+}
+
+// FollowUp returns the issue number already filed for (repo, fp), or 0.
+func (s *Store) FollowUp(repo, fp string) int {
+	var n int
+	_ = s.db.QueryRow(`SELECT issue FROM follow_ups WHERE repo = ? AND fp = ?`, strings.ToLower(repo), fp).Scan(&n)
+	return n
+}
+
+// SetFollowUp records a filed follow-up issue so retries do not duplicate it.
+func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue int) {
+	_, _ = s.db.Exec(`INSERT INTO follow_ups (repo, fp, issue, source_repo, source_issue, at) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(repo, fp) DO UPDATE SET issue = excluded.issue, source_repo = excluded.source_repo, source_issue = excluded.source_issue, at = excluded.at`,
+		strings.ToLower(repo), fp, issue, srcRepo, srcIssue, time.Now().Unix())
 }

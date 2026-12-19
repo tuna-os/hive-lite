@@ -755,8 +755,11 @@ func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, err
 }
 
 func (f *Forge) CreateIssue(ctx context.Context, runID, repo, title, body string, labels []string) (int, error) {
+	req := map[string]any{"title": title, "body": body}
+	if len(labels) > 0 {
+		req["labels"] = labels
+	}
 	var is Issue
-	err := f.write(ctx, runID, "POST", "/repos/"+repo+"/issues", repo,
-		map[string]any{"title": title, "body": body, "labels": labels}, &is)
+	err := f.write(ctx, runID, "POST", "/repos/"+repo+"/issues", repo, req, &is)
 	return is.Number, err
 }
