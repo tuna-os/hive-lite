@@ -290,7 +290,9 @@ func (h *ContributeHub) register(w http.ResponseWriter, r *http.Request) {
 		// the operator vouched for this login with a single-use code
 		tier, err := h.store.RedeemInvite(in.Invite, in.GitHubUsername)
 		if err != nil {
-			http.Error(w, `{"error":"that invite is not valid for this login (unknown, used, expired, or for another login)"}`, http.StatusForbidden)
+			// codes are per spoke: a reef code sent to school was the first
+			// real failure (2026-12-19)
+			http.Error(w, fmt.Sprintf(`{"error":"that invite is not valid at %s for this login (unknown here, used, expired, or for another login). Invites are per spoke: use the code made for %s"}`, cmp.Or(h.cfg.Contribute.HiveName, "this spoke"), cmp.Or(h.cfg.Contribute.HiveName, "this spoke")), http.StatusForbidden)
 			return
 		}
 		h.issue(w, in.GitHubUsername, tier, existing)

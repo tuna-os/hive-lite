@@ -425,7 +425,7 @@ func newRunID() string {
 	return time.Now().UTC().Format("20060102-150405-") + hex.EncodeToString(b)
 }
 
-var quotaRE = regexp.MustCompile(`(?i)rate.?limit|quota|usage limit|\b429\b|insufficient.?balance|credit balance|resource_exhausted|limit reached`)
+var quotaRE = regexp.MustCompile(`(?i)rate.?limit|quota|usage limit|spend.?limit|\b429\b|insufficient.?balance|credit balance|resource_exhausted|limit reached`)
 
 func (r *Roles) cooling(name string) bool {
 	r.coolMu.Lock()

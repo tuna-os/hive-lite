@@ -512,3 +512,35 @@ func TestContributeInvite(t *testing.T) {
 		t.Fatalf("an expired invite worked: %d", st)
 	}
 }
+
+// 2026-12-19 03:46: James's claude contributor connected fine, but its own
+// Claude login was out of quota; each task failed in a second, the relay
+// asked again, and hive-lite re-offered the same item at once: 6 leases in
+// 30s. After a failure the contributor is held back (a quota failure until
+// its reset, or an hour; anything else 10 minutes), and a quota failure is
+// not counted against it.
+func TestContributorHeldAfterAFailure(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "contributor", "tok-a")
+	cr.ready(t, 7)
+	a, _ := dial(t, cr.url, "tok-a")
+	_ = a.WriteJSON(wsMsg{Type: "ready"})
+	task := next(t, a)
+	_ = a.WriteJSON(wsMsg{Type: "task_failed", TaskID: task.TaskID, TaskGen: 1, Reason: "headless CLI exited with error: code 1: You've hit your org's monthly spend limit"})
+	_ = a.WriteJSON(wsMsg{Type: "ready"})
+	for {
+		m := next(t, a)
+		if m.Type == "task_assign" {
+			t.Fatalf("re-offered at once after a quota failure: %+v", m)
+		}
+		if m.Type == "task_unavailable" {
+			if m.Reason != "cooling_down" {
+				t.Fatalf("reason %q, want cooling_down", m.Reason)
+			}
+			break
+		}
+	}
+	if c, _ := cr.a.store.Contributor("alice"); c.Failed != 0 {
+		t.Fatalf("a quota failure was counted against the contributor: %+v", c)
+	}
+}
