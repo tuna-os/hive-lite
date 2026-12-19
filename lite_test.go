@@ -64,6 +64,7 @@ type fakeGH struct {
 	prAuthor                         map[int]string   // PR number -> author login (default the App)
 	minted                           []map[string]any // scoped installation tokens asked for
 	repos                            map[string]*fakeGH
+	jobs                             map[int64][]map[string]any // a run's jobs, when a test sets them
 }
 
 func newFake() *fakeGH {
@@ -169,6 +170,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			switch {
 			case len(seg) == 3:
 				out(run)
+			case seg[3] == "jobs" && f.jobs[id] != nil:
+				out(map[string]any{"jobs": f.jobs[id]})
 			case seg[3] == "jobs":
 				out(map[string]any{"jobs": []map[string]any{{"id": 9, "name": "render", "conclusion": run.Conclusion}}})
 			default:
@@ -385,6 +388,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "failure"})
 		case "pending":
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "in_progress"})
+		case "cancelled-leg": // the aggregate failed because a leg was cancelled
+			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "failure", DetailsURL: "https://github.com/o/r/actions/runs/42/job/1"})
 		case "rerun-green": // a cancelled first attempt, then a re-run that passed (listed newest first)
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "cancelled"})
@@ -718,6 +723,57 @@ func TestCIFailureFixRound(t *testing.T) {
 	}
 	if n := strings.Count(sh(t, r.remote, "git", "log", "--oneline", "hive-lite/8"), "\n"); n != 3 {
 		t.Fatalf("want init + work + fix commits, got %d", n)
+	}
+}
+
+// installer#442 (PR #581, 2026-12-19): the aggregate required check failed
+// only because one leg was cancelled; the merge sat refused for 5 hours.
+// The failed jobs are re-run once per head; a second failure goes to the
+// decider, and a real failure still gets a fix round.
+func TestCancelledLegRerunsOncePerHead(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+	r.fk.jobs = map[int64][]map[string]any{42: {
+		{"id": 1, "name": "test", "conclusion": "failure"},
+		{"id": 2, "name": "test (niri)", "conclusion": "cancelled"},
+		{"id": 3, "name": "test (gnome)", "conclusion": "success"},
+	}}
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "cancelled-leg")
+	r.tick(t)
+	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "POST /actions/runs/42/rerun-failed-jobs"); n != 1 {
+		t.Fatalf("%d re-runs, want 1: %v", n, r.fk.writes)
+	}
+	if b := r.bead(t, 8); b.Retries != 0 {
+		t.Fatalf("a fix round ran for a cancelled leg: %+v", b)
+	}
+	r.tick(t) // still failing at the same head: no second re-run, the decider is asked
+	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs"); n != 1 {
+		t.Fatalf("%d re-runs, want 1", n)
+	}
+	if b := r.bead(t, 8); b.Stage == StFixing || b.Retries != 0 {
+		t.Fatalf("second cancellation was not parked for the decider: %+v", b)
+	}
+}
+
+func TestRealFailureAmongCancelledGetsFixRound(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+	r.fk.jobs = map[int64][]map[string]any{42: {
+		{"id": 1, "name": "test", "conclusion": "failure"},
+		{"id": 2, "name": "test (niri)", "conclusion": "cancelled"},
+		{"id": 3, "name": "test (gnome)", "conclusion": "failure"},
+	}}
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "cancelled-leg")
+	r.tick(t)
+	if strings.Contains(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs") {
+		t.Fatal("re-ran a run with a real failure")
+	}
+	if b := r.bead(t, 8); b.Retries != 1 {
+		t.Fatalf("no fix round: %+v", b)
 	}
 }
 

@@ -555,6 +555,28 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		return candidate{}, false
 	case "failure":
+		if b.CIHandledSHA != pr.Head.SHA && !rerunTried(b, pr.Head.SHA) {
+			// a required check red only because a leg was cancelled needs a
+			// re-run of the failed jobs, once per head, not a fix round
+			if ids := g.forge.CancelledOnly(ctx, b.Repo, ci.Failed); len(ids) > 0 {
+				ok := true
+				for _, id := range ids {
+					if err := g.forge.Rerun(ctx, "", b.Repo, id); err != nil {
+						log.Printf("%s: re-run of run %d: %v", b.ID, id, err)
+						ok = false
+					}
+				}
+				if ok {
+					b.CIHandledSHA = rerunMark(pr.Head.SHA)
+					log.Printf("%s: PR #%d: CI failed only through cancelled jobs: re-ran %v", b.ID, pr.Number, ids)
+					return candidate{}, false
+				}
+			}
+		}
+		if rerunTried(b, pr.Head.SHA) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
+			b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
+			return g.park(ctx, b, is, pr, "CI failed again after hive-lite re-ran the cancelled jobs on this head")
+		}
 		if b.CIHandledSHA != pr.Head.SHA {
 			return fix(&Feedback{Why: "ci", Checks: ci.Failed})
 		}
@@ -624,6 +646,13 @@ func nextPartAfter(b *Bead) int {
 }
 
 func conflictMark(sha string) string { return "merge conflict @" + sha }
+
+// rerunMark records "the failed jobs of a cancelled CI run were re-run on this
+// head" in ci_handled_sha: one re-run per head, and a fix
+// round on the head (which sets it to the sha) still follows.
+func rerunMark(sha string) string { return "rerun@" + sha }
+
+func rerunTried(b *Bead, sha string) bool { return b.CIHandledSHA == rerunMark(sha) }
 
 func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
 

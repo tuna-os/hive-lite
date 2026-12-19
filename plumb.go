@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -454,4 +455,49 @@ func zipTexts(b []byte) map[string]string {
 func firstLine(s string) string {
 	l, _, _ := strings.Cut(s, "\n")
 	return l
+}
+
+var runURLRE = regexp.MustCompile(`/actions/runs/(\d+)`)
+
+// CancelledOnly returns the runs behind failed checks when every one of them
+// failed only through cancelled jobs: the run has a cancelled job and at most
+// one job that concluded failure (the aggregate that needs the cancelled
+// leg). Any other failure, or a check with no run, returns nil: that is a
+// real failure and goes to a fix round.
+func (f *Forge) CancelledOnly(ctx context.Context, repo string, failed []CheckRun) []int64 {
+	var ids []int64
+	seen := map[int64]bool{}
+	for _, c := range failed {
+		m := runURLRE.FindStringSubmatch(c.DetailsURL)
+		if m == nil {
+			return nil
+		}
+		id, _ := strconv.ParseInt(m[1], 10, 64)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		var jobs struct {
+			Jobs []struct {
+				Conclusion string `json:"conclusion"`
+			} `json:"jobs"`
+		}
+		if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?per_page=100", repo, id), nil, &jobs) != nil {
+			return nil
+		}
+		cancelled, red := 0, 0
+		for _, j := range jobs.Jobs {
+			switch j.Conclusion {
+			case "cancelled":
+				cancelled++
+			case "failure", "timed_out":
+				red++
+			}
+		}
+		if cancelled == 0 || red > 1 {
+			return nil
+		}
+		ids = append(ids, id)
+	}
+	return ids
 }
