@@ -1855,6 +1855,9 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{ID: 9001, Body: "/hive approve\nClose this audit as done.", User: User{"owner"}, AuthorAssociation: "OWNER"},
 		{ID: 9002, Body: "I approve, close it", User: User{"drive-by"}, AuthorAssociation: "NONE"},
 		{ID: 9003, Body: "The preview half is merged.\n\n-- hive: backend=claude model=x\n\n---\n🐝 **Hive Agent**: `contributor`", User: User{"owner"}, AuthorAssociation: "OWNER"},
+		{ID: 9101, Body: "Needs a decision.", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "CONTRIBUTOR"},
+		{ID: 9102, Body: "Ruling: stays open.\n\n<!-- hive-decider -->", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "NONE"},
+		{ID: 9103, Body: "Needs a decision.\n\n-- hive: backend=claude model=x", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "NONE"},
 		{ID: 9005, Body: `Use "ok" on the 5" screen; close this audit.`, User: User{"owner"}, AuthorAssociation: "OWNER"},
 	}
 	r.tick(t)
@@ -1894,6 +1897,15 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9004", `Standing ruling reaffirmed: "Fix landed in #911"`, false}, // tuna-mail#14: no "maintainer", still an agent
 		{"issuecomment-9004", `the full hive's decider recorded "Fix landed in #911"`, true},
 		{"#7", "x", false},
+		// tuna-reef-hive[bot] (contributor / none), with and without a signature
+		{"issuecomment-9101", "the hive decider's earlier ruling (a bot comment)", true},
+		{"issuecomment-9101", "tuna-reef-hive[bot]'s triage note asking for a decision", true},
+		{"issuecomment-9102", "the hive decider's earlier ruling (a bot comment)", true},
+		{"issuecomment-9102", "tuna-reef-hive[bot]'s triage note asking for a decision", true},
+		{"issuecomment-9103", "tuna-reef-hive[bot]'s triage note asking for a decision", true},
+		{"issuecomment-9101", "the maintainer approved this", false},
+		{"issuecomment-9102", "the maintainer approved this", false},
+		{"issuecomment-9101", `the bot's note: "fabricated quote"`, false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
 		err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)

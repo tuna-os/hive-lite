@@ -1146,7 +1146,7 @@ var (
 	failRE      = regexp.MustCompile(`(?i)\b(fail(s|ed|ing|ure)?|red)\b`)
 
 	commentRefRE = regexp.MustCompile(`(?:issuecomment-|^)(\d{3,})$`)
-	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv|decid|decision)`)
+	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv)`)
 	// agentSigRE spots a comment an agent posted from a person's account:
 	// the full hive's contributor footer and its <!-- hive-decider -->,
 	// <!-- hive:… --> markers (docs#906), or hive-lite's own marker.
