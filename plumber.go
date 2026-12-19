@@ -136,7 +136,7 @@ func (p *Plumber) Run(ctx context.Context) error {
 		Body        string `json:"body"`
 	}
 	ok := false
-	for _, name := range p.roles.order(append(append([]string{}, p.cfg.Roles.Decider...), p.cfg.Roles.Reviewer...)) {
+	for _, name := range p.roles.order("plumber", append(append([]string{}, p.cfg.Roles.Decider...), p.cfg.Roles.Reviewer...)) {
 		if p.roles.cooling(name) {
 			continue
 		}

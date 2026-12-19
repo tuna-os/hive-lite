@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -314,9 +315,9 @@ func (r *Roles) headLags(id, githubHead string) bool {
 
 // order is the role's agents to try, in turn: ready and not cooling, least
 // recently used first, so work spreads across subscriptions instead of
-// draining the first one. Fallback agents come in only when none of the
-// others can run.
-func (r *Roles) order(names []string) []string {
+// draining the first one; a role in roles.in_order keeps the listed order.
+// Fallback agents come in only when none of the others can run.
+func (r *Roles) order(role string, names []string) []string {
 	var main, spare []string
 	for _, n := range names {
 		a := r.cfg.Agents[n]
@@ -331,6 +332,9 @@ func (r *Roles) order(names []string) []string {
 	}
 	if len(main) == 0 {
 		main = spare
+	}
+	if slices.Contains(r.cfg.Roles.InOrder, role) {
+		return main
 	}
 	r.coolMu.Lock()
 	defer r.coolMu.Unlock()
@@ -548,7 +552,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	}
 	var errs []string
 	limited := true
-	for _, name := range r.order(r.cfg.Roles.Worker) {
+	for _, name := range r.order("worker", r.cfg.Roles.Worker) {
 		a := r.cfg.Agents[name]
 		if r.cooling(name) {
 			continue
@@ -784,7 +788,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commits, pr.Base.Ref, fence(trunc(diff, 80000)))
 
 	// Separation of powers: prefer a reviewer agent that did not author it.
-	order := r.order(r.cfg.Roles.Reviewer)
+	order := r.order("reviewer", r.cfg.Roles.Reviewer)
 	for i, n := range order {
 		if n != b.AuthorAgent {
 			order[0], order[i] = order[i], order[0]
@@ -841,7 +845,7 @@ func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, d
 	fmt.Fprintf(&s, "\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", pr.Base.Ref, fence(trunc(diff, 80000)))
 	var errs []string
 	limited := true
-	for _, name := range r.order(r.cfg.Roles.Decider) {
+	for _, name := range r.order("decider", r.cfg.Roles.Decider) {
 		if name == b.AuthorAgent || r.cooling(name) {
 			continue
 		}
@@ -915,7 +919,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	var errs []string
 	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling
-	for _, name := range r.order(r.cfg.Roles.Decider) {
+	for _, name := range r.order("decider", r.cfg.Roles.Decider) {
 		if r.cooling(name) {
 			continue
 		}

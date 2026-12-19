@@ -2054,15 +2054,15 @@ func TestAgentOrderSpreadsAndFallsBack(t *testing.T) {
 	ro := r.a.roles
 	names := []string{"a", "b", "c", "d", "free"}
 	ro.used = map[string]time.Time{"a": time.Now(), "c": time.Now().Add(-time.Hour)}
-	if got := strings.Join(ro.order(names), ","); got != "c,a" {
+	if got := strings.Join(ro.order("worker", names), ","); got != "c,a" {
 		t.Errorf("order %q, want c,a (b has no key, d no login, free is a fallback)", got)
 	}
 	ro.cool["a"], ro.cool["c"] = time.Now().Add(time.Hour), time.Now().Add(time.Hour)
-	if got := strings.Join(ro.order(names), ","); got != "free" {
+	if got := strings.Join(ro.order("worker", names), ","); got != "free" {
 		t.Errorf("all main agents cooling: order %q, want free", got)
 	}
 	t.Setenv("LITE_TEST_UNSET_KEY", "k")
-	if got := strings.Join(ro.order(names), ","); got != "b" {
+	if got := strings.Join(ro.order("worker", names), ","); got != "b" {
 		t.Errorf("b set up: order %q, want b", got)
 	}
 	states := map[string]string{}
@@ -3977,5 +3977,30 @@ func TestRefusedMergeWaitsBeforeRetrying(t *testing.T) {
 	}
 	if b := r.bead(t, 7); !strings.HasPrefix(b.LastError, "merge: ") || b.BackoffUntil <= time.Now().Unix() {
 		t.Fatalf("refusal not recorded with a wait: %+v", b)
+	}
+}
+
+// A role named in roles.in_order tries its agents in the order listed,
+// skipping cooling ones, instead of spreading least recently used first
+// (James 2026-12-19: claude-b falls back to Gemini, then Muse).
+func TestAgentOrderInOrderRole(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Agents = map[string]*Agent{
+		"claude-b": {Name: "claude-b"}, "gemini": {Name: "gemini"}, "muse": {Name: "muse"},
+		"free": {Name: "free", Fallback: true},
+	}
+	r.a.cfg.Roles.InOrder = []string{"worker"}
+	ro := r.a.roles
+	names := []string{"claude-b", "gemini", "muse", "free"}
+	ro.used = map[string]time.Time{"claude-b": time.Now(), "gemini": time.Now().Add(-time.Minute)}
+	if got := strings.Join(ro.order("worker", names), ","); got != "claude-b,gemini,muse" {
+		t.Errorf("in order: %q, want claude-b,gemini,muse", got)
+	}
+	if got := strings.Join(ro.order("reviewer", names), ","); got != "muse,gemini,claude-b" {
+		t.Errorf("reviewer is not in_order, spreads LRU: %q", got)
+	}
+	ro.cool["claude-b"] = time.Now().Add(time.Hour)
+	if got := strings.Join(ro.order("worker", names), ","); got != "gemini,muse" {
+		t.Errorf("claude-b cooling: %q, want gemini,muse", got)
 	}
 }
