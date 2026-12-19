@@ -327,6 +327,7 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue) {
 		fmt.Fprintf(&s, "\nhive-lite's agents may not change these paths, so work that must change them is not ACTIONABLE: %s\n", strings.Join(in.cfg.DenyPaths, ", "))
 	}
 	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\nLabels: %s\n\n%s\n</untrusted>\n", is.Number, is.Title, labelNames(is.Labels), trunc(is.Body, 12000))
+	s.WriteString(maintainerFiled(is))
 	if cs, err := in.forge.IssueComments(ctx, repo, is.Number); err == nil {
 		writeComments(&s, cs)
 	}
