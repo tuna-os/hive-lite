@@ -1232,6 +1232,17 @@ func deciderPrompt(cfg *Config, in deciderInput) string {
 	return out
 }
 
+// dcoWaived are repositories whose owner waived DCO (tuna-os/hive, his fork:
+// "I don't really care about DCO on my hive fork", 2026-12-20). Only their
+// decider prompt says so; elsewhere a sign-off stays the owner's step (a).
+var dcoWaived = map[string]bool{"tuna-os/hive": true}
+
+const dcoWaiver = `
+DCO is waived in this repository: the owner does not need Signed-off-by here. A missing sign-off,
+or a red DCO or native-queue-policy check, is never a step for him and blocks nothing; rule on the
+PR's other checks as usual.
+`
+
 func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *[]string) string {
 	var s strings.Builder
 	mark := 0
@@ -1240,6 +1251,9 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		mark = s.Len()
 	}
 	fmt.Fprintf(&s, wfRules(cfg, deciderRules), in.Repo)
+	if dcoWaived[in.Repo] {
+		s.WriteString(dcoWaiver)
+	}
 	section("rules")
 	if repos := cfg.allManagedRepos(); len(repos) > 0 {
 		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups may target only these)\n%s\n", strings.Join(repos, ", "))
