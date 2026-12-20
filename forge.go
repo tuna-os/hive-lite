@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"net/url"
 	"regexp"
@@ -440,13 +441,32 @@ func (f *Forge) IssueComments(ctx context.Context, repo string, n int) ([]Commen
 // CheckLog returns an excerpt of an Actions job log (check run id == job id).
 func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
-		return ""
+		// Other check apps have no job log to fetch, but may put one in
+		// the check's text: Pipelines-as-Code writes the failing step's
+		// tail there, and its details link is often not reachable.
+		return checkText(c.Output.Text, 12000)
 	}
 	s, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, c.ID), 8<<20)
 	if err != nil {
 		return ""
 	}
 	return failureExcerpt(s, 12000)
+}
+
+var (
+	htmlTagRE   = regexp.MustCompile(`<[^>]*>`)
+	blankLineRE = regexp.MustCompile(`\n{3,}`)
+)
+
+// checkText is a check's output text as plain text, its tail kept within
+// budget bytes: the error snippet comes last.
+func checkText(text string, budget int) string {
+	t := html.UnescapeString(htmlTagRE.ReplaceAllString(strings.ReplaceAll(text, "<br>", "\n"), " "))
+	t = strings.TrimSpace(blankLineRE.ReplaceAllString(t, "\n\n"))
+	if len(t) > budget {
+		t = t[len(t)-budget:]
+	}
+	return t
 }
 
 // Renamed reports a repo configured under a name GitHub no longer uses.
