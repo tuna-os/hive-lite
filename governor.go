@@ -485,6 +485,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		// "No change" is the agent saying it does not know what is wanted or
 		// thinks it cannot be done: a ruling helps; a blind retry rarely does.
+		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
+			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports the issue is already satisfied on the default branch and made no change: "+b.LastError)
+		}
 		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
 			if b.Direction != "" {
 				// already ruled on, and the worker still has nothing to do: a
@@ -524,6 +527,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	fix := func(fb *Feedback) (candidate, bool) {
 		// A fix round that changed nothing says why: the decider rules on
 		// that instead of the worker being re-dispatched blindly.
+		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
+			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
+		}
 		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
 			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
@@ -913,6 +919,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
 	b.Decisions++
+	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" {
+		b.Decisions-- // verifying a worker's "already done" claim uses no ruling unless it sends work back
+	}
 	if evidenceRejections(b.LastError) > 0 {
 		b.LastError = "" // a ruling went through: the rejections in a row end
 	}
@@ -1801,6 +1810,11 @@ func (g *Governor) handleMergeRefusal(ctx context.Context, b *Bead, p *PRState, 
 		}
 		return false
 	}
+	if b.Retries > 0 && alreadyDone(b) && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+		b.BackoffUntil = 0
+		g.park(ctx, b, nil, p, alreadyDoneWhy+"the worker reports this PR's head already fixes the failing CI and made no change: "+b.LastError)
+		return true
+	}
 	if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 		b.BackoffUntil = 0
 		g.park(ctx, b, nil, p, "the fix round made no change (last feedback: ci): "+b.LastError)
@@ -2005,3 +2019,12 @@ func rank(cands []candidate, since map[string]int64) {
 		return since[a.bead.ID] < since[b.bead.ID]
 	})
 }
+
+// A worker that made no change because the head already satisfies the task
+// says so (already_done). That is a claim to verify, not a stuck worker.
+const (
+	alreadyDoneMark = "the agent reports the change is already present"
+	alreadyDoneWhy  = "WORKER CLAIM TO VERIFY (not evidence): verify it in the code at the PR head or the default branch, then CLOSE_ISSUE (no PR) or MERGE (green CI and review at the head), or DIRECT if the claim is wrong. "
+)
+
+func alreadyDone(b *Bead) bool { return strings.Contains(b.LastError, alreadyDoneMark) }

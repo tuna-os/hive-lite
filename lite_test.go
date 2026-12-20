@@ -546,6 +546,7 @@ case "$p" in
    echo '{"summary":"Kept both sides."}' ;;
 *) [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
    [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
+   [ -n "$WORKER_ALREADY_DONE" ] && { echo '{"summary":"The change is already on main.","already_done":true}'; exit 0; }
    case "$p" in *"Maintainer's ruling"*) [ -n "$WORKER_NOCHANGE_ALWAYS" ] && { echo '{"summary":"already merged in #41"}'; exit 0; } ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
    echo "line $(date +%N)" >> README.md
    if [ -n "$WORKER_PARTIAL" ]; then echo '{"summary":"Appended a line.","title":"docs: append a line","partial":true}'; else echo '{"summary":"Appended a line.","title":"docs: append a line"}'; fi ;;
@@ -5694,6 +5695,62 @@ func TestCheckLogReadsPaCOutputText(t *testing.T) {
 	got := (&Forge{}).CheckLog(context.Background(), "o/r", c)
 	if !strings.Contains(got, "error[E0425]: cannot find value `x`") || !strings.Contains(got, "--> src/main.rs:3:5") || strings.Contains(got, "<pre>") {
 		t.Fatalf("PaC check text not in the log: %q", got)
+	}
+}
+
+// Issue #116: a worker that makes no change because the head already
+// satisfies the task is not stuck: the decider verifies the claim, no person
+// is pinged, and the ruling uses no decision.
+func TestWorkerAlreadyDoneIsVerifiedNotEscalated(t *testing.T) {
+	closeJSON := `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Verified in README.md.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`
+	for _, shape := range []string{"direction", "review", "ci"} {
+		t.Run(shape, func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog, "DECISION_JSON="+closeJSON))
+			r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			if shape != "direction" {
+				r.tick(t) // opens the PR
+				pr := r.fk.onlyPR()
+				r.fk.checks[pr.Head.SHA] = "failure"
+			}
+			r.a.cfg.Agents["fake"].Env["WORKER_ALREADY_DONE"] = "1"
+			if shape == "direction" {
+				r.tick(t) // worker: no change, already done
+				b := r.bead(t, 7)
+				b.Direction, b.Decisions, b.BackoffUntil = "Do the thing.", 1, 0
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+				r.verifyAlreadyDone(t, plog, 1)
+				return
+			}
+			b := r.bead(t, 7)
+			b.BackoffUntil, b.CIHandledSHA = 0, "none"
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.tick(t) // worker: no change, already done
+			if b := r.bead(t, 7); !strings.Contains(b.LastError, alreadyDoneMark) {
+				t.Fatalf("claim not kept: %+v", b)
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			r.verifyAlreadyDone(t, plog, 0)
+		})
+	}
+}
+
+func (r *rig) verifyAlreadyDone(t *testing.T, plog string, decisions int) {
+	t.Helper()
+	b := r.bead(t, 7)
+	p, _ := os.ReadFile(plog)
+	if b.Escalated || !strings.Contains(string(p), "WORKER CLAIM TO VERIFY") {
+		t.Fatalf("escalated or decider not asked to verify: %+v\n%s", b, p)
+	}
+	if b.Decisions != decisions || b.Stage != StClosed {
+		t.Fatalf("decisions %d (want %d), stage %s", b.Decisions, decisions, b.Stage)
 	}
 }
 
