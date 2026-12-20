@@ -46,7 +46,7 @@ type fakeGH struct {
 	statuses                                   map[string][]commitStatus // sha -> commit statuses
 	required                                   []string                  // checks the default branch requires (a ruleset)
 	rulesErr                                   bool                      // reading the rules fails
-	force422, listPRsErr, patchPRErr, rerun403 bool                      // the PR list / PATCH answers 500
+	force422, listPRsErr, patchPRErr, rerun403 bool                      // force422/listPRsErr/patchPRErr make the PR list / PATCH answer errors; rerun403 makes rerun-failed-jobs answer 403 "cannot be retried"
 	next                                       int
 	writes                                     []string         // every non-GET, in order
 	closed                                     map[int]string   // closed issues -> state_reason
@@ -5784,5 +5784,17 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	}
 	if strings.Contains(sec, "find the failing step in .github/workflows") {
 		t.Fatal("still points at .github/workflows")
+	}
+}
+
+func TestRejectedNoteForRefusedRerun(t *testing.T) {
+	err := fmt.Errorf("%w: re-run of %s was refused by GitHub: %s", errRerunRefused, "check.yml", `{"message":"This workflow run cannot be retried"}`)
+	last := fmt.Sprintf("%s%d): %s", evidenceRejectMark, 1, err.Error())
+	note := rejectedNote(last)
+	if !strings.Contains(note, "Asking for the same re-run again will be refused again") {
+		t.Errorf("note lacks the refused-re-run text: %q", note)
+	}
+	if strings.Contains(note, "Your last ruling was a RUN that hive-lite refused") {
+		t.Errorf("older run-refused branch matched first: %q", note)
 	}
 }
