@@ -426,9 +426,36 @@ func tail(s string, n int) string {
 
 func urlPathEscape(s string) string { return url.PathEscape(s) }
 
-var failureMarkRE = regexp.MustCompile(`FAILURE|error:|Error:|FAILED:|fatal:|Command failed|exit code`)
+var failureMarkRE = regexp.MustCompile(`FAILURE|error:|Error:|FAILED:|fatal:|Command failed|exit code|^FAILED |--- FAIL|error\[|ERR!`)
+
+// failureBlocks marks in blk the error blocks build tools print in full:
+// Gradle's "* What went wrong:" through the next "* Try:", and pytest's
+// "short test summary info" through its closing rule. At most 40 lines each.
+func failureBlocks(lines []string, blk []bool) {
+	for i := 0; i < len(lines); i++ {
+		t := strings.TrimSpace(lines[i])
+		var end func(string) bool
+		switch {
+		case strings.HasSuffix(t, "* What went wrong:"):
+			end = func(l string) bool { return strings.HasPrefix(strings.TrimSpace(l), "* Try:") }
+		case strings.Contains(t, "short test summary info"):
+			end = func(l string) bool { return strings.HasPrefix(l, "===") }
+		default:
+			continue
+		}
+		j := i
+		for ; j < len(lines) && j < i+40; j++ {
+			if j > i && end(lines[j]) {
+				break
+			}
+			blk[j] = true
+		}
+		i = j
+	}
+}
 
 // failureExcerpt picks what to show of a job log within budget bytes: the
+// tools' error blocks (Gradle "What went wrong", pytest short summary), the
 // lines matching failure markers with two lines of context each (merged,
 // deduplicated), then a shorter tail. Build tools print long cleanups after
 // the failure, so the tail alone often misses the cause.
@@ -440,6 +467,8 @@ func failureExcerpt(log string, budget int) string {
 	head := log[:len(log)-(len(tl)-len("…"))]
 	lines := strings.Split(head, "\n")
 	keep := make([]bool, len(lines))
+	blk := make([]bool, len(lines))
+	failureBlocks(lines, blk)
 	for i, l := range lines {
 		if failureMarkRE.MatchString(l) {
 			for j := max(0, i-2); j <= min(len(lines)-1, i+2); j++ {
@@ -447,22 +476,38 @@ func failureExcerpt(log string, budget int) string {
 			}
 		}
 	}
+	room := budget - len(tl) - 8
+	// error blocks first: up to two thirds of the room; markers get the rest
+	blkRoom, used := room*2/3, 0
+	for i, l := range lines {
+		if blk[i] {
+			used += min(len(l), 300) + 1
+			if used > blkRoom {
+				blk[i] = false
+				used -= min(len(l), 300) + 1
+			}
+		}
+	}
+	mroom := room - used
 	var b strings.Builder
 	seen := map[string]bool{}
 	gap := false
-	room := budget - len(tl) - 8
+	mused := 0
 	for i, l := range lines {
-		if !keep[i] {
+		if !keep[i] && !blk[i] {
 			gap = true
 			continue
 		}
 		l = trunc(l, 300)
-		if seen[l] {
+		if seen[l] && !blk[i] {
 			continue
 		}
 		seen[l] = true
-		if b.Len()+len(l)+5 > room {
-			break
+		if !blk[i] {
+			if mused+len(l)+5 > mroom {
+				continue
+			}
+			mused += len(l) + 1
 		}
 		if gap && b.Len() > 0 {
 			b.WriteString("…\n")
