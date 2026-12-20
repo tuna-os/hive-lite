@@ -14,7 +14,7 @@ code; rounded boxes are LLM agents, each run in a sandbox with no forge access.
 flowchart TD
     subgraph intake [Intake: the top of the funnel]
         SCAN(["scanner agent<br/>finds work in a repo"]) --> NEW[new issue]
-        TRIAGE(["triager agent"]) -->|ACTIONABLE| LBL[label hive-lite/actionable]
+        TRIAGE(["triager agent"]) -->|ACTIONABLE| LBL[label intake.actionable_label]
         NEW --> TRIAGE
     end
     LBL --> A["010 actionable<br/>admission: per-repo PR and queue caps"]
@@ -81,7 +81,7 @@ flowchart LR
 The stages as text:
 
 ```
-issue labelled hive-lite/actionable
+issue labelled [labels] actionable or [intake] actionable_label
   → governor claims it (SQLite)                          010 → 020
   → worker runs in a sandbox, daemon pushes + opens PR   → 030
   → forge CI runs
