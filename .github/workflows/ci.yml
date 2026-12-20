@@ -21,10 +21,12 @@ jobs:
           go-version-file: go.mod
       - name: gofmt
         run: |
-          out=$(gofmt -l $(git ls-files '*.go' | grep -v '^crux/'))
+          out=$(gofmt -l $(git ls-files '*.go'))
           if [ -n "$out" ]; then echo "not gofmt-clean:"; echo "$out"; exit 1; fi
       - name: vet
         run: go vet ./...
+      - name: vet (crux module)
+        run: cd crux && go vet ./...
       - name: test (race)
         run: go test -race -count=1 -timeout 25m ./...
       - name: hive-mcp tests (Python, stdlib only)

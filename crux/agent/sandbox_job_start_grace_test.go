@@ -15,15 +15,15 @@ const neverStartedDetail = "phase=Pending;ready_to_start_containers=false;waitin
 
 func neverStartedFailure(node string) (sandbox.Result, error) {
 	return sandbox.Result{
-		ExitCode:   kubejob.ExitCodeUnknown,
-		Node:       node,
-		FailReason: sandbox.FailReasonJobNeverStarted,
-		FailDetail: neverStartedDetail,
-	}, &sandbox.FailError{
-		Reason:  sandbox.FailReasonJobNeverStarted,
-		Node:    node,
-		Message: "the kick pod on node " + node + " did not start its sandbox within 5m0s: " + neverStartedDetail,
-	}
+			ExitCode:   kubejob.ExitCodeUnknown,
+			Node:       node,
+			FailReason: sandbox.FailReasonJobNeverStarted,
+			FailDetail: neverStartedDetail,
+		}, &sandbox.FailError{
+			Reason:  sandbox.FailReasonJobNeverStarted,
+			Node:    node,
+			Message: "the kick pod on node " + node + " did not start its sandbox within 5m0s: " + neverStartedDetail,
+		}
 }
 
 // A kick whose pod never starts is the infrastructure's failure: the agent
