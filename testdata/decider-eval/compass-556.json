@@ -1,0 +1,69 @@
+{
+  "name": "compass-556",
+  "repo": "tuna-os/compass",
+  "source": "https://github.com/tuna-os/compass/issues/556",
+  "pattern": "GNOME OS session check runs in a VM; an agent's deliberation naming James was taken as his reservation",
+  "issue": {
+    "number": 556,
+    "title": "Verify GNOME 51 search providers answer in the Flatpak (Characters 'smile' check)",
+    "body": "#540 was closed by #554, which grants the org.gnome.Characters, Calendar, Epiphany and Weather bus names and skips a provider after ServiceUnknown. The PR said the on-device check was not done.\n\nIn the Flatpak on GNOME OS 51.2, typing `smile` should show Characters results, and a provider without a grant should log at most one warning per rescan.\n\nRefs #540, #554\n\nDone when: a Flatpak build on GNOME 51 shows Characters results for `smile`, and the log or a screenshot is linked here.\n\n---\n🐝 Found by hive-lite's audit of the issues it closed (tuna-os/hive#367).",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7830048093,
+      "body": "**Needs a decision.** Who will run the on-device check? It needs a Flatpak build on GNOME OS 51.2 with a real session, which an agent in this repo can't provide (no VM, compositor or Flatpak runtime). Options: (a) a maintainer with a GNOME 51 device runs the Flatpak, types `smile`, and posts the log or a screenshot on #556, then closes it; (b) add the check to the t3 VM tier (`just vm-tier`) so CI proves it, which is an actionable follow-up issue to file separately. I recommend (a) now, since the issue's done-when is an observation on real hardware, and (b) afterwards if you want the check to keep running.\n\nThe done-when is a human-observed result on a real GNOME 51 Flatpak, shown as a log or screenshot. That needs a device and a session that an agent here doesn't have, so the issue isn't actionable as written. It also isn't closeable, because the on-device check hasn't been shown. Any agent-doable code part, such as automating the check in the VM tier, is a different scope from this issue and needs a maintainer to choose it. I did not read the code in this run, so the verdict rests on the issue text alone.\n\n---\n🐝 hive-lite triage · `claude` · reply here if this is wrong; a person's word wins.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-18T04:20:50Z"
+    },
+    {
+      "id": 7857877597,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The bus-name grants from #554 are already in the Flatpak manifest. What is still missing is evidence that a search provider answers. This slice adds a report-only VM-tier check that types `smile` and records the provider hits and the ServiceUnknown warnings, so CI can collect evidence on demand. The GNOME OS 51.2 on-device observation in the done-when still needs a person, so the issue stays open.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [packaging/flatpak/org.tunaos.compass.yaml:127](https://github.com/tuna-os/compass/blob/15471651fef6d6ad4410bedd2b5c6092c6aa0713/packaging/flatpak/org.tunaos.compass.yaml#L127): The manifest already grants --talk-name=org.gnome.Characters, plus Calendar, Epiphany and Weather nearby, from #554\n- file [packaging/vmtest/checks.sh:1315](https://github.com/tuna-os/compass/blob/15471651fef6d6ad4410bedd2b5c6092c6aa0713/packaging/vmtest/checks.sh#L1315): The flatpak-apps check already drives `compass_cli query --json` inside the VM session, which is the pattern for a `smile` query check\n- file [packaging/vmtest/Containerfile.compass:20](https://github.com/tuna-os/compass/blob/15471651fef6d6ad4410bedd2b5c6092c6aa0713/packaging/vmtest/Containerfile.compass#L20): The VM tier boots ghcr.io/ublue-os/bluefin:stable, not GNOME OS 51.2, so a VM check cannot by itself satisfy the issue's done-when\n- file [.github/workflows/vm-tier.yaml:48](https://github.com/tuna-os/compass/blob/15471651fef6d6ad4410bedd2b5c6092c6aa0713/.github/workflows/vm-tier.yaml#L48): workflow_dispatch takes a `checks` input naming checks.sh subcommands, so a new subcommand can be run on demand without changing the default set\n- file [crates/compass-search-provider/src/lib.rs:81](https://github.com/tuna-os/compass/blob/15471651fef6d6ad4410bedd2b5c6092c6aa0713/crates/compass-search-provider/src/lib.rs#L81): The provider code recognises org.freedesktop.DBus.Error.ServiceUnknown, which is the skip path whose warnings the check should count\n- comment [issuecomment-7830048093](https://github.com/tuna-os/compass/issues/556#issuecomment-7830048093): An agent's comment: triage proposed \"add the check to the t3 VM tier (`just vm-tier`) so CI proves it\" as option (b), and found that the on-device check needs a real GNOME 51 session\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nShip the part of this check that can be automated. The GNOME OS 51.2 …[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T00:56:20Z"
+    },
+    {
+      "id": 7858717136,
+      "body": "@hanthor 🙋 **hive-lite needs you here.** the decider escalated: The part an agent can automate has shipped: #561 added a report-only `search-providers` VM-tier check that can be run by dispatch. The VM image is Bluefin stable, not GNOME OS 51.2, and `query --json` does not carry search-provider groups, so no CI run can show what the done-when asks for. Closing this needs a person to run the Flatpak on a GNOME OS 51.2 session, type `smile`, and post the log or a screenshot here.\n\nThis is in your queue ([Needs you (hive-lite)](https://github.com/orgs/tuna-os/projects/2)). No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `hive-lite/needs-human` label to let hive-lite try again.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T01:48:34Z"
+    },
+    {
+      "id": 7861188985,
+      "body": "Deliberated on James's behalf (hive-lite board): verdict **NEEDS-JAMES**.\n\n#540 was closed by #554, which grants the org.gnome.Characters, Calendar, Epiphany and Weather bus names and skips a provider after ServiceUnknown — but the PR said the on-device check was not done. Done-when: a Flatpak build on GNOME 51 shows Characters results for `smile`, and the log or a screenshot is linked here. The part an agent can automate has shipped: #561 added a report-only `search-providers` VM-tier check runnable by dispatch. But the VM image is Bluefin stable, not GNOME OS 51.2, and `query --json` does not carry search-provider groups, so no CI run can show what the done-when asks for.\n\nQuestion for James: run the Flatpak on a GNOME OS 51.2 device and post the log/screenshot, or accept the VM-tier check as the evidence and close?",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T04:57:27Z"
+    }
+  ],
+  "why": "the maintainer answered on the issue after it was escalated (hanthor, issuecomment-7861188985); rule on that answer:\nDeliberated on James's behalf (hive-lite board): verdict **NEEDS-JAMES**.\n\n#540 was closed by #554, which grants the org.gnome.Characters, Calendar, Epiphany and Weather bus names and skips a provider after ServiceUnknown — but the PR said the on-device check was not done. Done-when: a Flatpak build on GNOME 51 shows Characters results for `smile`, and the log or a screenshot is linked here. The part an agent can automate has shipped: #561 added a report-only `search-providers` VM-tier check runnable by dispatch. But the VM image is Bluefin stable, not GNOME OS 51.2, and `query --json` does not carry search-provider groups, so no CI run can show what the done-when asks for.\n\nQuestion for James: run the Flatpak on a GNOME OS 51.2 device and post the log/screenshot, or accept the VM-tier check as the evidence and close?",
+  "runs_used": 0,
+  "decisions_made": 0,
+  "managed_repos": [
+    "tuna-os/compass"
+  ],
+  "expect": {
+    "decisions": [
+      "DIRECT",
+      "ESCALATE"
+    ],
+    "who": "operator",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

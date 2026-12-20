@@ -36,7 +36,7 @@ type Config struct {
 		Hold       string `toml:"hold"`
 		NeedsHuman string `toml:"needs_human"`
 		// Operator: the label for work a person must do that is not the
-		// owner's call (a guarded-path review, an admin merge, a VM test,
+		// owner's call (an admin merge, a VM test,
 		// host access). It stays off the owner's queue and board.
 		Operator string `toml:"operator"`
 		// Extra labels put on every PR hive-lite opens, in the same write as
@@ -74,8 +74,9 @@ type Config struct {
 		// default: workflows are then a denied path. deny_paths still wins.
 		AllowWorkflows bool `toml:"allow_workflows"`
 		// GuardedPaths: "owner/repo:path" prefixes hive-lite never merges a
-		// change to; such a PR goes to an operator (hive-lite's
-		// own guardrails, now that its code goes through its own pipeline).
+		// change to (hive-lite's own guardrails, now that its code goes
+		// through its own pipeline). The decider may cut the guarded change
+		// out; a PR that needs it goes to the owner, who reserved these.
 		GuardedPaths   []string `toml:"guarded_paths"`
 		BudgetUSDDaily float64  `toml:"budget_usd_daily"` // 0 = unlimited
 		MergeMethod    string   `toml:"merge_method"`

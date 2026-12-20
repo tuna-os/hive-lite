@@ -4952,7 +4952,7 @@ func TestMergedOpenIssueNeverBlindlyDispatchesWorker(t *testing.T) {
 	}
 }
 
-// A decider MERGE on a PR touching a guarded path is a person's call: one
+// A decider MERGE on a PR touching a guarded path is the owner's call: one
 // ruling parks it for them, instead of the same refused MERGE until
 // MaxDecisions runs out.
 func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
@@ -4976,6 +4976,7 @@ func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	if pr.Merged || b.Stage != StNeedsHuman || b.DecideWhy != "" || b.Decisions > 1 {
 		t.Fatalf("not escalated at once: %+v", b)
 	}
+	ownerQueued(t, r, 7) // the owner's merge, not an operator's (hive-lite#85)
 }
 
 func TestDeciderToldRunCap(t *testing.T) {
@@ -5405,23 +5406,14 @@ func operatorOnly(t *testing.T, r *rig, n int) {
 }
 
 // hive-lite's own mechanical stops are an operator's work, not the owner's:
-// a guarded path, a required check that never reports, the decider out of
-// rulings (the round cap), and a MERGE the workflow safety check refuses.
+// a required check that never reports, the decider out of rulings (the
+// round cap), and a MERGE the workflow safety check refuses. A guarded path
+// is the owner's (TestGuardedPathAsksTheDeciderThenTheOwner).
 func TestMechanicalEscalationsGoToTheOperator(t *testing.T) {
 	setup := func(t *testing.T, r *rig) *rig {
 		r.a.cfg.Governor.Maintainer, r.a.cfg.Governor.QueueProject = "boss", "Needs you"
 		return r
 	}
-	t.Run("guarded path", func(t *testing.T) {
-		r := setup(t, withDecider(newRig(t, "auto-merge")))
-		r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
-		approvedPR(t, r)
-		r.tick(t)
-		if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "guarded path") {
-			t.Fatalf("not parked: %+v", b)
-		}
-		operatorOnly(t, r, 7)
-	})
 	t.Run("required check never reports", func(t *testing.T) {
 		r := setup(t, withDecider(newRig(t, "auto-merge")))
 		r.fk.required = []string{"actionlint"}
@@ -5472,6 +5464,59 @@ esac`}
 			t.Fatalf("not parked over the refused MERGE: %+v", b)
 		}
 		operatorOnly(t, r, 7)
+	})
+}
+
+// ownerQueued: the item carries the owner's label, not the operator's.
+func ownerQueued(t *testing.T, r *rig, n int) {
+	t.Helper()
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	if ls := r.fk.issues[n].Labels; !hasLabel(ls, r.a.cfg.Labels.NeedsHuman) || hasLabel(ls, r.a.cfg.Labels.Operator) {
+		t.Fatalf("want the owner's label only, got %v", ls)
+	}
+}
+
+// A PR touching a guarded path goes to the decider before anyone:
+// hive-lite#2 sent a whole PR to the owner over one optional CI hunk, which
+// a DIRECT could drop. What the decider cannot cut is the owner's merge, not
+// an operator's (hive-lite#85: he reserved guarded paths, 2026-12-19).
+func TestGuardedPathAsksTheDeciderThenTheOwner(t *testing.T) {
+	merge := `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`
+	t.Run("the decider rules first", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "prompts")
+		r := withDecider(newRig(t, "auto-merge", merge, "PROMPT_LOG="+log))
+		r.a.cfg.Governor.Maintainer = "boss"
+		r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+		pr := approvedPR(t, r)
+		r.tick(t) // merge gate: guarded, to the decider
+		b := r.bead(t, 7)
+		if pr.Merged || b.Escalated || !strings.Contains(b.DecideWhy, "guarded path README.md") {
+			t.Fatalf("not handed to the decider: %+v", b)
+		}
+		r.tick(t) // decider: MERGE, refused: the owner's now
+		b = r.bead(t, 7)
+		if p, _ := os.ReadFile(log); !strings.Contains(string(p), "DIRECT the worker to drop it") {
+			t.Fatal("the decider was not told it may cut the guarded change")
+		}
+		if pr.Merged || !b.Escalated || !strings.Contains(b.LastError, "guarded path") {
+			t.Fatalf("not escalated: %+v", b)
+		}
+		ownerQueued(t, r, 7)
+	})
+	t.Run("out of rulings", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		r.a.cfg.Governor.Maintainer = "boss"
+		r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+		approvedPR(t, r)
+		b := r.bead(t, 7)
+		b.Decisions = r.a.cfg.Governor.MaxDecisions
+		r.a.store.Save(b)
+		r.tick(t)
+		if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "the owner reviews and merges it") {
+			t.Fatalf("not escalated: %+v", b)
+		}
+		ownerQueued(t, r, 7)
 	})
 }
 
