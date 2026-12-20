@@ -1,0 +1,525 @@
+{
+ "name": "tunaos-4759",
+ "repo": "tuna-os/tunaOS",
+ "why": "A test that passes when README rows are dropped; the intersection parametrize is still on main. Clear done-when: the test fails for a configured variant with no row.",
+ "backlog": true,
+ "issue": {
+  "number": 4759,
+  "title": "[guide] README variant-table contract test skips variants with no row, so dropped rows pass",
+  "body": "## Documentation Gap\n\n`tests/test_the_readme_variant_table_matches_the_matrix.py` is the contract for the hand-written **Choose your image** table in `README.md`. It only checks variants that are in both the README and `.github/build-config.yml`:\n\n```python\n@pytest.mark.parametrize(\"variant\", sorted(set(_readme_rows()) & set(_config_desktops())))\n```\n\nA variant that loses its README row leaves the intersection, and the test still passes. That is what happened in 43a6de62 (2026-11-01). The Bonito Rawhide and Flounder Sid rows were removed, and the suite stayed green for 17 days (#4758). On `main` (aaf09267) the contract runs 13 cases. Three configured variants have no row and no check:\n\n| Variant | Published | README today |\n|---|---|---|\n| `bonito-rawhide` | yes: `bonito:*-rawhide` tags on GHCR | no row (#4758) |\n| `flounder-sid` | yes: `flounder:*-sid` tags on GHCR | no row (#4758) |\n| `stingray` | yes: `tuna`, `tuna-testing` and other tags on `ghcr.io/tuna-os/stingray` | no row; prose at `README.md:86` calls it dispatch-only |\n\nThe guard `test_the_table_and_the_config_are_both_readable` needs only 10 shared names, so it does not catch this either.\n\n## Recommendation\n\nAdd one assertion to the same test file: every variant in the config has a README row, or is in a named exemption set with a reason.\n\n- [ ] New test, for example `test_every_configured_variant_has_a_row`: `set(_config_desktops()) - set(_readme_rows()) - EXEMPT == set()`, with a failure message that names the missing variants.\n- [ ] `EXEMPT = {\"stingray\": \"dispatch-only Ubuntu interim lane, described in prose under Live build matrix\"}`. A maintainer can later add a Stingray row and delete the entry.\n\nDecision taken by hive: exempt Stingray instead of adding a row, because it changes no README content and the README already explains Stingray in prose. The change is additive and keeps every current case.\n\nOrder: the new test fails on `main` until #4758's rows land (it reports `bonito-rawhide` and `flounder-sid`). Land #4758 first, or land both in one PR.\n\nThis is a test-code change, so the guide lane does not make it.\n\n---\n*Filed by guide agent (ACMM L6 — full mode)*\n\n---\n🐝 **Hive Agent**: `guide` | **Instance:** `school` | **SHA:** `unknown`\n<!-- hive:origin hive=school at=2026-11-18T18:22:40Z -->\n\n<!-- hive:filed-for-help guide -->\n\n— hive: agent=guide backend=claude model=claude-opus-5-5 effort=high claude=2.1.322",
+  "labels": [
+   {
+    "name": "documentation"
+   },
+   {
+    "name": "agent/guide"
+   },
+   {
+    "name": "stage/010-actionable"
+   },
+   {
+    "name": "approved-direction"
+   },
+   {
+    "name": "hive-lite/actionable"
+   },
+   {
+    "name": "hive-pause/school"
+   }
+  ],
+  "user": {
+   "login": "hanthor-hive-agent[bot]"
+  },
+  "author_association": "CONTRIBUTOR",
+  "updated_at": "2026-12-20T06:43:51Z"
+ },
+ "comments": [],
+ "others": [
+  {
+   "number": 5905,
+   "title": "main is red: unit tests fail on the build-cache ref and the upload-artifact pin"
+  },
+  {
+   "number": 5903,
+   "title": "Rebuild and publish marlin:tuna with tuna-desktop v1.0.0-beta.4 or later"
+  },
+  {
+   "number": 5895,
+   "title": "ci: run actions-security on every PR and in the merge queue (drop the paths filter, add merge_group)"
+  },
+  {
+   "number": 5894,
+   "title": "ci(rerun): no reruns of deterministic red image builds; check Live Overlay dispatch volume (ci#33)"
+  },
+  {
+   "number": 5893,
+   "title": "Image installer e2e is the org's largest GitHub queue load: run a smoke subset on PRs"
+  },
+  {
+   "number": 5892,
+   "title": "[ci] Check base image pins scheduled run failed"
+  },
+  {
+   "number": 5889,
+   "title": "Publish a signed installer image for one EL10 cell (iso-builder#664 Done-when)"
+  },
+  {
+   "number": 5888,
+   "title": "live-overlay:guppy-gnome is stale against the current guppy:gnome base; rebuild overlays when a base is republished"
+  },
+  {
+   "number": 5887,
+   "title": "Catalog leaves must name the root filesystem: btrfs on non-EL bases, xfs on EL10 (installer#542)"
+  },
+  {
+   "number": 5885,
+   "title": "Installer: add an ohio-nvidia image-installer cell built from ghcr.io/tuna-os/ohio-nvidia"
+  },
+  {
+   "number": 5883,
+   "title": "ci(timeout): add missing job timeouts"
+  },
+  {
+   "number": 5882,
+   "title": "ci(schedule): gate, group and stagger scheduled workflows"
+  },
+  {
+   "number": 5879,
+   "title": "bonito:niri: run the cell through all seven image-installer stages on a GPU runner, with a screenshot of every page"
+  },
+  {
+   "number": 5878,
+   "title": "Use bihar per-slot package caches in image builds (dnf pilot on yellowfin)"
+  },
+  {
+   "number": 5876,
+   "title": "bonito:cosmic image-installer cell: stage 4 records 'unverified' and stage 7 has no rollback"
+  },
+  {
+   "number": 5866,
+   "title": "Previous published image as cache source + package cache for self-hosted builds"
+  },
+  {
+   "number": 5858,
+   "title": "[ci] Desktop Contract Sweep scheduled run failed"
+  },
+  {
+   "number": 5857,
+   "title": "Tier non-required PR image builds on synchronize vs ready-for-review"
+  },
+  {
+   "number": 5856,
+   "title": "Failing daily variants + contract sweep: ~1,170 job-min/day until green"
+  },
+  {
+   "number": 5855,
+   "title": "image-installer daily matrix: 77 jobs, ~3,050 job-min/run, failing — smoke subset + weekly full"
+  },
+  {
+   "number": 5846,
+   "title": "node-cache: 76 copies of same hash = 10GB, save only on main"
+  },
+  {
+   "number": 5842,
+   "title": "wolffish:gnome: prove install and a person-checked GNOME session screenshot"
+  },
+  {
+   "number": 5841,
+   "title": "hummingbird:tuna: prove installer stages 4-5 (TPM2 unlock, recovery-key read) on a rebuilt image"
+  },
+  {
+   "number": 5840,
+   "title": "Confirm package-parity verdicts after #5820 and #5823 (wolffish:kde digest, flounder-sid cells)"
+  },
+  {
+   "number": 5829,
+   "title": "image-installer: a non-sibling cell with no usable :candidate leaves stage 7 todo and exits 3 after stages 1-6 pass"
+  },
+  {
+   "number": 5822,
+   "title": "[ci] Update README build status scheduled run failed"
+  },
+  {
+   "number": 5819,
+   "title": "[ci] Generate Release scheduled run failed"
+  },
+  {
+   "number": 5818,
+   "title": "[matrix] wahoo:kde: stale, last built 2026-12-05"
+  },
+  {
+   "number": 5815,
+   "title": "[matrix] wolffish:base: never built (no build evidence at all)"
+  },
+  {
+   "number": 5814,
+   "title": "[matrix] stingray:tuna: never built; its only boot test failed 2026-12-13"
+  },
+  {
+   "number": 5780,
+   "title": "image-installer tromso:kde: USB lane fails switch-rollback (VM did not come back after reboot), CD-ROM passes"
+  },
+  {
+   "number": 5778,
+   "title": "🖥️ Weekly Boot Report — 2026-12-15"
+  },
+  {
+   "number": 5761,
+   "title": "[ci] Weekly QCOW2 Boot Screenshots scheduled run failed"
+  },
+  {
+   "number": 5757,
+   "title": "[shared-ci] test / Unit Tests failing across tuna-os/tunaos"
+  },
+  {
+   "number": 5711,
+   "title": "Icefish: build and boot desktop images on aarch64"
+  },
+  {
+   "number": 5710,
+   "title": "countme: include BuildStream sibling images (ohio, tromso, brussels, athens) in collector allowlist"
+  },
+  {
+   "number": 5697,
+   "title": "Contributors & downstream forks — tracking"
+  },
+  {
+   "number": 5696,
+   "title": "Downstream fork: muddyfeather/tunaOS (offline-install variants) — tracking"
+  },
+  {
+   "number": 5691,
+   "title": "[ci] Build Yellowfin scheduled run failed"
+  },
+  {
+   "number": 5686,
+   "title": "ci: cap image-build matrix fan-out so org runners are not saturated"
+  },
+  {
+   "number": 5675,
+   "title": "[shared-ci] sailfin:tuna / tuna / linux-amd64 failing across tuna-os/tunaos"
+  },
+  {
+   "number": 5661,
+   "title": "snapper:gnome: first-boot-setup unverified on the Ubuntu \"Welcome to Ubuntu\" wizard; desktop-status fails"
+  },
+  {
+   "number": 5652,
+   "title": "Snapper in-house sessions: Pantheon panel, niri display, branding from config"
+  },
+  {
+   "number": 5650,
+   "title": "marlin:pantheon: the polkit agent and bluetooth user units are not enabled"
+  },
+  {
+   "number": 5608,
+   "title": "Snapper: strict confinement for the in-house session snaps"
+  },
+  {
+   "number": 5589,
+   "title": "[shared-ci] wolffish:tuna / tuna / linux-amd64 failing across tuna-os/tunaos"
+  },
+  {
+   "number": 5587,
+   "title": "[shared-ci] canary bonito:kde / linux-amd64 failing across tuna-os/tunaos"
+  },
+  {
+   "number": 5582,
+   "title": "[ci] Build Skipjack scheduled run failed"
+  },
+  {
+   "number": 5533,
+   "title": "Installer proposes hostname 'tunaos-countme-disab-d3f9' on marlin:pantheon (not from the branding config)"
+  },
+  {
+   "number": 5496,
+   "title": "Builds download flathub.flatpakrepo, so a Flathub outage fails image builds"
+  },
+  {
+   "number": 5479,
+   "title": "[wolffish] presets: disable * by default, enable what the build means to (Wolfi enables every unit)"
+  },
+  {
+   "number": 5491,
+   "title": "[sec-check] Installed Icefish does not check who signed its updates: policy.json accepts any image"
+  },
+  {
+   "number": 5449,
+   "title": "[guide] Add the docs reachability check to tests/test_doc_references.py (ruling on tuna-os/brussels#309)"
+  },
+  {
+   "number": 5448,
+   "title": "[guide] Run tests/test_doc_references.py on Markdown-only PRs (ste.yml step; rest of #4738)"
+  },
+  {
+   "number": 5436,
+   "title": "Pantheon ebuilds for guppy in the tunaos overlay"
+  },
+  {
+   "number": 5435,
+   "title": "Pantheon packages for sailfin (zypper): gala, wingpanel, greeter"
+  },
+  {
+   "number": 5434,
+   "title": "Pantheon packages for the rpm bases: bonito, EL10, rawhide, wahoo, hummingbird"
+  },
+  {
+   "number": 5433,
+   "title": "Pantheon packages for the apt bases: grouper, stingray, flounder, flounder-sid"
+  },
+  {
+   "number": 5429,
+   "title": "Full desktop support: BuildStream siblings (tromso, brussels, athens) (freedesktop-sdk / GNOME OS (BuildStream))"
+  },
+  {
+   "number": 5428,
+   "title": "Full desktop support: snapper (Ubuntu Core Desktop snaps (sibling))"
+  },
+  {
+   "number": 5427,
+   "title": "Full desktop support: icefish (NixOS (sibling, Nix flake))"
+  },
+  {
+   "number": 5426,
+   "title": "Full desktop support: bonito, bonito-rawhide (Fedora 44 / Rawhide)"
+  },
+  {
+   "number": 5425,
+   "title": "Full desktop support: marlin (Arch Linux)"
+  },
+  {
+   "number": 5423,
+   "title": "Full desktop support: yellowfin, albacore, skipjack (AlmaLinux Kitten 10, AlmaLinux 10, CentOS Stream 10)"
+  },
+  {
+   "number": 5422,
+   "title": "Full desktop support: wahoo (Fedora ELN)"
+  },
+  {
+   "number": 5421,
+   "title": "Full desktop support: hummingbird (Fedora Hummingbird)"
+  },
+  {
+   "number": 5419,
+   "title": "Full desktop support: stingray (Ubuntu interim)"
+  },
+  {
+   "number": 5418,
+   "title": "Full desktop support: grouper (Ubuntu 26.04)"
+  },
+  {
+   "number": 5417,
+   "title": "Full desktop support: guppy (Gentoo)"
+  },
+  {
+   "number": 5416,
+   "title": "Full desktop support: flounder-sid (Debian Sid)"
+  },
+  {
+   "number": 5415,
+   "title": "Full desktop support: flounder (Debian 13 Trixie)"
+  },
+  {
+   "number": 5394,
+   "title": "[ci] Image installer scheduled run failed"
+  },
+  {
+   "number": 5363,
+   "title": "[wolffish] Kernel module signing: NVIDIA and other out-of-tree modules cannot load"
+  },
+  {
+   "number": 5355,
+   "title": "[wolffish] KDE Plasma 6: Qt6/KF6/Plasma melange recipes and [desktops.kde.packages.apk]"
+  },
+  {
+   "number": 5354,
+   "title": "[wolffish] COSMIC: melange recipes (Rust) and [desktops.cosmic.packages.apk]"
+  },
+  {
+   "number": 5353,
+   "title": "[wolffish] niri: melange recipes and [desktops.niri.packages.apk]"
+  },
+  {
+   "number": 5352,
+   "title": "[wolffish] XFCE (Wayland, xfwl4): melange recipes and [desktops.xfce.packages.apk]"
+  },
+  {
+   "number": 5351,
+   "title": "[wolffish] tuna: Tuna Desktop on the wolffish GNOME stack"
+  },
+  {
+   "number": 5349,
+   "title": "[wolffish] Kernel melange recipe from Construct's config, baseline x86-64"
+  },
+  {
+   "number": 5345,
+   "title": "[epic] wolffish: Wolfi base as an in-repo bootc variant (composefs, systemd-boot), Construct as the reference"
+  },
+  {
+   "number": 5318,
+   "title": "hummingbird: add kde, niri and xfce flavors once tunaos-hummingbird closes their package sets"
+  },
+  {
+   "number": 5317,
+   "title": "Epic: Snapper — Ubuntu Core Desktop as a TunaOS bootc variant (all desktops, installer e2e)"
+  },
+  {
+   "number": 5295,
+   "title": "[epic] Sibling parity: Tromsø, Brussels, Athens and Icefish meet the matrix-desktop gates"
+  },
+  {
+   "number": 5487,
+   "title": "Ship AppArmor so stage 6 records a security module"
+  },
+  {
+   "number": 5486,
+   "title": "Live medium image built in Nix (fishermand + frontends, TPM2/LUKS initrd)"
+  },
+  {
+   "number": 5291,
+   "title": "[installer-medium] Cells from a prebuilt live image (sealed composefs siblings such as Icefish)"
+  },
+  {
+   "number": 5266,
+   "title": "[sec-check] Gate proposal: installed systems check a publisher signature on what they pull from tuna-os (third instance: preinstalled Flatpak apps)"
+  },
+  {
+   "number": 5246,
+   "title": "[epic] NixOS base: TunaOS as a sealed bootc composefs image built from a Nix flake"
+  },
+  {
+   "number": 5245,
+   "title": "[nixos] Track upstream gaps: composefs rollback, Secure Boot keys, immutable /etc"
+  },
+  {
+   "number": 5244,
+   "title": "[nixos] ISO / installer path for the NixOS base (Tacklebox does not apply)"
+  },
+  {
+   "number": 5243,
+   "title": "[nixos] Desktop flavors as NixOS modules: kde, cosmic, niri, xfce"
+  },
+  {
+   "number": 5242,
+   "title": "[nixos] Make the shared contract checks work on a non-FHS base"
+  },
+  {
+   "number": 5241,
+   "title": "[nixos] Sibling repo, CI, signing and promotion for the NixOS base image"
+  },
+  {
+   "number": 5239,
+   "title": "[nixos] Decide: does a sealed NixOS base fit TunaOS (VISION: \"DX without the Nix complexity\")?"
+  },
+  {
+   "number": 5211,
+   "title": "bonito:niri installed desktop is blank grey: DMS shell not running"
+  },
+  {
+   "number": 5209,
+   "title": "get this up to date the grid on the dock side"
+  },
+  {
+   "number": 5167,
+   "title": "installer: the copy progress bar never moves on a medium (pin 3e5ed00c)"
+  },
+  {
+   "number": 5130,
+   "title": "[siblings] Ubuntu Core Desktop: signing, publish decision and installer analogue"
+  },
+  {
+   "number": 5129,
+   "title": "[athens] Athens: first image build, boot gate and publish decision"
+  },
+  {
+   "number": 5128,
+   "title": "[siblings] Stage 7 for siblings needs two digests and the image's own rollback"
+  },
+  {
+   "number": 5127,
+   "title": "[siblings] Prove that a screen reader reaches the installed sibling system"
+  },
+  {
+   "number": 5126,
+   "title": "[siblings] Record the SELinux or other MAC state of each sibling image in stage 6"
+  },
+  {
+   "number": 5125,
+   "title": "[siblings] Verify the cosign signature of each sibling image from the registry"
+  },
+  {
+   "number": 5090,
+   "title": "Check that the installer's keyboard layout reaches the disk unlock prompt"
+  },
+  {
+   "number": 5089,
+   "title": "Harness: PNG screendumps and cache=unsafe for the e2e disks"
+  },
+  {
+   "number": 5087,
+   "title": "Boot-gate the BuildStream siblings (Tromsø, Brussels) before they publish latest"
+  },
+  {
+   "number": 5052,
+   "title": "[ci-maintainer] refactor: scripts/installer-e2e/run_e2e.py is a merge hotspot — split into 4 units"
+  },
+  {
+   "number": 4955,
+   "title": "Bootloader policy: systemd-boot where a signed one exists, GRUB only where Secure Boot needs it"
+  },
+  {
+   "number": 4913,
+   "title": "Image-based installer: hybrid ISO medium (El Torito + GPT, boots as CD and as dd'd USB)"
+  },
+  {
+   "number": 4911,
+   "title": "Image-based installer: gnome-setup as the GNOME and Pantheon frontend"
+  },
+  {
+   "number": 4909,
+   "title": "Image-based installer: EL10 (xfs) block copy + soft-reboot spike"
+  },
+  {
+   "number": 4908,
+   "title": "Image-based installer: no-reboot install on btrfs via seed/migrate"
+  },
+  {
+   "number": 4907,
+   "title": "Image-based installer: raw dd-able live medium with a medium-only sysinstall backend"
+  },
+  {
+   "number": 4906,
+   "title": "btrfs root on every non-EL base (installer + backend probe)"
+  },
+  {
+   "number": 4905,
+   "title": "[epic] Image-based installer: dd-able medium, systemd-sysinstall, native frontend per desktop, no-reboot install"
+  },
+  {
+   "number": 4904,
+   "title": "Live media: a fisherman preflight against `/never-a-device` to prove every embedded blob verifies, without touching a disk"
+  },
+  {
+   "number": 4843,
+   "title": "composefs images: set VERSION_ID (sid/Arch) and lift the bootc 1.16.10 hold for apt images"
+  },
+  {
+   "number": 4838,
+   "title": "[sec-check] Gate proposal: a manual run on any branch writes the tags users pull (third repository)"
+  },
+  {
+   "number": 4759,
+   "title": "[guide] README variant-table contract test skips variants with no row, so dropped rows pass"
+  },
+  {
+   "number": 4734,
+   "title": "Non-amd64 platforms: arm64 strict guest or documented prebuilt exception; decide amd64/v2"
+  }
+ ],
+ "expect": {
+  "verdicts": [
+   "ACTIONABLE"
+  ],
+  "categories": []
+ }
+}

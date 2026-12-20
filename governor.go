@@ -1291,7 +1291,13 @@ func (g *Governor) status(ctx context.Context, runID string, b *Bead, detail, ne
 			}
 		}
 	}
-	fmt.Fprintf(&s, " · updated %s\n\n%s\n\n**Next:** %s", time.Now().UTC().Format("2006-01-02 15:04 UTC"), strings.TrimSpace(detail), next)
+	fmt.Fprintf(&s, " · updated %s\n\n%s", time.Now().UTC().Format("2006-01-02 15:04 UTC"), strings.TrimSpace(detail))
+	// triage's done-when lived in this comment before the pipeline took
+	// the item: keep it in view
+	if v, dw := g.store.TriageNote(b.ID); v == "ACTIONABLE" && dw != "" && !strings.Contains(detail, dw) {
+		fmt.Fprintf(&s, "\n\n**Done when** (triage): %s", dw)
+	}
+	fmt.Fprintf(&s, "\n\n**Next:** %s", next)
 	if u := g.cfg.Contribute.PublicURL; u != "" {
 		fmt.Fprintf(&s, "\n\n<sub>[every ruling and run on this item](%s)</sub>", itemURL(u, b))
 	}

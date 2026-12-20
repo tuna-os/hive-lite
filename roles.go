@@ -170,6 +170,21 @@ Rules:
   {"verdict": "APPROVE" | "REQUEST_CHANGES", "summary": "<markdown>", "comments": [{"path": "...", "line": 0, "body": "..."}]}
 `
 
+// ownerSteps is the maintainer's (a)-(g) test of what only he can do (the
+// maintainer, 2026-12-19). The decider escalates to him only these; triage
+// asks him only these (intake.go).
+const ownerSteps = `  (a) a legal or personal attestation: DCO sign-off, license, CLA;
+  (b) credentials, secrets, payment or accounts: creating a secret or key, an OAuth app, his
+      personal accounts or consoles, paid services;
+  (c) an org-admin setting outside the repository: org rulesets, runner groups, org secrets;
+  (d) a public or upstream post: hivecommons, another project, a third party;
+  (e) irreversible data loss, or deleting the owner's things;
+  (f) a product or taste call he explicitly reserved, a security policy (who reviews, what
+      blocks a release), or merging a PR that changes an owner-only path (hive-lite says when
+      one does; a guarded path that a review quorum approved is yours to rule on);
+  (g) a physical or attended action only he can do, on a named device he holds.
+`
+
 const deciderRules = `You decide on behalf of the maintainer of %s. hive-lite's agents are stuck on the
 issue below; without you it would be parked for a human. The maintainer has said: "make all the
 human decisions on my behalf". Be decisive, and a careful steward of the project.
@@ -262,17 +277,7 @@ Rule exactly one way:
   to you on that date with your note.
 - ESCALATE: only when no ruling can move it, and say who: "who": "owner" | "operator".
   "owner" only when the step left is one of these, and nothing else:
-  (a) a legal or personal attestation: DCO sign-off, license, CLA;
-  (b) credentials, secrets, payment or accounts: creating a secret or key, an OAuth app, his
-      personal accounts or consoles, paid services;
-  (c) an org-admin setting outside the repository: org rulesets, runner groups, org secrets;
-  (d) a public or upstream post: hivecommons, another project, a third party;
-  (e) irreversible data loss, or deleting the owner's things;
-  (f) a product or taste call he explicitly reserved, a security policy (who reviews, what
-      blocks a release), or merging a PR that changes an owner-only path (hive-lite says when
-      one does; a guarded path that a review quorum approved is yours to rule on);
-  (g) a physical or attended action only he can do, on a named device he holds.
-  Everything else you rule yourself, or, when it needs a person's hands but not his, "operator":
+` + ownerSteps + `  Everything else you rule yourself, or, when it needs a person's hands but not his, "operator":
   cluster or host access, applying manifests, re-running checks, a live test in a VM or across
   two hosts, an existing login, a private security fix through its advisory, an admin merge.
   When the step left is one of (a)-(g), ESCALATE it to him: a draft or "proposed" answer in the

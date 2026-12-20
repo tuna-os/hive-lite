@@ -126,6 +126,15 @@ type Config struct {
 		Decision    string   `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
 		Covered     string   `toml:"covered_label"`    // re-triaged once no open PR covers it (default stage/040-covered-by-pr)
 		SkipLabels  []string `toml:"skip_labels"`
+		// BacklogPerTick: issues that already carry a stage label (from the
+		// full hive, or an agent) but have no hive-lite verdict, judged per
+		// intake tick, after new issues (default 2; below 0: none).
+		BacklogPerTick int `toml:"backlog_per_tick"`
+		// FocusRepos: repos whose backlog is judged first, in this order.
+		FocusRepos []string `toml:"focus_repos"`
+		// Decisions: the maintainer's project-wide decisions triage weighs
+		// (an issue resting on a dropped plan is obsolete), one line each.
+		Decisions []string `toml:"decisions"`
 	} `toml:"intake"`
 
 	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
@@ -402,6 +411,9 @@ func (c *Config) defaults() {
 	}
 	if in.Parallel <= 0 {
 		in.Parallel = 2
+	}
+	if in.BacklogPerTick == 0 {
+		in.BacklogPerTick = 2
 	}
 	if in.Actionable == "" {
 		in.Actionable = "stage/010-actionable"

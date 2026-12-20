@@ -274,13 +274,35 @@ one of four verdicts:
 
 | Verdict | What hive-lite does |
 |---|---|
-| ACTIONABLE | Comments a "Done when" a reviewer can check, and labels the issue `stage/010-actionable`, which the feeder picks up. |
-| NEEDS_DECISION | Comments the question, its options and a recommendation, and labels the issue `stage/045-needs-decision`. It asks only once. When someone answers, the issue is triaged again. |
-| CLOSE | Closes the issue, but only on evidence that hive-lite checks, the same check as a decider's close. |
+| ACTIONABLE | Puts a "Done when" a reviewer can check in the issue's one status comment (an edit notifies nobody), and labels the issue `stage/010-actionable`, which the feeder picks up. A good but vague issue gets a sharpened done-when. |
+| NEEDS_DECISION | Comments the question, its options and a recommendation, and labels the issue `stage/045-needs-decision`. Only for a step that is the owner's under the decider's (a)-(g) test, or an operator's hands. It asks only once. When someone answers, the issue is triaged again. |
+| CLOSE | Posts one close comment with the reason and evidence, then closes, but only on evidence that hive-lite checks, the same check as a decider's close. |
 | SKIP | Writes nothing on GitHub. Used for trackers, epics and discussions. |
 
-A verdict is stored in SQLite (`triage`) and kept until the issue changes, so
-each issue costs one run.
+The agent first judges the issue good or bad. Good: a clear problem or goal,
+still relevant on the default branch, worth doing, with a checkable done-when.
+Bad, and closed, is one of: (a) done on the default branch, closed as
+completed; (b) a duplicate, (c) obsolete (gone, or superseded by a later
+decision; `[intake] decisions` lists the project-wide ones), (d) too vague for
+any done-when, (e) low value or out of scope by the repo's own scope
+documents, all closed as not planned. (a)-(c) need checked evidence, a
+duplicate the issue or PR it duplicates, (e) a cited scope-document line, and
+(d) what is missing. Triage never closes an issue labelled `pinned`,
+`tracker`, `tracking`, `epic` or `hold`, nor one hive-lite is working, and it
+never closes an outside contributor's issue (not `governor.maintainer`, not a
+bot) for (e) alone: that goes to the maintainer as NEEDS_DECISION.
+
+**The backlog.** Issues that already carry a stage label (from the full hive
+or an agent) but have no hive-lite verdict are judged once too, at most
+`backlog_per_tick` a tick (default 2; below 0: none), after new issues: the
+repos in `focus_repos` first, oldest-updated first. It skips an issue with an
+open hive-lite PR, an escalated one (`needs-human`, `needs-operator`), one
+whose bead is claimed, fixing, in review, merge-ready, waiting or escalated,
+and held or skip-labelled ones.
+
+A verdict is stored in SQLite (`triage`, with a bad issue's category) and kept
+until the issue changes, so each issue costs one run; a backlog issue is
+judged once.
 
 **Scan** (`scan_hours = 24`) runs on a repo with fewer than `scan_below`
 actionable issues (default 5), at most once every `scan_hours`. The agent runs
@@ -296,7 +318,12 @@ A scan files at most `max_findings` (default 3) issues, labelled
 fingerprint is kept in SQLite (`findings`) and in a marker in the issue body.
 Scans skip anything an open issue already names.
 
-`hive-lite status` shows a 24-hour count of verdicts and filed findings.
+`hive-lite status` shows a 24-hour count of verdicts and filed findings, and
+every verdict kept per repo, a CLOSE split by category (a)-(e).
+
+The triage eval (`triage_eval_test.go`, `testdata/triage-eval/`) holds real
+tunaOS and tuna-desktop issues judged by hand; it runs a real agent in a
+checkout when `HIVE_LITE_TRIAGE_EVAL=1` and `HIVE_LITE_EVAL_AGENT` are set.
 
 ## The maintainer's queue: what truly needs you
 
