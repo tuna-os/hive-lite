@@ -567,6 +567,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if len(onBase) > 0 {
 			failed = own
 		}
+		if g.updateStale(ctx, b, pr) {
+			return candidate{}, false
+		}
 		return fix(&Feedback{Why: "ci", Checks: failed})
 	}
 	if conflicted(b, pr.Head.SHA) {
@@ -882,6 +885,35 @@ func (g *Governor) matchingFailedChecks(ctx context.Context, repo, sha string, n
 		out = append(out, CheckRun{Name: n, Status: "completed", Conclusion: "failure"})
 	}
 	return out
+}
+
+// branchUpdatedMark starts last_error after hive-lite merged a PR's base into
+// its head: the next CI failure gets a fix round, not a second update.
+const branchUpdatedMark = "branch updated onto its base: "
+
+// updateStale merges the base into a PR whose CI failed while it is behind
+// its base, once per fix round: main has often fixed the failure since
+// (gtk-office-suite#1337 and #1966, tunaOS#5128, tuna-desktop#365 and #1722
+// were escalated on 2026-12-20, and updating the branch fixed them). The
+// failing checks are already known not to be red on the base. It reports
+// whether it updated the branch; then CI runs again on the new head.
+func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) bool {
+	if strings.HasPrefix(b.LastError, branchUpdatedMark) || pr.Base.Ref == "" ||
+		pr.Head.Repo == nil || !strings.EqualFold(pr.Head.Repo.FullName, b.Repo) {
+		return false
+	}
+	n, err := g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
+	if err != nil || n == 0 {
+		return false
+	}
+	if err := g.forge.UpdateBranch(ctx, b.Repo, pr.Number, pr.Head.SHA); err != nil {
+		log.Printf("%s: PR #%d is %d behind %s; update-branch: %v", b.ID, pr.Number, n, pr.Base.Ref, err)
+		return false
+	}
+	b.LastError = fmt.Sprintf("%s%d commits of %s merged into %s after CI failed", branchUpdatedMark, n, pr.Base.Ref, short(pr.Head.SHA))
+	b.BackoffUntil = time.Now().Add(time.Minute).Unix() // GitHub makes the new head
+	log.Printf("%s: PR #%d: CI failed %d commits behind %s: updated the branch", b.ID, pr.Number, n, pr.Base.Ref)
+	return true
 }
 
 // rerunMark records "the failed jobs of a cancelled CI run were re-run on this
