@@ -67,6 +67,8 @@ type fakeGH struct {
 	repos                            map[string]*fakeGH
 	jobs                             map[int64][]map[string]any // a run's jobs, when a test sets them
 	mergeRefuse                      string                     // if set, merges are refused over this required check
+	commentID                        int64                      // the last comment id handed out
+	edits                            int                        // comment edits (PATCH /issues/comments/{id})
 }
 
 func newFake() *fakeGH {
@@ -138,7 +140,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(map[string]string{"login": login})
 	case p == "" && r.Method == "GET":
-		out(map[string]string{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo)})
+		out(map[string]any{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo), "private": false})
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
 		f.runs = append([]WorkflowRun{{ID: int64(500 + len(f.runs)), Status: "in_progress", Event: "workflow_dispatch",
 			HTMLURL: "https://example/run", CreatedAt: time.Now().UTC().Format(time.RFC3339)}}, f.runs...)
@@ -285,12 +287,27 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		out(map[string]any{})
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "comments":
 		if r.Method == "POST" {
-			f.comments[num(1)] = append(f.comments[num(1)], Comment{Body: in["body"].(string), User: User{"hive-lite[bot]"}})
+			f.commentID++
+			c := Comment{ID: 9000 + f.commentID, Body: in["body"].(string), User: User{"hive-lite[bot]"}, CreatedAt: time.Now()}
+			f.comments[num(1)] = append(f.comments[num(1)], c)
 			w.WriteHeader(201)
-			out(map[string]any{})
+			out(c)
 			return
 		}
 		out(append([]Comment{}, f.comments[num(1)]...))
+	case len(seg) == 3 && seg[0] == "issues" && seg[1] == "comments" && r.Method == "PATCH":
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		for n, cs := range f.comments {
+			for i := range cs {
+				if cs[i].ID == id {
+					f.comments[n][i].Body = in["body"].(string)
+					f.edits++
+					out(f.comments[n][i])
+					return
+				}
+			}
+		}
+		http.Error(w, `{"message":"Not Found"}`, 404)
 	case p == "/pulls" && r.Method == "GET":
 		if f.listPRsErr {
 			http.Error(w, `{"message":"boom"}`, 500)
@@ -3312,8 +3329,10 @@ func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	if !strings.Contains(last, "finished: failure") || !strings.Contains(last, "assertion failed") || !strings.Contains(last, "report") {
 		t.Fatalf("the decider did not get the run's result:\n%s", last)
 	}
-	if !strings.Contains(comments(r, 7), "finished: **failure**") {
-		t.Fatal("no comment with the run's result")
+	// the result went into the status comment, which the next ruling then
+	// edited over: one comment on the issue, never a new one per event
+	if c := r.fk.comments[7]; len(c) != 1 || !strings.Contains(c[0].Body, statusMarker) || r.fk.edits < 2 {
+		t.Fatalf("want one status comment, edited: %d edits\n%s", r.fk.edits, comments(r, 7))
 	}
 }
 
