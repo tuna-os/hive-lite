@@ -127,7 +127,7 @@ type PRState struct {
 }
 
 func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in, out any) error {
-	if f.cfg.mode() == "advisory" && !strings.HasSuffix(path, "/comments") {
+	if f.cfg.mode() == "advisory" && !strings.HasSuffix(path, "/comments") && !(method == "PATCH" && strings.Contains(path, "/issues/comments/")) {
 		f.store.Audit(runID, method, path, repo, "DENY", "advisory mode: comments only")
 		return fmt.Errorf("advisory mode forbids %s %s", method, path)
 	}
@@ -499,6 +499,15 @@ func (f *Forge) Renamed(ctx context.Context, repo string) bool {
 	return v
 }
 
+// Public reports whether GitHub says repo is public; any error says no.
+func (f *Forge) Public(ctx context.Context, repo string) bool {
+	var r struct {
+		Private *bool `json:"private"`
+	}
+	err := f.gh.Do(ctx, "GET", "/repos/"+repo, nil, &r)
+	return err == nil && r.Private != nil && !*r.Private
+}
+
 func (f *Forge) DefaultBranch(ctx context.Context, repo string) (string, error) {
 	var r struct {
 		DefaultBranch string `json:"default_branch"`
@@ -555,7 +564,57 @@ func closingRE(n int) *regexp.Regexp {
 }
 
 func (f *Forge) Comment(ctx context.Context, runID, repo string, n int, body string) error {
-	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", repo, n), repo, map[string]string{"body": body}, nil)
+	_, err := f.post(ctx, runID, repo, n, body)
+	return err
+}
+
+// post creates a comment and returns its id.
+func (f *Forge) post(ctx context.Context, runID, repo string, n int, body string) (int64, error) {
+	var c Comment
+	err := f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", repo, n), repo, map[string]string{"body": body}, &c)
+	return c.ID, err
+}
+
+// UpsertComment keeps one comment of hive-lite's on repo#n, found by the
+// hidden marker it carries: it edits that comment, and creates it only when
+// there is none. An edit notifies nobody; every new comment notifies every
+// subscriber. The comment's id is cached in the store; without it, the
+// (ETag-cached) comment list is searched for the newest marked comment that a
+// bot wrote. It returns the comment's id.
+func (f *Forge) UpsertComment(ctx context.Context, runID, repo string, n int, marker, body string) (int64, error) {
+	if !strings.Contains(body, marker) {
+		body = marker + "\n" + body
+	}
+	m := f.store.CommentMark(repo, n, marker)
+	if m.ID == 0 {
+		if cs, err := f.IssueComments(ctx, repo, n); err == nil {
+			for i := len(cs) - 1; i >= 0; i-- {
+				if strings.Contains(cs[i].Body, marker) && strings.HasSuffix(cs[i].User.Login, "[bot]") {
+					m.ID = cs[i].ID
+					break
+				}
+			}
+		}
+	}
+	if m.ID != 0 {
+		err := f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/issues/comments/%d", repo, m.ID), repo, map[string]string{"body": body}, nil)
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status != 404 {
+			if err == nil {
+				m.At = time.Now().Unix()
+				f.store.SetCommentMark(repo, n, marker, m)
+			}
+			return m.ID, err
+		}
+		// a person deleted it: post it again
+	}
+	id, err := f.post(ctx, runID, repo, n, body)
+	if err != nil {
+		return 0, err
+	}
+	m.ID, m.At = id, time.Now().Unix()
+	f.store.SetCommentMark(repo, n, marker, m)
+	return id, nil
 }
 
 // OpenPR opens a PR from head into base. When GitHub answers 422 "a pull
