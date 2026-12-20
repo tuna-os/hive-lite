@@ -108,6 +108,7 @@ func TestAllowWorkflowsConfigAndPrompts(t *testing.T) {
 func TestWorkflowChangeEndToEnd(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.a.cfg.Governor.GuardedReviews = -1 // no review quorum: the check refuses (TestWorkflowQuorumMerges)
 	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 	dir := filepath.Join(t.TempDir(), "wf")
 	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
@@ -135,7 +136,7 @@ esac`}
 		t.Fatalf("the gate did not refuse the bad change: %+v", b)
 	}
 	pr := r.fk.onlyPR()
-	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "ship it"}); err == nil || !strings.Contains(err.Error(), "workflow safety check") {
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "ship it"}); err == nil || !strings.Contains(err.Error(), "workflow safety check") {
 		t.Fatalf("a decider MERGE bypassed the workflow gate: %v", err)
 	}
 	for i := 0; i < 6 && r.bead(t, 7).Stage != StMerged; i++ {
@@ -225,7 +226,7 @@ esac`}
 	r.fk.syncHeads(t, r.remote, "success")
 	b := r.bead(t, 7)
 	pr := r.fk.onlyPR()
-	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "ship it"}); err != nil {
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "ship it"}); err != nil {
 		t.Fatalf("a MERGE ruling on an unreviewed workflow head failed instead of going to the reviews: %v", err)
 	}
 	r.a.store.Save(b)

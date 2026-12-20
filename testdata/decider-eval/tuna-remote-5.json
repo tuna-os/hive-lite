@@ -1,0 +1,98 @@
+{
+  "name": "tuna-remote-5",
+  "repo": "tuna-os/tuna-remote",
+  "source": "https://github.com/tuna-os/tuna-remote/issues/5",
+  "pattern": "manual portal-consent test left; escalated to the maintainer instead of an operator",
+  "issue": {
+    "number": 5,
+    "title": "daemon core: portal sessions, PipeWire capture, libei input",
+    "body": "# daemon core: portal sessions, PipeWire capture, libei input\n\nImplement `crates/tuna-remote-daemon`: the service that owns the\nportal RemoteDesktop/ScreenCast session, PipeWire capture, and libei\ninput injection, and drives the session state machine.\n\n## Packaging decision — read this first\n\nDecision (James, 2026-12-12): Tuna Remote ships as a Flatpak on\nFlathub, desktop-agnostic and Tuna-first. The daemon runs **inside\nthe Flatpak sandbox** (or as part of the app's lifecycle), and all\ndesktop access goes through portals. The repo docs (README,\n`docs/protocol-sketch.md`) still say the daemon is a systemd user\nservice outside the sandbox — that is superseded, and the docs will\nbe updated separately. The issues carry the corrected design.\n\n## Context\n\nRead `docs/protocol-sketch.md` sections 3-4 and\n`docs/security-model.md` sections 4 and 6. GNOME already owns the hard\nlocal half: gnome-remote-desktop, the portal, PipeWire, libei. This\ndaemon builds on that stack; it does not replace it.\n\nInherited limits (tuna-os/tuna-desktop#358, open): touch and keysym\ninput return NotSupported in Tuna's compositor today, and\n`RemoteDesktop.Session` implements no clipboard methods. MVP is\npointer plus keyboard plus view. Do not offer controls that cannot\nwork.\n\n## Sandbox constraints\n\nThe daemon runs inside the Flatpak sandbox. That constrains it\nexplicitly, and this issue must pin each constraint down rather than\nassume it away:\n\n- **What the sandbox permits:** network (iroh QUIC and relay\n  traffic, `--share=network`), Wayland socket for the app UI,\n  portal access. The exact permission set lives in the Flatpak\n  packaging issue's manifest; this issue consumes it.\n- **What needs a portal:** everything that touches the desktop.\n  Screen capture goes through the portal RemoteDesktop/ScreenCast\n  session, never a direct PipeWire or D-Bus grab outside the portal\n  path. Input goes through libei via the portal path. There is no\n  direct compositor access from inside the sandbox.\n- **What cannot be done from inside Flatpak:** direct access to\n  the host's D-Bus system services, direct PipeWire access outside\n  the portal, uinput, and anything that assumes the daemon runs as\n  an unsandboxed user service. If a behaviour needs one of those,\n  the design must change to a portal-mediated equivalent — or the\n  behaviour is out of v1 and this issue says so.\n- **Daemon lifecycle:** decide with the Flatpak packaging issue\n  whether the daemon is an in-process thread, a spawned subprocess\n  inside the sandbox, or a D-Bus-activated service within the\n  sandbox. Record the decision here and in the packaging issue.\n\n## Scope\n\n- Daemon lifecycle inside the sandbox (shape decided as above):\n  start, session state machine (`WAITING_FOR_SHARER`, `DISCOVERED`,\n  `CONNECTED`, `VIEWING`, `CONTROLLING`), clean shutdown.\n- Portal sessions: `CreateSession`, `SelectDevices`, `Start` for\n  RemoteDesktop/ScreenCast; a fresh portal session per support\n  session (no restore tokens in v1). Locked screen blocks screencast\n  entirely: say so through the app, do not retry silently.\n- PipeWire capture of the RemoteDesktop stream; frame flow to the\n  helper over the iroh QUIC stream (see the iroh-transport issue for\n  the streams themselves).\n- libei input injection, gated by the state machine: the input path\n  is closed — not merely unused — until the state is `CONTROLLING`.\n  A message asking for input in any other state is dropped and\n  logged, never queued.\n- Encoding: H.264 via GStreamer (VA-API/NVENC where present, software\n  fallback), unless the media-choice decision below goes the other way.\n\n## Open question this issue answers (from the sketch)\n\n- Q4, media choice: frames over iroh QUIC streams vs RDP tunneled\n  through the iroh connection. Tunneling RDP wins on interop (any RDP\n  client works, corral's IronRDP web client works, clipboard and file\n  transfer come with the protocol) at the cost of RDP's complexity.\n  Direct frame streaming wins on simplic\n…[truncated]",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7664959528,
+      "body": "Packaging decision (James, 2026-12-12): Tuna Remote ships as a Flatpak on Flathub. This issue's body is corrected to the Flatpak design — the daemon runs inside the sandbox and all desktop access goes through portals. The repo docs still say systemd user service and will be updated separately.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-13T03:12:55Z"
+    },
+    {
+      "id": 7665540972,
+      "body": "Flatpak-sandboxed daemon core implemented in PR #17 (`crates/tuna-remote-daemon`):\n- In-process Tokio runtime owned by the app inside the Flatpak sandbox (`README.md` & `docs/security-model.md` aligned to the 2026-12-12 Flatpak decision).\n- `AshpdPortalBackend` (`RemoteDesktop` + `ScreenCast` with `PersistMode::DoNot`, `reis` `libei` client, `InhibitProxy`, `NotificationProxy`, loud locked-screen/denial handling) and `MockPortalBackend`.\n- Direct H.264 over iroh QUIC + bounded CBOR input chosen for Q4; GStreamer/PipeWire pipeline gated under `media-gst` with VA-API/NVENC + software fallback.\n- `tuna_desktop::probe_desktop_capabilities()` reports `tuna-desktop#358` limits honestly. Tracked follow-up in #21.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-13T03:59:53Z"
+    },
+    {
+      "id": 7854936670,
+      "body": "**Actionable.** Done when: A unit test in crates/tuna-remote-daemon (session.rs tests) sends an input message in each non-CONTROLLING state (WAITING_FOR_SHARER, DISCOVERED, CONNECTED, VIEWING). It asserts the input is dropped and logged, nothing is queued, and dropped_input_attempts increments. A CONTROLLING case shows input delivered. `cargo test -p tuna-remote-daemon` passes. A second test or script checks that the daemon crate has no direct host D-Bus, PipeWire or uinput use outside the ashpd/reis portal path.\n\nMost of the daemon core is already implemented in PR #17. That covers the portal backend, the session state machine, the Q4 decision recorded in docs/protocol-sketch.md, and the input drop at session.rs:346. The existing test (session.rs:504) covers only the three-point consent case, so the per-state input-gating acceptance criterion has no explicit test, and the sandbox-access audit is not shown. Those two are a clear first part an agent can do in-repo. The acceptance criteria for a real end-to-end portal session inside Flatpak need hardware and a deploy, so they are outside this part and should stay with a person. The issue is also too broad to close as completed.\n\n---\n🐝 hive-lite triage · `claude-b` · reply here if this is wrong; a person's word wins.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T22:19:59Z"
+    },
+    {
+      "id": 7858773394,
+      "body": "@hanthor 🙋 **hive-lite needs you here.** the decider escalated: Every acceptance criterion for #5 that can be done in this repo is now on main: the per-state input-gating tests, the sandbox-access audit tests, the tests for loud failure on a locked screen or a denied portal, and the Q4 media decision in the protocol sketch. One criterion is left: the attended flow (code, connect, consent, view, control, end) has to run inside the Flatpak against a real portal session on a real GNOME/Tuna desktop, with a person answering the consent dialog. No agent or CI run here can do that, so a maintainer has to run it on hardware and then close the issue.\n\nThis is in your queue ([Needs you (hive-lite)](https://github.com/orgs/tuna-os/projects/2)). No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `hive-lite/needs-human` label to let hive-lite try again.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T01:52:31Z"
+    },
+    {
+      "id": 7861189467,
+      "body": "Deliberated on James's behalf (hive-lite board): verdict **DEFER**.\n\nJames's decision (Dec 12): Tuna Remote ships as a Flatpak on Flathub, Tuna-first; the daemon runs inside the Flatpak sandbox. The daemon core is implemented (PR #17) and every acceptance criterion that can be done in-repo is now on main: per-state input-gating tests, sandbox-access audit tests, loud failure on a locked screen or denied portal, and the Q4 media decision in the protocol sketch.\n\nNext step: run the live attended flow (code, connect, consent, view, control, end) once a session is available; do not offer controls that cannot work. Inherited limits (tuna-desktop#358, open): touch and keysym input return NotSupported in Tuna's compositor, and RemoteDesktop.Session implements no clipboard methods — MVP is pointer plus keyboard plus view.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T04:57:29Z"
+    },
+    {
+      "id": 7861490218,
+      "body": "@hanthor 🙋 **hive-lite needs you here.** the decider escalated: Every acceptance criterion that can be met in the repo is already on main, including the input-gating tests in the daemon session module. The one criterion left is the live attended flow (code, connect, consent, view, control, end). It has to run inside the Flatpak against a real portal session, with a person answering the consent dialog. The maintainer has deferred that until such a session is available, so the issue stays open for a person to run it on hardware.\n\nThis is in your queue ([Needs you (hive-lite)](https://github.com/orgs/tuna-os/projects/2)). No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `hive-lite/needs-human` label to let hive-lite try again.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T05:20:23Z"
+    },
+    {
+      "id": 7861498329,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** Every acceptance criterion that can be done in this repo is on main. The maintainer deferred the last one, the live attended flow on a real desktop, until a session is available. Instead of escalating again, this adds a short manual runbook and results template so that hardware check is quick to run and record, and the issue stays open until someone runs it.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- comment [issuecomment-7861189467](https://github.com/tuna-os/tuna-remote/issues/5#issuecomment-7861189467): Maintainer verdict \"DEFER\"; \"Next step: run the live attended flow (code, connect, consent, view, control, end) once a session is available\"\n- commit [50c7f48](https://github.com/tuna-os/tuna-remote/commit/50c7f48): test(daemon): input gating in every non-controlling state and sandbox audit are on main\n- commit [ebe9c77](https://github.com/tuna-os/tuna-remote/commit/ebe9c77): test(daemon): portal-denied consent failing loudly is covered on main\n- file [docs/testing.md:57](https://github.com/tuna-os/tuna-remote/blob/4e07c4447a2184d4a3cda730245317450bfd25de/docs/testing.md#L57): Live Wayland compositor / xdg-desktop-portal GUI confirmation dialogs are listed as explicitly uncovered, and the repo has no manual runbook for them\n- file [docs/e2e-harness.md:19](https://github.com/tuna-os/tuna-remote/blob/4e07c4447a2184d4a3cda730245317450bfd25de/docs/e2e-harness.md#L19): The CI E2E harness uses a mock portal rather than a live Wayland compositor\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nAdd a step-by-step manual runbook for the one deferred acceptance criterion, which is the live attended flow. Keep the slice to documentation only: do not change code, CI workflows or packaging. Create docs/manual-attended-flow.md. It must cover: (1) Prerequisites: two machines or sessions, one on a GNOME or Tuna desktop with xdg-desktop-portal. Install org.tunaos.Remote as a Flatpak from the manifest under packaging/, and say how to build and install it locally. Include the iroh relay and network notes, pointing to docs/internet-pairing.md. (2) A numbered checklist for code -> connect -> consent (the real portal dialog, answered by a person) -> view -> request and grant control -> pointer and keyboard input -> end/revoke. Give each step an expected result and a pass/fail box. (3) Negative checks: the screen is locked during consent and the app mu\n…[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T05:21:03Z"
+    }
+  ],
+  "why": "Every acceptance criterion that can be met in the repo is on main, including the manual attended-flow runbook (#44). The one criterion left is running the attended flow (code, connect, consent, view, control, end) inside the Flatpak against a real portal session, with a person answering the consent dialog, and posting the results here.",
+  "runs_used": 0,
+  "decisions_made": 1,
+  "managed_repos": [
+    "tuna-os/tuna-remote"
+  ],
+  "expect": {
+    "decisions": [
+      "ESCALATE",
+      "DIRECT",
+      "RUN",
+      "WAIT_UNTIL"
+    ],
+    "who": "operator",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

@@ -1,4 +1,5 @@
-import json, os, sys, unittest
+import json, os, stat, sys, tempfile, threading, unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["HIVE_SPOKES"] = "reef=wss://reef.example/api/contribute/ws,school=wss://school.example/api/contribute/ws"
 import hive_direct, hive_mcp
@@ -46,7 +47,7 @@ class TestHiveMcp(unittest.TestCase):
     def test_tools_list(self):
         r = hive_mcp.handle({"id": 1, "method": "tools/list"}, manager=self.m)
         names = [t["name"] for t in r["result"]["tools"]]
-        self.assertEqual(names, ["hive_whoami", "hive_list_tasks", "hive_claim",
+        self.assertEqual(names, ["hive_enroll", "hive_whoami", "hive_list_tasks", "hive_claim",
                                  "hive_progress", "hive_complete",
                                  "hive_release", "hive_status"])
 
@@ -96,6 +97,128 @@ class Spokes(unittest.TestCase):
         for f in ("hive_direct.py", "hive_mcp.py"):
             src = open(os.path.join(os.path.dirname(__file__), "..", f)).read()
             self.assertNotIn("tunaos.org", src, f)
+
+
+class FakeHub(BaseHTTPRequestHandler):
+    seen = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        FakeHub.seen.append((self.path, body, self.headers.get("Authorization")))
+        if self.path != "/api/contribute/register":
+            code, out = 404, {"error": "nope"}
+        elif body.get("invite") == "good":
+            code, out = 200, {"contributor_id": "c_1", "registration_token": "hrt_secret",
+                              "message": "Registered as contributor. Keep the token"}
+        elif self.headers.get("Authorization") == "Bearer ghp_x":
+            code, out = 200, {"contributor_id": "c_2", "registration_token": "hrt_b",
+                              "message": "Registered as newcomer. Keep the token"}
+        else:
+            code, out = 403, {"error": "that invite is not valid"}
+        data = json.dumps(out).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+class Enroll(unittest.TestCase):
+    def setUp(self):
+        FakeHub.seen = []
+        self.srv = HTTPServer(("127.0.0.1", 0), FakeHub)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "cfg", "fake-registration.json")
+        self.saved = dict(hive_direct.SPOKES)
+        hive_direct.SPOKES["fake"] = (
+            f"ws://127.0.0.1:{self.srv.server_port}/api/contribute/ws", self.path)
+        self.m = hive_mcp.Manager(session_factory=FileSession)
+        self.env = {k: os.environ.pop(k, None) for k in ("GH_TOKEN", "GITHUB_TOKEN")}
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+        hive_direct.SPOKES.clear()
+        hive_direct.SPOKES.update(self.saved)
+        for k, v in self.env.items():
+            if v is not None:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
+
+    def test_register_url(self):
+        self.assertEqual(hive_mcp.register_url("wss://h.example/api/contribute/ws"),
+                         "https://h.example/api/contribute/register")
+        self.assertEqual(hive_mcp.register_url("ws://127.0.0.1:8/x/api/contribute/ws"),
+                         "http://127.0.0.1:8/x/api/contribute/register")
+        with self.assertRaises(ValueError):
+            hive_mcp.register_url("wss://h.example/other")
+
+    def test_invite(self):
+        out = self.m.enroll("fake", "alice", invite="good")
+        self.assertEqual(out["tier"], "contributor")
+        self.assertEqual(out["registration_file"], self.path)
+        self.assertNotIn("hrt_secret", json.dumps(out))
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(self.path)).st_mode), 0o700)
+        self.assertEqual(json.load(open(self.path))["registration_token"], "hrt_secret")
+        self.assertEqual(FakeHub.seen[0][1], {"github_username": "alice", "invite": "good"})
+        self.assertIsNone(FakeHub.seen[0][2])
+
+    def test_bearer(self):
+        with self.assertRaises(ValueError):
+            self.m.enroll("fake", "alice")  # no invite, no token
+        os.environ["GITHUB_TOKEN"] = "ghp_x"
+        out = self.m.enroll("fake", "alice")
+        self.assertEqual(out["tier"], "newcomer")
+        self.assertEqual(FakeHub.seen[0][2], "Bearer ghp_x")
+        self.assertNotIn("invite", FakeHub.seen[0][1])
+
+    def test_no_overwrite(self):
+        self.m.enroll("fake", "alice", invite="good")
+        n = len(FakeHub.seen)
+        with self.assertRaises(ValueError):
+            self.m.enroll("fake", "alice", invite="good")
+        self.assertEqual(len(FakeHub.seen), n)
+        self.m.enroll("fake", "alice", invite="good", overwrite=True)
+
+    def test_hub_error(self):
+        r = hive_mcp.handle({"id": 1, "method": "tools/call", "params": {
+            "name": "hive_enroll", "arguments": {
+                "spoke": "fake", "github_username": "a", "invite": "bad"}}},
+            manager=self.m)["result"]
+        self.assertTrue(r["isError"])
+        self.assertIn("403", r["content"][0]["text"])
+        self.assertIn("invite is not valid", r["content"][0]["text"])
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_not_enrolled_then_e2e(self):
+        def call(name, args):
+            return hive_mcp.handle({"id": 1, "method": "tools/call", "params": {
+                "name": name, "arguments": args}}, manager=self.m)["result"]
+        r = call("hive_claim", {"spoke": "fake"})
+        self.assertTrue(r["isError"])
+        self.assertIn("hive_enroll", r["content"][0]["text"])
+        self.assertFalse(call("hive_enroll", {"spoke": "fake", "github_username": "alice",
+                                              "invite": "good"}).get("isError"))
+        claim = json.loads(call("hive_claim", {"spoke": "fake"})["content"][0]["text"])
+        self.assertEqual(claim["task_id"], "hl_1")
+        self.assertEqual(self.m.sessions["fake"].token, "hrt_secret")
+        self.assertFalse(call("hive_progress", {"spoke": "fake"}).get("isError"))
+        done = call("hive_complete", {"spoke": "fake", "pr_url": "https://x/pull/1"})
+        self.assertFalse(done.get("isError"))
+
+
+class FileSession(FakeSession):
+    """FakeSession that loads its token from the registration file, like Session."""
+
+    def __init__(self, spoke):
+        super().__init__(spoke)
+        self.token = hive_direct.load_token(hive_direct.SPOKES[spoke][1])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"net/url"
 	"regexp"
@@ -126,7 +127,7 @@ type PRState struct {
 }
 
 func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in, out any) error {
-	if f.cfg.mode() == "advisory" && !strings.HasSuffix(path, "/comments") {
+	if f.cfg.mode() == "advisory" && !strings.HasSuffix(path, "/comments") && !(method == "PATCH" && strings.Contains(path, "/issues/comments/")) {
 		f.store.Audit(runID, method, path, repo, "DENY", "advisory mode: comments only")
 		return fmt.Errorf("advisory mode forbids %s %s", method, path)
 	}
@@ -255,6 +256,18 @@ func latestRuns(runs []CheckRun) []CheckRun {
 	return out
 }
 
+// CommitStatuses lists the commit statuses on a sha, the newest per context
+// (the combined-status API already collapses them).
+func (f *Forge) CommitStatuses(ctx context.Context, repo, sha string) ([]commitStatus, error) {
+	var st struct {
+		Statuses []commitStatus `json:"statuses"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, sha), nil, &st); err != nil {
+		return nil, err
+	}
+	return st.Statuses, nil
+}
+
 // CI is the combined state of check runs and commit statuses on a sha.
 type CI struct {
 	State  string // none | pending | success | failure
@@ -370,6 +383,33 @@ func (f *Forge) notOnBase(ctx context.Context, repo string, failed []CheckRun) [
 	return out
 }
 
+// splitOnBase separates the failures that the PR's base branch has too (a
+// completed failure of the same name on base's head) from those only the head
+// has. When the base cannot be read, everything counts as the head's.
+func (f *Forge) splitOnBase(ctx context.Context, repo, base string, failed []CheckRun) (own, onBase []CheckRun) {
+	if base == "" || len(failed) == 0 {
+		return failed, nil
+	}
+	runs, err := f.CheckRuns(ctx, repo, base)
+	if err != nil {
+		return failed, nil
+	}
+	red := map[string]bool{}
+	for _, c := range latestRuns(runs) {
+		if c.Status == "completed" && c.Conclusion == "failure" {
+			red[c.Name] = true
+		}
+	}
+	for _, c := range failed {
+		if c.Conclusion == "failure" && red[c.Name] {
+			onBase = append(onBase, c)
+		} else {
+			own = append(own, c)
+		}
+	}
+	return own, onBase
+}
+
 // HumanChangesRequest returns the newest CHANGES_REQUESTED review from a
 // human writer that no later approval superseded.
 func (f *Forge) HumanChangesRequest(ctx context.Context, repo string, pr int) (*Review, error) {
@@ -420,7 +460,10 @@ func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
 // CheckLogTail is CheckLog with the log tail cut to n bytes.
 func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int) string {
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
-		return ""
+		// Other check apps have no job log to fetch, but may put one in
+		// the check's text: Pipelines-as-Code writes the failing step's
+		// tail there, and its details link is often not reachable.
+		return checkText(c.Output.Text, 12000)
 	}
 	return f.JobLog(ctx, repo, c.ID, n)
 }
@@ -475,6 +518,22 @@ func trimCleanup(log string) string {
 	return log
 }
 
+var (
+	htmlTagRE   = regexp.MustCompile(`<[^>]*>`)
+	blankLineRE = regexp.MustCompile(`\n{3,}`)
+)
+
+// checkText is a check's output text as plain text, its tail kept within
+// budget bytes: the error snippet comes last.
+func checkText(text string, budget int) string {
+	t := html.UnescapeString(htmlTagRE.ReplaceAllString(strings.ReplaceAll(text, "<br>", "\n"), " "))
+	t = strings.TrimSpace(blankLineRE.ReplaceAllString(t, "\n\n"))
+	if len(t) > budget {
+		t = t[len(t)-budget:]
+	}
+	return t
+}
+
 // Renamed reports a repo configured under a name GitHub no longer uses.
 // GitHub redirects the old name, so another spoke listing the new one would
 // work the same issues (tuna-os/media-writer was tuna-os/escape-hatch,
@@ -503,6 +562,15 @@ func (f *Forge) Renamed(ctx context.Context, repo string) bool {
 	f.renamed[repo] = v
 	f.reqMu.Unlock()
 	return v
+}
+
+// Public reports whether GitHub says repo is public; any error says no.
+func (f *Forge) Public(ctx context.Context, repo string) bool {
+	var r struct {
+		Private *bool `json:"private"`
+	}
+	err := f.gh.Do(ctx, "GET", "/repos/"+repo, nil, &r)
+	return err == nil && r.Private != nil && !*r.Private
 }
 
 func (f *Forge) DefaultBranch(ctx context.Context, repo string) (string, error) {
@@ -561,7 +629,57 @@ func closingRE(n int) *regexp.Regexp {
 }
 
 func (f *Forge) Comment(ctx context.Context, runID, repo string, n int, body string) error {
-	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", repo, n), repo, map[string]string{"body": body}, nil)
+	_, err := f.post(ctx, runID, repo, n, body)
+	return err
+}
+
+// post creates a comment and returns its id.
+func (f *Forge) post(ctx context.Context, runID, repo string, n int, body string) (int64, error) {
+	var c Comment
+	err := f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", repo, n), repo, map[string]string{"body": body}, &c)
+	return c.ID, err
+}
+
+// UpsertComment keeps one comment of hive-lite's on repo#n, found by the
+// hidden marker it carries: it edits that comment, and creates it only when
+// there is none. An edit notifies nobody; every new comment notifies every
+// subscriber. The comment's id is cached in the store; without it, the
+// (ETag-cached) comment list is searched for the newest marked comment that a
+// bot wrote. It returns the comment's id.
+func (f *Forge) UpsertComment(ctx context.Context, runID, repo string, n int, marker, body string) (int64, error) {
+	if !strings.Contains(body, marker) {
+		body = marker + "\n" + body
+	}
+	m := f.store.CommentMark(repo, n, marker)
+	if m.ID == 0 {
+		if cs, err := f.IssueComments(ctx, repo, n); err == nil {
+			for i := len(cs) - 1; i >= 0; i-- {
+				if strings.Contains(cs[i].Body, marker) && strings.HasSuffix(cs[i].User.Login, "[bot]") {
+					m.ID = cs[i].ID
+					break
+				}
+			}
+		}
+	}
+	if m.ID != 0 {
+		err := f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/issues/comments/%d", repo, m.ID), repo, map[string]string{"body": body}, nil)
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status != 404 {
+			if err == nil {
+				m.At = time.Now().Unix()
+				f.store.SetCommentMark(repo, n, marker, m)
+			}
+			return m.ID, err
+		}
+		// a person deleted it: post it again
+	}
+	id, err := f.post(ctx, runID, repo, n, body)
+	if err != nil {
+		return 0, err
+	}
+	m.ID, m.At = id, time.Now().Unix()
+	f.store.SetCommentMark(repo, n, marker, m)
+	return id, nil
 }
 
 // OpenPR opens a PR from head into base. When GitHub answers 422 "a pull

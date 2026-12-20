@@ -1,0 +1,631 @@
+{
+ "name": "tunaos-3801",
+ "repo": "tuna-os/tunaOS",
+ "why": "Good, and only the owner's step is left: minting a PAT and setting the publish environment secrets (owner criterion b, credentials).",
+ "backlog": true,
+ "issue": {
+  "number": 3801,
+  "title": "[config F1b] Design and wire optional credentials for non-owner publish destinations",
+  "body": "## Implementation versus acceptance — 2026-10-25\n\n**Open: credential design/wiring is merged; runtime proof remains blocked.** The original acceptance and dated coordination below are preserved. The earlier competing-contract status is superseded by accepted RFC 016/ADR 0015 in #3854 and canonical implementation #3853 (head `efd02901`, merged as `8818bbb2`).\n\n### Landed implementation (do not duplicate)\n- [x] One contract: `TUNAOS_PUBLISH_USERNAME`/`TUNAOS_PUBLISH_PASSWORD`, exact `TUNAOS_PUBLISH_SCOPE`, and a main-only protected `publish` environment.\n- [x] Source/stub-tested workflow wiring: trusted push/schedule/workflow_dispatch events; login after Build Image; read-only layer cache before custom login; unchanged stock owner path; no fallback to `ghcr.io/<owner>`; credentials kept out of build steps and broad job/workflow environments. Published destinations must support anonymous pulls.\n- [x] Credential-free resolver/helper and workflow tests, documented refusal cases, least-privilege/trust boundaries and retained digest/signature/promotion controls in #3853/#3854. These are source/test results, not live proof.\n\n### Remaining acceptance\n- [ ] Obtain the separate approval required by RFC 016 decision 8 for an isolated test namespace and its least-privilege credentials. This checklist does not create/configure credentials, grant permissions or activate publishing.\n- [ ] With that approval and provisioned test credentials, retain actual login, push, pull and signing results tied to exact source/run/image identities and the approved scope. Otherwise report **blocked/not run**.\n- [ ] Exercise reusable-workflow environment-secret resolution when callers pass secrets by name, and the empty-environment/stock-path behavior. #3853 explicitly records both as unrun.\n- [ ] Verify the effective protected-environment/main-only and trusted-producer permissions boundary during that isolated proof, with no secret exposure, owner fallback or weakening of digest/signature/promotion gates.\n\n#3853 explicitly says runtime acceptance stays open and not to close this issue on merge; it reports no login, push, pull or signature run. The automated closure is not runtime evidence. No production registry change, workflow run, credential grant or deployment is authorized by this reconciliation.\n\n---\n\n## Status: READY for design/isolated tests; BLOCKED for activation\nDepends on #3736's destination contract. Design requires maintainer security review before credential or workflow permission changes. No new secrets, account grants, production registry changes or live push authorized here.\n\n## Scope\nExisting CI uses GITHUB_TOKEN and hard-coded GHCR login/signing; TOML resolution does not make quay.io or another namespace writable. Define optional secret inputs and one credential-selection contract for login, push, cosign and necessary authenticated pulls. Keep stock GHCR-owner behavior unchanged and never put secret values in TOML/logs.\n\n## Acceptance\n- [ ] Document registry/namespace selection, required secret names, missing/mismatched credential failures, least privilege and PR/fork trust boundaries.\n- [ ] Test with credential-free command stubs: stock owner path, approved alternate registry, alternate namespace, missing credentials, partial credentials, conflicting overrides, malicious values and untrusted PR execution.\n- [ ] Ensure no secret reaches build code unnecessarily or logs; preserve digest/signature/promotion gates.\n- [ ] After explicit maintainer approval and provisioned test credentials, record isolated test-registry login/push/pull/sign proof; otherwise leave runtime proof BLOCKED.\n\nDo not combine this with a credential-grant request or silently fall back to upstream GHCR.\n\n## Coordination and limits\nParent: #3668; delivery evidence: #3474; ISO workstream: #3470. Recheck main and open PRs before editing. Reuse the primary parser/resolver and existing implementation branches; no second catalog or duplicate PR. Do not merge, deploy, grant credentials, remove safety holds, widen supported cells, or publish artifacts merely because this issue exists. Record exact source/config/image/tool identities; distinguish source checks, image builds and runtime proof. Preserve stock behavior and concurrent work.\n\n## Current coordination — 2026-10-24 07:41 UTC\nTwo open proposals overlap: #3853 (non-draft workflow wiring, `PUBLISH_REGISTRY_USERNAME/TOKEN`) and #3854 (draft RFC016/staged helper, `TUNAOS_PUBLISH_USERNAME/PASSWORD/SCOPE`, no workflow wiring). Neither is merged. This is a maintainer/security contract decision, not two independent tasks to ship together. Reconcile ownership, secret naming, scope binding and trust boundaries before activation. Stub tests are not live login/push/pull/sign proof; approved isolated credentials and maintainer review remain required. Do not duplicate either implementation or provision secrets from this issue.\n",
+  "labels": [
+   {
+    "name": "agent/contributor"
+   },
+   {
+    "name": "contributor/hanthor"
+   },
+   {
+    "name": "cli/claude"
+   },
+   {
+    "name": "needs-human"
+   },
+   {
+    "name": "stage/045-needs-decision"
+   }
+  ],
+  "user": {
+   "login": "hanthor"
+  },
+  "author_association": "MEMBER",
+  "updated_at": "2026-12-05T01:10:38Z"
+ },
+ "comments": [
+  {
+   "id": 6380545932,
+   "body": "Draft design PR: #3854 (RFC 016). Adds a resolver with no credentials, a staged login helper, and stub tests. No workflow wiring, secret or permission change. The decisions the maintainer must approve are listed in the PR. The runtime registry proof stays BLOCKED until test credentials are approved.",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-10-24T05:47:40Z"
+  },
+  {
+   "id": 6395827847,
+   "body": "Reconciled. Canonical: RFC 016 in #3854 (accepted 2026-10-25, ADR 0015, docs only) and the implementation in #3853 (reworked to the RFC: `TUNAOS_PUBLISH_USERNAME/PASSWORD` in a main-only `publish` environment, `TUNAOS_PUBLISH_SCOPE` exact scope, trusted events push/schedule/workflow_dispatch, login after Build Image, owner path unchanged, no fallback to ghcr.io/<owner>). #3896 duplicates the old #3853 head; recommend closing it. Runtime login/push/pull/sign proof stays BLOCKED until a separate approval of an isolated test namespace.",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-10-25T09:15:27Z"
+  },
+  {
+   "id": 6397567747,
+   "body": "<!-- hive-close-on-merge -->\nFixed by #3853 (merged 8818bbb2e98b). Closing. Reply /reopen if the problem persists.",
+   "user": {
+    "login": "hanthor-hive-agent[bot]"
+   },
+   "author_association": "CONTRIBUTOR",
+   "created_at": "2026-10-25T12:21:19Z"
+  },
+  {
+   "id": 6458578254,
+   "body": "Current read-only prerequisite check: the environment inventory contains only `copilot` and `github-pages`; requesting `publish` returns404. Repository secret-name inventory contains no `TUNAOS_PUBLISH_USERNAME` or `TUNAOS_PUBLISH_PASSWORD`, and no `TUNAOS_PUBLISH_SCOPE` variable is configured. No secret values were accessed. RFC016 decision8 still requires separate isolated namespace approval and provisioned least-privilege credentials. Login/push/pull/sign and reusable-workflow secret resolution remain blocked/not run; no environment, credential, policy or destination was changed.",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-10-28T01:56:31Z"
+  },
+  {
+   "id": 6537109665,
+   "body": "**RFC 016 decision 8 (delegated by the maintainer): approved, option 4.** The first live non-owner publication proof uses an isolated, disposable test namespace with least-privilege robot credentials, never a production namespace.\n\n**Provisioning that still needs an admin:**\n1. Create the registry robot account and namespace.\n2. Create environment `publish`, restricted to `main`, with secrets `TUNAOS_PUBLISH_USERNAME` and `TUNAOS_PUBLISH_PASSWORD`.\n3. Set variable `TUNAOS_PUBLISH_SCOPE` to the exact namespace.\n\nUntil then the runtime proof stays blocked.\n",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-10-31T01:22:41Z"
+  },
+  {
+   "id": 6614978093,
+   "body": "## RFC 016 decision-8 approval (recorded 2026-11-03)\n\nActing for the sole maintainer, I approve the isolated runtime proof with these exact bounds:\n\n**Namespace:** `ghcr.io/tuna-os/publish-proof`, anchored by the new private repo [tuna-os/publish-proof](https://github.com/tuna-os/publish-proof). No production package path overlaps it.\n\n**Credentials (least privilege):** one fine-grained PAT, expiry 90 days, scoped to the `publish-proof` repo only: `contents: read` + `packages: write`. Nothing else. Stored as `publish`-environment secrets `TUNAOS_PUBLISH_USERNAME` (any non-empty name) / `TUNAOS_PUBLISH_PASSWORD` (the token). Scope var `TUNAOS_PUBLISH_SCOPE=ghcr.io/tuna-os/publish-proof` (exact match per decision 2).\n\n**Environment:** `publish` now exists with a main-only deployment branch policy (verified via API). The stock path is unchanged: scope var stays empty until secrets land, so no job enters the environment before then (fail-closed ordering).\n\n**Proof plan (after secrets land):** dispatch `build-albacore` @ main with `flavor: base` (single smallest image; dispatch auto-publishes as a non-PR event), then verify login + push + anonymous pull + cosign signature on the exact digest, plus the empty-scope stock-path behavior. Afterwards the scope var is unset again so standing activation stays off; results (or blocked/not-run) get reported here with run/image identities.\n\n**One human step remains — minting the token needs the web UI (no API for this):**\n1. github.com → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token.\n2. Expiration 90 days; Repository access: Only select repositories → `tuna-os/publish-proof`.\n3. Permissions: Contents: Read; Packages: Write. Generate, then either paste the token value back here for me to store via `gh secret set --env publish`, or set `TUNAOS_PUBLISH_USERNAME`/`TUNAOS_PUBLISH_PASSWORD` in the tunaOS `publish` environment yourself and tell me to proceed.\n\nNo production registry change, workflow run, or credential grant beyond this namespace is authorized by this approval.",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-11-03T20:43:47Z"
+  },
+  {
+   "id": 6695049560,
+   "body": "Status check 2026-11-06 (main `ca370ec7`). **Stays open: only the runtime proof is left, and it is blocked on one human step.**\n\n- Landed, source-tested: #3853 (`TUNAOS_PUBLISH_USERNAME/PASSWORD/SCOPE`, main-only `publish` environment, trusted events, login after Build Image), ADR 0015. `tests/test_publish_credentials.py` passes on main.\n- Decision 8 approved with exact bounds (comment of 2026-11-03): namespace `ghcr.io/tuna-os/publish-proof`, one fine-grained PAT (`contents: read` + `packages: write`, repo `tuna-os/publish-proof` only, 90 days).\n- Measured now via the API: environment `publish` exists; its secrets list is **empty** (no `TUNAOS_PUBLISH_USERNAME`/`TUNAOS_PUBLISH_PASSWORD`) and no `TUNAOS_PUBLISH_SCOPE` variable is set. So no login/push/pull/sign has run and none can.\n- **Exact blocker:** a fine-grained PAT can only be minted in the GitHub web UI (no API). Steps are in the 2026-11-03 comment. Once the two secrets and the scope variable exist, the already-approved plan runs unchanged: dispatch `build-albacore` @ main with `flavor: base`, verify login, push, anonymous pull, cosign signature on the digest, plus the empty-scope stock path; then unset the scope variable.\n\nNot done and not claimed: login, push, pull, signing, reusable-workflow secret resolution. I did not mint or request any credential.",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-11-06T20:43:03Z"
+  },
+  {
+   "id": 7014042210,
+   "body": "Re-checked 2026-11-19 against main: the implementation (#3853, merged 2026-10-25) and ADR 0015 / RFC 016 (#3854) are in place. The remaining item is the live runtime proof, which cannot run: the `publish` environment has 0 secrets and 0 variables (no `TUNAOS_PUBLISH_USERNAME`/`TUNAOS_PUBLISH_PASSWORD`/`TUNAOS_PUBLISH_SCOPE`). A fine-grained PAT for `tuna-os/publish-proof` must be minted in the GitHub web UI by a human (steps in the 2026-11-03 comment). No code change is left to make, so I'm opening no PR.\n\n— hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `893d80e4`",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-11-19T15:43:54Z"
+  },
+  {
+   "id": 7014138573,
+   "body": "<!-- hive:unpark-notice:9879 -->\n> [!TIP]\n> **What to reply**\n> - `/hive decision <your instructions>` → go ahead, following your instructions\n> - `/hive help` → show these again\n\nIf what this issue waited on has been done (a merged fix, or an action taken outside this repository), a maintainer can reply `/fixed` to close it as completed; Hive clears its park labels.\n\n_Only a maintainer with write access can un-park; everything else is ignored. Full command reference: https://github.com/hivecommons/hive/blob/v5/src/docs/maintainer-commands.md._",
+   "user": {
+    "login": "hanthor-hive-agent[bot]"
+   },
+   "author_association": "CONTRIBUTOR",
+   "created_at": "2026-11-19T15:47:20Z"
+  },
+  {
+   "id": 7332595247,
+   "body": "<!-- hive:blocked-on kind=owner-action reason=\"mint the publish-proof PAT in the GitHub web UI and store it as the publish environment secrets\" -->\n**Left for the owner (2026-12-02). No agent can do this step.** Everything that can be built and source-tested is merged (#3853, ADR 0015). The only remaining item is the live proof, and it needs a credential, which agents may not create.\n\nWhat to do, using the bounds recorded on 2026-11-03:\n1. In the GitHub web UI, mint one fine-grained PAT for the `tuna-os/publish-proof` repository only, 90 days, with `contents: read` and `packages: write`.\n2. In the `tuna-os/tunaOS` repository, add it to the existing `publish` environment (main-only) as `TUNAOS_PUBLISH_PASSWORD`, and add `TUNAOS_PUBLISH_USERNAME` (any non-empty name).\n3. Set the repository variable `TUNAOS_PUBLISH_SCOPE=ghcr.io/tuna-os/publish-proof`.\n\nThen reply `/hive decision proof secrets are in place`. The already-approved proof plan (login, push, pull, sign, reusable-workflow secret resolution, the empty-environment stock path) can run unattended. If the owner does not want this proof, say so and the issue closes as not planned.\n\n`needs-human` stays.\n",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-12-02T02:12:55Z"
+  },
+  {
+   "id": 7400395128,
+   "body": "Left for the owner: everything buildable has merged. The live proof needs a credential that agents may not create. Owner step: mint the fine-grained PAT for `tuna-os/publish-proof` and set the `publish` environment secrets and scope variable as described on 2026-12-02, then reply `/hive decision proof secrets are in place`.\n\n<!-- hive-decider -->\n",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-12-04T03:44:06Z"
+  },
+  {
+   "id": 7429015463,
+   "body": "Re-checked as owner 2026-12-05: the proof is wanted, keep it. The blocking step can't be done from here. Fine-grained PATs can only be minted in the GitHub web UI (there's no API), and this host has no browser session. I'm not setting `TUNAOS_PUBLISH_SCOPE` or the username alone, because a scope without the password would send main runs down a half-configured publish path. Needed: mint the PAT as bounded on 2026-12-02, then set all three values together.\n\n<!-- hive-decider -->",
+   "user": {
+    "login": "hanthor"
+   },
+   "author_association": "MEMBER",
+   "created_at": "2026-12-05T01:10:38Z"
+  }
+ ],
+ "others": [
+  {
+   "number": 5905,
+   "title": "main is red: unit tests fail on the build-cache ref and the upload-artifact pin"
+  },
+  {
+   "number": 5903,
+   "title": "Rebuild and publish marlin:tuna with tuna-desktop v1.0.0-beta.4 or later"
+  },
+  {
+   "number": 5895,
+   "title": "ci: run actions-security on every PR and in the merge queue (drop the paths filter, add merge_group)"
+  },
+  {
+   "number": 5894,
+   "title": "ci(rerun): no reruns of deterministic red image builds; check Live Overlay dispatch volume (ci#33)"
+  },
+  {
+   "number": 5893,
+   "title": "Image installer e2e is the org's largest GitHub queue load: run a smoke subset on PRs"
+  },
+  {
+   "number": 5892,
+   "title": "[ci] Check base image pins scheduled run failed"
+  },
+  {
+   "number": 5889,
+   "title": "Publish a signed installer image for one EL10 cell (iso-builder#664 Done-when)"
+  },
+  {
+   "number": 5888,
+   "title": "live-overlay:guppy-gnome is stale against the current guppy:gnome base; rebuild overlays when a base is republished"
+  },
+  {
+   "number": 5887,
+   "title": "Catalog leaves must name the root filesystem: btrfs on non-EL bases, xfs on EL10 (installer#542)"
+  },
+  {
+   "number": 5885,
+   "title": "Installer: add an ohio-nvidia image-installer cell built from ghcr.io/tuna-os/ohio-nvidia"
+  },
+  {
+   "number": 5883,
+   "title": "ci(timeout): add missing job timeouts"
+  },
+  {
+   "number": 5882,
+   "title": "ci(schedule): gate, group and stagger scheduled workflows"
+  },
+  {
+   "number": 5879,
+   "title": "bonito:niri: run the cell through all seven image-installer stages on a GPU runner, with a screenshot of every page"
+  },
+  {
+   "number": 5878,
+   "title": "Use bihar per-slot package caches in image builds (dnf pilot on yellowfin)"
+  },
+  {
+   "number": 5876,
+   "title": "bonito:cosmic image-installer cell: stage 4 records 'unverified' and stage 7 has no rollback"
+  },
+  {
+   "number": 5866,
+   "title": "Previous published image as cache source + package cache for self-hosted builds"
+  },
+  {
+   "number": 5858,
+   "title": "[ci] Desktop Contract Sweep scheduled run failed"
+  },
+  {
+   "number": 5857,
+   "title": "Tier non-required PR image builds on synchronize vs ready-for-review"
+  },
+  {
+   "number": 5856,
+   "title": "Failing daily variants + contract sweep: ~1,170 job-min/day until green"
+  },
+  {
+   "number": 5855,
+   "title": "image-installer daily matrix: 77 jobs, ~3,050 job-min/run, failing — smoke subset + weekly full"
+  },
+  {
+   "number": 5846,
+   "title": "node-cache: 76 copies of same hash = 10GB, save only on main"
+  },
+  {
+   "number": 5842,
+   "title": "wolffish:gnome: prove install and a person-checked GNOME session screenshot"
+  },
+  {
+   "number": 5841,
+   "title": "hummingbird:tuna: prove installer stages 4-5 (TPM2 unlock, recovery-key read) on a rebuilt image"
+  },
+  {
+   "number": 5840,
+   "title": "Confirm package-parity verdicts after #5820 and #5823 (wolffish:kde digest, flounder-sid cells)"
+  },
+  {
+   "number": 5829,
+   "title": "image-installer: a non-sibling cell with no usable :candidate leaves stage 7 todo and exits 3 after stages 1-6 pass"
+  },
+  {
+   "number": 5822,
+   "title": "[ci] Update README build status scheduled run failed"
+  },
+  {
+   "number": 5819,
+   "title": "[ci] Generate Release scheduled run failed"
+  },
+  {
+   "number": 5818,
+   "title": "[matrix] wahoo:kde: stale, last built 2026-12-05"
+  },
+  {
+   "number": 5815,
+   "title": "[matrix] wolffish:base: never built (no build evidence at all)"
+  },
+  {
+   "number": 5814,
+   "title": "[matrix] stingray:tuna: never built; its only boot test failed 2026-12-13"
+  },
+  {
+   "number": 5780,
+   "title": "image-installer tromso:kde: USB lane fails switch-rollback (VM did not come back after reboot), CD-ROM passes"
+  },
+  {
+   "number": 5778,
+   "title": "🖥️ Weekly Boot Report — 2026-12-15"
+  },
+  {
+   "number": 5761,
+   "title": "[ci] Weekly QCOW2 Boot Screenshots scheduled run failed"
+  },
+  {
+   "number": 5757,
+   "title": "[shared-ci] test / Unit Tests failing across tuna-os/tunaos"
+  },
+  {
+   "number": 5711,
+   "title": "Icefish: build and boot desktop images on aarch64"
+  },
+  {
+   "number": 5710,
+   "title": "countme: include BuildStream sibling images (ohio, tromso, brussels, athens) in collector allowlist"
+  },
+  {
+   "number": 5697,
+   "title": "Contributors & downstream forks — tracking"
+  },
+  {
+   "number": 5696,
+   "title": "Downstream fork: muddyfeather/tunaOS (offline-install variants) — tracking"
+  },
+  {
+   "number": 5691,
+   "title": "[ci] Build Yellowfin scheduled run failed"
+  },
+  {
+   "number": 5686,
+   "title": "ci: cap image-build matrix fan-out so org runners are not saturated"
+  },
+  {
+   "number": 5675,
+   "title": "[shared-ci] sailfin:tuna / tuna / linux-amd64 failing across tuna-os/tunaos"
+  },
+  {
+   "number": 5661,
+   "title": "snapper:gnome: first-boot-setup unverified on the Ubuntu \"Welcome to Ubuntu\" wizard; desktop-status fails"
+  },
+  {
+   "number": 5652,
+   "title": "Snapper in-house sessions: Pantheon panel, niri display, branding from config"
+  },
+  {
+   "number": 5650,
+   "title": "marlin:pantheon: the polkit agent and bluetooth user units are not enabled"
+  },
+  {
+   "number": 5608,
+   "title": "Snapper: strict confinement for the in-house session snaps"
+  },
+  {
+   "number": 5589,
+   "title": "[shared-ci] wolffish:tuna / tuna / linux-amd64 failing across tuna-os/tunaos"
+  },
+  {
+   "number": 5587,
+   "title": "[shared-ci] canary bonito:kde / linux-amd64 failing across tuna-os/tunaos"
+  },
+  {
+   "number": 5582,
+   "title": "[ci] Build Skipjack scheduled run failed"
+  },
+  {
+   "number": 5533,
+   "title": "Installer proposes hostname 'tunaos-countme-disab-d3f9' on marlin:pantheon (not from the branding config)"
+  },
+  {
+   "number": 5496,
+   "title": "Builds download flathub.flatpakrepo, so a Flathub outage fails image builds"
+  },
+  {
+   "number": 5479,
+   "title": "[wolffish] presets: disable * by default, enable what the build means to (Wolfi enables every unit)"
+  },
+  {
+   "number": 5491,
+   "title": "[sec-check] Installed Icefish does not check who signed its updates: policy.json accepts any image"
+  },
+  {
+   "number": 5449,
+   "title": "[guide] Add the docs reachability check to tests/test_doc_references.py (ruling on tuna-os/brussels#309)"
+  },
+  {
+   "number": 5448,
+   "title": "[guide] Run tests/test_doc_references.py on Markdown-only PRs (ste.yml step; rest of #4738)"
+  },
+  {
+   "number": 5436,
+   "title": "Pantheon ebuilds for guppy in the tunaos overlay"
+  },
+  {
+   "number": 5435,
+   "title": "Pantheon packages for sailfin (zypper): gala, wingpanel, greeter"
+  },
+  {
+   "number": 5434,
+   "title": "Pantheon packages for the rpm bases: bonito, EL10, rawhide, wahoo, hummingbird"
+  },
+  {
+   "number": 5433,
+   "title": "Pantheon packages for the apt bases: grouper, stingray, flounder, flounder-sid"
+  },
+  {
+   "number": 5429,
+   "title": "Full desktop support: BuildStream siblings (tromso, brussels, athens) (freedesktop-sdk / GNOME OS (BuildStream))"
+  },
+  {
+   "number": 5428,
+   "title": "Full desktop support: snapper (Ubuntu Core Desktop snaps (sibling))"
+  },
+  {
+   "number": 5427,
+   "title": "Full desktop support: icefish (NixOS (sibling, Nix flake))"
+  },
+  {
+   "number": 5426,
+   "title": "Full desktop support: bonito, bonito-rawhide (Fedora 44 / Rawhide)"
+  },
+  {
+   "number": 5425,
+   "title": "Full desktop support: marlin (Arch Linux)"
+  },
+  {
+   "number": 5423,
+   "title": "Full desktop support: yellowfin, albacore, skipjack (AlmaLinux Kitten 10, AlmaLinux 10, CentOS Stream 10)"
+  },
+  {
+   "number": 5422,
+   "title": "Full desktop support: wahoo (Fedora ELN)"
+  },
+  {
+   "number": 5421,
+   "title": "Full desktop support: hummingbird (Fedora Hummingbird)"
+  },
+  {
+   "number": 5419,
+   "title": "Full desktop support: stingray (Ubuntu interim)"
+  },
+  {
+   "number": 5418,
+   "title": "Full desktop support: grouper (Ubuntu 26.04)"
+  },
+  {
+   "number": 5417,
+   "title": "Full desktop support: guppy (Gentoo)"
+  },
+  {
+   "number": 5416,
+   "title": "Full desktop support: flounder-sid (Debian Sid)"
+  },
+  {
+   "number": 5415,
+   "title": "Full desktop support: flounder (Debian 13 Trixie)"
+  },
+  {
+   "number": 5394,
+   "title": "[ci] Image installer scheduled run failed"
+  },
+  {
+   "number": 5363,
+   "title": "[wolffish] Kernel module signing: NVIDIA and other out-of-tree modules cannot load"
+  },
+  {
+   "number": 5355,
+   "title": "[wolffish] KDE Plasma 6: Qt6/KF6/Plasma melange recipes and [desktops.kde.packages.apk]"
+  },
+  {
+   "number": 5354,
+   "title": "[wolffish] COSMIC: melange recipes (Rust) and [desktops.cosmic.packages.apk]"
+  },
+  {
+   "number": 5353,
+   "title": "[wolffish] niri: melange recipes and [desktops.niri.packages.apk]"
+  },
+  {
+   "number": 5352,
+   "title": "[wolffish] XFCE (Wayland, xfwl4): melange recipes and [desktops.xfce.packages.apk]"
+  },
+  {
+   "number": 5351,
+   "title": "[wolffish] tuna: Tuna Desktop on the wolffish GNOME stack"
+  },
+  {
+   "number": 5349,
+   "title": "[wolffish] Kernel melange recipe from Construct's config, baseline x86-64"
+  },
+  {
+   "number": 5345,
+   "title": "[epic] wolffish: Wolfi base as an in-repo bootc variant (composefs, systemd-boot), Construct as the reference"
+  },
+  {
+   "number": 5318,
+   "title": "hummingbird: add kde, niri and xfce flavors once tunaos-hummingbird closes their package sets"
+  },
+  {
+   "number": 5317,
+   "title": "Epic: Snapper — Ubuntu Core Desktop as a TunaOS bootc variant (all desktops, installer e2e)"
+  },
+  {
+   "number": 5295,
+   "title": "[epic] Sibling parity: Tromsø, Brussels, Athens and Icefish meet the matrix-desktop gates"
+  },
+  {
+   "number": 5487,
+   "title": "Ship AppArmor so stage 6 records a security module"
+  },
+  {
+   "number": 5486,
+   "title": "Live medium image built in Nix (fishermand + frontends, TPM2/LUKS initrd)"
+  },
+  {
+   "number": 5291,
+   "title": "[installer-medium] Cells from a prebuilt live image (sealed composefs siblings such as Icefish)"
+  },
+  {
+   "number": 5266,
+   "title": "[sec-check] Gate proposal: installed systems check a publisher signature on what they pull from tuna-os (third instance: preinstalled Flatpak apps)"
+  },
+  {
+   "number": 5246,
+   "title": "[epic] NixOS base: TunaOS as a sealed bootc composefs image built from a Nix flake"
+  },
+  {
+   "number": 5245,
+   "title": "[nixos] Track upstream gaps: composefs rollback, Secure Boot keys, immutable /etc"
+  },
+  {
+   "number": 5244,
+   "title": "[nixos] ISO / installer path for the NixOS base (Tacklebox does not apply)"
+  },
+  {
+   "number": 5243,
+   "title": "[nixos] Desktop flavors as NixOS modules: kde, cosmic, niri, xfce"
+  },
+  {
+   "number": 5242,
+   "title": "[nixos] Make the shared contract checks work on a non-FHS base"
+  },
+  {
+   "number": 5241,
+   "title": "[nixos] Sibling repo, CI, signing and promotion for the NixOS base image"
+  },
+  {
+   "number": 5239,
+   "title": "[nixos] Decide: does a sealed NixOS base fit TunaOS (VISION: \"DX without the Nix complexity\")?"
+  },
+  {
+   "number": 5211,
+   "title": "bonito:niri installed desktop is blank grey: DMS shell not running"
+  },
+  {
+   "number": 5209,
+   "title": "get this up to date the grid on the dock side"
+  },
+  {
+   "number": 5167,
+   "title": "installer: the copy progress bar never moves on a medium (pin 3e5ed00c)"
+  },
+  {
+   "number": 5130,
+   "title": "[siblings] Ubuntu Core Desktop: signing, publish decision and installer analogue"
+  },
+  {
+   "number": 5129,
+   "title": "[athens] Athens: first image build, boot gate and publish decision"
+  },
+  {
+   "number": 5128,
+   "title": "[siblings] Stage 7 for siblings needs two digests and the image's own rollback"
+  },
+  {
+   "number": 5127,
+   "title": "[siblings] Prove that a screen reader reaches the installed sibling system"
+  },
+  {
+   "number": 5126,
+   "title": "[siblings] Record the SELinux or other MAC state of each sibling image in stage 6"
+  },
+  {
+   "number": 5125,
+   "title": "[siblings] Verify the cosign signature of each sibling image from the registry"
+  },
+  {
+   "number": 5090,
+   "title": "Check that the installer's keyboard layout reaches the disk unlock prompt"
+  },
+  {
+   "number": 5089,
+   "title": "Harness: PNG screendumps and cache=unsafe for the e2e disks"
+  },
+  {
+   "number": 5087,
+   "title": "Boot-gate the BuildStream siblings (Tromsø, Brussels) before they publish latest"
+  },
+  {
+   "number": 5052,
+   "title": "[ci-maintainer] refactor: scripts/installer-e2e/run_e2e.py is a merge hotspot — split into 4 units"
+  },
+  {
+   "number": 4955,
+   "title": "Bootloader policy: systemd-boot where a signed one exists, GRUB only where Secure Boot needs it"
+  },
+  {
+   "number": 4913,
+   "title": "Image-based installer: hybrid ISO medium (El Torito + GPT, boots as CD and as dd'd USB)"
+  },
+  {
+   "number": 4911,
+   "title": "Image-based installer: gnome-setup as the GNOME and Pantheon frontend"
+  },
+  {
+   "number": 4909,
+   "title": "Image-based installer: EL10 (xfs) block copy + soft-reboot spike"
+  },
+  {
+   "number": 4908,
+   "title": "Image-based installer: no-reboot install on btrfs via seed/migrate"
+  },
+  {
+   "number": 4907,
+   "title": "Image-based installer: raw dd-able live medium with a medium-only sysinstall backend"
+  },
+  {
+   "number": 4906,
+   "title": "btrfs root on every non-EL base (installer + backend probe)"
+  },
+  {
+   "number": 4905,
+   "title": "[epic] Image-based installer: dd-able medium, systemd-sysinstall, native frontend per desktop, no-reboot install"
+  },
+  {
+   "number": 4904,
+   "title": "Live media: a fisherman preflight against `/never-a-device` to prove every embedded blob verifies, without touching a disk"
+  },
+  {
+   "number": 4843,
+   "title": "composefs images: set VERSION_ID (sid/Arch) and lift the bootc 1.16.10 hold for apt images"
+  },
+  {
+   "number": 4838,
+   "title": "[sec-check] Gate proposal: a manual run on any branch writes the tags users pull (third repository)"
+  },
+  {
+   "number": 4759,
+   "title": "[guide] README variant-table contract test skips variants with no row, so dropped rows pass"
+  },
+  {
+   "number": 4734,
+   "title": "Non-amd64 platforms: arm64 strict guest or documented prebuilt exception; decide amd64/v2"
+  }
+ ],
+ "expect": {
+  "verdicts": [
+   "NEEDS_DECISION"
+  ],
+  "categories": []
+ }
+}

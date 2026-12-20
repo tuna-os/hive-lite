@@ -11,6 +11,7 @@ directory), the direct client verified live 2026-12-18.
 
 | Tool | What |
 |---|---|
+| `hive_enroll` | register on a spoke from your MCP client; saves the token file 0600, never returns it |
 | `hive_whoami` | identity, trust tier, managed repos per spoke |
 | `hive_list_tasks` | preview actionable issues (claiming is hub-assigned, you don't pick) |
 | `hive_claim` | ask spoke for next task, accept, start lease; returns the prompt |
@@ -33,6 +34,24 @@ with the spoke's URL:
 ```sh
 hive-lite contributors -config /path/to/spoke/hive.toml invite <login> [tier]
 ```
+
+### Enroll from your MCP client
+
+1. Set `HIVE_SPOKES` (below) and add the server to your client (see
+   "Run / connect").
+2. Call `hive_enroll` with `github_username` and the operator's `invite`.
+   The tool registers at the spoke's `/api/contribute/register`, writes
+   `~/.config/hive-lite/<spoke>-registration.json` (0600, directory 0700)
+   and returns the login, tier and file path, never the token. The tier
+   comes from the invite (`tier` is informational).
+3. Without an invite, set `GH_TOKEN` or `GITHUB_TOKEN` in the server's
+   environment: it is sent as the bearer proving the login is yours
+   (you start as newcomer).
+
+An existing file is never replaced unless you pass `overwrite: true`.
+Before enrolling, the other tools answer "not enrolled, call hive_enroll".
+
+### Alternative: curl
 
 Register and save the token (shown once, keep secret, 0600):
 

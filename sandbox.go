@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -115,6 +116,12 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	// a CLI that finds its login under HOME (agy) is told where HOME is: under
 	// podman, HOME itself cannot be passed (podman would read it)
 	env["HIVE_LITE_HOME"] = homeIn
+	if a.Backend == "process" && len(schema) > 0 {
+		if err := writeSchema(home, schema); err != nil {
+			return StepResult{Err: err}
+		}
+		env["HIVE_LITE_SCHEMA"] = path.Join(homeIn, schemaFile)
+	}
 	if err := s.own(home); err != nil {
 		return StepResult{Err: err}
 	}
@@ -513,6 +520,15 @@ func copyHomeFiles(a *Agent, home string) error {
 		}
 	}
 	return nil
+}
+
+// schemaFile is where a process agent finds the answer's JSON schema under
+// its private HOME (HIVE_LITE_SCHEMA): a CLI that can enforce a schema
+// (codex exec --output-schema) answers with the right keys, not its own.
+const schemaFile = "answer-schema.json"
+
+func writeSchema(home string, schema json.RawMessage) error {
+	return os.WriteFile(filepath.Join(home, schemaFile), schema, 0o644)
 }
 
 // gitCommonDir is the repository a linked worktree at dir belongs to (the

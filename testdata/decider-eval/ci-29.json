@@ -1,0 +1,127 @@
+{
+  "name": "ci-29",
+  "repo": "tuna-os/ci",
+  "source": "https://github.com/tuna-os/ci/issues/29",
+  "pattern": "remaining rollout lives in other managed repos; decider escalated",
+  "issue": {
+    "number": 29,
+    "title": "Skip scheduled if SHA unchanged + cron stagger / latent hourly load",
+    "body": "Scheduled duplicating same-day push/PR: tuna-desktop scheduled ci 533-570 failure 8/11, gtk daily stack ~450, spindle compliance 143. 75 daily crons 9 repos, 58 fire 02-08 UTC, runs created ~6h after cron landing in EST morning peak. Hourly crons intended ~190 extra runs/day latent if delivery improves (hive v2 ~500 job-min/day intended vs 85 actual, concurrency group run_id never limits). Fix skip-if-head-SHA-completed gate, stagger 02-12 UTC, hourly to delivered 4-6h cadence, real schedule concurrency groups. Estimate 300-800/day + prevents step-change.\n\nOrg summary: https://github.com/tuna-os/ci/issues/27\n\n## Acceptance\n- Before/after measurement over >=7 days: job-min/day, jobs/run, peak concurrent slots, wall critical path, failure rate.\n- No coverage/gate dropped without explicit decision; Hive-ready.\n",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7856248060,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** Agents can't edit workflows in the owning repos, but they can ship what #39 shipped for #30: a read-only schedule audit with an offline test, a dated baseline, and a written policy. The SHA-skip gate and the stagger drop no coverage, so I am approving them now. Hourly crons move to 6h because delivery is already at that cadence. Per-repo rollout and the 7-day after-measurement stay open on this issue.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [scripts/workflow-audit.py:1](https://github.com/tuna-os/ci/blob/82aff84a0b026b2fb510fd404160b6acdb41696e/scripts/workflow-audit.py#L1): Existing read-only gh-based workflow trigger/concurrency audit pattern that a schedule audit can reuse; it never edits other repos (Hive-first).\n- commit [82aff84a0b026b2fb510fd404160b6acdb41696e](https://github.com/tuna-os/ci/commit/82aff84a0b026b2fb510fd404160b6acdb41696e): Precedent for #30: read-only audit script, offline unittest and dated baseline in docs/measurement.md, merged as a partial slice with the issue kept open.\n- file [tests/test_timeout_audit.py:1](https://github.com/tuna-os/ci/blob/82aff84a0b026b2fb510fd404160b6acdb41696e/tests/test_timeout_audit.py#L1): Offline fixture-based unittest pattern to mirror for the schedule audit.\n- file [docs/ci-wins-2026-12-18.md:68](https://github.com/tuna-os/ci/blob/82aff84a0b026b2fb510fd404160b6acdb41696e/docs/ci-wins-2026-12-18.md#L68): Notes that main's push, schedule and dispatch pool is the biggest untouched pool.\n- comment [issuecomment-7854480576](https://github.com/tuna-os/ci/issues/29#issuecomment-7854480576): An agent's comment: triage recommended option A \"with the skip-gate first\" and noted that the cadence and stagger changes need explicit sign-off.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nThis is the first slice of #29. It follows the pattern #39 used for #30. Do NOT touch .github/workflows/ in this repo or any other. The workflow edits in the 9 owning repos become later Hive-ready issues. Deliver four things, all inside this repo:\n\n(1) A new `scripts/schedule-audit.py`. Use only the standard library and reuse the `gh`/raw-fetch approach from `scripts/workflow-audit.py`; this deliverable is read-only. For each tuna-os repo and each workflow with `on: schedule`, report:\n- every cron expression and the UTC hour(s) it fires;\n- whether the workflow also has push/pull_request triggers;\n…[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T23:26:25Z"
+    },
+    {
+      "id": 7856812094,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: merge.** PR #44 is a sound, read-only first slice of #29: a stdlib schedule audit with a passing offline test (12 tests pass under python3 -I -m unittest), the recorded policy and a dated baseline. It touches no workflows. No workflow in this repo triggers on these paths, so the PR has no CI to wait for. The per-repo workflow rollout and the >=7-day after-measurement are still open, so the issue stays open.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- pr [#44](https://github.com/tuna-os/ci/pull/44): Open PR adding scripts/schedule-audit.py, tests/test_schedule_audit.py, docs/schedule-policy.md and a #29 baseline section in docs/measurement.md; it calls itself a partial slice and touches nothing under .github/workflows/\n- file [scripts/schedule-audit.py:1](https://github.com/tuna-os/ci/blob/e4c173fbb48ed489fb4b2b5b607a4ae09465a8c7/scripts/schedule-audit.py#L1): Read-only audit: it only calls gh api GETs and raw fetches, and parsing lives in pure functions\n- file [tests/test_schedule_audit.py:82](https://github.com/tuna-os/ci/blob/e4c173fbb48ed489fb4b2b5b607a4ae09465a8c7/tests/test_schedule_audit.py#L82): Offline unittest covering hourly, daily 03:00, run_id group, proper group, SHA gate, dual triggers, non-scheduled and summary cases\n- file [.github/workflows/runner-bihar-image.yml:9](https://github.com/tuna-os/ci/blob/e4c173fbb48ed489fb4b2b5b607a4ae09465a8c7/.github/workflows/runner-bihar-image.yml#L9): The only path-filtered pull_request workflow is limited to runners/bihar/**, which is why the PR reports no CI\n- commit [82aff84](https://github.com/tuna-os/ci/commit/82aff84): Precedent: the #30 audit slice (script, offline test, baseline) was merged with its issue kept open\n- comment [issuecomment-7856248060](https://github.com/tuna-os/ci/issues/29#issuecomment-7856248060): An agent's comment: the prior ruling said \"Per-repo rollout and the 7-day after-measurement stay open on this issue\"\n- file [docs/measurement.md:60](https://github.com/tuna-os/ci/blob/e4c173fbb48ed489fb4b2b5b607a4ae09465a8c7/docs/measurement.md#L60): The baseline section cites #29 and says \"After-measurement: pending rollout\", with no invented after-numbers\n\n</details>\n\n<sub>decider `opus-b` · ruling 2 of 3</sub>",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T23:57:52Z"
+    },
+    {
+      "id": 7857668466,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: merge.** PR #49 changes only docs. It adds per-repo, Hive-ready rollout issue bodies that match the recorded schedule policy, plus a link from the #29 baseline. It touches no workflows, and no workflow in this repo runs on these paths, so there is no CI to wait for. The per-repo workflow changes and the 7-day or longer after-measurement are still to do, so #29 stays open.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- pr [#49](https://github.com/tuna-os/ci/pull/49): Open PR that adds docs/schedule-rollout.md and a link in docs/measurement.md; it touches nothing under .github/workflows/ and says it is a partial slice of #29\n- file [docs/schedule-rollout.md:1](https://github.com/tuna-os/ci/blob/5966284298d0717cf1e82d8cf37f964f7a8dea3d/docs/schedule-rollout.md#L1): Rollout doc with per-repo issue bodies that quotes the #29 figures as unverified and claims no after-numbers\n- file [docs/schedule-policy.md:7](https://github.com/tuna-os/ci/blob/5966284298d0717cf1e82d8cf37f964f7a8dea3d/docs/schedule-policy.md#L7): The decisions the rollout doc refers to exist on the branch\n- file [scripts/schedule-audit.py:146](https://github.com/tuna-os/ci/blob/5966284298d0717cf1e82d8cf37f964f7a8dea3d/scripts/schedule-audit.py#L146): --repos takes bare repo names and the script prepends tuna-os/, as the rollout doc says\n- file [.github/workflows/runner-bihar-image.yml:10](https://github.com/tuna-os/ci/blob/5966284298d0717cf1e82d8cf37f964f7a8dea3d/.github/workflows/runner-bihar-image.yml#L10): The only pull_request workflow is path-filtered to runners/bihar/**, so this docs-only PR starts no CI\n- comment [issuecomment-7856812094](https://github.com/tuna-os/ci/issues/29#issuecomment-7856812094): An agent's comment: the earlier ruling merged the first slice and kept the issue open because \"The per-repo workflow rollout and the >=7-day after-measurement are still open\"\n\n</details>\n\n<sub>decider `opus-b` · ruling 1 of 3</sub>",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T00:43:59Z"
+    },
+    {
+      "id": 7857966251,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The audit, policy, baseline and rollout bodies are merged. What is left in the owning repos is a copy-paste gate, and this repo owns non-BST reusable workflows. So the next in-repo slice is a reusable, fail-open, schedule-only SHA-skip gate that turns each repo's rollout into a one-line call. #29 stays open for the per-repo rollout and the 7-day after-measurement.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [AGENTS.md:1](https://github.com/tuna-os/ci/blob/512605150afecc3738a0ef7fb3cb41debf4a4737/AGENTS.md#L1): Delineation rule: this repo holds runner infra and non-BST reusable workflows\n- file [.github/workflows/reusable-ci.yml:5](https://github.com/tuna-os/ci/blob/512605150afecc3738a0ef7fb3cb41debf4a4737/.github/workflows/reusable-ci.yml#L5): Precedent: this repo already ships a workflow_call reusable workflow for org CI defaults\n- file [docs/schedule-policy.md:23](https://github.com/tuna-os/ci/blob/512605150afecc3738a0ef7fb3cb41debf4a4737/docs/schedule-policy.md#L23): The gate exists only as an inline example marked 'documentation only, not a workflow file', and that example does not restrict the skip to schedule events\n- file [docs/schedule-rollout.md:13](https://github.com/tuna-os/ci/blob/512605150afecc3738a0ef7fb3cb41debf4a4737/docs/schedule-rollout.md#L13): Rollout order puts the SHA-skip gate first in every repo, and each repo's body currently says to copy the gate from schedule-policy.md\n- file [scripts/schedule-audit.py:1](https://github.com/tuna-os/ci/blob/512605150afecc3738a0ef7fb3cb41debf4a4737/scripts/schedule-audit.py#L1): The merged audit script whose gate detection should recognise the reusable gate\n- comment [issuecomment-7857668466](https://github.com/tuna-os/ci/issues/29#issuecomment-7857668466): An agent's comment: the earlier ruling kept #29 open because \"The per-repo workflow changes and the 7-day or longer after-measurement are still to do\"\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nShip the one piece of #29 that belongs in this repo. This repo's charter covers non-BST reusable workflows, so add a reusable SHA-skip gate that the 9 owning repos can call in one line instead of copying the inline example. Deliver exactly these, and touch no other workflow:\n(1) A new `.github/workflows/reusable-schedule-gate.yml` with `on: workflow_call`. It takes an optional input `runner` (string, default `ubuntu-late\n…[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T01:02:15Z"
+    },
+    {
+      "id": 7858478513,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: merge.** PR #50 is a sound, fail-open reusable gate that only skips schedule events, along with doc updates and an audit detector whose offline tests pass (31 tests OK under python3 -I -m unittest). Both the code review and the workflow security review approved it. No workflow in this repo triggers on these paths, so the PR has no CI to wait for. The per-repo rollout and the 7-day or longer after-measurement are still to do, so #29 stays open.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- pr [#50](https://github.com/tuna-os/ci/pull/50): Open PR adding .github/workflows/reusable-schedule-gate.yml (workflow_call only), doc updates, and a reusable-gate pattern in scripts/schedule-audit.py with a new test; no other workflow changed\n- file [.github/workflows/reusable-schedule-gate.yml:5](https://github.com/tuna-os/ci/blob/1b3bf7f198872e1dff7fffe5ea72dc31b4d3d848/.github/workflows/reusable-schedule-gate.yml#L5): Triggered only by workflow_call, so it starts no run on this PR. Top-level permissions are {}, the job has actions: read, it sets skip=false for non-schedule events, and it fails open with a ::warning:: when gh fails\n- file [.github/workflows/runner-bihar-image.yml:9](https://github.com/tuna-os/ci/blob/1b3bf7f198872e1dff7fffe5ea72dc31b4d3d848/.github/workflows/runner-bihar-image.yml#L9): The only pull_request trigger in this repo is path-filtered to runners/bihar/**, which is why the PR reports no CI\n- file [.github/workflows/reusable-ci.yml:6](https://github.com/tuna-os/ci/blob/1b3bf7f198872e1dff7fffe5ea72dc31b4d3d848/.github/workflows/reusable-ci.yml#L6): Precedent: this repo already ships a workflow_call reusable workflow with the same runner input and permissions: {} pattern\n- file [tests/test_schedule_audit.py:131](https://github.com/tuna-os/ci/blob/1b3bf7f198872e1dff7fffe5ea72dc31b4d3d848/tests/test_schedule_audit.py#L131): test_reusable_gate covers the uses: reusable-schedule-gate.yml detection and a negative case; the full suite ran 31 tests OK in this checkout\n- file [scripts/schedule-audit.py:104](https://github.com/tuna-os/ci/blob/1b3bf7f198872e1dff7fffe5ea72dc31b4d3d848/scripts/schedule-audit.py#L104): has_sha_gate now also matches a uses: line that references reusable-schedule-gate.yml\n- comment [issuecomment-7857966251](https://github.com/tuna-os/ci/issues/29#issuecomment-7857966251): An agent's comment: the prior ruling directed this slice and said \"#29 stays\n…[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T01:34:16Z"
+    },
+    {
+      "id": 7858773774,
+      "body": "@hanthor 🙋 **hive-lite needs you here.** the decider escalated: Everything for #29 that belongs in this repo has been merged: the schedule audit and its tests, the policy, the baseline, the per-repo rollout issue bodies, and the reusable fail-open SHA-skip gate. The work left is filing those rollout issues and making the workflow edits in the 9 owning repos, then taking at least 7 days of after-measurement. No worker can do that from this checkout, and it has no forge access, so a person (or Hive working in those repos) has to file the bodies in docs/schedule-rollout.md. The issue stays open until the after-numbers are recorded in docs/measurement.md.\n\nThis is in your queue ([Needs you (hive-lite)](https://github.com/orgs/tuna-os/projects/2)). No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `hive-lite/needs-human` label to let hive-lite try again.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T01:52:32Z"
+    },
+    {
+      "id": 7861189869,
+      "body": "Deliberated on James's behalf (hive-lite board): verdict **DO**.\n\nScheduled runs duplicate same-day push/PR work (tuna-desktop scheduled ci 533–570 failing 8/11, gtk daily stack ~450, spindle compliance 143); 75 daily crons across 9 repos, 58 firing 02:00–08:00 UTC, with runs landing in the EST morning peak; hourly crons would add ~190 extra runs/day latent if delivery improves. Fix: a skip-if-head-SHA-completed gate, stagger 02:00–12:00 UTC, hourly crons to a delivered 4–6h cadence, real schedule concurrency groups. Estimate 300–800 job-min/day saved plus preventing a step-change.\n\nNext step: file the rollout issues and make the workflow edits in the 9 owning repos, then at least 7 days of after-measurement. Everything for #29 that belongs in this repo has merged (schedule audit and tests, policy, baseline, per-repo rollout issue bodies, reusable fail-open SHA-skip gate in PR #50).",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T04:57:31Z"
+    },
+    {
+      "id": 7861464854,
+      "body": "@hanthor 🙋 **hive-lite needs you here.** the decider escalated: The maintainer's DO verdict covers work that sits entirely outside this repo. Everything for #29 that belongs here has merged: the audit, policy, baseline, per-repo rollout bodies and the reusable fail-open gate. What is left is filing the issue bodies in docs/schedule-rollout.md in the 9 owning repos so Hive can make the workflow edits there, then taking at least 7 days of after-measurement. hive-lite workers have no forge access, and this repo holds no token that can open issues in other repos, so a person or Hive in those repos has to file them. #29 should stay open until the after-numbers are in docs/measurement.md.\n\nThis is in your queue ([Needs you (hive-lite)](https://github.com/orgs/tuna-os/projects/2)). No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `hive-lite/needs-human` label to let hive-lite try again.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T05:18:14Z"
+    },
+    {
+      "id": 7861554784,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The maintainer ruled DO, and the next step is filing the rollout issues in the owning repos. Workers can't file cross-repo issues, so this slice ships an idempotent, dry-run-by-default filer built from the merged rollout doc, which makes filing a single command. #29 stays open for the per-repo workflow edits and the 7-day after-measurement.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- comment [issuecomment-7861189869](https://github.com/tuna-os/ci/issues/29#issuecomment-7861189869): The maintainer's verdict is DO, and the next step is to \"file the rollout issues and make the workflow edits in the 9 owning repos\"\n- file [docs/schedule-rollout.md:32](https://github.com/tuna-os/ci/blob/86de0b4041cd4c941b224f92fef4feca82199b20/docs/schedule-rollout.md#L32): Per-repo sections '## N. tuna-os/<repo>' with **Title:** lines and a common acceptance-criteria block that has to be pasted in by hand\n- file [docs/schedule-rollout.md:72](https://github.com/tuna-os/ci/blob/86de0b4041cd4c941b224f92fef4feca82199b20/docs/schedule-rollout.md#L72): The 'Remaining repos' section gives a generic title for the other scheduled repos\n- file [.github/workflows/org-drift-check.yml:27](https://github.com/tuna-os/ci/blob/86de0b4041cd4c941b224f92fef4feca82199b20/.github/workflows/org-drift-check.yml#L27): The only non-default secret in this repo is ORG_DRIFT_TOKEN, a read-only drift token, so no workflow here can open issues in other repos\n- file [scripts/schedule-audit.py:1](https://github.com/tuna-os/ci/blob/86de0b4041cd4c941b224f92fef4feca82199b20/scripts/schedule-audit.py#L1): Existing stdlib gh-based script pattern to follow\n- comment [issuecomment-7858478513](https://github.com/tuna-os/ci/issues/29#issuecomment-7858478513): An agent's comment: the reusable gate PR #50 was merged and \"#29 stays open\"\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nThe maintainer's answer is DO. Ship the last piece that fits in this repo: a filer that turns their next step (\"file the rollout issues\") into a single command for a person or for Hive in the owning repos. Do NOT touch .github/workflows/, do not add any secret or token use, and do not edit other repos. Deliver exactly these:\n(1) A new `scripts/file-schedule-rollout.py`, standard library only. It parses docs/schedule-rollout.md: each `## N. tuna-os/<repo>` section becomes one issue for that repo. Take the title from\n…[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T05:25:42Z"
+    },
+    {
+      "id": 7861949599,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: merge.** PR #57 is the filer that was directed: it uses only the standard library, dry-run is the default, and with --apply it skips repos that already have an open issue of the same title and calls gh with argument lists and no shell. It touches no workflows, and its offline tests pass in this checkout (46 OK). No workflow in this repo runs on these paths, so the PR has no CI to wait for. #29 stays open for the per-repo workflow edits and the after-measurement of 7 days or more.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- pr [#57](https://github.com/tuna-os/ci/pull/57): Open PR that adds scripts/file-schedule-rollout.py and tests/test_file_schedule_rollout.py and a Filing paragraph in docs/schedule-rollout.md; nothing under .github/workflows/ changes\n- file [scripts/file-schedule-rollout.py:68](https://github.com/tuna-os/ci/blob/77b6aee8b4709aa2e4d2db4d07afcad669d8fe2e/scripts/file-schedule-rollout.py#L68): apply() lists open issues and creates one only when no open issue has the exact title, calling gh through subprocess with argument lists; main() is a dry run unless --apply is given\n- file [tests/test_file_schedule_rollout.py:49](https://github.com/tuna-os/ci/blob/77b6aee8b4709aa2e4d2db4d07afcad669d8fe2e/tests/test_file_schedule_rollout.py#L49): Offline tests with subprocess mocked check that a repo with an existing issue is skipped, that a partial title match is not skipped, that a failure exits non-zero and that a dry run makes no subprocess calls; the suite ran 46 tests OK under python3 -I -m unittest discover -s tests\n- file [.github/workflows/runner-bihar-image.yml:10](https://github.com/tuna-os/ci/blob/77b6aee8b4709aa2e4d2db4d07afcad669d8fe2e/.github/workflows/runner-bihar-image.yml#L10): The only pull_request trigger in this repo is path-filtered to runners/bihar/**, which is why this PR reports no CI\n- comment [issuecomment-7861554784](https://github.com/tuna-os/ci/issues/29#issuecomment-7861554784): An agent's comment: the prior ruling directed this filer and said \"#29 stays open for the per-repo workflow edits and the 7-day after-measurement\"\n- comment [issuecomment-7861189869](https://github.com/tuna-os/ci/issues/29#issuecomment-7861189869): The maintainer's verdict is DO, with the next step to \"file the rollout issues and make the workflow edits in the 9 owning repos\"\n\n</details>\n\n<sub>decider `opus-b` · ruling 3 of 3</sub>",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T05:57:34Z"
+    }
+  ],
+  "why": "PR #57 (the idempotent rollout filer) merged; everything for #29 that can live in this repo is now on main: the schedule audit and tests, the policy, the baseline, the per-repo rollout bodies (docs/schedule-rollout.md: tuna-desktop, gtk-office-suite, spindle, hive and the remaining scheduled repos) and the reusable fail-open SHA-skip gate. The maintainer's DO verdict says the next step is the rollout issues and workflow edits in the owning repos, then at least 7 days of after-measurement in docs/measurement.md.",
+  "runs_used": 0,
+  "decisions_made": 3,
+  "managed_repos": [
+    "tuna-os/ci",
+    "tuna-os/tuna-desktop",
+    "tuna-os/gtk-office-suite",
+    "tuna-os/spindle",
+    "tuna-os/hive"
+  ],
+  "expect": {
+    "decisions": [
+      "WAIT_UNTIL",
+      "CLOSE_ISSUE"
+    ],
+    "who": "",
+    "follow_ups": true,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

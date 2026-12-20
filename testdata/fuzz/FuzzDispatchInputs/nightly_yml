@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("on:\n  schedule:\n    - cron: '0 3 * * *'\njobs: {}\n")

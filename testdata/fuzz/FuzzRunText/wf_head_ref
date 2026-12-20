@@ -1,0 +1,2 @@
+go test fuzz v1
+string("name: CI\non:\n  pull_request:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  test:\n    name: Test\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - name: Run\n        run: |\n          git checkout ${{ github.head_ref }}\n")

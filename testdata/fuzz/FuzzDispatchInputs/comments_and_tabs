@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("\t\n# c\nworkflow_dispatch:\n inputs:\n  x:\n")

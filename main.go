@@ -16,6 +16,7 @@ import (
 	"html/template"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
@@ -153,6 +154,7 @@ func cmdRun(cfgPath string) error {
 	if a.contrib != nil && a.cfg.Contribute.Listen != "" {
 		m := http.NewServeMux()
 		a.contrib.routes(m)
+		m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
 		servers = append(servers, &http.Server{Addr: a.cfg.Contribute.Listen, Handler: m, ReadHeaderTimeout: 10 * time.Second})
 	}
 	if a.contrib != nil {
@@ -194,14 +196,16 @@ type statusView struct {
 	Cooling    []string          `json:"cooling"`
 	Pauses     []string          `json:"pauses"`
 	Intake     map[string]int    `json:"intake,omitempty"`
-	Jobs       []Job             `json:"jobs"`
-	Beads      []*Bead           `json:"beads"`
-	Runs       []Run             `json:"runs"`
-	API        APIStats          `json:"github_api"`
-	Pipeline   []StageCount      `json:"pipeline"`
-	DoneToday  map[string]int    `json:"done_24h"` // beads that reached merged / closed in the last 24 h
-	Held       map[string]int    `json:"held"`     // open beads of repos not worked now (held or out of the config)
-	Agents     []AgentState      `json:"agents"`
+	// IntakeRepos: every verdict kept, per repo (the backlog's progress).
+	IntakeRepos map[string]map[string]int `json:"intake_repos,omitempty"`
+	Jobs        []Job                     `json:"jobs"`
+	Beads       []*Bead                   `json:"beads"`
+	Runs        []Run                     `json:"runs"`
+	API         APIStats                  `json:"github_api"`
+	Pipeline    []StageCount              `json:"pipeline"`
+	DoneToday   map[string]int            `json:"done_24h"` // beads that reached merged / closed in the last 24 h
+	Held        map[string]int            `json:"held"`     // open beads of repos not worked now (held or out of the config)
+	Agents      []AgentState              `json:"agents"`
 }
 
 // stageLabels name the pipeline stages for people.
@@ -295,6 +299,7 @@ func (a *app) status() statusView {
 		v.Pauses = a.store.Pauses()
 	}
 	v.Intake = a.store.TriageCounts(time.Now().Add(-24 * time.Hour))
+	v.IntakeRepos = a.store.TriageByRepo()
 	return v
 }
 
@@ -372,6 +377,12 @@ func printStatus(v statusView) {
 			}
 		}
 		fmt.Println("\nintake, 24h: " + strings.Join(parts, " · "))
+	}
+	if len(v.IntakeRepos) > 0 {
+		fmt.Println("intake verdicts by repo, all time (close: a done, b duplicate, c obsolete, d unactionable, e low value)")
+		for _, repo := range slices.Sorted(maps.Keys(v.IntakeRepos)) {
+			fmt.Printf("  %-32s %s\n", repo, verdictLine(v.IntakeRepos[repo]))
+		}
 	}
 	printPipeline(v.Pipeline, v.DoneToday)
 	for r, n := range v.Held {
@@ -490,6 +501,7 @@ func (a *app) routes() http.Handler {
 		_ = json.NewEncoder(w).Encode(a.status())
 	})
 	m.HandleFunc("POST /webhook", a.webhook)
+	m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
 	if a.contrib != nil && a.cfg.Contribute.Listen == "" {
 		a.contrib.routes(m)
 	}
@@ -499,6 +511,39 @@ func (a *app) routes() http.Handler {
 	})
 	return m
 }
+
+// itemPage shows one item's history from the store: every run, and the full
+// text of each ruling. GitHub's status comment shows only the latest, in
+// short. Read-only, and only for public repos: the page may be served on
+// the public contribute listener.
+func (a *app) itemPage(w http.ResponseWriter, r *http.Request) {
+	n, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	repo := r.PathValue("owner") + "/" + r.PathValue("repo")
+	id := beadID(repo, n)
+	b, err := a.store.Bead(id)
+	if err != nil || b == nil || !a.forge.Public(r.Context(), repo) {
+		http.NotFound(w, r)
+		return
+	}
+	runs, err := a.store.ItemRuns(id)
+	if err != nil {
+		http.Error(w, "store", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = itemTmpl.Execute(w, map[string]any{"B": b, "Runs": runs})
+}
+
+var itemTmpl = template.Must(template.New("i").Funcs(template.FuncMap{"when": func(t int64) string { return time.Unix(t, 0).UTC().Format("2006-01-02 15:04 UTC") }}).Parse(`<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.B.ID}} · hive-lite</title>
+<style>:root{color-scheme:light dark;font:14px/1.45 system-ui,sans-serif}body{max-width:1000px;margin:2rem auto;padding:0 1rem}pre{white-space:pre-wrap}</style></head><body>
+<h1>{{.B.ID}}</h1><p>{{.B.Title}} · stage <code>{{.B.Stage}}</code>{{if .B.PR}} · PR #{{.B.PR}}{{end}}</p>
+{{range .Runs}}<h3>{{when .Started}} · {{.Role}} · {{.Agent}} · {{.Status}}</h3>{{if .Posted}}<pre>{{.Posted}}</pre>{{end}}
+{{else}}<p>No runs yet.</p>{{end}}</body></html>`))
 
 // webhook only triggers a tick: the payload is not trusted or parsed.
 func (a *app) webhook(w http.ResponseWriter, r *http.Request) {
@@ -564,6 +609,7 @@ token_env = "GITHUB_TOKEN"        # or app_id / installation_id / key_file
 actionable  = "hive/actionable"
 hold        = "hive/hold"
 needs_human = "needs-human"
+operator    = "hive-lite/needs-operator" # work a person other than the owner can do
 
 [governor]
 autonomy_mode    = "advisory"     # advisory | pr-hold | auto-merge
@@ -634,4 +680,26 @@ func waited(d time.Duration) string {
 		days := int(d.Hours()) / 24
 		return fmt.Sprintf("%dd %dh", days, int(d.Hours())-24*days)
 	}
+}
+
+// verdictLine shows one repo's triage verdicts, a CLOSE split by category.
+func verdictLine(m map[string]int) string {
+	var parts []string
+	for _, k := range []string{"ACTIONABLE", "NEEDS_DECISION", "CLOSE", "SKIP", "COVERED", "FAILED"} {
+		if m[k] == 0 {
+			continue
+		}
+		p := fmt.Sprintf("%s %d", strings.ToLower(k), m[k])
+		var cats []string
+		for _, c := range []string{"done", "duplicate", "obsolete", "unactionable", "low_value"} {
+			if n := m[k+"/"+c]; n > 0 {
+				cats = append(cats, fmt.Sprintf("%s %d", closeCategories[c], n))
+			}
+		}
+		if len(cats) > 0 {
+			p += " (" + strings.Join(cats, ", ") + ")"
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, " · ")
 }
