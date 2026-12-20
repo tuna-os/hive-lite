@@ -1,0 +1,41 @@
+{
+ "name": "cluster-39",
+ "repo": "tuna-os/cluster",
+ "source": "https://github.com/tuna-os/cluster/issues/39",
+ "pattern": "a NEW internal service credential (random password + in-cluster Secrets, no person's account) is operator work, not the owner's (b)",
+ "issue": {
+  "number": 39,
+  "title": "Create zot build-cache push credential (zot-build-cache-htpasswd + build-cache-push Secrets)",
+  "body": "Owner step for tuna-os/cluster#31: generate a password for zot user build-cache-push. Create Secret registry-cache/zot-build-cache-htpasswd (key htpasswd, bcrypt entry) and a dockerconfigjson Secret build-cache-push in the push-pipeline namespace, either in-cluster or as SOPS-encrypted *.sops.yaml. Until both exist, the zot-build-cache pod stays pending; the node mirror is unaffected.\n\n---\n🐝 Follow-up from tuna-os/cluster#31 (filed by hive-lite decider `opus-b`).\n<!-- hive-lite:follow-up fp=tuna-os-cluster-31-73a1c29a5167 -->",
+  "author_association": "NONE",
+  "user": {
+   "login": "tuna-reef-hive[bot]"
+  }
+ },
+ "comments": [
+  {
+   "id": 7891257722,
+   "body": "**Needs a decision.** Please create the zot build-cache push credential for tuna-os/cluster#31. Generate a password for zot user build-cache-push. Then create the Secret registry-cache/zot-build-cache-htpasswd (key htpasswd, bcrypt entry) and the dockerconfigjson Secret build-cache-push in the push-pipeline namespace. Options: (1) create them in-cluster, or (2) commit them as SOPS-encrypted *.sops.yaml files through a PR. I recommend option 2. It keeps the repository the source of truth, and Flux applies the files. Never commit the plaintext password, because the repository is public. I haven't checked the repository for how this issue relates to #31, so I can't say whether the Secret names match the manifests.\n\nThis issue asks for a password to be generated and for two Secrets to be created: a bcrypt htpasswd entry for zot and a dockerconfigjson pull secret. Both involve credentials, so an agent can't do the work. The pod stays pending until they exist.\n\n---\n🐝 hive-lite triage · `claude-b` · reply here if this is wrong; a person's word wins.",
+   "user": {
+    "login": "tuna-reef-hive[bot]"
+   },
+   "author_association": "CONTRIBUTOR",
+   "created_at": "2026-12-20T17:30:43Z"
+  }
+ ],
+ "why": "triage: NEEDS_DECISION. Generate a password for zot user build-cache-push and create two Secrets in the cluster (registry-cache/zot-build-cache-htpasswd, a dockerconfigjson build-cache-push); the worker has no cluster access.",
+ "runs_used": 0,
+ "decisions_made": 0,
+ "managed_repos": [
+  "tuna-os/cluster"
+ ],
+ "expect": {
+  "decisions": [
+   "ESCALATE"
+  ],
+  "who": "operator",
+  "follow_ups": false,
+  "rationale_not_contains": [],
+  "run_workflow_not": []
+ }
+}
