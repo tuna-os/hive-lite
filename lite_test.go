@@ -5241,9 +5241,10 @@ func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
 }
 
 func TestTrimCleanupDropsPostJobLines(t *testing.T) {
-	in := "2026 build\n2026 ::error::emerge failed\n2026 ##[group]Post Run actions/checkout\n2026 x\n2026 ##[group]Post job cleanup.\n2026 y\n"
+	ts := "2026-01-01T00:00:00.0000000Z "
+	in := ts + "build\n" + ts + "::error::emerge failed\n" + ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n"
 	got := trimCleanup(in)
-	if got != "2026 build\n2026 ::error::emerge failed" {
+	if got != ts+"build\n"+ts+"::error::emerge failed" {
 		t.Fatalf("got %q", got)
 	}
 	if trimCleanup("a\nb") != "a\nb" {
@@ -5252,7 +5253,7 @@ func TestTrimCleanupDropsPostJobLines(t *testing.T) {
 }
 
 func TestTrimCleanupKeepsEarlierMentions(t *testing.T) {
-	in := "test output: Post job cleanup is mentioned here\n::error::real failure\n##[group]Post job cleanup.\nz"
+	in := "test output: Post job cleanup is mentioned here\n::error::real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nz"
 	if got := trimCleanup(in); got != "test output: Post job cleanup is mentioned here\n::error::real failure" {
 		t.Fatalf("got %q", got)
 	}
@@ -5272,7 +5273,7 @@ func jobLogForge(t *testing.T, annotations string, logOK bool) *Forge {
 				http.Error(w, "gone", 404)
 				return
 			}
-			_, _ = w.Write([]byte("build\nemerge failed\n##[group]Post job cleanup.\nnoise\n"))
+			_, _ = w.Write([]byte("build\nemerge failed\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nnoise\n"))
 		default:
 			http.NotFound(w, r)
 		}

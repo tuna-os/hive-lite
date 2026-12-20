@@ -463,7 +463,7 @@ func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int
 		// Other check apps have no job log to fetch, but may put one in
 		// the check's text: Pipelines-as-Code writes the failing step's
 		// tail there, and its details link is often not reachable.
-		return checkText(c.Output.Text, 12000)
+		return checkText(c.Output.Text, n)
 	}
 	return f.JobLog(ctx, repo, c.ID, n)
 }
@@ -506,12 +506,22 @@ func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string
 	return "Annotations:\n" + out.String() + "\nLog:\n" + l
 }
 
-// trimCleanup drops the post-job steps ("Post job cleanup", "Post Run ...")
+// isPostJobLine reports the runner's plain "Post job cleanup." header line,
+// after its RFC3339 timestamp: the runner writes no ##[group] marker for it.
+func isPostJobLine(l string) bool {
+	l = strings.TrimSpace(strings.TrimPrefix(l, "\ufeff"))
+	if i := strings.IndexByte(l, ' '); i > 0 && strings.Contains(l[:i], "T") && strings.HasSuffix(l[:i], "Z") {
+		l = l[i+1:]
+	}
+	return l == "Post job cleanup."
+}
+
+// trimCleanup drops the post-job steps ("Post job cleanup." and what follows)
 // at the end of a job log, so a tail of it reaches the failing step.
 func trimCleanup(log string) string {
 	lines := strings.Split(log, "\n")
 	for i, l := range lines {
-		if strings.Contains(l, "##[group]Post job cleanup") || strings.Contains(l, "##[group]Post Run ") {
+		if isPostJobLine(l) {
 			return strings.TrimRight(strings.Join(lines[:i], "\n"), "\n")
 		}
 	}
