@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -402,6 +403,9 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 
 // ---- governor ----
 
+// errRerunRefused: GitHub answered that the run cannot be re-run.
+var errRerunRefused = errors.New("rerun refused")
+
 // startRun carries out a RUN ruling.
 func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix()}
@@ -417,6 +421,12 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 			return fmt.Errorf("rerun %s: no finished run on %s to re-run", p.Workflow, p.Ref)
 		}
 		if err := g.forge.Rerun(ctx, d.RunID, b.Repo, run.ID); err != nil {
+			var he *HTTPError
+			if errors.As(err, &he) && he.Status == 403 && strings.Contains(he.Body, "cannot be retried") {
+				// GitHub will not re-run this run (too old, archived): a fact
+				// for the next ruling, not a failed ruling.
+				return fmt.Errorf("%w: re-run of %s was refused by GitHub: %s", errRerunRefused, p.Workflow, he.Body)
+			}
 			return fmt.Errorf("rerun %s: %w", p.Workflow, err)
 		}
 		p.RunID, p.Attempt = run.ID, run.RunAttempt+1

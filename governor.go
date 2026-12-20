@@ -737,10 +737,13 @@ func evidenceRejections(lastErr string) int {
 }
 
 // evidenceRejected: the ruling failed only because its evidence did not
-// check out (not an outage, not a bad ruling of another kind).
+// check out, or GitHub refused the re-run it asked for (not an outage, not a bad ruling of another kind).
 func evidenceRejected(err error) bool {
 	if errors.Is(err, errInfra) {
 		return false
+	}
+	if errors.Is(err, errRerunRefused) {
+		return true
 	}
 	m := err.Error()
 	return strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
