@@ -5540,3 +5540,29 @@ func TestPaCTimeoutBeforeAnyStepIsInfrastructure(t *testing.T) {
 		t.Fatalf("decider note: %s", note)
 	}
 }
+
+// Review of #112: a timed_out/cancelled PaC check with empty output never ran;
+// a step that started did; the notes read cleanly.
+func TestPaCNeverRanClassificationAndNotes(t *testing.T) {
+	mk := func(concl, title, sum string) CheckRun {
+		c := CheckRun{Name: "Pipelines as Code CI / x", Status: "completed", Conclusion: concl}
+		c.Output.Title, c.Output.Summary = title, sum
+		return c
+	}
+	if !pacNeverRan(mk("timed_out", "Failed", "")) || !pacNeverRan(mk("cancelled", "", "")) {
+		t.Fatal("empty-output timed_out/cancelled PaC check should count as never ran")
+	}
+	if pacNeverRan(mk("timed_out", "Failed", "PipelineRunTimeout\nstep-test exited with code 1")) {
+		t.Fatal("a run with a started step never ran")
+	}
+	if pacNeverRan(mk("failure", "Failed", "tests failed")) {
+		t.Fatal("plain failure")
+	}
+	c := mk("failure", "Failed", "PipelineRunTimeout")
+	if n := notPassedNote([]CheckRun{c}); !strings.Contains(n, "never ran") {
+		t.Fatalf("decider note: %s", n)
+	}
+	if strings.Contains(neverRanNote, "was it") || !strings.HasPrefix(neverRanNote, "it ") {
+		t.Fatal("note wording")
+	}
+}

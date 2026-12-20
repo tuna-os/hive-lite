@@ -703,7 +703,11 @@ func pacNeverRan(c CheckRun) bool {
 		return false
 	}
 	text := c.Output.Title + "\n" + c.Output.Summary
-	return pacTimeoutRE.MatchString(text) && !pacStepRE.MatchString(text)
+	if pacStepRE.MatchString(text) {
+		return false
+	}
+	// a timed_out or cancelled conclusion needs no wording in the output
+	return c.Conclusion != "failure" || pacTimeoutRE.MatchString(text)
 }
 
 // neverRan: every failed check is one that never ran.
@@ -757,8 +761,10 @@ func (g *Governor) retestInfra(ctx context.Context, b *Bead, pr *PRState, failed
 		return false, fmt.Sprintf("CI infrastructure: %s %s; hive-lite re-ran it %d times with /retest and it still never ran", strings.Join(names, ", "), neverRanNote, n)
 	}
 	if err := g.forge.Comment(ctx, "", b.Repo, b.PR, "/retest"); err != nil {
+		// transient: wait and try again on a later tick, not a fix round
+		// for a check that never ran
 		log.Printf("%s: /retest: %v", b.ID, err)
-		return false, ""
+		return true, ""
 	}
 	b.CIHandledSHA = infraMark(pr.Head.SHA, n+1, newest)
 	log.Printf("%s: PR #%d: PaC check never ran: /retest %d of %d", b.ID, pr.Number, n+1, maxInfraRetests)

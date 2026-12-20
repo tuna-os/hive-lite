@@ -813,7 +813,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("\n### Failing CI\nReproduce each failure here first: find the failing step in .github/workflows, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here, say which and why in the summary.\n")
 		for _, c := range fb.Checks {
 			if pacNeverRan(c) {
-				fmt.Fprintf(&s, "\nNote: %s was %s", c.Name, neverRanNote)
+				fmt.Fprintf(&s, "\nNote: %s: %s", c.Name, neverRanNote)
 				s.WriteString(": do not treat it as a failure of the change.\n")
 			}
 			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s\n%s\n", c.Name, c.Conclusion, c.Output.Title, trunc(c.Output.Summary, 3000))
