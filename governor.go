@@ -1201,6 +1201,9 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	if b.Escalated {
 		return
 	}
+	// one line per new escalation: escalations per hour are counted from
+	// the log ("needs an operator" / "needs the owner")
+	log.Printf("%s: %s: %s", b.ID, escalationLog(who), trunc(firstLine(why), 200))
 	label := g.cfg.Labels.NeedsHuman
 	if who == whoOperator {
 		label = g.cfg.Labels.Operator
@@ -1260,6 +1263,13 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	if g.cfg.mode() == "advisory" {
 		b.Escalated = false
 	}
+}
+
+func escalationLog(who string) string {
+	if who == whoOperator {
+		return "needs an operator"
+	}
+	return "needs the owner"
 }
 
 // answeredWhy starts the decider's reason when a person replied to an escalation.

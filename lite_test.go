@@ -15,6 +15,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -5792,4 +5793,43 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	if strings.Contains(sec, "find the failing step in .github/workflows") {
 		t.Fatal("still points at .github/workflows")
 	}
+}
+
+// Every new escalation is one log line naming who it is for, so escalations
+// per hour can be counted from a spoke's log; an escalation that is already
+// on the issue logs nothing more.
+func TestEscalationLogsOneLine(t *testing.T) {
+	var buf syncBuf
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	b, _ := r.a.store.Ensure("o/r", 7, "x", "u")
+	r.a.gov.escalate(context.Background(), b, "3 fix rounds did not converge (last feedback: ci)")
+	r.a.gov.escalate(context.Background(), b, "3 fix rounds did not converge (last feedback: ci)")
+	r.a.gov.escalateWith(context.Background(), &Bead{ID: "o/r#8", Repo: "o/r", Issue: 8}, whoOwner, "secret needed", "", false)
+	out := buf.String()
+	if n := strings.Count(out, "o/r#7: needs an operator: 3 fix rounds did not converge"); n != 1 {
+		t.Fatalf("%d operator lines, want 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, "o/r#8: needs the owner: secret needed") {
+		t.Fatalf("no owner line:\n%s", out)
+	}
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
