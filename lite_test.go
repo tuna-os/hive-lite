@@ -5779,3 +5779,54 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 		t.Fatal("still points at .github/workflows")
 	}
 }
+
+// Actions job logs prefix every line with a timestamp.
+func TestFailureExcerptTimestampedLog(t *testing.T) {
+	var sb strings.Builder
+	ts := func(s string) { sb.WriteString("2026-12-20T02:37:00.1234567Z " + s + "\n") }
+	for i := 0; i < 300; i++ {
+		ts(fmt.Sprintf("> Task :compile%d", i))
+	}
+	ts("* What went wrong:")
+	ts("> The following files had format violations:")
+	ts("  Run './gradlew spotlessApply' to fix all violations.")
+	ts("")
+	ts("* Try:")
+	ts("> Run with --stacktrace option to get the stack trace.")
+	for i := 0; i < 300; i++ {
+		ts(fmt.Sprintf("cleanup %d", i))
+	}
+	got := failureExcerpt(sb.String(), 2500)
+	if !strings.Contains(got, "spotlessApply") || strings.Contains(got, "--stacktrace") || len(got) > 2500 {
+		t.Fatalf("gradle block wrong (len %d):\n%s", len(got), got)
+	}
+	sb.Reset()
+	for i := 0; i < 50; i++ {
+		ts("noise")
+	}
+	ts("=== short test summary info ===")
+	ts("FAILED tests/a.py::t - boom")
+	ts("=== 1 failed in 0.1s ===")
+	ts("mid")
+	ts("after-block-line")
+	for i := 0; i < 500; i++ {
+		ts("cleanup")
+	}
+	got = failureExcerpt(sb.String(), 2500)
+	if !strings.Contains(got, "FAILED tests/a.py::t - boom") || strings.Contains(got, "after-block-line") {
+		t.Fatalf("pytest block wrong:\n%s", got)
+	}
+}
+
+func TestFailureExcerptManyMarkersWithinBudget(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&sb, "error: problem %d\n", i)
+		for j := 0; j < 6; j++ {
+			sb.WriteString("noise\n")
+		}
+	}
+	if got := failureExcerpt(sb.String(), 2500); len(got) > 2500 {
+		t.Fatalf("over budget: %d", len(got))
+	}
+}
