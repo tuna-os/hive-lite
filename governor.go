@@ -541,11 +541,29 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		b.Stage = StFixing
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
 	}
+	// ciFix hands a worker the checks that fail on the head only. A check that
+	// also fails on the PR's base is not the PR's to fix: that goes to the
+	// decider, with no round spent. Merge gating is untouched.
+	ciFix := func(failed []CheckRun) (candidate, bool) {
+		own, onBase := g.forge.splitOnBase(ctx, b.Repo, pr.Base.Ref, failed)
+		if len(onBase) > 0 && len(own) == 0 {
+			names := make([]string, len(onBase))
+			for i, c := range onBase {
+				names[i] = c.Name
+			}
+			b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
+			return g.park(ctx, b, is, pr, fmt.Sprintf("CI check %s fail on the head and also fail on %s, the PR's base branch: the PR cannot fix them", strings.Join(names, ", "), pr.Base.Ref))
+		}
+		if len(onBase) > 0 {
+			failed = own
+		}
+		return fix(&Feedback{Why: "ci", Checks: failed})
+	}
 	if conflicted(b, pr.Head.SHA) {
 		return fix(&Feedback{Why: "conflict"})
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
-		return fix(&Feedback{Why: "ci", Checks: g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names)})
+		return ciFix(g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names))
 	}
 	if b.DirectionPending {
 		return fix(&Feedback{Why: "decision", Verdict: b.Direction})
@@ -605,7 +623,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 					return candidate{}, false
 				}
 			}
-			return fix(&Feedback{Why: "ci", Checks: ci.Failed})
+			return ciFix(ci.Failed)
 		}
 		return candidate{}, false
 	}
