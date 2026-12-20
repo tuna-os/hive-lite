@@ -118,7 +118,8 @@ CREATE TABLE IF NOT EXISTS triage (
     updated TEXT NOT NULL,
     verdict TEXT NOT NULL,
     why TEXT NOT NULL DEFAULT '',
-    at INTEGER NOT NULL
+    at INTEGER NOT NULL,
+    category TEXT NOT NULL DEFAULT ''  -- a CLOSE's reason: a done, b duplicate, c obsolete, d unactionable, e low value
 );
 CREATE TABLE IF NOT EXISTS findings (
     repo TEXT NOT NULL,
@@ -211,6 +212,16 @@ func openStore(path string) (*Store, error) {
 	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
+	}
+	// columns added to tables an earlier build created
+	for _, c := range [][3]string{{"triage", "category", `TEXT NOT NULL DEFAULT ''`}} {
+		var n int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c[0], c[1]).Scan(&n)
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE ` + c[0] + ` ADD COLUMN ` + c[1] + ` ` + c[2]); err != nil {
+				return nil, fmt.Errorf("store: add %s.%s: %w", c[0], c[1], err)
+			}
+		}
 	}
 	// beads from before stage_since: the last update is the best guess
 	if _, err := db.Exec(`UPDATE beads SET stage_since = updated_at WHERE stage_since = 0`); err != nil {
