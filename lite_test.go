@@ -2295,6 +2295,10 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9104", "the owner's decision about the bot", false},
 		{"issuecomment-9104", "hive-lite's bot asked the maintainer, who approved X", false},
 		{"issuecomment-9003", "the owner decided X", false},
+		{"issuecomment-9104", `An agent's comment: "ruled, on the maintainer's behalf"`, true},
+		{"issuecomment-9104", `An agent's comment: "ruled, on the maintainer's behalf" but the maintainer approved X`, false},
+		{"issuecomment-9105", "hive-lite's earlier decision asked for maintainer approval", true},
+		{"issuecomment-9105", "hive-lite's earlier decision asked for maintainer approval, which the maintainer gave", false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
 		err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
@@ -4114,6 +4118,9 @@ func TestNonMaintainerCommentMarkedAndHinted(t *testing.T) {
 	n := rejectedNote("evidence does not check out: comment \"issuecomment-5\": the claim says a maintainer wrote it, but fizzy is none")
 	if !strings.Contains(n, "(maintainer)") {
 		t.Errorf("no hint: %s", n)
+	}
+	if !strings.Contains(n, "An agent's comment:") {
+		t.Errorf("hint does not say how to cite a bot or agent comment: %s", n)
 	}
 }
 
