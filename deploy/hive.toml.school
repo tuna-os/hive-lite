@@ -34,7 +34,7 @@ installation_id = 137498420
 key_file = "/var/home/james/.config/hive-lite/school/gh-app-key.pem"
 
 [labels]
-actionable  = "hive-lite/actionable"
+actionable  = "hive-lite/actionable"   # the feeder also admits [intake] actionable_label (default stage/010-actionable)
 hold        = "hive-lite/hold"
 needs_human = "hive-lite/needs-human"
 # the full school hive shares this App: its pause label keeps it off our PRs
