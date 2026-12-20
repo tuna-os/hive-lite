@@ -29,6 +29,10 @@ type Config struct {
 		InstallationID  int64    `toml:"installation_id"`
 		KeyFile         string   `toml:"key_file"`
 		WebhookSecret   string   `toml:"webhook_secret_env"`
+		// Pipelines-as-Code checks: the GitHub app behind them (0: recognize
+		// them by name prefix only) and the prefix of their check names.
+		PaCAppID       int64  `toml:"pac_app_id"`
+		PaCCheckPrefix string `toml:"pac_check_prefix"` // default "Pipelines as Code CI / "
 	} `toml:"forge"`
 
 	Labels struct {
@@ -95,6 +99,10 @@ type Config struct {
 		// PostReviews: "final" posts the reviewer's verdict once, when it
 		// approves or when the bead escalates; "all" posts every verdict.
 		PostReviews string `toml:"post_reviews"`
+		// ProbeAfter: a cooldown with more than this left gets a probe about
+		// hourly ("Reply with exactly: OK"); a success clears it. A Go
+		// duration, default "2h"; a huge value turns probing off.
+		ProbeAfter string `toml:"probe_after"`
 	} `toml:"governor"`
 
 	// Roles name agents in fallback order.
@@ -339,6 +347,9 @@ func (c *Config) defaults() {
 		f.BaseURL = "https://api.github.com"
 	}
 	f.BaseURL = strings.TrimRight(f.BaseURL, "/")
+	if f.PaCCheckPrefix == "" {
+		f.PaCCheckPrefix = defaultPaCPrefix
+	}
 	if f.GitURL == "" {
 		f.GitURL = "https://github.com"
 	}
@@ -374,6 +385,9 @@ func (c *Config) defaults() {
 	}
 	if g.RunTimeoutSec <= 0 {
 		g.RunTimeoutSec = 600
+	}
+	if g.ProbeAfter == "" {
+		g.ProbeAfter = "2h"
 	}
 	if g.IdleTimeoutSec == 0 {
 		g.IdleTimeoutSec = 120
@@ -572,6 +586,14 @@ func (c *Config) validate() error {
 
 func (c *Config) runTimeout() time.Duration {
 	return time.Duration(c.Governor.RunTimeoutSec) * time.Second
+}
+
+// probeAfter is the cooldown length that earns a probe; a bad value is the default.
+func (c *Config) probeAfter() time.Duration {
+	if d, err := time.ParseDuration(c.Governor.ProbeAfter); err == nil && d > 0 {
+		return d
+	}
+	return 2 * time.Hour
 }
 
 func (c *Config) mode() string { return c.Governor.AutonomyMode }

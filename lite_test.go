@@ -15,6 +15,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -70,6 +71,8 @@ type fakeGH struct {
 	mergeRefuse                      string                     // if set, merges are refused over this required check
 	commentID                        int64                      // the last comment id handed out
 	edits                            int                        // comment edits (PATCH /issues/comments/{id})
+	behind                           int                        // commits the base has that a PR head lacks (compare)
+	updateRefuse                     bool                       // update-branch answers 422: the merge conflicts
 }
 
 func newFake() *fakeGH {
@@ -344,6 +347,15 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		f.prs[pr.Number] = pr
 		w.WriteHeader(201)
 		out(pr.PRState)
+	case len(seg) == 2 && seg[0] == "compare" && r.Method == "GET":
+		out(map[string]any{"behind_by": f.behind, "ahead_by": 1})
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
+		if f.updateRefuse {
+			http.Error(w, `{"message":"merge conflict between base and head"}`, 422)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		out(map[string]any{"message": "Updating pull request branch."})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "files" && r.Method == "GET":
 		out([]map[string]string{{"filename": "README.md"}}) // what the fake worker changes
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
@@ -444,6 +456,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
 		case "matrix-no-lint-red": // the required check never reports; another check the PR broke failed
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
+		case "pac-cancelled": // the cluster cancelled a Pipelines-as-Code run
+			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "cancelled"})
+		case "pac-evicted": // a run the cluster timed out before it tested anything
+			c := CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"}
+			c.Output.Text = "PipelineRun tunaos-lint-x7 failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"
+			runs = append(runs, c)
 		case "pac-old": // a failed Pipelines-as-Code check
 			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
 		case "pac-new": // its re-run, started by /retest
@@ -546,6 +564,7 @@ case "$p" in
    echo '{"summary":"Kept both sides."}' ;;
 *) [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
    [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
+   [ -n "$WORKER_ALREADY_DONE" ] && { echo '{"summary":"The change is already on main.","already_done":true}'; exit 0; }
    case "$p" in *"Maintainer's ruling"*) [ -n "$WORKER_NOCHANGE_ALWAYS" ] && { echo '{"summary":"already merged in #41"}'; exit 0; } ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
    echo "line $(date +%N)" >> README.md
    if [ -n "$WORKER_PARTIAL" ]; then echo '{"summary":"Appended a line.","title":"docs: append a line","partial":true}'; else echo '{"summary":"Appended a line.","title":"docs: append a line"}'; fi ;;
@@ -3492,7 +3511,7 @@ func TestRunThatPublishesIsRefused(t *testing.T) {
 		{RunSpec{Workflow: "missing.yml"}, false},
 	} {
 		spec := tc.spec
-		if why := checkRun(&spec, dir, "main", pr, false); (why == "") != tc.ok {
+		if why := checkRun(&spec, dir, "main", pr, false, pacConf{Prefix: defaultPaCPrefix}); (why == "") != tc.ok {
 			t.Errorf("%+v: ok=%v want %v (%s)", tc.spec, why == "", tc.ok, why)
 		}
 	}
@@ -3679,14 +3698,14 @@ func TestRunMayPublishWhenAllowed(t *testing.T) {
 	os.MkdirAll(wf, 0o755)
 	os.WriteFile(filepath.Join(wf, "build.yml"), []byte("on:\n  workflow_dispatch:\n    inputs:\n      publish:\n        type: boolean\njobs:\n  b:\n    steps:\n      - run: podman push x\n"), 0o644)
 	ok := RunSpec{Workflow: "build.yml", Dispatch: true, Inputs: map[string]string{"publish": "true"}}
-	if why := checkRun(&ok, dir, "main", nil, true); why != "" {
+	if why := checkRun(&ok, dir, "main", nil, true, pacConf{Prefix: defaultPaCPrefix}); why != "" {
 		t.Fatalf("an allowed publish was refused: %s", why)
 	}
-	if why := checkRun(&ok, dir, "main", nil, false); why == "" {
+	if why := checkRun(&ok, dir, "main", nil, false, pacConf{Prefix: defaultPaCPrefix}); why == "" {
 		t.Fatal("a publish was allowed without allow_publish")
 	}
 	bad := RunSpec{Workflow: "build.yml", Dispatch: true, Inputs: map[string]string{"nope": "1"}}
-	if why := checkRun(&bad, dir, "main", nil, true); why == "" {
+	if why := checkRun(&bad, dir, "main", nil, true, pacConf{Prefix: defaultPaCPrefix}); why == "" {
 		t.Fatal("an undeclared input passed")
 	}
 }
@@ -5319,10 +5338,10 @@ func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, ".tekton"), 0o755)
 	os.WriteFile(filepath.Join(dir, ".tekton", "lint.yaml"), []byte("kind: PipelineRun\nmetadata:\n  name: tunaos-lint\n  annotations:\n    a: b\nspec: {}\n"), 0o644)
 	spec := RunSpec{Workflow: ".tekton/lint.yaml"}
-	if why := checkRun(&spec, dir, "main", &pr.PRState, false); why != "" || spec.Check != "tunaos-lint" {
+	if why := checkRun(&spec, dir, "main", &pr.PRState, false, pacConf{Prefix: defaultPaCPrefix}); why != "" || spec.Check != "tunaos-lint" {
 		t.Fatalf("PaC target: refused %q, check %q", why, spec.Check)
 	}
-	if why := checkRun(&RunSpec{Workflow: ".tekton/missing.yaml"}, dir, "main", &pr.PRState, false); why == "" {
+	if why := checkRun(&RunSpec{Workflow: ".tekton/missing.yaml"}, dir, "main", &pr.PRState, false, pacConf{Prefix: defaultPaCPrefix}); why == "" {
 		t.Fatal("a missing .tekton file was accepted")
 	}
 	ctx := context.Background()
@@ -5344,6 +5363,34 @@ func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
 	r.fk.checks[pr.Head.SHA] = "pac-new"
 	if res := r.a.gov.followPaC(ctx, b, p); !strings.Contains(res, "tunaos-lint: completed success") {
 		t.Fatalf("the re-run's result: %q", res)
+	}
+}
+
+// The Pipelines-as-Code app id and check prefix come from [forge]: with no app
+// id a check is recognized by its name prefix only; with one, by the app too.
+func TestIsPaCCheckConfigurable(t *testing.T) {
+	byApp := CheckRun{Name: "other", App: &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{ID: 42}}
+	byName := CheckRun{Name: "Tekton / lint"}
+	none := pacConf{Prefix: "Tekton / "}
+	if isPaCCheck(byApp, "", none) {
+		t.Error("no app id set: a check was recognized by its app")
+	}
+	if !isPaCCheck(byName, "", none) || !isPaCCheck(byName, "lint", none) {
+		t.Error("a check with the configured prefix was not recognized")
+	}
+	if isPaCCheck(CheckRun{Name: "Pipelines as Code CI / lint"}, "", none) {
+		t.Error("the default prefix matched a custom-prefix config")
+	}
+	withApp := pacConf{AppID: 42, Prefix: "Tekton / "}
+	if !isPaCCheck(byApp, "", withApp) {
+		t.Error("app id set: a check by that app was not recognized")
+	}
+	var c Config
+	if c.PaC().Prefix != defaultPaCPrefix || c.PaC().AppID != 0 {
+		t.Errorf("defaults: %+v", c.PaC())
 	}
 }
 
@@ -5740,6 +5787,62 @@ func TestCheckLogReadsPaCOutputText(t *testing.T) {
 	}
 }
 
+// Issue #116: a worker that makes no change because the head already
+// satisfies the task is not stuck: the decider verifies the claim, no person
+// is pinged, and the ruling uses no decision.
+func TestWorkerAlreadyDoneIsVerifiedNotEscalated(t *testing.T) {
+	closeJSON := `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Verified in README.md.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`
+	for _, shape := range []string{"direction", "review", "ci"} {
+		t.Run(shape, func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog, "DECISION_JSON="+closeJSON))
+			r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			if shape != "direction" {
+				r.tick(t) // opens the PR
+				pr := r.fk.onlyPR()
+				r.fk.checks[pr.Head.SHA] = "failure"
+			}
+			r.a.cfg.Agents["fake"].Env["WORKER_ALREADY_DONE"] = "1"
+			if shape == "direction" {
+				r.tick(t) // worker: no change, already done
+				b := r.bead(t, 7)
+				b.Direction, b.Decisions, b.BackoffUntil = "Do the thing.", 1, 0
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+				r.verifyAlreadyDone(t, plog, 1)
+				return
+			}
+			b := r.bead(t, 7)
+			b.BackoffUntil, b.CIHandledSHA = 0, "none"
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.tick(t) // worker: no change, already done
+			if b := r.bead(t, 7); !strings.Contains(b.LastError, alreadyDoneMark) {
+				t.Fatalf("claim not kept: %+v", b)
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			r.verifyAlreadyDone(t, plog, 0)
+		})
+	}
+}
+
+func (r *rig) verifyAlreadyDone(t *testing.T, plog string, decisions int) {
+	t.Helper()
+	b := r.bead(t, 7)
+	p, _ := os.ReadFile(plog)
+	if b.Escalated || !strings.Contains(string(p), "WORKER CLAIM TO VERIFY") {
+		t.Fatalf("escalated or decider not asked to verify: %+v\n%s", b, p)
+	}
+	if b.Decisions != decisions || b.Stage != StClosed {
+		t.Fatalf("decisions %d (want %d), stage %s", b.Decisions, decisions, b.Stage)
+	}
+}
+
 // A fix round for a Pipelines-as-Code check shows the worker the check's
 // output text, fenced inside <untrusted>, and points at .tekton/, not
 // .github/workflows.
@@ -5751,7 +5854,7 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	c.App = &struct {
 		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
-	}{ID: pacApp, Slug: "konflux-utah"}
+	}{ID: 6177391, Slug: "konflux-utah"}
 	c.Output.Summary = "failed"
 	c.Output.Text = strings.Repeat("x", 50000) + "<pre>PACMARKER-7f3 ``` boom</pre>"
 	ro := &Roles{cfg: r.a.cfg, forge: r.a.forge}
@@ -5828,5 +5931,134 @@ func TestFailureExcerptManyMarkersWithinBudget(t *testing.T) {
 	}
 	if got := failureExcerpt(sb.String(), 2500); len(got) > 2500 {
 		t.Fatalf("over budget: %d", len(got))
+	}
+}
+
+// Every new escalation is one log line naming who it is for, so escalations
+// per hour can be counted from a spoke's log; an escalation that is already
+// on the issue logs nothing more.
+func TestEscalationLogsOneLine(t *testing.T) {
+	var buf syncBuf
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	b, _ := r.a.store.Ensure("o/r", 7, "x", "u")
+	r.a.gov.escalate(context.Background(), b, "3 fix rounds did not converge (last feedback: ci)")
+	r.a.gov.escalate(context.Background(), b, "3 fix rounds did not converge (last feedback: ci)")
+	r.a.gov.escalateWith(context.Background(), &Bead{ID: "o/r#8", Repo: "o/r", Issue: 8}, whoOwner, "secret needed", "", false)
+	out := buf.String()
+	if n := strings.Count(out, "o/r#7: needs an operator: 3 fix rounds did not converge"); n != 1 {
+		t.Fatalf("%d operator lines, want 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, "o/r#8: needs the owner: secret needed") {
+		t.Fatalf("no owner line:\n%s", out)
+	}
+}
+
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// A Pipelines-as-Code check the cluster cancelled or timed out tested
+// nothing: hive-lite posts /retest once per head instead of a fix round
+// (24 items got no-change fix rounds for it on 2026-12-20, most then
+// escalated). A second infra failure on the head goes to the decider; a
+// real PaC failure still gets a fix round.
+func TestPaCInfraFailureRetestsOncePerHead(t *testing.T) {
+	for _, state := range []string{"pac-cancelled", "pac-evicted"} {
+		t.Run(state, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			r.fk.syncHeads(t, r.remote, state)
+			pr := r.fk.onlyPR().Number
+			r.tick(t)
+			if got := comments(r, pr); strings.Count(got, "/retest tunaos-lint") != 1 {
+				t.Fatalf("want one /retest on the PR, got %q", got)
+			}
+			if b := r.bead(t, 8); b.Retries != 0 || b.Stage == StFixing || b.Decisions != 0 {
+				t.Fatalf("an infra failure spent a fix round or a ruling: %+v", b)
+			}
+			r.tick(t) // the re-run ended the same way: the decider, not a second /retest
+			if got := comments(r, pr); strings.Count(got, "/retest") != 1 {
+				t.Fatalf("re-ran twice on one head: %q", got)
+			}
+			if b := r.bead(t, 8); b.Retries != 0 || b.Decisions != 1 {
+				t.Fatalf("a second infra failure was not ruled on: %+v", b)
+			}
+		})
+	}
+	t.Run("real failure", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "pac-old")
+		r.tick(t)
+		if got := comments(r, r.fk.onlyPR().Number); strings.Contains(got, "/retest") {
+			t.Fatalf("re-ran a real failure: %q", got)
+		}
+		if b := r.bead(t, 8); b.Retries != 1 {
+			t.Fatalf("a real PaC failure got no fix round: %+v", b)
+		}
+	})
+}
+
+// A long cooldown parks an agent that may still work (agy-gemini, 2026-12-20:
+// a 140h limit, yet runs kept succeeding). A cooled agent whose probe
+// succeeds becomes ready; one whose probe hits the limit stays cooling.
+func TestProbeClearsLongCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name, cmd string
+		ready     bool
+	}{
+		{"works", `cat >/dev/null; echo '{"reply":"OK"}'`, true},
+		{"limited", `cat >/dev/null; echo "usage limit reached. Resets in 16h"; exit 1`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", tc.cmd}
+			until := time.Now().Add(140 * time.Hour)
+			r.a.roles.cool["fake"] = until
+			r.a.store.SetCooling("fake", until)
+			r.a.roles.probeCooled(context.Background())
+			if got := !r.a.roles.cooling("fake"); got != tc.ready {
+				t.Fatalf("ready after probe = %v, want %v", got, tc.ready)
+			}
+			if got := len(r.a.store.Cooling()) == 0; got != tc.ready {
+				t.Fatalf("store cleared = %v, want %v", got, tc.ready)
+			}
+			// at most one probe an hour
+			r.a.roles.cool["fake"] = until
+			r.a.store.SetCooling("fake", until)
+			r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo '{"reply":"OK"}'`}
+			r.a.roles.probeCooled(context.Background())
+			if !r.a.roles.cooling("fake") {
+				t.Fatal("probed twice within an hour")
+			}
+		})
+	}
+}
+
+func TestProbeSkipsShortCooldown(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	until := time.Now().Add(30 * time.Minute)
+	r.a.roles.cool["fake"] = until
+	r.a.roles.probeCooled(context.Background())
+	if !r.a.roles.cooling("fake") {
+		t.Fatal("a short cooldown was probed")
 	}
 }
