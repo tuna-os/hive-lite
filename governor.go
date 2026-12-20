@@ -1533,7 +1533,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 			if errors.Is(err, errGuarded) {
 				// a guarded PR is the owner's to merge: asking again repeats the MERGE
 				b.DecideWhy = ""
-				g.escalateWith(ctx, b, whoOwner, b.LastError, "")
+				g.escalateWith(ctx, b, whoOwner, b.LastError, "", false)
 			} else if b.Decisions >= g.cfg.Governor.MaxDecisions {
 				b.DecideWhy = ""
 				g.escalate(ctx, b, b.LastError)
@@ -1860,7 +1860,7 @@ func (g *Governor) guarded(ctx context.Context, b *Bead, pr *PRState, hit string
 		b.DecideWhy = why + ". If the issue's done-when does not need that change, DIRECT the worker to drop it so the rest can merge; if it does, ESCALATE to the owner, who merges guarded paths himself."
 		return
 	}
-	g.escalateWith(ctx, b, whoOwner, why+"; the owner reviews and merges it", "")
+	g.escalateWith(ctx, b, whoOwner, why+"; the owner reviews and merges it", "", false)
 }
 
 // errGuarded: a MERGE ruling on a PR that only the owner may merge.
