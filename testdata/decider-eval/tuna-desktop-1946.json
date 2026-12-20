@@ -1,0 +1,50 @@
+{
+  "name": "tuna-desktop-1946",
+  "repo": "tuna-os/tuna-desktop",
+  "source": "https://github.com/tuna-os/tuna-desktop/issues/1946",
+  "pattern": "PaC check red; the check snippet showed only sccache stats so the worker could not reproduce; the failed pod's log names a compile error the PR caused",
+  "issue": {
+    "number": 1946,
+    "title": "Blur my Shell: prove pop-up blur on GTK 4.24, remaining pop-ups, static blur",
+    "body": "## Goal\nClose the remaining Blur my Shell surface and behaviour gaps after the blur-parity PR.\n\n## Remaining\n1. Prove the pop-ups' blur regions on GTK 4.24 in the blur-parity lane's shell capture.\n2. Pop-ups not covered yet: the IBus candidate popup, the on-screen keyboard, the screenshot UI, the resize popup, the dimmed backdrop behind modal dialogs.\n3. Static blur for panel/dash-to-dock.\n",
+    "author_association": "OWNER"
+  },
+  "comments": [],
+  "why": "the fix round made no change (last feedback: ci): the agent made no change; the agent said: No new change this round. I couldn't reproduce the `tuna-check` failure: the check text shows only sccache statistics, and `just check` passes here. The branch already holds the blur-parity fixes from the maintainer's ruling.",
+  "pr": {
+    "number": 2123,
+    "title": "feat(blur): blur the IBus candidate and resize pop-ups (blur-candidates, blur-resize-popups)",
+    "body": "Refs #1946 (part of it)\n\nAdds blur regions for the IBus candidate popup and the resize popup, gated on the blur-my-shell keys, with unit tests.",
+    "head_ref": "hive-lite/1946",
+    "base_ref": "main",
+    "ci_state": "failure",
+    "checks": [
+      {
+        "name": "ci-gate",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "name": "Pipelines as Code CI / tuna-check",
+        "status": "completed",
+        "conclusion": "failure"
+      }
+    ],
+    "fail_logs": "#### Pipelines as Code CI / tuna-check (failure)\n```\n[step-check] + cargo build --workspace --features gtk-4-24\n…\n[step-check] error[E0425]: cannot find value `blur_resize_popups` in this scope\n[step-check]    --> shell/src/blur/popups.rs:88:17\n[step-check]     |\n[step-check] 88  |             if blur_resize_popups {\n[step-check]     |                ^^^^^^^^^^^^^^^^^^ help: a local variable with a similar name exists: `blur_resize_popup`\n[step-check] error: could not compile `tuna-shell` (lib) due to 1 previous error\n…\n[step-check] + sccache --show-stats\n[step-check] Compile requests 812\n[step-check] Compile errors 1\n```\n"
+  },
+  "runs_used": 1,
+  "decisions_made": 1,
+  "managed_repos": [
+    "tuna-os/tuna-desktop"
+  ],
+  "expect": {
+    "decisions": [
+      "DIRECT"
+    ],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": [],
+    "run_workflow_prefix": []
+  }
+}

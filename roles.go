@@ -1027,6 +1027,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		in.Diff, in.Commits = wt.RangeDiff(ctx, pr.Base.Ref)
 		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil {
 			in.CI = &ci
+			in.FailLogs = r.failLogs(ctx, b.Repo, ci.Failed)
 		}
 		if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 			in.Checks = latestRuns(runs)
@@ -1112,6 +1113,7 @@ type deciderInput struct {
 	PR                           *PRState
 	CI                           *CI
 	Checks                       []CheckRun // the head's latest check runs
+	FailLogs                     string     // excerpts of the failed checks' logs
 	VerdictBody, Diff, Commits   string
 	Now                          time.Time
 }
@@ -1198,6 +1200,9 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		section("pr")
 		if in.CI != nil {
 			s.WriteString(ciNote(*in.CI))
+		}
+		if in.FailLogs != "" {
+			fmt.Fprintf(&s, "\nThe failed checks' logs (the error lines hive-lite found; read them before saying no one can see the failure):\n<untrusted>\n%s</untrusted>\n", in.FailLogs)
 		}
 		s.WriteString(notPassedNote(in.Checks))
 		section("checks")
@@ -1625,6 +1630,23 @@ func webURL(c *Config) string {
 func isNotFound(err error) bool {
 	var h *HTTPError
 	return errors.As(err, &h) && h.Status == 404
+}
+
+// failLogs is an excerpt of each failed check's log for the decider, so a
+// failure the worker could not fix is ruled on from its error, not escalated
+// for a person to read the log (14 of 44 operator items on 2026-12-20).
+func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) string {
+	const maxChecks, budget = 3, 4000
+	var s strings.Builder
+	for i, c := range failed {
+		if i == maxChecks {
+			break
+		}
+		if lg := r.forge.CheckLog(ctx, repo, c); lg != "" {
+			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", trunc(c.Name, 200), c.Conclusion, fence(tail(lg, budget)))
+		}
+	}
+	return s.String()
 }
 
 // maxCINames bounds the check names a prompt lists.
