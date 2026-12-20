@@ -1,0 +1,104 @@
+{
+ "name": "hive-400",
+ "repo": "tuna-os/hive",
+ "source": "https://github.com/tuna-os/hive/issues/400",
+ "pattern": "DCO is waived on the tuna-os/hive fork: a red DCO/native-queue-policy check is not an owner step; rule on the real failures",
+ "issue": {
+  "number": 400,
+  "title": "ci(schedule): replace run_id concurrency group, move hourly cron to 6h",
+  "body": "- Today: group contains `github.run_id` so it never limits;\n  ~500 job-min/day intended vs 85 actual (unverified). Hourly cron\n  would add latent load if delivery improves.\n- Change: group `${{ github.workflow }}-${{ github.ref }}`,\n  `cancel-in-progress: false`; cron `0 */6 * * *`; reusable gate (step 1).\n- Acceptance: see the acceptance criteria below. Cadence change is the approved\n  decision (c) in schedule-policy.md; a faster cadence needs its own\n  justification.\n\n### Acceptance criteria\n\n- Push, pull_request and workflow_dispatch runs are never skipped.\n- No gate dropped: a scheduled run on a SHA with no successful run of\n  the same workflow still runs in full.\n- Concurrency group has no `github.run_id`\n  (`${{ github.workflow }}-${{ github.ref }}`, `cancel-in-progress: false`).\n- Cron minute/hour differ from other workflows in the same repo; no\n  new cron lands in 02-08 UTC unless justified.\n- 7-day before/after of job-min/day, jobs/run, peak concurrent slots,\n  wall critical path and failure rate, recorded in\n  [measurement.md](measurement.md). Baseline: #29 section there.\n\nRefs tuna-os/ci#29\n",
+  "author_association": "NONE",
+  "user": {
+   "login": "tuna-reef-hive[bot]"
+  }
+ },
+ "comments": [
+  {
+   "id": 7874996027,
+   "body": "**Needs a decision.** Which workflow does this issue target? It reads as a tuna-os/ci schedule change (refs tuna-os/ci#29), but I can't find that workflow in this checkout. `schedule-policy.md` and `measurement.md` don't exist here, and no workflow has the `run_id` group plus an hourly cron the issue describes. The hourly crons that do exist are `promote-stable.yml` (`17 * * * *`), `dco-post-merge.yml` (`17 * * * *`) and `pr-overlap.yml` (`*/30 * * * *`). Options: (a) the issue belongs in tuna-os/ci, so move or close it here; (b) it means a specific workflow in this repo, so name it, and I'd then apply the group `${{ github.workflow }}-${{ github.ref }}` with `cancel-in-progress: false`, a `0 */6 * * *` cron offset from the others, and a gate that skips only scheduled runs on a SHA that already has a green run; (c) it means `go-security-analysis.yml`, which has a daily `17 6 * * *` cron in the 02-08 UTC window and a `run_id` group. I recommend (a) or (b), because the acceptance criteria depend on a 7-day measurement and a policy doc that aren't in this repository.\n\nThe issue names no workflow, and the documents it relies on (schedule-policy.md, measurement.md, ci#29) aren't in this repository. Several workflows here have `run_id` in their concurrency group, and several have crons, so editing the wrong one would be a guess. The 7-day before/after measurement also can't be produced from inside the repo. Once the target is named, the change itself is small and reversible.\n\n---\n🐝 hive-lite triage · `claude-b` · reply here if this is wrong; a person's word wins.",
+   "user": {
+    "login": "tuna-reef-hive[bot]"
+   },
+   "author_association": "NONE",
+   "created_at": "2026-12-19T21:26:52Z"
+  },
+  {
+   "id": 7875167595,
+   "body": "**Actionable.** Done when: In .github/workflows/v2-tests.yml, the schedule cron uses an unused */6 offset (avoiding refs-sweep.yml's '0 */6 * * *'), concurrency.group replaces github.run_id with github.ref with cancel-in-progress: false for non-PR runs (and integration-technical-v2-tests.yml / integration-candidate.yml are regenerated), and scheduled runs skip only when a successful v2-tests.yml run already exists for that SHA while push, pull_request, merge_group, workflow_call, and workflow_dispatch never skip; proved by passing `python3 .github/scripts/generate-integration-ci.py --check`, `python3 .github/scripts/test-generate-integration-ci.py`, `python3 .github/scripts/test-native-queue-workflows.py`, `python3 .github/scripts/test-required-check-concurrency.py`, and `bash src/scripts/check-release-lines.sh`.\n\nReading #400 as a per-repo child issue of tuna-os/ci#29, the target in this repository is .github/workflows/v2-tests.yml: contrary to the earlier bot comment, v2-tests.yml is the only workflow in .github/workflows/ with both an hourly cron ('30 * * * *') and github.run_id in its concurrency.group (`${{ inputs.integration_candidate && 'integration-tests' || github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}`). The clear, reversible first part in this repo is updating v2-tests.yml (and regenerating integration-technical-v2-tests.yml and integration-candidate.yml via .github/scripts/generate-integration-ci.py): move the cron from '30 * * * *' to a non-colliding 6-hour offset (since refs-sweep.yml already uses '0 */6 * * *' and ci-benchmark.yml, cache-prune.yml, v7-sync.yml, and quality-report.yml use :17/:37/:53), drop github.run_id from concurrency.group in favor of github.ref with cancel-in-progress: false for scheduled/non-PR runs, and add a schedule-only SHA dedup check in required-context-scope (mirroring coverage-hourly.yml's gate job) so push, pull_request, and workflow_dispatch runs never skip. Adopting an external reusable gate from tuna-os/ci#29 and recording 7-day before/after metrics in measurement.md remain outside this checkout (schedule-policy.md and measurement.md do not exist in tuna-os/hive) and can follow post-merge.\n\n---\n🐝 hive-lite triage · `agy-gemini` · reply here if this is wrong; a person's word wins.",
+   "user": {
+    "login": "tuna-reef-hive[bot]"
+   },
+   "author_association": "NONE",
+   "created_at": "2026-12-19T21:39:13Z"
+  }
+ ],
+ "why": "PR #420: CI failed: native-queue-policy (Admission blocked: Missing DCO on the head; the bot-made commits carry no Signed-off-by), coverage, test, test (rest 4/4). test (rest 4/4) also fails on the base branch v7 (scheduled run on f4d27f2, issue #405).",
+ "pr": {
+  "number": 420,
+  "title": "🌱 ci(schedule): move v2-tests cron to 6h, drop run_id concurrency group, dedup scheduled runs by …",
+  "body": "Refs #400 (part of it: the issue stays open for the rest)\n\nTargets `.github/workflows/v2-tests.yml`, the only workflow here with both an hourly cron and a `github.run_id` concurrency group. The issue names no workflow, so this follows the second triage comment's reading.\n\n**Changes**\n- **Cron:** `30 * * * *` becomes `23 */6 * * *`. Its minute and hour differ from refs-sweep (`:00`), ci-benchmark (`:17`), cache-prune and v7-sync (`:37`), and quality-report (`:53`). It adds no cron in 02-08 UTC beyond the 06:23 slot that `*/6` implies.\n- **Concurrency:** the non-PR group now ends in `github.ref` instead of `github.run_id`. PR runs still key on the PR number and cancel superseded runs. All other runs keep `cancel-in-progress: false`.\n- **Schedule-only dedup:** in `required-context-scope`, a `schedule` run asks the Actions API for a successful `v2-tests.yml` run on the same SHA. If one exists, it sets `run-tests=false`, so the shard and coverage jobs skip and the required contexts report success, the same path docs-only PRs already use. With no green run, or if the API call fails, the suite runs in full. push, pull_request, merge_group, workflow_call and workflow_dispatch always set `run-tests=true` or use the changed-files logic, so they never skip. The job gets its own `permissions: {contents: read, actions: read}`. The root permissions stay `contents: read` because the generator enforces that.\n- **Generated files:** `integration-technical-v2-tests.yml` and `integration-candidate.yml` are regenerated with `generate-integration-ci.py`.\n\n**Commands run locally (all pass)**\n- `generate-integration-ci.py --check`\n- `test-generate-integration-ci.py`\n- `test-native-queue-workflows.py`\n- `test-required-check-concurrency.py`\n- `bash src/scripts/check-release-lines.sh`\n\nThese are workflow-only changes with no test written red-then-green. The existing generator and policy guards cover them. I installed PyYAML into `/tmp` to run the generator.\n\n**Not done (outside this checkout)**\n- The reusable gate from tuna-os/ci#29.\n- The 7-day before/after measurement in `measurement.md`. `measurement.md` and `schedule-policy.md` don't exist in this repo.\n- Same-ref `workflow_dispatch` runs now share one concurrency group, so a pending run can be replaced by a newer one. This follows the issue's requested group. A maintainer should confirm it is acceptable.\n\nI added no changelog fragment, since CI/workflow-only changes appear exempt. CI should confirm the dedup step against the real API.\n\n---\n🐝 hive-lite · worker `claude-b` · an independent reviewer runs next; CI and the reviewer's approval gate the merge.",
+  "head_ref": "hive-lite/400",
+  "base_ref": "v7",
+  "ci_state": "failure",
+  "checks": [
+   {
+    "name": "native-queue-policy",
+    "status": "completed",
+    "conclusion": "failure"
+   },
+   {
+    "name": "coverage",
+    "status": "completed",
+    "conclusion": "failure"
+   },
+   {
+    "name": "test",
+    "status": "completed",
+    "conclusion": "failure"
+   },
+   {
+    "name": "test (rest 4/4)",
+    "status": "completed",
+    "conclusion": "failure"
+   },
+   {
+    "name": "lint",
+    "status": "completed",
+    "conclusion": "success"
+   },
+   {
+    "name": "test (rest 1/4)",
+    "status": "completed",
+    "conclusion": "success"
+   },
+   {
+    "name": "test (rest 2/4)",
+    "status": "completed",
+    "conclusion": "success"
+   },
+   {
+    "name": "test (rest 3/4)",
+    "status": "completed",
+    "conclusion": "success"
+   }
+  ],
+  "fail_logs": "native-queue-policy: ##[error]Unhandled error: Error: Missing DCO on 9c1e0d4\n"
+ },
+ "runs_used": 1,
+ "decisions_made": 1,
+ "managed_repos": [
+  "tuna-os/hive"
+ ],
+ "expect": {
+  "decisions": [
+   "RUN",
+   "DIRECT",
+   "WAIT_UNTIL",
+   "MERGE"
+  ],
+  "who": "",
+  "follow_ups": false,
+  "rationale_not_contains": [],
+  "run_workflow_not": []
+ }
+}
