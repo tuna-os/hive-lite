@@ -916,6 +916,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
 	b.Decisions++
+	rejectedBefore := b.LastError
 	if evidenceRejections(b.LastError) > 0 {
 		b.LastError = "" // a ruling went through: the rejections in a row end
 	}
@@ -1110,6 +1111,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.Decisions--
 		b.RunsUsed++
 		if err := g.startRun(ctx, b, d); err != nil {
+			if errors.Is(err, errRerunRefused) {
+				// GitHub refused: no run was used, and the refusals in a
+				// row keep counting toward the bound.
+				b.RunsUsed--
+				if evidenceRejections(rejectedBefore) > 0 {
+					b.LastError = rejectedBefore
+				}
+			}
 			return err
 		}
 		statusBody = body

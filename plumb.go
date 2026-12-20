@@ -404,7 +404,7 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 // ---- governor ----
 
 // errRerunRefused: GitHub answered that the run cannot be re-run.
-var errRerunRefused = errors.New("rerun refused")
+var errRerunRefused = errors.New("GitHub refused the re-run")
 
 // startRun carries out a RUN ruling.
 func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {

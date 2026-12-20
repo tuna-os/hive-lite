@@ -3813,14 +3813,26 @@ func TestRefusedRerunCostsNoRulingAndIsToldToTheDecider(t *testing.T) {
 	r.clearBackoff(t)
 	r.tick(t) // decider: RUN rerun, refused
 	b := r.bead(t, 7)
-	if b.Decisions != 0 || b.Escalated || b.Plumb != "" || b.DecideWhy == "" || !strings.Contains(b.LastError, "re-run of check.yml was refused by GitHub") {
+	if b.RunsUsed != 0 || b.Decisions != 0 || b.Escalated || b.Plumb != "" || b.DecideWhy == "" || !strings.Contains(b.LastError, "re-run of check.yml was refused by GitHub") {
 		t.Fatalf("a refused re-run was counted or lost: %+v", b)
 	}
 	r.clearBackoff(t)
 	r.tick(t)
 	p, _ := os.ReadFile(log)
-	if !strings.Contains(string(p), "re-run of check.yml was refused by GitHub") || !strings.Contains(string(p), "ESCALATE") {
+	if !strings.Contains(string(p), "that run cannot be re-run") || !strings.Contains(string(p), "Asking for the same re-run again will be refused again") {
 		t.Fatalf("the decider was not told its re-run was refused: %.2000s", p)
+	}
+	// the decider keeps ruling the same re-run: the refusals in a row are
+	// counted, no run is used, and the third reaches a person.
+	b = r.bead(t, 7)
+	if b.Escalated || !strings.HasPrefix(b.LastError, "decider: evidence rejected (2)") || b.RunsUsed != 0 || b.Decisions != 0 {
+		t.Fatalf("second refusal not counted in a row: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if !b.Escalated || b.RunsUsed != 0 || b.Decisions != 0 {
+		t.Fatalf("third refusal did not escalate: %+v", b)
 	}
 }
 
