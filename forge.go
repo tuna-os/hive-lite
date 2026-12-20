@@ -370,6 +370,33 @@ func (f *Forge) notOnBase(ctx context.Context, repo string, failed []CheckRun) [
 	return out
 }
 
+// splitOnBase separates the failures that the PR's base branch has too (a
+// completed failure of the same name on base's head) from those only the head
+// has. When the base cannot be read, everything counts as the head's.
+func (f *Forge) splitOnBase(ctx context.Context, repo, base string, failed []CheckRun) (own, onBase []CheckRun) {
+	if base == "" || len(failed) == 0 {
+		return failed, nil
+	}
+	runs, err := f.CheckRuns(ctx, repo, base)
+	if err != nil {
+		return failed, nil
+	}
+	red := map[string]bool{}
+	for _, c := range latestRuns(runs) {
+		if c.Status == "completed" && c.Conclusion == "failure" {
+			red[c.Name] = true
+		}
+	}
+	for _, c := range failed {
+		if c.Conclusion == "failure" && red[c.Name] {
+			onBase = append(onBase, c)
+		} else {
+			own = append(own, c)
+		}
+	}
+	return own, onBase
+}
+
 // HumanChangesRequest returns the newest CHANGES_REQUESTED review from a
 // human writer that no later approval superseded.
 func (f *Forge) HumanChangesRequest(ctx context.Context, repo string, pr int) (*Review, error) {

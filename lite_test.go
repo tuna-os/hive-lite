@@ -431,6 +431,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		case "pac-new": // its re-run, started by /retest
 			runs = append(runs, CheckRun{ID: 9, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
+		case "build-red":
+			runs = append(runs, CheckRun{ID: 1, Name: "build", Status: "completed", Conclusion: "failure"})
+		case "build-lint-red":
+			runs = append(runs, CheckRun{ID: 1, Name: "build", Status: "completed", Conclusion: "failure"},
+				CheckRun{ID: 2, Name: "Lint", Status: "completed", Conclusion: "failure"})
 		case "rerun-red": // passed once, then a re-run failed
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "success"})
@@ -770,6 +775,64 @@ func TestCIFailureFixRound(t *testing.T) {
 	}
 	if n := strings.Count(sh(t, r.remote, "git", "log", "--oneline", "hive-lite/8"), "\n"); n != 3 {
 		t.Fatalf("want init + work + fix commits, got %d", n)
+	}
+}
+
+// hive#395: the PR's base (v4) is red on the same check, so a CI fix round
+// cannot act on it. The decider is asked; no round is spent.
+func TestCIRedOnBaseGoesToDecider(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.onlyPR().Base.Ref = "v4"
+	r.fk.checks["v4"] = "build-red"
+	r.fk.syncHeads(t, r.remote, "build-red")
+	r.tick(t)
+	b := r.bead(t, 8)
+	pl, _ := os.ReadFile(log)
+	if b.Retries != 0 || b.Stage == StFixing {
+		t.Fatalf("a CI fix round ran for a check red on the base: %+v", b)
+	}
+	if !strings.Contains(string(pl), "build fail on the head and also fail on v4") {
+		t.Fatalf("reason does not name the check and base:\n%s", pl)
+	}
+}
+
+func TestCIRedOnHeadOnlyStillFixed(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.onlyPR().Base.Ref = "v4"
+	r.fk.checks["v4"] = "success"
+	r.fk.syncHeads(t, r.remote, "build-red")
+	r.tick(t)
+	if b := r.bead(t, 8); b.Retries != 1 {
+		t.Fatalf("no fix round for a head-only failure: %+v", b)
+	}
+}
+
+func TestCIMixedKeepsOnlyHeadFailures(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.onlyPR().Base.Ref = "v4"
+	r.fk.checks["v4"] = "build-red"
+	r.fk.syncHeads(t, r.remote, "build-lint-red")
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", r.fk.onlyPR().Head.SHA)
+	if err != nil || len(ci.Failed) != 2 {
+		t.Fatalf("fixture: %+v %v", ci, err)
+	}
+	own, onBase := r.a.forge.splitOnBase(context.Background(), "o/r", "v4", ci.Failed)
+	if len(own) != 1 || own[0].Name != "Lint" || len(onBase) != 1 || onBase[0].Name != "build" {
+		t.Fatalf("split: own=%v base=%v", own, onBase)
+	}
+	if own, _ := r.a.forge.splitOnBase(context.Background(), "o/r", "nope", ci.Failed); len(own) != 2 {
+		t.Fatalf("an unreadable/green base must keep every failure: %v", own)
+	}
+	r.tick(t)
+	if b := r.bead(t, 8); b.Retries != 1 {
+		t.Fatalf("mixed failure got no fix round: %+v", b)
 	}
 }
 
