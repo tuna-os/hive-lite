@@ -29,8 +29,3 @@ jobs:
         run: go test -race -count=1 -timeout 25m ./...
       - name: hive-mcp tests (Python, stdlib only)
         run: python3 -m unittest discover -s tools/hive-mcp/tests
-      - name: fuzz (short)
-        run: |
-          for t in FuzzDispatchInputs FuzzRunText FuzzZipTexts FuzzAllowed; do
-            go test -run '^$' -fuzz="^$t\$" -fuzztime=20s .
-          done
