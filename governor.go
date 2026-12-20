@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -632,6 +633,21 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 					return candidate{}, false
 				}
 			}
+			// a Pipelines-as-Code check cancelled or timed out by the
+			// cluster (a k3s restart, a Kueue eviction, a full quota) tested
+			// nothing: /retest it once per head, spending no fix round and
+			// no RUN. 24 items got no-change fix rounds for exactly this on
+			// 2026-12-20, and most then escalated.
+			if names := pacInfraOnly(ci.Failed); len(names) > 0 {
+				if rerunTried(b, pr.Head.SHA) {
+					if g.deciderOn() && b.Decisions < gc.MaxDecisions {
+						b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
+						return g.park(ctx, b, is, pr, "CI failed again through the cluster (cancelled or timed out) after hive-lite re-ran "+strings.Join(names, ", ")+" on this head")
+					}
+				} else if g.retestPaC(ctx, b, pr, names) {
+					return candidate{}, false
+				}
+			}
 			return ciFix(ci.Failed)
 		}
 		return candidate{}, false
@@ -791,6 +807,46 @@ func (g *Governor) rerunRuns(ctx context.Context, b *Bead, pr *PRState, ids []in
 	}
 	b.CIHandledSHA = rerunMark(pr.Head.SHA)
 	log.Printf("%s: PR #%d: %s: re-ran %v", b.ID, pr.Number, why, ids)
+	return true
+}
+
+// pacInfraRE: what Pipelines-as-Code writes into a check the cluster ended
+// before the change was tested: a timeout, a cancelled or evicted run.
+var pacInfraRE = regexp.MustCompile(`PipelineRunTimeout|TaskRunCancelled|PipelineRunCancelled|TaskRunTimeout|\bEvicted\b|ExceededNodeResources`)
+
+// pacInfraOnly returns the pipeline names of the failed checks when every one
+// is a Pipelines-as-Code check the cluster ended (cancelled, timed out, or a
+// timeout or eviction in its output); nil when any failure may be the
+// change's own.
+func pacInfraOnly(failed []CheckRun) []string {
+	var names []string
+	for _, c := range failed {
+		n, ok := strings.CutPrefix(c.Name, pacPrefix)
+		if !ok || n == "" {
+			return nil
+		}
+		out := c.Output.Title + "\n" + c.Output.Summary + "\n" + c.Output.Text
+		if c.Conclusion != "cancelled" && !(c.Conclusion == "timed_out" || pacInfraRE.MatchString(out)) {
+			return nil
+		}
+		if !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// retestPaC posts "/retest <pipeline>" for each name on the PR and marks the
+// head as re-run, so a second failure there is not re-run again.
+func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []string) bool {
+	for _, n := range names {
+		if err := g.forge.Comment(ctx, "", b.Repo, pr.Number, "/retest "+n); err != nil {
+			log.Printf("%s: /retest %s on #%d: %v", b.ID, n, pr.Number, err)
+			return false
+		}
+	}
+	b.CIHandledSHA = rerunMark(pr.Head.SHA)
+	log.Printf("%s: PR #%d: Pipelines-as-Code %s ended by the cluster: posted /retest", b.ID, pr.Number, strings.Join(names, ", "))
 	return true
 }
 
