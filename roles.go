@@ -123,6 +123,25 @@ type verdict struct {
 	} `json:"comments"`
 }
 
+// void: no verdict, or a request for changes that names none. A reviewer
+// that lacked a tool its prompt expects returned empty REQUEST_CHANGES,
+// which blocked PRs as if they were real reviews (hive-lite#149). A void
+// answer is a failed run: the next reviewer is asked.
+func (v verdict) void() bool {
+	if v.Verdict == "" {
+		return true
+	}
+	if v.Verdict != "REQUEST_CHANGES" || strings.TrimSpace(v.Summary) != "" {
+		return false
+	}
+	for _, c := range v.Comments {
+		if strings.TrimSpace(c.Body) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 const sandboxEnv = `Your environment: a container with git, Rust (cargo, clippy, rustfmt; a
 rust-toolchain.toml pin installs itself), gcc/clang, pkg-config with the GTK 4, libadwaita, GStreamer
 and WebKitGTK headers, Go, Node, Python, just, headless LibreOffice (soffice), xvfb-run, ImageMagick
@@ -934,7 +953,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 		res, runID := r.step(ctx, b, "reviewer", r.cfg.Agents[name], wt.Dir, s.String(), reviewerSchema)
 		var v verdict
-		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.Verdict == "") {
+		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.void()) {
 			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
 		}
 		if res.Err != nil {
@@ -982,7 +1001,7 @@ func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, d
 		}
 		res, _ := r.step(ctx, b, "reviewer", r.cfg.Agents[name], dir, s.String(), reviewerSchema)
 		var v verdict
-		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.Verdict == "") {
+		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.void()) {
 			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
 		}
 		if res.Err != nil {
