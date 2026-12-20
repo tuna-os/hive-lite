@@ -199,8 +199,10 @@ Rules:
 // maintainer, 2026-12-19). The decider escalates to him only these; triage
 // asks him only these (intake.go).
 const ownerSteps = `  (a) a legal or personal attestation: DCO sign-off, license, CLA;
-  (b) credentials, secrets, payment or accounts: creating a secret or key, an OAuth app, his
-      personal accounts or consoles, paid services;
+  (b) credentials, secrets, payment or accounts: his personal accounts or consoles, an OAuth app,
+      a signing or release key, a secret only he holds, paid services. A NEW internal service
+      credential (a random password or token for a cluster service, generated and stored as a
+      Secret in-cluster without a person seeing it) is not his: that is "operator";
   (c) an org-admin setting outside the repository: org rulesets, runner groups, org secrets;
   (d) a public or upstream post: hivecommons, another project, a third party;
   (e) irreversible data loss, or deleting the owner's things;
@@ -303,7 +305,8 @@ Rule exactly one way:
 - ESCALATE: only when no ruling can move it, and say who: "who": "owner" | "operator".
   "owner" only when the step left is one of these, and nothing else:
 ` + ownerSteps + `  Everything else you rule yourself, or, when it needs a person's hands but not his, "operator":
-  cluster or host access, applying manifests, re-running checks, a live test in a VM or across
+  cluster or host access, applying manifests, creating an internal service's Secret in-cluster,
+  re-running checks, a live test in a VM or across
   two hosts, an existing login, a private security fix through its advisory, an admin merge.
   When the step left is one of (a)-(g), ESCALATE it to him: a draft or "proposed" answer in the
   repo still chooses for him. When the open PR does not need that step, never hold the PR for it:
