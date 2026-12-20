@@ -1,0 +1,2 @@
+go test fuzz v1
+string("run: >\n  x\n# run: y\n")
