@@ -5811,7 +5811,7 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	c.App = &struct {
 		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
-	}{ID: pacApp, Slug: "konflux-utah"}
+	}{ID: 6177391, Slug: "konflux-utah"}
 	c.Output.Summary = "failed"
 	c.Output.Text = strings.Repeat("x", 50000) + "<pre>PACMARKER-7f3 ``` boom</pre>"
 	ro := &Roles{cfg: r.a.cfg, forge: r.a.forge}

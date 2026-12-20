@@ -858,7 +858,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	case "ci":
 		where := ".github/workflows"
 		for _, c := range fb.Checks {
-			if isPaCCheck(c, "") {
+			if isPaCCheck(c, "", r.cfg.PaC()) {
 				where = ".tekton (Pipelines-as-Code checks are defined in .tekton/*.yaml; the check text below holds the failing step's log), and for GitHub Actions checks .github/workflows"
 				break
 			}

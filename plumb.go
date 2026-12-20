@@ -200,6 +200,9 @@ type pacConf struct {
 }
 
 func (c *Config) PaC() pacConf {
+	if c == nil {
+		return pacConf{Prefix: defaultPaCPrefix}
+	}
 	p := pacConf{c.Forge.PaCAppID, c.Forge.PaCCheckPrefix}
 	if p.Prefix == "" {
 		p.Prefix = defaultPaCPrefix
