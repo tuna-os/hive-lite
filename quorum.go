@@ -210,7 +210,7 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		fam := agentFamily(r.cfg.Agents[name])
 		res, runID := r.step(ctx, b, "reviewer", r.cfg.Agents[name], dir, prompt, reviewerSchema)
 		var v verdict
-		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.Verdict == "") {
+		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.void()) {
 			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
 		}
 		if res.Err != nil {
