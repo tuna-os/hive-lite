@@ -1,6 +1,8 @@
 # hive-lite@school on karnataka, beside the school hive. Starts in advisory mode: it only
-# comments a proposed diff on issues a maintainer labels hive-lite/actionable.
-# Labels are namespaced so they never interact with the school/reef hives.
+# comments a proposed diff on issues that carry hive-lite/actionable (a maintainer's label) or
+# [intake] actionable_label (default stage/010-actionable, set by intake triage). The default is
+# also the full hive's stage label, so an issue the full hive staged there is fed directly,
+# without waiting for backlog triage. Per-repo PR/queue caps and feed-skip.txt still apply.
 
 data_dir = "/var/home/james/.local/share/hive-lite/school"
 listen   = "127.0.0.1:3107"
