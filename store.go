@@ -154,6 +154,14 @@ CREATE TABLE IF NOT EXISTS follow_ups (
     at INTEGER NOT NULL,
     PRIMARY KEY (repo, fp)
 );
+CREATE TABLE IF NOT EXISTS approvals (
+    bead_id TEXT NOT NULL,
+    sha TEXT NOT NULL,               -- the PR head the approval is for
+    agent TEXT NOT NULL,             -- a reviewer agent, or "decider" for a MERGE ruling
+    family TEXT NOT NULL DEFAULT '', -- the reviewer's model family ('' for the decider)
+    at INTEGER NOT NULL,
+    PRIMARY KEY (bead_id, sha, agent)
+);
 
 CREATE INDEX IF NOT EXISTS idx_beads_stage ON beads(stage);
 CREATE INDEX IF NOT EXISTS idx_runs_bead ON runs(bead_id);
@@ -720,4 +728,44 @@ func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// Approval is one reviewer's APPROVE (or the decider's MERGE) of a PR head,
+// for a guarded PR's review quorum (quorum.go).
+type Approval struct {
+	Agent, Family string
+	At            int64
+}
+
+// AddApproval records an approval of sha.
+func (s *Store) AddApproval(bead, sha, agent, family string) error {
+	_, err := s.db.Exec(`INSERT INTO approvals (bead_id, sha, agent, family, at) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(bead_id, sha, agent) DO UPDATE SET family = excluded.family, at = excluded.at`,
+		bead, sha, agent, family, time.Now().Unix())
+	return err
+}
+
+// Approvals of sha, oldest first.
+func (s *Store) Approvals(bead, sha string) ([]Approval, error) {
+	rows, err := s.db.Query(`SELECT agent, family, at FROM approvals WHERE bead_id = ? AND sha = ? ORDER BY at, agent`, bead, sha)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Approval
+	for rows.Next() {
+		var a Approval
+		if err := rows.Scan(&a.Agent, &a.Family, &a.At); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// ClearApprovals forgets every approval of sha: a reviewer asked for
+// changes, so the quorum starts over.
+func (s *Store) ClearApprovals(bead, sha string) error {
+	_, err := s.db.Exec(`DELETE FROM approvals WHERE bead_id = ? AND sha = ?`, bead, sha)
+	return err
 }
