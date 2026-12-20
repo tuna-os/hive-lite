@@ -23,20 +23,16 @@ spec:
     # a PersistentVolumeClaim for every run.
     - name: source
       emptyDir: {}
-    - name: cache
-      persistentVolumeClaim: {claimName: go-cache}
   pipelineSpec:
     params:
       - {name: repo_url}
       - {name: revision}
     workspaces:
       - {name: source}
-      - {name: cache}
     tasks:
       - name: test
         workspaces:
           - {name: source, workspace: source}
-          - {name: cache, workspace: cache}
         params:
           - {name: repo_url, value: $(params.repo_url)}
           - {name: revision, value: $(params.revision)}
@@ -46,9 +42,17 @@ spec:
             - {name: revision}
           workspaces:
             - {name: source}
-            - {name: cache}
+          # The Go cache is a directory at the same path on every node, so
+          # Kueue can admit a run to whichever node has room (one
+          # ResourceFlavor per node, karnataka first; tuna-os/cluster) and the
+          # run uses that node's copy. The go-cache PVC pinned it to one node.
+          volumes:
+            - name: cache
+              hostPath: {path: /var/lib/tuna-ci-cache/hive-lite, type: DirectoryOrCreate}
           stepTemplate:
             workingDir: $(workspaces.source.path)
+            volumeMounts:
+              - {name: cache, mountPath: /workspace/cache}
             # A pod reserves the SUM of its steps' requests although the steps
             # run one at a time, so the short steps ask for little. Limits stay
             # generous so go vet and the tests can burst on an idle node.
@@ -56,8 +60,8 @@ spec:
               requests: {cpu: 50m, memory: 128Mi}
               limits: {cpu: "4", memory: 4Gi}
             env:
-              - {name: GOMODCACHE, value: $(workspaces.cache.path)/mod}
-              - {name: GOCACHE, value: $(workspaces.cache.path)/build}
+              - {name: GOMODCACHE, value: /workspace/cache/mod}
+              - {name: GOCACHE, value: /workspace/cache/build}
               - {name: GOFLAGS, value: -buildvcs=false}
               - {name: GOTOOLCHAIN, value: local}
           steps:
