@@ -269,7 +269,8 @@ Rule exactly one way:
   (d) a public or upstream post: hivecommons, another project, a third party;
   (e) irreversible data loss, or deleting the owner's things;
   (f) a product or taste call he explicitly reserved, a security policy (who reviews, what
-      blocks a release), or merging a PR that changes a guarded path;
+      blocks a release), or merging a PR that changes an owner-only path (hive-lite says when
+      one does; a guarded path that a review quorum approved is yours to rule on);
   (g) a physical or attended action only he can do, on a named device he holds.
   Everything else you rule yourself, or, when it needs a person's hands but not his, "operator":
   cluster or host access, applying manifests, re-running checks, a live test in a VM or across
@@ -867,12 +868,14 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	defer wt.Remove()
 	diff, commits := wt.RangeDiff(ctx, pr.Base.Ref)
-	// a change to CI workflows passes the workflow safety check first
-	touched, findings, err := r.WorkflowGate(ctx, b.Repo, pr)
+	// a change to CI workflows passes the workflow safety check first,
+	// unless a review quorum weighs its findings (quorum.go)
+	gs, err := r.gate(ctx, b.Repo, pr)
 	if err != nil {
 		return err
 	}
-	if len(findings) > 0 {
+	touched, findings, quorum := gs.touched, gs.findings, gs.quorum(r.cfg.quorumN())
+	if len(findings) > 0 && !quorum {
 		b.ReviewSHA, b.Verdict, b.VerdictBody = pr.Head.SHA, "REQUEST_CHANGES", wfFindingsBody(findings)
 		log.Printf("%s: workflow safety check refuses PR #%d: %s", b.ID, pr.Number, strings.Join(findings, "; "))
 		return nil
@@ -889,6 +892,10 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		s.WriteString(notPassedNote(latestRuns(runs)))
 	}
 	fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), pr.Base.Ref, fence(trunc(diff, 80000)))
+	if quorum {
+		s.WriteString(quorumBrief(b.Repo, gs, r.cfg.quorumN()))
+		return r.quorumReview(ctx, b, pr, wt.Dir, s.String(), r.cfg.quorumN())
+	}
 
 	// Separation of powers: prefer a reviewer agent that did not author it.
 	order := r.order("reviewer", r.cfg.Roles.Reviewer)

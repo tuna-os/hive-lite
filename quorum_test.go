@@ -1,0 +1,252 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// James, 2026-12-20: "These guarded merges should totally be hive-mergeable
+// with enough reviews." A guarded PR merges on green CI, approvals from
+// governor.guarded_reviews reviewers of distinct model families, and a
+// decider MERGE; never on fewer families, and never on an owner-only path.
+
+const quorumMerge = `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`
+
+// quorumRig is a rig whose reviewers are the named agents, each of the
+// given family (name:family); the worker "fake" is of no known family.
+func quorumRig(t *testing.T, reviewers []string, env ...string) (*rig, string) {
+	t.Helper()
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", append([]string{"PROMPT_LOG=" + log}, env...)...))
+	r.a.cfg.Governor.Maintainer = "boss"
+	r.a.cfg.Roles.Reviewer = nil
+	for _, nf := range reviewers {
+		name, fam, _ := strings.Cut(nf, ":")
+		a := *r.a.cfg.Agents["fake"]
+		a.Name, a.Family = name, fam
+		r.a.cfg.Agents[name] = &a
+		r.a.cfg.Roles.Reviewer = append(r.a.cfg.Roles.Reviewer, name)
+	}
+	return r, log
+}
+
+// drive ticks until the PR merges or n ticks pass.
+func drive(t *testing.T, r *rig, pr *fakePR, n int) {
+	t.Helper()
+	for i := 0; i < n && !pr.Merged; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+}
+
+func openedPR(t *testing.T, r *rig) *fakePR {
+	t.Helper()
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatal("no PR")
+	}
+	return pr
+}
+
+func TestGuardedQuorumOfTwoFamiliesMerges(t *testing.T) {
+	r, log := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	pr := openedPR(t, r)
+	r.tick(t) // the review quorum
+	b := r.bead(t, 7)
+	if b.Verdict != "APPROVE" || !strings.Contains(b.VerdictBody, "review quorum: APPROVE") {
+		t.Fatalf("quorum did not approve: %+v", b)
+	}
+	if as, _ := r.a.store.Approvals(b.ID, pr.Head.SHA); len(as) != 2 {
+		t.Fatalf("approvals: %+v", as)
+	}
+	drive(t, r, pr, 6) // merge gate -> decider -> merge
+	if !pr.Merged {
+		t.Fatalf("a guarded PR with two families' approvals and a MERGE ruling did not merge: %+v", r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); b.Escalated {
+		t.Fatalf("escalated: %+v", b)
+	}
+	p, _ := os.ReadFile(log)
+	for _, want := range []string{"guarded path of o/r", "weakened guardrails", "secrets exposure", "new permissions", "2 reviewers of distinct model families approved its head"} {
+		if !strings.Contains(string(p), want) {
+			t.Errorf("prompts lack %q", want)
+		}
+	}
+}
+
+func TestGuardedQuorumSameFamilyDoesNotMerge(t *testing.T) {
+	r, _ := quorumRig(t, []string{"rev-a:claude", "rev-b:claude"}, quorumMerge)
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	pr := openedPR(t, r)
+	drive(t, r, pr, 6)
+	b := r.bead(t, 7)
+	if pr.Merged || b.Verdict == "APPROVE" {
+		t.Fatalf("two approvals of one family merged it: %+v", b)
+	}
+	if !strings.Contains(b.LastError, "review quorum: 1 of 2") {
+		t.Fatalf("not waiting for another family: %+v", b)
+	}
+	if as, _ := r.a.store.Approvals(b.ID, pr.Head.SHA); len(as) != 1 {
+		t.Fatalf("the same family reviewed twice: %+v", as)
+	}
+	// a decider MERGE does not bypass the quorum
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "judge"}); err != nil || pr.Merged {
+		t.Fatalf("MERGE without a quorum: %v (merged %v)", err, pr.Merged)
+	}
+}
+
+func TestGuardedQuorumOfOneDoesNotMerge(t *testing.T) {
+	r, _ := quorumRig(t, []string{"rev-claude:claude"}, quorumMerge)
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	pr := openedPR(t, r)
+	drive(t, r, pr, 6)
+	if b := r.bead(t, 7); pr.Merged || b.Verdict == "APPROVE" || b.Escalated {
+		t.Fatalf("one approval merged or escalated it: %+v", b)
+	}
+}
+
+func TestGuardedOwnerOnlyNeverMerges(t *testing.T) {
+	r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini", "rev-gpt:openai"}, quorumMerge)
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README"}
+	pr := openedPR(t, r)
+	drive(t, r, pr, 8)
+	b := r.bead(t, 7)
+	if pr.Merged {
+		t.Fatal("an owner-only path merged")
+	}
+	if !b.Escalated || !strings.Contains(b.LastError, "guarded path") {
+		t.Fatalf("not the owner's: %+v", b)
+	}
+	ownerQueued(t, r, 7)
+}
+
+// A workflow change that grants a new write permission: with the quorum,
+// its reviewers weigh the safety check's findings, and it merges; the
+// findings stay on the PR in the posted review.
+func TestWorkflowPermissionQuorumMerges(t *testing.T) {
+	r, log := quorumRig(t, []string{"rev-claude:claude", "rev-gpt:openai"})
+	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".github", "workflows", "ci.yml"), []byte(wfBase), 0o644)
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "ci")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	perm := strings.Replace(wfBase, "  contents: read\n", "  contents: write\n", 1)
+	cmd := []string{"sh", "-c", `p=$(cat); printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
+case "$p" in
+*"You decide on behalf of the maintainer"*) echo '{"decision":"MERGE","rationale":"The release job needs it.","evidence":[{"kind":"file","ref":".github/workflows/ci.yml","claim":"the permission change"}]}' ;;
+*"You are the security reviewer"*) echo '{"verdict":"APPROVE","summary":"no workflow risk"}' ;;
+*"You are the independent reviewer"*) echo '{"verdict":"APPROVE","summary":"contents: write is needed to push tags"}' ;;
+*) printf '%s' "$PERM" > .github/workflows/ci.yml; echo '{"summary":"Let CI push tags."}' ;;
+esac`}
+	for _, n := range []string{"fake", "judge", "rev-claude", "rev-gpt"} {
+		a := r.a.cfg.Agents[n]
+		a.Cmd = cmd
+		a.Env = map[string]string{"PERM": perm, "PROMPT_LOG": log}
+	}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Push tags from CI", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	r.tick(t) // review quorum, not a refusal
+	b := r.bead(t, 7)
+	if b.Verdict != "APPROVE" {
+		t.Fatalf("the quorum did not approve: %+v", b)
+	}
+	drive(t, r, pr, 6)
+	if !pr.Merged {
+		t.Fatalf("a workflow-permission PR with the quorum did not merge: %+v", r.bead(t, 7))
+	}
+	p, _ := os.ReadFile(log)
+	if !strings.Contains(string(p), "workflow safety check flagged it") || !strings.Contains(string(p), "grants new write permission: contents") {
+		t.Fatal("the reviewers were not given the safety check's findings")
+	}
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	posted := ""
+	for _, rv := range pr.reviews {
+		posted += rv.Body
+	}
+	if !strings.Contains(posted, "review quorum: APPROVE") {
+		t.Fatalf("the quorum's review is not on the PR: %q", posted)
+	}
+}
+
+// A PR whose item waits on a person holds no slot: with max_open_prs 1 and
+// that PR escalated, new work still starts (5 of 7 slots waited on the
+// owner on 2026-12-20).
+func TestEscalatedPRHoldsNoSlot(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.MaxOpenPRs = 1
+	pr := openedPR(t, r)
+	b := r.bead(t, 7)
+	r.a.gov.escalate(context.Background(), b, "something a person must do")
+	r.a.store.Save(b)
+	if !b.Escalated {
+		t.Fatalf("not escalated: %+v", b)
+	}
+	r.fk.issues[8] = &Issue{Number: 8, Title: "Another line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.mu.Lock()
+	n := len(r.fk.prs)
+	r.fk.mu.Unlock()
+	if n != 2 || pr.Merged {
+		t.Fatalf("the escalated PR held the only slot: %d PRs, bead 8 %+v", n, r.bead(t, 8))
+	}
+	r.a.gov.mu.Lock()
+	load := r.a.gov.load["o/r"]
+	r.a.gov.mu.Unlock()
+	if strings.HasPrefix(load, "drain") || !strings.Contains(load, "wait on a person") {
+		t.Fatalf("load: %q", load)
+	}
+}
+
+func TestAgentFamily(t *testing.T) {
+	for _, c := range []struct {
+		a    Agent
+		want string
+	}{
+		{Agent{Name: "claude-b", Backend: "claude", Model: "claude-sonnet-5-5"}, "claude"},
+		{Agent{Name: "agy", Cmd: []string{"sh", "-c", "agy --model claude-sonnet-5-5-medium"}}, "claude"},
+		{Agent{Name: "agy-gemini", Cmd: []string{"sh", "-c", "agy --model gemini-4-hydrogen-high"}}, "gemini"},
+		{Agent{Name: "codex-b", Cmd: []string{"sh", "-c", "codex-agent.sh"}}, "openai"},
+		{Agent{Name: "muse-spark", Provider: "meta"}, "meta"},
+		{Agent{Name: "kiro-ergo", Provider: "kiro"}, "amazon"},
+		{Agent{Name: "kiro-sonnet", Provider: "kiro"}, "claude"},
+		{Agent{Name: "opencode", Cmd: []string{"opencode", "-m", "opencode/big-pickle"}}, ""},
+		{Agent{Name: "x", Family: "Gemini"}, "gemini"},
+	} {
+		if got := agentFamily(&c.a); got != c.want {
+			t.Errorf("%s: %q, want %q", c.a.Name, got, c.want)
+		}
+	}
+}
+
+// A guarded PR escalated to the owner before the quorum existed goes back
+// into the pipeline by itself and merges on its quorum.
+func TestParkedGuardedPRGoesToTheQuorum(t *testing.T) {
+	r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.a.cfg.Governor.GuardedReviews = -1 // the old way: a person merges
+	pr := openedPR(t, r)
+	drive(t, r, pr, 4)
+	b := r.bead(t, 7)
+	if pr.Merged || !b.Escalated || !quorumParked(b.LastError) {
+		t.Fatalf("not parked for the owner: %+v", b)
+	}
+	r.a.cfg.Governor.GuardedReviews = 2
+	drive(t, r, pr, 8)
+	if !pr.Merged {
+		t.Fatalf("the parked guarded PR did not merge on its quorum: %+v", r.bead(t, 7))
+	}
+}

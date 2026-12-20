@@ -7,7 +7,7 @@ package main
 // got stuck, diagnoses the most important cause in hive-lite's own source,
 // and files it as an issue in hive-lite's repo; the normal pipeline fixes
 // it (worker, CI, independent review, fix rounds, merge gate), and changes
-// to guarded paths wait for a person (governor.guarded_paths).
+// to guarded paths merge only by review quorum (quorum.go).
 
 import (
 	"bufio"

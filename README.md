@@ -70,7 +70,9 @@ flowchart LR
     CI --> RV(["independent reviewer"])
     RV -->|REQUEST_CHANGES| W
     RV -->|APPROVE| G{"guarded path?"}
-    G -->|yes| PERSON[the maintainer's queue]
+    G -->|owner-only| PERSON[the maintainer's queue]
+    G -->|yes| Q(["review quorum: 2 model families<br/>+ decider MERGE"])
+    Q --> MERGE
     G -->|no| MERGE[merge to main]
     MERGE --> DEP["deployer timer: build, restart,<br/>roll back if a spoke fails"]
     DEP --> LOGS
@@ -311,7 +313,7 @@ The item leaves the queue when the maintainer acts:
   fresh rulings.
 - **They remove the needs-human label:** hive-lite tries again from the start.
 
-Only owner escalations reach that queue. hive-lite's own mechanical stops (a guarded path, the
+Only owner escalations reach that queue. hive-lite's own mechanical stops (the
 round cap, a required check that never reports, a MERGE the workflow safety check refuses, a
 decider that keeps failing) and a decider's ESCALATE with `"who": "operator"` get the operator
 label instead, `labels.operator` (default `hive-lite/needs-operator`, created on first use): no
@@ -353,7 +355,8 @@ The merge gate re-runs the deterministic gate before merging, and a decider MERG
 2. An agent (the decider's model) reads hive-lite's own source and picks the one recurring clog with the most impact whose cause is in hive-lite.
 3. It files an issue in hive-lite's repo with the symptom (counts, items, log lines), the evidence (file:line), the root-cause hypothesis and a "done when" naming the regression test. A fingerprint marker means it never files the same cause twice.
 4. The issue is labelled actionable, and the normal pipeline fixes it: a worker's PR, CI (vet, gofmt, the race suite), an independent review, fix rounds, the merge gate.
-5. A change to a guarded path (`governor.guarded_paths`: the proxy, sandbox, publish and workflow gates, the plumber, the GitHub client) is never merged by hive-lite; it goes to an operator (`labels.operator`).
+5. A change to a guarded path (`governor.guarded_paths`: the proxy, sandbox, publish and workflow gates, the plumber, the GitHub client), or a workflow change the safety check flags, merges by **review quorum** (`quorum.go`): green CI, approvals of its exact head from `governor.guarded_reviews` (default 2) reviewers of distinct model families (an agent's `family`, else guessed from its name, model, command and provider), each told what is guarded and why and asked to check for weakened guardrails, exposed secrets and new permissions, and then a decider MERGE ruling. With only one family free it waits; it never counts a family twice. Paths in `governor.guarded_paths_owner_only` (good candidates: `tuna-os/hive-lite:proxy.go`, `tuna-os/cluster:.sops.yaml`) still go to the owner. `guarded_reviews = -1` turns the quorum off.
+   A PR whose item is escalated to a person (needs-human or needs-operator) holds no `max_open_prs` slot.
 6. `deploy/hive-lite-deploy.sh` runs every 10 minutes from a user timer. It builds whatever lands on `main`, restarts the spokes and rolls back if one doesn't stay up.
 
 **Measuring it from outside:** `scripts/speed.py` reads GitHub only and compares hive-lite with the full hive. PRs from `hive-lite/*` branches count as hive-lite's, PRs from the Apps' other branches as the full hive's. It reports merges and issues closed per day, PR cycle time, unmerged closes, issues reopened after a merge, and PRs a person had to commit to.

@@ -3941,7 +3941,7 @@ func TestPlumberFilesTheCauseOnce(t *testing.T) {
 // path is never merged by hive-lite: it goes to the maintainer's queue.
 func TestGuardedPathWaitsForAPerson(t *testing.T) {
 	r := newRig(t, "auto-merge")
-	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
 	pr := approvedPR(t, r)
 	r.tick(t)
 	if pr.Merged {
@@ -4991,7 +4991,7 @@ func TestMergedOpenIssueNeverBlindlyDispatchesWorker(t *testing.T) {
 // MaxDecisions runs out.
 func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
-	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "")
@@ -5475,6 +5475,7 @@ func TestMechanicalEscalationsGoToTheOperator(t *testing.T) {
 	})
 	t.Run("workflow safety refusal", func(t *testing.T) {
 		r := setup(t, withDecider(newRig(t, "auto-merge")))
+		r.a.cfg.Governor.GuardedReviews = -1 // no review quorum: the check refuses
 		r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 		r.a.cfg.Agents["fake"].Env["BAD"] = strings.Replace(wfBase, "  pull_request:\n", "  pull_request_target:\n", 1)
 		r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat)
@@ -5521,7 +5522,7 @@ func TestGuardedPathAsksTheDeciderThenTheOwner(t *testing.T) {
 		log := filepath.Join(t.TempDir(), "prompts")
 		r := withDecider(newRig(t, "auto-merge", merge, "PROMPT_LOG="+log))
 		r.a.cfg.Governor.Maintainer = "boss"
-		r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+		r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
 		pr := approvedPR(t, r)
 		r.tick(t) // merge gate: guarded, to the decider
 		b := r.bead(t, 7)
@@ -5541,7 +5542,7 @@ func TestGuardedPathAsksTheDeciderThenTheOwner(t *testing.T) {
 	t.Run("out of rulings", func(t *testing.T) {
 		r := withDecider(newRig(t, "auto-merge"))
 		r.a.cfg.Governor.Maintainer = "boss"
-		r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+		r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
 		approvedPR(t, r)
 		b := r.bead(t, 7)
 		b.Decisions = r.a.cfg.Governor.MaxDecisions
