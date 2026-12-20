@@ -291,7 +291,7 @@ hive-lite can check before it acts. A ruling whose evidence does not check out i
   is a maintainer's; one tagged "(not a maintainer; association: ...)" is not, so never call it that.
   Put words you rely on in double quotes in the claim; they must appear in the comment verbatim,
   and every quote mark must be balanced (use no stray or nested double quotes). A comment the
-  Discussion marks as an agent's (earlier rulings and directions included) is cited as one:
+  Discussion marks as an agent's or a bot account's (hive-lite's own comments; earlier rulings and directions included) is cited as one:
   begin the claim with "An agent's comment:".
 - {"kind": "check", "ref": "<check run name>", "claim": "passed" | "failed"}: a CI check on the PR
   head (or the default branch when there is no PR), with its real result.
@@ -1315,7 +1315,7 @@ var (
 	botAuthorRE = regexp.MustCompile(`(?i)\b(hive(-lite)?|(the )?(triage |decider |hive )?bot|decider|triage|agent|automation|[\w.-]+\[bot\])(['’]s)?(\s+[\w'’-]+,?){0,4}?\s+(wrote|posted|asked|ruled|ruling|directed|said|noted|stated|recorded|reported|comment|note|question)\b`)
 	// botMaintainerOKRE: ways a bot's comment may refer to the maintainer
 	// without being the maintainer's word.
-	botMaintainerOKRE = regexp.MustCompile(`(?i)\bon (the )?(maintainer|owner)s?['’]s? behalf\b|\b(asked|asks|ask|told|requested|needs?|for) (the )?(maintainer|owner)(['’]s (decision|call|input))?`)
+	botMaintainerOKRE = regexp.MustCompile(`(?i)\b(asked|asks|ask|requested|needs?|awaiting|for)( for)? (the )?(maintainer|owner)(['’]s)? (approval|decision|call|input)\b|\bon (the )?(maintainer|owner)s?['’]s? behalf\b|\b(asked|asks|ask|told|requested|needs?|for) (the )?(maintainer|owner)(['’]s (decision|call|input))?`)
 )
 
 // creditsBot reports whether a claim about a bot account's comment says the
@@ -1325,7 +1325,23 @@ var (
 // mention of a maintainer, owner or approval fails, whatever the voice.
 func creditsBot(claim, login string) bool {
 	return botLoginRE.MatchString(login) && botAuthorRE.MatchString(claim) &&
-		!maintainerRE.MatchString(botMaintainerOKRE.ReplaceAllString(claim, " "))
+		!maintainerRE.MatchString(botMaintainerOKRE.ReplaceAllString(stripQuotes(claim), " "))
+}
+
+// stripQuotes drops the quoted phrases from a claim. checkEvidence verifies
+// every quote against the comment's own text, so words inside one are the
+// bot's, not the claim's assertion that a maintainer said or approved them.
+func stripQuotes(claim string) string {
+	quotes, ok := claimQuotes(claim)
+	if !ok {
+		return claim
+	}
+	for _, q := range quotes {
+		if q != "" {
+			claim = strings.ReplaceAll(claim, q, " ")
+		}
+	}
+	return claim
 }
 
 var strongMaintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv)`)
@@ -1641,7 +1657,7 @@ func rejectedNote(lastErr string) string {
 	if i := strings.Index(lastErr, "evidence does not check out: "); i >= 0 {
 		hint := ""
 		if strings.Contains(lastErr, "the claim says a maintainer wrote it") {
-			hint = " Only comments the Discussion tags \"(maintainer)\" are a maintainer's. For any other comment, describe it as a user's or contributor's comment and do not use the words maintainer, owner, approve or decide about it; or cite a \"(maintainer)\" comment instead."
+			hint = " Only comments the Discussion tags \"(maintainer)\" are a maintainer's. For a comment tagged as a bot account's or an agent's, begin the claim with \"An agent's comment:\" (never call it a user's or contributor's comment); for any other comment, describe it as a user's or contributor's comment and do not use the words maintainer, owner, approve or decide about it; or cite a \"(maintainer)\" comment instead."
 		}
 		return "\nYour last ruling was rejected because its evidence did not check out: " + lastErr[i+len("evidence does not check out: "):] + ". Cite only what exists, by its exact name." + hint + "\n"
 	}
