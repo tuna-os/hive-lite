@@ -823,7 +823,14 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	fmt.Fprintf(&s, "\n## Objective\nThe branch already holds the earlier attempt (PR #%d). Address this feedback with new changes.\n", pr.Number)
 	switch fb.Why {
 	case "ci":
-		s.WriteString("\n### Failing CI\nReproduce each failure here first: find the failing step in .github/workflows, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here, say which and why in the summary.\n")
+		where := ".github/workflows"
+		for _, c := range fb.Checks {
+			if isPaCCheck(c, "") {
+				where = ".tekton (Pipelines-as-Code checks are defined in .tekton/*.yaml; the check text below holds the failing step's log), and for GitHub Actions checks .github/workflows"
+				break
+			}
+		}
+		fmt.Fprintf(&s, "\n### Failing CI\nReproduce each failure here first: find the failing step in %s, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here, say which and why in the summary.\n", where)
 		for _, c := range fb.Checks {
 			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s\n%s\n", c.Name, c.Conclusion, c.Output.Title, trunc(c.Output.Summary, 3000))
 			if lg := r.forge.CheckLog(ctx, b.Repo, c); lg != "" {
