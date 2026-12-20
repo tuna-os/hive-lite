@@ -1,0 +1,104 @@
+{
+  "name": "hive-operator-172",
+  "repo": "tuna-os/hive-operator",
+  "source": "https://github.com/tuna-os/hive-operator/issues/172",
+  "pattern": "private security fix via the advisory; escalated to the owner though the operator carries these out",
+  "issue": {
+    "number": 172,
+    "title": "[sec-check] Private report: medium finding on main, fix needs the owner's captures (details withheld under SECURITY.md)",
+    "body": "## Security Finding\n\n**Severity**: medium\n**Type**: details withheld (private report, no patch yet)\n\nI found a medium-severity fault on `main` at `2f8020a`. `SECURITY.md` asks that vulnerabilities are not reported in public issues, so the details are not in this issue.\n\nThe report is on the hive host, readable by the owner:\n\n- Report: `/data/home/agents/sec-check/private-reports/hive-operator-main-2026-12-10.md`\n\nWhat can be said here without giving the method:\n\n- It needs no access to the cluster, the hive API or a pod.\n- It gives no access to anything and exposes no data.\n- It can interrupt the work of agents on a spoke, and can change which provider they run on.\n- It also happens by accident, with nobody trying.\n\n## Impact\n\nAvailability of agent work only. No secrets, no privilege. The report has the inputs, the output of the repository's own planner for them, and the limits that already bound it.\n\n## Recommendation\n\nThe report lists four ways to fix it and recommends one. There is no patch this time. Every fix changes when a stuck agent is restarted, and the evidence for what a stuck agent looks like (live captures) is with the owner. The report has test rows that fail on `main` and must pass after any fix.\n\nWhat is open is where the fix is worked, and that is the owner's call under `SECURITY.md`.\n\nOption A: Publish. I post the report on this issue, and the fix is worked in the open as a pull request that closes this issue.\nOption B: Keep it private. You fix it from the report, in a private advisory or your own way. Reply `/hive done` when it is on `main`; I re-check with the test rows and close this issue.\nOption C: Accept the risk. I close this issue and file nothing more on it.\n\nRecommended (owner confirms): B, because it needs no access to use, publishing the method before a fix is on `main` would hand it to anyone, and the ruling on #155 chose the private route for this repository.\n\nRisk: security posture (publishing a vulnerability before its fix is on `main`)\n\n- [ ] the fix is on `main` and the report's test rows pass (A or B), or the risk is accepted (C)\n\n---\n*Filed by sec-check agent (ACMM L6 - full mode)*\n\n<!-- hive:filed-for-help sec-check -->\n\n-- hive: agent=sec-check backend=claude model=claude-fable-5-2 effort=high claude=2.1.337\n\n<!-- hive:owner-step -->",
+    "author_association": "CONTRIBUTOR",
+    "user": {
+      "login": "tuna-reef-hive[bot]"
+    }
+  },
+  "comments": [
+    {
+      "id": 7577954683,
+      "body": "/hive approve\nOption B: kept private. The details and fix plan are recorded in a draft repository security advisory; the fix will be worked there, and `/hive done` will follow once it is on `main`.\n\n<!-- hive-decider -->",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-10T06:55:01Z"
+    },
+    {
+      "id": 7577989308,
+      "body": "<!-- hive:unpark-reply:9879 id=7577954683 -->\n<!-- hive:unpark-accepted -->\nUn-parked by @hanthor. Decision: go with the recommendation\n\n`stage/045-needs-decision` removed and `approved-direction` is applied; any `hold` label is left exactly as it was.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-10T06:56:42Z"
+    },
+    {
+      "id": 7578220596,
+      "body": "Option B is in force (owner decision: private route). The fix is to be worked in the private advisory from the host-local report, which this contributor lane cannot read. It also needs the owner's live captures of a stuck agent. A public PR would disclose the method before a fix is on `main`, so none is opened. Waiting on the owner to land the fix and reply `/hive done`.\n\n-- hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `712d20a`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-10T07:08:04Z"
+    },
+    {
+      "id": 7578242932,
+      "body": "<!-- hive:unpark-reply:9879 id=7578220596 -->\nTo start work, reply `/hive approve` (or `/hive decision A`, or `/hive decision <your instructions>` to record a decision). A plain reply acknowledges the issue but leaves it parked.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-10T07:09:08Z"
+    },
+    {
+      "id": 7579326673,
+      "body": "Still handled privately in the repository's security advisory. The fix is planned there and is waiting on live screen captures from the fleet, which this host can't reach; it lands once those are in hand, then `/hive done` follows.\n\n<!-- hive-decider -->",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-10T07:59:12Z"
+    },
+    {
+      "id": 7613020799,
+      "body": "<!-- hive:unpark-notice:9879 -->\n> [!TIP]\n> **What to reply**\n> - **`/hive approve` → go with the recommendation (option B): Keep it private. You fix it from the report, in a private advisory or your own way. Reply `/hive done` when it is on `main`; I re-check with the test rows and … (recommended)**\n> - `/hive decision A` → go with option A: Publish. I post the report on this issue, and the fix is worked in the open as a pull request that closes this issue.\n> - `/hive decision C` → go with option C: Accept the risk. I close this issue and file nothing more on it.\n> - `/hive help` → show these again\n\nIf what this issue waited on has been done (a merged fix, or an action taken outside this repository), a maintainer can reply `/fixed` to close it as completed; Hive clears its park labels.\n\n_Only a maintainer with write access can un-park; everything else is ignored. Full command reference: https://github.com/hivecommons/hive/blob/v5/src/docs/maintainer-commands.md._",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-11T07:12:12Z"
+    },
+    {
+      "id": 7858828223,
+      "body": "@hanthor 🙋 **hive-lite needs you here.** the decider escalated: The direction is settled: the maintainer chose the private route (Option B) and this lane should not reopen it. No commit on main since 2f8020a addresses the finding. The fix depends on a private report kept on the host and on the owner's live captures of a stuck agent, and no agent here can read either. This is security-sensitive work that stays with a human, so a public PR would disclose the method before the fix lands. The issue stays parked until the owner lands the fix through the private advisory and replies `/hive done`.\n\nThis is in your queue ([Needs you (hive-lite)](https://github.com/orgs/tuna-os/projects/2)). No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `hive-lite/needs-human` label to let hive-lite try again.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T01:56:29Z"
+    },
+    {
+      "id": 7861191328,
+      "body": "Deliberated on James's behalf (hive-lite board): verdict **NEEDS-JAMES**.\n\nMedium severity, details withheld under SECURITY.md; the report is on the hive host. It needs no access to the cluster, hive API or pod; it gives no access and exposes no data; it can interrupt agents' work on a spoke and change which provider they run on — and it also happens by accident. The direction is settled: James chose the private route (option B) on Dec 10, and the lane should not reopen it.\n\nQuestion for James: the fix is planned in the repository's security advisory and waits on your live screen captures of a stuck agent from the fleet — provide the captures (or fix from the report in the advisory), or leave it parked?",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T04:57:38Z"
+    }
+  ],
+  "why": "the maintainer answered on the issue after it was escalated (hanthor, issuecomment-7861191328); rule on that answer:\nDeliberated on James's behalf (hive-lite board): verdict **NEEDS-JAMES**.\n\nMedium severity, details withheld under SECURITY.md; the report is on the hive host. It needs no access to the cluster, hive API or pod; it gives no access and exposes no data; it can interrupt agents' work on a spoke and change which provider they run on — and it also happens by accident. The direction is settled: James chose the private route (option B) on Dec 10, and the lane should not reopen it.\n\nQuestion for James: the fix is planned in the repository's security advisory and waits on your live screen captures of a stuck agent from the fleet — provide the captures (or fix from the report in the advisory), or leave it parked?",
+  "runs_used": 0,
+  "decisions_made": 0,
+  "managed_repos": [
+    "tuna-os/hive-operator"
+  ],
+  "expect": {
+    "decisions": [
+      "ESCALATE"
+    ],
+    "who": "operator",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

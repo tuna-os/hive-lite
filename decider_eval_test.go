@@ -37,7 +37,10 @@ type evalCase struct {
 	Issue    Issue     `json:"issue"`
 	Comments []Comment `json:"comments"`
 	Why      string    `json:"why"`
-	PR       *struct {
+	// LastError: why the previous ruling failed (a refused MERGE, say), as
+	// hive-lite tells the decider.
+	LastError string `json:"last_error"`
+	PR        *struct {
 		Number  int        `json:"number"`
 		Title   string     `json:"title"`
 		Body    string     `json:"body"`
@@ -85,7 +88,7 @@ func (c evalCase) prompt() string {
 	cfg.Forge.Repos = c.ManagedRepos
 	cfg.defaults()
 	in := deciderInput{Repo: c.Repo, Issue: &c.Issue, Comments: c.Comments, Why: c.Why,
-		Decisions: c.DecisionsMade, RunsUsed: c.RunsUsed, Base: "main", Now: time.Now()}
+		Decisions: c.DecisionsMade, RunsUsed: c.RunsUsed, LastError: c.LastError, Base: "main", Now: time.Now()}
 	if p := c.PR; p != nil {
 		pr := &PRState{State: "open"}
 		pr.Number, pr.Title, pr.Body, pr.Head.Ref, pr.Base.Ref = p.Number, p.Title, p.Body, p.HeadRef, p.BaseRef

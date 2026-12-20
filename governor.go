@@ -1098,7 +1098,7 @@ func (d *Decision) who() string {
 }
 
 // escalate parks a bead for a person: one label and one comment, ever. These
-// are hive-lite's own mechanical stops (a guarded path, a round cap, a check
+// are hive-lite's own mechanical stops (a round cap, a check
 // that never reports, a refused merge, a decider that keeps failing): an
 // operator's work. Without a decider nothing sorts owner from operator, so
 // the owner gets them as before.
@@ -1375,8 +1375,11 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 			if !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
 				b.Decisions++
 			}
-			if b.Decisions >= g.cfg.Governor.MaxDecisions || errors.Is(err, errGuarded) {
-				// a guarded PR is a person's to merge: asking again repeats the MERGE
+			if errors.Is(err, errGuarded) {
+				// a guarded PR is the owner's to merge: asking again repeats the MERGE
+				b.DecideWhy = ""
+				g.escalateWith(ctx, b, whoOwner, b.LastError, "")
+			} else if b.Decisions >= g.cfg.Governor.MaxDecisions {
 				b.DecideWhy = ""
 				g.escalate(ctx, b, b.LastError)
 			}
@@ -1459,7 +1462,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if hit, err := g.guardedTouch(ctx, repo, p); err != nil || hit != "" {
 				if hit != "" {
-					g.escalate(ctx, b, fmt.Sprintf("PR #%d changes the guarded path %s: hive-lite never merges a change to its guardrails; a person reviews and merges it", p.Number, hit))
+					g.guarded(ctx, b, p, hit)
 					_ = g.store.Save(b)
 				}
 				continue
@@ -1689,7 +1692,23 @@ func anyReported(checks []CheckRun) bool {
 // person's decision.
 const triageDecision = "triage found that this issue needs the maintainer's decision before any work (its question is in the Discussion). Make that decision on their behalf: DIRECT the first slice, CLOSE_ISSUE if it is not wanted or already done, RUN if a CI run would settle it, ESCALATE only if it truly needs the person"
 
-// errGuarded: a MERGE ruling on a PR that only a person may merge.
+// guarded parks an approved PR that changes a guarded path: hive-lite never
+// merges one. The decider rules first, because the guarded change may not
+// be needed (hive-lite#2: one optional CI hunk sent a whole PR to the owner;
+// dropping it let the rest merge). What is left is the owner's: he reserved
+// guarded paths for himself (2026-12-19), so it is not an operator's merge
+// (hive-lite#85).
+func (g *Governor) guarded(ctx context.Context, b *Bead, pr *PRState, hit string) {
+	why := fmt.Sprintf("PR #%d changes the guarded path %s: hive-lite never merges a change to its guardrails", pr.Number, hit)
+	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+		b.Stage, b.LastError = StNeedsHuman, why
+		b.DecideWhy = why + ". If the issue's done-when does not need that change, DIRECT the worker to drop it so the rest can merge; if it does, ESCALATE to the owner, who merges guarded paths himself."
+		return
+	}
+	g.escalateWith(ctx, b, whoOwner, why+"; the owner reviews and merges it", "")
+}
+
+// errGuarded: a MERGE ruling on a PR that only the owner may merge.
 var errGuarded = errors.New("guarded path")
 
 // guardedTouch names the first guarded path a PR changes, or "" (also when

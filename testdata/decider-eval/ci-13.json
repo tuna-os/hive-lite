@@ -1,0 +1,95 @@
+{
+  "name": "ci-13",
+  "repo": "tuna-os/ci",
+  "source": "https://github.com/tuna-os/ci/issues/13",
+  "pattern": "cluster deploy and measurements left; escalated to the owner instead of the operator",
+  "issue": {
+    "number": 13,
+    "title": "Bihar local cache phase 1: persistent tool-cache PVCs under ephemeral ARC runners",
+    "body": "Design: docs/local-cache-bihar.md §1,§7. Scope: PVCs (tool-cache gradle/cargo/sccache, nix, apt, docker graph) mounted into tuna-ci-bihar runner pods, caps + weekly prune CronJob, disk alert 80%. Trusted jobs only, fork PRs never. Acceptance: cache hit rate + job wall before/after on tuna-mail/spindle lane (n>=8 each), 4-way concurrent writer validation, pull time share <10% warm. Hive-ready.",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7849838055,
+      "body": "Cache update (James approved 2026-12-18): tunaOS#5866 design, PR tunaOS#5867 adds previous published flavor image as second read-only --cache-from (buildcache already existed). Package cache: published image cannot supply dnf cache (/var cleaned in bootc layout); pilot persistent dnf cache PVC + USE_CACHE=1 self-hosted bihar, measure bytes over bridge + wall vs 48m hosted yellowfin kde.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-18T18:35:32Z"
+    },
+    {
+      "id": 7849888781,
+      "body": "Package-manager cache matrix for all tunaOS bases filed on tunaOS#5866 (dnf5/zypper/apt/pacman/emerge/apk/bst/nix/snap): previous image cannot supply package cache (bootc /var clean) for any family; per-slot PVC with family subdirs + config-pointed cache dirs (avoid /var mount collision), pilot dnf yellowfin first.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-18T18:37:40Z"
+    },
+    {
+      "id": 7851145588,
+      "body": "## First bihar measurement dispatch: FAILED (cache push auth), no wall-time verdict yet\n\nRun https://github.com/tuna-os/tunaOS/actions/runs/50360650503 (yellowfin kde, runner=tuna-ci-bihar, dispatched 2026-12-18 18:27Z, James approved). Total wall 58m30s, conclusion failure.\n\nJobs:\n- kde linux-amd64 (bihar): FAILED 6m17s, BUILD_SECONDS=203\n- kde linux-amd64-v2 (bihar): FAILED 6m36s\n- kde linux-arm64 (hosted): success 23m41s\n- Manifest success; Gate/Sign/Promote skipped; ISO amd64 failed fast, ISO arm64 failed 33m17s\n\nRoot cause (amd64 log): build itself progressed (base pulls over bridge worked, brew blob ~2m20s), then all 3 attempts died at:\n`Error: failed pushing cache to ghcr.io/tuna-os/tunaos-buildcache:...`\nbuildah `--cache-to ghcr.io/tuna-os/tunaos-buildcache` under sudo/rootless auth mismatch — docker login credentials not visible to the buildah invocation on the baked runner. Cache push is fatal to the build (retry loop), so no image, no measurement vs hosted kde 48m05s baseline.\n\nFix options: (1) make cache-to best-effort/non-fatal on self-hosted, (2) local cache only on bihar per ci#13 design (zot/graphroot, no GHCR cache push), (3) fix auth file path for sudo buildah. (2) aligns with local-cache design; (1) unblocks measurement fastest.\n\nNot rerun per instructions.\n",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-18T19:29:44Z"
+    },
+    {
+      "id": 7854914920,
+      "body": "**Needs a decision.** Issue #13 needs a person to act first. The PVCs, prune CronJob and disk alert are Kubernetes resources on the bihar cluster. They need deploy and cluster access, and this repo can't apply them. Most of the acceptance criteria also need runs on that cluster: n>=8 before/after runs, 4-way concurrent-writer validation, and warm pull share under 10%. How should this be scoped for hive-lite? Option A (recommended): keep #13 for the deploy and measurement, and have a human apply the manifests. Open a separate agent issue to write the PVC, CronJob and alert manifests plus the runner-pod mounts as files in this repo, and to check them with offline validation such as kubeconform or yamllint. That gives a clear first part that needs no cluster. Option B: close #13 as superseded. Your 2026-12-18 comment says the first bihar run failed on the GHCR cache push. Option (2) from that comment, a local-only cache with no GHCR push, may change the design in docs/local-cache-bihar.md. Please also choose between 'cache-to best-effort', 'local-only cache' and 'fix the sudo buildah auth', since that choice sets what the PVCs must hold. I recommend local-only, as the design says.\n\nI did not verify this against the repo files, so this verdict rests on the issue text and its comments. The issue is mostly deploy and measurement work on a live cluster (PVCs under ARC runners, a CronJob, an alert, and before/after numbers), and hive-lite's agents can't do that. A repo-only first part may exist, such as manifests and docs, but the design direction is still open. The latest comment shows the first bihar dispatch failed on a fatal GHCR cache push. The maintainer has to choose among best-effort, local-only and an auth fix before the PVC scope is settled. Hive-lite can't close this issue, because nothing is shown as deployed or measured on the default branch.\n\n---\n🐝 hive-lite triage · `claude-b` · reply here if this is wrong; a person's word wins.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T22:18:56Z"
+    },
+    {
+      "id": 7855227658,
+      "body": "Update on the bihar cache-push failure (yellowfin kde run [50360650503](https://github.com/tuna-os/tunaOS/actions/runs/50360650503)): both amd64 cells died with `failed pushing cache to ghcr.io/tuna-os/tunaos-buildcache: ... 403 (Forbidden)` on all 3 attempts, although the sudo podman login succeeded and the job has `packages: write` — the login's auth file wasn't where sudo buildah looked, so the push went anonymous. No wall verdict vs the ~48-min hosted baseline yet; the build never got past its first new layer.\n\nFix PR: tuna-os/tunaOS#5870 — both options (1) and (3) from the earlier comment, so this doesn't block on choosing:\n\n- **Fix the auth**: `ghcr-login` pins `--authfile /run/containers/0/auth.json` and exports `REGISTRY_AUTH_FILE`; build + push steps `--preserve-env` it across sudo.\n- **Cache-to best-effort**: `build-image-inner.sh` drops `--cache-to` (keeps `--cache-from`) and retries once on `failed pushing cache`, without consuming a transient attempt — a cache failure can never fail a build again, on any runner.\n\nLocal-only cache (option 2 / this issue's PVC design) is still the longer-term answer for bihar; this just unblocks measuring bihar at all. Redispatch is prepared but **not** run (it publishes yellowfin:kde — needs James's OK):\n\n```\ngh workflow run build-yellowfin.yml --repo tuna-os/tunaOS -f flavor=kde -f runner=tuna-ci-bihar\n```\n\nNote: #5870's only red check so far is `Ratchet` (python-skips 43 > budget 42), which is also red on unrelated PRs (e.g. tunaOS#5867) and touches no Python in this diff — pre-existing on main, left to hive-lite per red-CI ownership.\n",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-18T22:34:21Z"
+    },
+    {
+      "id": 7855524469,
+      "body": "Correction to my last comment: tunaOS#5870 finished with 3 red lanes, all pre-existing on main and none from this diff — `Ratchet` (python-skips 43 > 42, also red on tunaOS#5867), and `test / Unit Tests` + `test / Primary config` failing on stale package-catalog observation (`CatalogError: effective package-source configuration changed; refresh observation` in test_package_catalogs/test_portable_add). The new tests pass in CI: bats `test_build_image_retry` 10/10 ok including both cache-push cases, and `test_ghcr_login_podman_sudo_retry.py` 4/4 passed. PR is mergeable but BLOCKED on those lanes; not merged (no --admin), left to hive-lite per red-CI ownership. Once main is green / branch updated it can merge, then the prepared bihar redispatch above still needs James's OK.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-18T22:47:38Z"
+    },
+    {
+      "id": 7871242027,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** I read phase 1 as a per-slot, local-only cache for bihar. Writing its manifests, values, prune and alert jobs, offline validation and decision record needs no cluster access, so that slice ships now. Applying it on bihar and the n>=8 before/after measurements stay open on this issue. The GHCR cache-push auth problem is handled separately in tunaOS#5870.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [runners/bihar/graphroot-pvcs.yaml:1](https://github.com/tuna-os/ci/blob/a12b99918c294ad934a6c308c186bc0e2960bfd9/runners/bihar/graphroot-pvcs.yaml#L1): Per-slot graphroot PVCs exist only as a not-applied sketch; no tool-cache PVCs, prune CronJob or disk alert exist in the repo\n- file [runners/bihar/values.yaml:6](https://github.com/tuna-os/ci/blob/a12b99918c294ad934a6c308c186bc0e2960bfd9/runners/bihar/values.yaml#L6): The live values use a single scale set with maxRunners 4 and ephemeral volumes only; no persistent cache is mounted\n- file [docs/local-cache-bihar.md:391](https://github.com/tuna-os/ci/blob/a12b99918c294ad934a6c308c186bc0e2960bfd9/docs/local-cache-bihar.md#L391): The design requires real enforcement or an interim prune and alert, and re-budgeting to at most 1.2 TB allocated, before cache phase 1 lands\n- file [docs/local-cache-bihar.md:415](https://github.com/tuna-os/ci/blob/a12b99918c294ad934a6c308c186bc0e2960bfd9/docs/local-cache-bihar.md#L415): Gradle, cargo and sccache caches must be per-slot and never shared read-write\n- comment [issuecomment-7849888781](https://github.com/tuna-os/ci/issues/13#issuecomment-7849888781): Maintainer direction: \"per-slot PVC with family subdirs + config-pointed cache dirs (avoid /var mount collision), pilot dnf yellowfin first\"\n- comment [issuecomment-7855227658](https://github.com/tuna-os/ci/issues/13#issuecomment-7855227658): Maintainer: \"Local-only cache (option 2 / this issue's PVC design) is still the longer-term answer for bihar\" while tunaOS#5870 fixes auth and makes cache-to best-effort\n- comment [issuecomment-7854914920](https://github.com/tuna-os/ci/issues/13#issuecomment-7854914920): An agent's comment: triage recommended separating repo-file manifests with offline validation from the cluster deploy and measurement, and recommended local-only\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nHow I read the issue: ship cache phase 1 for bihar as reviewed manifests and docs in thi…[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T17:12:03Z"
+    }
+  ],
+  "why": "merged, issue still open: PR #61. PR #61 (per-slot tool-cache PVCs, slot runner values, prune and disk-alert CronJobs, docs, offline tests) merged with the issue kept open. What remains: apply the manifests on the bihar cluster, n>=8 before/after measurements, the 4-way concurrent-writer check and the warm pull-share check.",
+  "runs_used": 0,
+  "decisions_made": 0,
+  "managed_repos": [
+    "tuna-os/ci"
+  ],
+  "expect": {
+    "decisions": [
+      "ESCALATE"
+    ],
+    "who": "operator",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

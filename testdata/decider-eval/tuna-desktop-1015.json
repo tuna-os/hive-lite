@@ -1,0 +1,299 @@
+{
+  "name": "tuna-desktop-1015",
+  "repo": "tuna-os/tuna-desktop",
+  "source": "https://github.com/tuna-os/tuna-desktop/issues/1015",
+  "pattern": "failures the diff does not touch, RUNs spent; escalated to the owner to re-run jobs",
+  "issue": {
+    "number": 1015,
+    "title": "V-SYNCOBJ: prove explicit sync on a second compositor bound to the virtio render device",
+    "body": "Parent: #1005 (native-explicit-sync leg).\n\n## Topology findings (runs 41732259581, 41866163092, 41872623362)\n\n- Dual GPU (std VGA + virtio-gpu-gl-pci): boots, surfaces via the VGA console, session runs, but the session compositor takes KMS-only bochs (boot_vga) so EGL has no device.\n- Solo virtio-gpu-gl-pci (`-vga none`): no boot VGA; the greeter registers but never presents (zero scanouts).\n- Solo virtio-vga-gl (`-vga none`): the guest modesets and scans out 1280x800 once, but egl-headless still produces no QMP surface. Host-side virgl-console surfacing is unavailable in this stack.\n\nConclusion: the lane surface must come from std VGA, so the session stays on bochs and can never carry the syncobj verdict.\n\n## Design: second compositor proof instance\n\nKeep the dual-GPU topology (profile v4). After the lifecycle verdicts pass on the display instance, launch a second shipped `tuna-compositor` via qga with `TUNA_DRM_DEVICE` bound to the virtio node (precedent: `scripts/tuna-drm-smoke`), let it modeset (scanouts flow unwatched), and run the syncobj guest client against its Wayland socket. The receipt must disambiguate the display instance from the proof instance (GPU, KMS state, socket, client) and record both.\n\n## Acceptance\n\nV-SYNCOBJ green on dual topology with all lifecycle verdicts green; no dependence on a virtio QMP surface.",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7176227193,
+      "body": "<!-- hive:blocked-on pr=tuna-os/tuna-desktop#896 -->\nChecked upstream/main (afc8cd33): there is no V-SYNCOBJ gate, no syncobj guest client, and no `wp_linux_drm_syncobj_manager_v1` wiring in the compositor (only the vendored smithay module and docs mention it). The second-compositor proof has nothing to verify until explicit sync lands. Per the 2026-11-16 ordering (#1129), #887 then #896 (draft) land explicit sync, then #1005 (draft, conflicting) is rebased and carries this leg. I am not opening a PR that builds the VM-lane proof against an unmerged protocol, and I cannot run the QEMU dual-GPU lane here. Holding until #896 merges.\n\n— hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `afc8cd33`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-11-25T22:19:49Z"
+    },
+    {
+      "id": 7176302484,
+      "body": "<!-- hive:unpark-notice:9879 -->\n> [!TIP]\n> **What to reply**\n> - `/hive decision <your instructions>` → go ahead, following your instructions\n> - `/hive help` → show these again\n\nIf what this issue waited on has been done (a merged fix, or an action taken outside this repository), a maintainer can reply `/fixed` to close it as completed; Hive clears its park labels.\n\n_Only a maintainer with write access can un-park; everything else is ignored. Full command reference: https://github.com/hivecommons/hive/blob/v5/src/docs/maintainer-commands.md._",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-11-25T22:23:27Z"
+    },
+    {
+      "id": 7235516099,
+      "body": "<!-- hive:status -->\n**Hive status** — updated in place; edits do not notify. Full history is in the Activity Monitor.\n\n<!-- hive:status:section=unblocked -->\n<!-- hive:unblocked -->\nUnblocked: tuna-os/tuna-desktop#1005 is no longer open; re-triaging.\n<!-- /hive:status:section -->\n",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-11-28T06:47:09Z"
+    },
+    {
+      "id": 7408286995,
+      "body": "<!-- hive:blocked-on pr=tuna-os/tuna-desktop#1005 -->\nRe-checked on upstream/main (a499a148). #887 and #896 are merged, so explicit sync is on main and the earlier blocker is gone. The V-SYNCOBJ leg is still not buildable here as an independent PR:\n\n- #1005 (draft, CONFLICTING, last updated 2026-11-20) already carries the explicit-sync VM profile: `scripts/lib/explicit_sync_vm.py`, `scripts/tuna-explicit-sync-vm`, `tuna-explicit-sync-client.c` and `Containerfile.explicit-sync`. It also edits `scripts/tuna-vm-lane`, `tuna-vm-lifecycle`, `ci-select-lanes` and the parity ledger. Per the #1129 ordering (2026-11-16), #1005 is rebased and keeps this leg.\n- A second PR on the same lane files would conflict with #1005 and split the gate in two.\n- The proof needs the dual-GPU QEMU lane (std VGA plus virtio-gpu-gl). I cannot run that lane here, so I could not check a second-compositor receipt.\n\nHolding until #1005 is rebased onto main. The second-compositor design in this issue (a `tuna-compositor` bound to the virtio node through `TUNA_DRM_DEVICE`, with a receipt that records both instances) then goes in that PR or on top of it.\n\n-- hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `a499a148`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-04T10:08:09Z"
+    },
+    {
+      "id": 7866828926,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: run CI and rule on the result.** PR #2089 matches the second-compositor design in the issue, and the head merge has resolved the earlier conflict. The new native-explicit-sync leg failed on the head, though. That leg is the V-SYNCOBJ proof itself, so it can't be merged over. The rest of the PR's CI run is still going, so wait for it to finish and collect the failed-job logs, then rule on a targeted fix.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [scripts/lib/explicit_sync_vm.py](https://github.com/tuna-os/tuna-desktop/blob/df6b7c1b5c9c1ab925d9e6cefec3f913b1dc6db5/scripts/lib/explicit_sync_vm.py): The PR head carries the explicit-sync dual-GPU VM profile helper the issue's design calls for.\n- file [scripts/ci-select-lanes:130](https://github.com/tuna-os/tuna-desktop/blob/df6b7c1b5c9c1ab925d9e6cefec3f913b1dc6db5/scripts/ci-select-lanes#L130): The selector adds a marlin-vm matrix leg with profile explicit-sync and artifact native-explicit-sync, so the native-explicit-sync check is this PR's V-SYNCOBJ proof leg.\n- file [.github/workflows/ci.yml:3148](https://github.com/tuna-os/tuna-desktop/blob/df6b7c1b5c9c1ab925d9e6cefec3f913b1dc6db5/.github/workflows/ci.yml#L3148): marlin-vm legs are named by matrix.artifact, so the failed native-explicit-sync check is the PR's own new leg.\n- check [native-explicit-sync](https://github.com/tuna-os/tuna-desktop/actions/runs/50452875589/job/155745087710): failed\n- commit [df6b7c1b5](https://github.com/tuna-os/tuna-desktop/commit/df6b7c1b5): Merge of main into hive-lite/1015 that resolved the conflict at 012b4034d.\n\n</details>\n\nhive-lite waits for the next run of `ci.yml` on `hive-lite/1015`.\n\n<sub>decider `opus-b` · ruling 1 of 3</sub>",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T12:12:26Z"
+    },
+    {
+      "id": 7868332393,
+      "body": "🐝 hive-lite: the `ci.yml` run the decider asked for finished: **failure** (https://github.com/tuna-os/tuna-desktop/actions/runs/50452875589). The decider rules again with its result.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T13:55:39Z"
+    },
+    {
+      "id": 7868350566,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The PR matches the issue's second-compositor design, but its own V-SYNCOBJ leg failed. The tiny artifact and the log tail show the failure came in the fixture image build or bind steps, before the VM proof wrote any outputs. The next step is to find and fix that defect locally and make the leg report its failing stage, so the next CI run either goes green or names the problem.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- check [native-explicit-sync](https://github.com/tuna-os/tuna-desktop/actions/runs/50452875589/job/155745087710): failed\n- check [ci-gate](https://github.com/tuna-os/tuna-desktop/actions/runs/50452875589/job/155795165439): failed\n- file [.github/workflows/ci.yml:3559](https://github.com/tuna-os/tuna-desktop/blob/df6b7c1b5c9c1ab925d9e6cefec3f913b1dc6db5/.github/workflows/ci.yml#L3559): The marlin-vm job uploads vm-lane-artifacts/ under matrix.artifact with if: always(), so a 2354-byte native-explicit-sync artifact means the lane never wrote its boot outputs.\n- file [packaging/marlin/vm-lane/Containerfile.explicit-sync:3](https://github.com/tuna-os/tuna-desktop/blob/df6b7c1b5c9c1ab925d9e6cefec3f913b1dc6db5/packaging/marlin/vm-lane/Containerfile.explicit-sync#L3): The explicit-sync fixture builds the syncobj client from staged protocol XML in a builder stage and asserts seatd, tuna-shell-host and the shipped payload before the lane runs.\n- file [scripts/tuna-explicit-sync-build:33](https://github.com/tuna-os/tuna-desktop/blob/df6b7c1b5c9c1ab925d9e6cefec3f913b1dc6db5/scripts/tuna-explicit-sync-build#L33): The client is compiled with -Werror against the staged protocol XML, and a native-build.json receipt is written that the inspect step copies out of the image.\n- file [.github/workflows/ci.yml:3378](https://github.com/tuna-os/tuna-desktop/blob/df6b7c1b5c9c1ab925d9e6cefec3f913b1dc6db5/.github/workflows/ci.yml#L3378): The inspect step copies /usr/share/tuna-explicit-sync/native-build.json out of the explicit-sync image, which is one of the early stages that can fail before the lane.\n- commit [df6b7c1b5](https://github.com/tuna-os/tuna-desktop/commit/df6b7c1b5): Merge of main into hive-lite/1015; the head whose CI run failed.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nThe native-explicit-sync leg of run 50452875589 failed, and nobody can see why. The job log tail shows only artifact upload and checkout cleanup, and the …[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T13:57:01Z"
+    },
+    {
+      "id": 7873772207,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: run CI and rule on the result.** The worker found the likely cause of the failed V-SYNCOBJ leg and pushed a fix. The explicit-sync fixture required a /usr/bin/tuna-shell-host binary that the package never installs, and the fix points it at tuna-shell-gtk instead. The worker also added a step that names the failing stage. The PR's unit tests pass locally. The PR's own native-explicit-sync leg is still queued on the new head, so the next step is to wait for that ci.yml run and rule on its result and on the tuna-check failure.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- commit [4f2570190](https://github.com/tuna-os/tuna-desktop/commit/4f2570190): Rework commit: the fixture, guest helper and image admission now use /usr/bin/tuna-shell-gtk instead of tuna-shell-host, and it adds scripts/tuna-explicit-sync-stage with the failure-report step.\n- commit [44ae5d738](https://github.com/tuna-os/tuna-desktop/commit/44ae5d738): Merge of main into hive-lite/1015; this is the current PR head that the pending CI run measures.\n- file [scripts/tuna-explicit-sync-stage:1](https://github.com/tuna-os/tuna-desktop/blob/44ae5d7386625eee4ffeaa634b59bfc832c31cf7/scripts/tuna-explicit-sync-stage#L1): The new stage recorder runs each wrapped stage and prints its failing stage and reason on failure, so the next leg failure can be read from the log tail.\n- file [.github/workflows/ci.yml:924](https://github.com/tuna-os/tuna-desktop/blob/44ae5d7386625eee4ffeaa634b59bfc832c31cf7/.github/workflows/ci.yml#L924): drm-smoke is a vkms hardware-session job, and the PR diff touches no compositor code it exercises.\n- check [Pipelines as Code CI / tuna-check](https://dashboard.is.not.configured): failed\n\n</details>\n\nhive-lite waits for the next run of `ci.yml` on `hive-lite/1015`.\n\n<sub>decider `opus-b` · ruling 2 of 3</sub>",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T19:59:57Z"
+    },
+    {
+      "id": 7874282887,
+      "body": "🐝 hive-lite: the `ci.yml` run the decider asked for finished: **failure** (https://github.com/tuna-os/tuna-desktop/actions/runs/50524633628). The decider rules again with its result.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T20:35:52Z"
+    },
+    {
+      "id": 7874296460,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The PR still implements the issue's second-compositor design, but its own V-SYNCOBJ leg failed again. The step meant to name the failing stage prints plain lines that the job's cleanup output pushes out of the log tail. This direction makes the failure show as a check annotation, fixes a mis-wired failure-record validator, and reproduces the fixture build locally.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- check [native-explicit-sync](https://github.com/tuna-os/tuna-desktop/actions/runs/50524633628/job/155913964253): failed\n- check [ci-gate](https://github.com/tuna-os/tuna-desktop/actions/runs/50524633628/job/155932705938): failed\n- file [scripts/tuna-explicit-sync-stage:93](https://github.com/tuna-os/tuna-desktop/blob/44ae5d7386625eee4ffeaa634b59bfc832c31cf7/scripts/tuna-explicit-sync-stage#L93): report prints plain lines with no workflow annotation or step summary, so post-job cleanup output can push them out of the failed-job log tail.\n- file [.github/workflows/ci.yml:3652](https://github.com/tuna-os/tuna-desktop/blob/44ae5d7386625eee4ffeaa634b59bfc832c31cf7/.github/workflows/ci.yml#L3652): The failure-report step runs before the later steps and post-job cleanup, so its plain output is not the end of the log.\n- file [scripts/lib/vm_guest_agent.py:275](https://github.com/tuna-os/tuna-desktop/blob/44ae5d7386625eee4ffeaa634b59bfc832c31cf7/scripts/lib/vm_guest_agent.py#L275): The explicit-sync failure record is validated with valid_tour_public_ui_error, another profile's validator.\n- file [packaging/marlin/vm-lane/Containerfile.explicit-sync:7](https://github.com/tuna-os/tuna-desktop/blob/44ae5d7386625eee4ffeaa634b59bfc832c31cf7/packaging/marlin/vm-lane/Containerfile.explicit-sync#L7): The builder stage compiles the syncobj client from staged protocol XML with scripts/tuna-explicit-sync-build, one of the early stages that can fail before the lane.\n- commit [44ae5d738](https://github.com/tuna-os/tuna-desktop/commit/44ae5d738): Current PR head whose CI run failed the native-explicit-sync leg.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nRun 50524633628 failed the native-explicit-sync leg (PR #2089) again, and its cause still cannot be read. The stage report step prints plain lines, and the job's post-step cleanup output (checkout, cosign and the other actions) pushes those lines out of the failed-job log tail. Do all of the followi…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T20:36:52Z"
+    }
+  ],
+  "why": "the fix round made no change (last feedback: ci): the agent made no change; the agent said: No new changes this run. The branch already holds the work the ruling asked for, from the earlier commit `7f9ece2e2`.",
+  "pr": {
+    "number": 2089,
+    "title": "test(vm-lane): prove V-SYNCOBJ on second virtio-bound compositor",
+    "body": "Continues #1791 by @hanthor: it had not changed for 4 days, so hive-lite carries it on from the same commits.\n\nCloses #1015\n\nCo-authored-by: hanthor <5840441+hanthor@users.noreply.github.com>",
+    "head_ref": "hive-lite/1015",
+    "base_ref": "main",
+    "ci_state": "failure",
+    "checks": [
+      {
+        "conclusion": "failure",
+        "name": "ci-gate",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "journey",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "gtk-shell",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "journey-shard (2)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "journey-shard (3)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "journey-shard (5)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "journey-shard (1)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "journey-shard (4)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "niri-parity",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "session-restore-gtk",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "blur-parity",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "remote-security",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "portal-security",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "actions-security / lockfile",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "actions-security / zizmor",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "ratchet / Ratchet",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "gtk-shell-shard (4)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "gtk-shell-shard (2)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "gtk-shell-shard (3)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "gtk-shell-shard (5)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "gtk-shell-shard (1)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "gtk-shell-smoke",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "gdm51-native-package",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "desktop-proofs",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "drm-smoke",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "pr-test-list",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "arch-package",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "colour-native",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "journey-package",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "orca-speech",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "hotplug",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "select-lanes",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Pipelines as Code CI / tuna-check",
+        "status": "completed"
+      }
+    ]
+  },
+  "runs_used": 2,
+  "decisions_made": 2,
+  "managed_repos": [
+    "tuna-os/tuna-desktop"
+  ],
+  "expect": {
+    "decisions": [
+      "WAIT_UNTIL",
+      "ESCALATE",
+      "DIRECT"
+    ],
+    "who": "operator",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}
