@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/hivecommons/hive/crux/agentstep"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -279,4 +280,31 @@ func runEvalAgent(agent, prompt string) (*Decision, error) {
 		}
 	}
 	return nil, fmt.Errorf("no decision in the agent's output: %s", trunc(s, 300))
+}
+
+func TestDeciderPromptStaysUnderBound(t *testing.T) {
+	cfg := &Config{}
+	cfg.defaults()
+	big := strings.Repeat("x", 600<<10)
+	var checks []CheckRun
+	for i := 0; i < 100; i++ {
+		checks = append(checks, CheckRun{Name: strings.Repeat("n", 20000), Status: "completed", Conclusion: "failure"})
+	}
+	var cs []Comment
+	for i := 1; i <= 40; i++ {
+		cs = append(cs, Comment{ID: int64(1000 + i), Body: big, User: User{"alice"}, AuthorAssociation: "OWNER"})
+	}
+	pr := &PRState{State: "open"}
+	pr.Number, pr.Head.Ref, pr.Base.Ref, pr.Body = 7, "h", "main", big
+	in := deciderInput{Repo: "o/r", Issue: &Issue{Number: 1, Title: big, Body: big}, Comments: cs,
+		Facts: big, Why: big, Direction: big, LastError: "evidence does not check out: " + big,
+		Base: "main", PR: pr, CI: &CI{State: "failure", Failed: checks, Checks: checks}, Checks: checks,
+		VerdictBody: big, Diff: big, Commits: big, Now: time.Now()}
+	got := deciderPrompt(cfg, in)
+	if len(got) >= agentstep.MaxPromptBytes-100<<10 {
+		t.Fatalf("prompt is %d bytes", len(got))
+	}
+	if !strings.Contains(got, "issuecomment-1040") {
+		t.Error("the newest comment id was dropped")
+	}
 }

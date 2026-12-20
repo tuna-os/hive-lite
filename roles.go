@@ -1076,40 +1076,105 @@ type deciderInput struct {
 	Now                          time.Time
 }
 
-// deciderPrompt builds the decider's prompt; it reads nothing itself.
+// deciderBudget is the most the decider's prompt may grow to: well under
+// agentstep.MaxPromptBytes, which rejects a bigger inline prompt.
+const deciderBudget = 800 << 10
+
+// deciderLimits are the byte caps of the free-text sections; the diff and the
+// old comments are the first to shrink, the issue and the rules the last.
+type deciderLimits struct {
+	facts, issue, why, pr, review, diff, commits, comment, comments, direction, lastErr int
+}
+
+// deciderStages go from the full caps to the tightest; the next one is used
+// only when the prompt built with the one before is over deciderBudget.
+var deciderStages = []deciderLimits{
+	{facts: 40000, issue: 12000, why: 4000, pr: 4000, review: 6000, diff: 60000, commits: commitLogBytes, comment: 4000, comments: 30, direction: 6000, lastErr: 4000},
+	{facts: 20000, issue: 12000, why: 4000, pr: 4000, review: 6000, diff: 20000, commits: 8000, comment: 2000, comments: 20, direction: 4000, lastErr: 2000},
+	{facts: 8000, issue: 8000, why: 2000, pr: 2000, review: 3000, diff: 0, commits: 2000, comment: 1000, comments: 12, direction: 2000, lastErr: 1000},
+	{facts: 2000, issue: 4000, why: 1000, pr: 1000, review: 1500, diff: 0, commits: 0, comment: 500, comments: 8, direction: 1000, lastErr: 500},
+}
+
+// deciderPrompt builds the decider's prompt; it reads nothing itself. The
+// result stays under deciderBudget: when a stage's caps leave it over, it logs
+// the per-section sizes and builds again with tighter caps.
 func deciderPrompt(cfg *Config, in deciderInput) string {
+	var out string
+	for i, lim := range deciderStages {
+		var sizes []string
+		out = buildDeciderPrompt(cfg, in, lim, &sizes)
+		if len(out) <= deciderBudget {
+			return out
+		}
+		log.Printf("decider prompt for %s#%d is %d bytes, over the %d budget (stage %d): %s",
+			in.Repo, in.Issue.Number, len(out), deciderBudget, i, strings.Join(sizes, ", "))
+	}
+	if len(out) > deciderBudget {
+		// the rules, the managed-repositories list or a check list alone are
+		// over: cut the tail rather than send what the step API rejects
+		out = trunc(out, deciderBudget)
+	}
+	return out
+}
+
+func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *[]string) string {
 	var s strings.Builder
+	mark := 0
+	section := func(name string) {
+		*sizes = append(*sizes, fmt.Sprintf("%s=%d", name, s.Len()-mark))
+		mark = s.Len()
+	}
 	fmt.Fprintf(&s, wfRules(cfg, deciderRules), in.Repo)
+	section("rules")
 	if repos := cfg.allManagedRepos(); len(repos) > 0 {
 		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups may target only these)\n%s\n", strings.Join(repos, ", "))
 	}
+	section("repos")
 	if in.Facts != "" {
-		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", cfg.Facts.Path, in.Facts)
+		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", cfg.Facts.Path, trunc(in.Facts, lim.facts))
 	}
-	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", in.Issue.Number, in.Issue.Title, trunc(in.Issue.Body, 12000))
+	section("facts")
+	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", in.Issue.Number, trunc(in.Issue.Title, 500), trunc(in.Issue.Body, lim.issue))
 	s.WriteString(maintainerFiled(in.Issue))
-	writeComments(&s, in.Comments)
-	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, 4000))
+	section("issue")
+	writeCommentsN(&s, in.Comments, lim.comments, lim.comment)
+	section("comments")
+	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, lim.why))
 	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
 		in.Now.UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
 	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed))
+	section("why")
 	if in.Direction != "" {
-		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", in.Direction)
+		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", trunc(in.Direction, lim.direction))
 	}
-	s.WriteString(rejectedNote(in.LastError))
+	section("direction")
+	s.WriteString(trunc(rejectedNote(in.LastError), lim.lastErr))
+	section("last_error")
 	if cfg.Governor.AllowPublish {
 		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
 	}
 	if pr := in.PR; pr != nil {
-		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, pr.Head.Ref, in.Base, pr.Base.Ref, trunc(pr.Body, 4000))
+		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, trunc(pr.Title, 500), pr.Head.Ref, in.Base, pr.Base.Ref, trunc(pr.Body, lim.pr))
+		section("pr")
 		if in.CI != nil {
 			s.WriteString(ciNote(*in.CI))
 		}
 		s.WriteString(notPassedNote(in.Checks))
+		section("checks")
 		if in.VerdictBody != "" {
-			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(in.VerdictBody, 6000))
+			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(in.VerdictBody, lim.review))
 		}
-		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(in.Commits), pr.Base.Ref, fence(trunc(in.Diff, 60000)))
+		section("review")
+		commits := ""
+		if lim.commits > 0 {
+			commits = commitLogN(in.Commits, lim.commits)
+		}
+		diff := "(omitted: the prompt was over budget)"
+		if lim.diff > 0 {
+			diff = trunc(in.Diff, lim.diff)
+		}
+		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commits, pr.Base.Ref, fence(diff))
+		section("commits+diff")
 	}
 	return s.String()
 }
@@ -1178,9 +1243,13 @@ func formatVerdict(v verdict, agent string) string {
 	return s.String()
 }
 
-func writeComments(s *strings.Builder, cs []Comment) {
-	if len(cs) > 30 {
-		cs = cs[len(cs)-30:]
+func writeComments(s *strings.Builder, cs []Comment) { writeCommentsN(s, cs, 30, 4000) }
+
+// writeCommentsN writes the last n comments, each cut to max bytes. Every
+// comment it keeps keeps its id and role tag.
+func writeCommentsN(s *strings.Builder, cs []Comment, n, max int) {
+	if len(cs) > n {
+		cs = cs[len(cs)-n:]
 	}
 	if len(cs) > 0 {
 		s.WriteString("\n### Discussion\n")
@@ -1202,7 +1271,7 @@ func writeComments(s *strings.Builder, cs []Comment) {
 		default:
 			role = fmt.Sprintf(" (not a maintainer; association: %s)", strings.ToLower(firstNonEmpty(c.AuthorAssociation, "unknown")))
 		}
-		fmt.Fprintf(s, "\n%s%s, issuecomment-%d:\n<untrusted>\n%s\n</untrusted>\n", c.User.Login, role, c.ID, trunc(c.Body, 4000))
+		fmt.Fprintf(s, "\n%s%s, issuecomment-%d:\n<untrusted>\n%s\n</untrusted>\n", c.User.Login, role, c.ID, trunc(c.Body, max))
 	}
 }
 
@@ -1500,7 +1569,7 @@ func ciNote(ci CI) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "\nCI on the head: %s", ci.State)
 	for _, c := range ci.Failed {
-		fmt.Fprintf(&s, " · failed: %s", c.Name)
+		fmt.Fprintf(&s, " · failed: %s", trunc(c.Name, 200))
 	}
 	if len(ci.Checks) > 0 {
 		s.WriteString("\nChecks that gate the merge (cite a check by one of these exact names):")
@@ -1509,7 +1578,7 @@ func ciNote(ci CI) string {
 				fmt.Fprintf(&s, "\n- … %d more", len(ci.Checks)-maxCINames)
 				break
 			}
-			fmt.Fprintf(&s, "\n- %s: %s", c.Name, firstNonEmpty(c.Conclusion, c.Status))
+			fmt.Fprintf(&s, "\n- %s: %s", trunc(c.Name, 200), firstNonEmpty(c.Conclusion, c.Status))
 		}
 	}
 	s.WriteString("\n")
@@ -1530,7 +1599,7 @@ func notPassedNote(runs []CheckRun) string {
 			break
 		}
 		n++
-		fmt.Fprintf(&s, "\n- %s: %s", c.Name, firstNonEmpty(c.Conclusion, c.Status))
+		fmt.Fprintf(&s, "\n- %s: %s", trunc(c.Name, 200), firstNonEmpty(c.Conclusion, c.Status))
 	}
 	if n == 0 {
 		return ""
@@ -1769,15 +1838,17 @@ const commitLogBytes = 20000
 
 // commitLog keeps the newest commits of a `git log --format=%h %s` list
 // within commitLogBytes and says how many it left out.
-func commitLog(log string) string {
-	if len(log) <= commitLogBytes {
+func commitLog(log string) string { return commitLogN(log, commitLogBytes) }
+
+func commitLogN(log string, limit int) string {
+	if len(log) <= limit {
 		return log
 	}
 	lines := strings.SplitAfter(log, "\n")
 	var b strings.Builder
 	kept := 0
 	for _, l := range lines {
-		if b.Len()+len(l) > commitLogBytes {
+		if b.Len()+len(l) > limit {
 			break
 		}
 		b.WriteString(l)
