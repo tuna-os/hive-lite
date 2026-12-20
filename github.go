@@ -383,6 +383,9 @@ type CheckRun struct {
 	Output     struct {
 		Title   string `json:"title"`
 		Summary string `json:"summary"`
+		// Text is where a check app other than Actions puts detail;
+		// Pipelines-as-Code writes the failing step's log tail here.
+		Text string `json:"text"`
 	} `json:"output"`
 	App *struct {
 		ID   int64  `json:"id"`

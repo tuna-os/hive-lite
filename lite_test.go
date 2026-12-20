@@ -5591,3 +5591,22 @@ func TestDeciderRulesKeepTheOwnersQueueNarrow(t *testing.T) {
 		t.Error("the schema has no who")
 	}
 }
+
+// A Pipelines-as-Code check has no Actions job log; its failing step's log
+// tail is in the check's output text, which the fix worker and decider
+// never saw (only the summary "has failed"), so items escalated to an
+// operator just to read the error (2026-12-20).
+func TestCheckLogReadsPaCOutputText(t *testing.T) {
+	var c CheckRun
+	c.Name = "Pipelines as Code CI / tuna-check"
+	c.App = &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{ID: 6177391, Slug: "konflux-utah"}
+	c.Output.Summary = "Pipelines as Code CI/tuna-check has <b>failed</b>."
+	c.Output.Text = "<ul><li><b>Namespace</b>: pac-tuna-os</li></ul><hr><h4>Task Statuses:</h4><pre>error[E0425]: cannot find value `x` in this scope<br>  --&gt; src/main.rs:3:5</pre>"
+	got := (&Forge{}).CheckLog(context.Background(), "o/r", c)
+	if !strings.Contains(got, "error[E0425]: cannot find value `x`") || !strings.Contains(got, "--> src/main.rs:3:5") || strings.Contains(got, "<pre>") {
+		t.Fatalf("PaC check text not in the log: %q", got)
+	}
+}
