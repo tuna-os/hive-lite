@@ -71,6 +71,8 @@ type fakeGH struct {
 	mergeRefuse                      string                     // if set, merges are refused over this required check
 	commentID                        int64                      // the last comment id handed out
 	edits                            int                        // comment edits (PATCH /issues/comments/{id})
+	behind                           int                        // commits the base has that a PR head lacks (compare)
+	updateRefuse                     bool                       // update-branch answers 422: the merge conflicts
 }
 
 func newFake() *fakeGH {
@@ -345,6 +347,15 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		f.prs[pr.Number] = pr
 		w.WriteHeader(201)
 		out(pr.PRState)
+	case len(seg) == 2 && seg[0] == "compare" && r.Method == "GET":
+		out(map[string]any{"behind_by": f.behind, "ahead_by": 1})
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
+		if f.updateRefuse {
+			http.Error(w, `{"message":"merge conflict between base and head"}`, 422)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		out(map[string]any{"message": "Updating pull request branch."})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "files" && r.Method == "GET":
 		out([]map[string]string{{"filename": "README.md"}}) // what the fake worker changes
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
