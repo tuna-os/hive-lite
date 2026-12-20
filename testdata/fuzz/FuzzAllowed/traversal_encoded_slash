@@ -1,0 +1,4 @@
+go test fuzz v1
+string("POST /v1/messages")
+string("POST")
+string("/v1/messages/..%2f..%2fadmin")

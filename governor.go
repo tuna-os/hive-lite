@@ -183,9 +183,18 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	if g.cfg.mode() != "advisory" {
 		g.carryOnLeft(ctx, repo, prs, all)
 	}
+	// A PR whose item waits on a person (escalated: needs-human or
+	// needs-operator) holds no PR slot: one stuck item must not stop new
+	// work (James, 2026-12-20; 5 of 7 slots waited on him).
+	parked := 0
+	for issue := range prs {
+		if b, err := g.store.Bead(beadID(repo, issue)); err == nil && b != nil && b.Stage == StNeedsHuman && b.Escalated {
+			parked++
+		}
+	}
 	load := "idle"
 	switch {
-	case len(prs) >= g.cfg.openPRCap(repo):
+	case len(prs)-parked >= g.cfg.openPRCap(repo):
 		load = "drain"
 	case len(prs) > 0:
 		load = "busy"
@@ -264,16 +273,8 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	// What the status page says about the repo: the load, and why it drains.
 	show := load
-	if load == "drain" {
-		parked := 0
-		for issue := range prs {
-			if b, err := g.store.Bead(beadID(repo, issue)); err == nil && b != nil && b.Stage == StNeedsHuman {
-				parked++
-			}
-		}
-		if parked > 0 {
-			show = fmt.Sprintf("drain: %d of %d PR slots wait on a person", parked, len(prs))
-		}
+	if parked > 0 {
+		show += fmt.Sprintf(" · %d PRs wait on a person (no slot held)", parked)
 	}
 	if waiting > 0 {
 		show += fmt.Sprintf(" · %d waiting for a queue slot", waiting)
@@ -351,11 +352,13 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// find the same comment "after it was queued" and loop.
 			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, 0, 0, 0
-			b.DecideWhy = fmt.Sprintf("the maintainer answered on the issue after it was escalated (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
+			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
 			if g.deciderOn() {
 				return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 			}
+			needsHuman = false
+		} else if pr != nil && quorumParked(b.LastError) && g.unparkForQuorum(ctx, b, is, pr) {
 			needsHuman = false
 		} else if !gateParked(b.LastError) || pr == nil {
 			return candidate{}, false
@@ -401,11 +404,11 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" {
 			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")
-				_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf(
-					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why))
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
 				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed = 0, false, "", 0, 0, "", 0
 				b.Stage, needsHuman = StPROpen, false
+				g.status(ctx, "", b, fmt.Sprintf(
+					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why), "")
 				g.queue(ctx, b, "", false)
 			}
 		}
@@ -521,7 +524,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	fix := func(fb *Feedback) (candidate, bool) {
 		// A fix round that changed nothing says why: the decider rules on
 		// that instead of the worker being re-dispatched blindly.
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
 			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
@@ -541,11 +544,29 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		b.Stage = StFixing
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
 	}
+	// ciFix hands a worker the checks that fail on the head only. A check that
+	// also fails on the PR's base is not the PR's to fix: that goes to the
+	// decider, with no round spent. Merge gating is untouched.
+	ciFix := func(failed []CheckRun) (candidate, bool) {
+		own, onBase := g.forge.splitOnBase(ctx, b.Repo, pr.Base.Ref, failed)
+		if len(onBase) > 0 && len(own) == 0 {
+			names := make([]string, len(onBase))
+			for i, c := range onBase {
+				names[i] = c.Name
+			}
+			b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
+			return g.park(ctx, b, is, pr, fmt.Sprintf("CI check %s fail on the head and also fail on %s, the PR's base branch: the PR cannot fix them", strings.Join(names, ", "), pr.Base.Ref))
+		}
+		if len(onBase) > 0 {
+			failed = own
+		}
+		return fix(&Feedback{Why: "ci", Checks: failed})
+	}
 	if conflicted(b, pr.Head.SHA) {
 		return fix(&Feedback{Why: "conflict"})
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
-		return fix(&Feedback{Why: "ci", Checks: g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names)})
+		return ciFix(g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names))
 	}
 	if b.DirectionPending {
 		return fix(&Feedback{Why: "decision", Verdict: b.Direction})
@@ -605,7 +626,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 					return candidate{}, false
 				}
 			}
-			return fix(&Feedback{Why: "ci", Checks: ci.Failed})
+			return ciFix(ci.Failed)
 		}
 		return candidate{}, false
 	}
@@ -851,6 +872,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	var (
 		ci       CI
 		touched  bool
+		quorum   bool // a guarded PR: it merges by review quorum
 		filed    []filedFollowUp
 		closeNow = d.Decision != "CLOSE_ISSUE" || !g.store.Paused("close")
 	)
@@ -867,19 +889,18 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return errors.New("MERGE refused: CI is failing") // the gate holds even for the decider
 		}
 		// a workflow change merges only past the workflow safety check and
-		// with both reviews' approval of this head: the decider is no bypass
-		if hit, err := g.guardedTouch(ctx, b.Repo, pr); err != nil {
-			return err
-		} else if hit != "" {
-			return fmt.Errorf("MERGE refused: PR #%d changes the guarded path %s; a person merges it: %w", pr.Number, hit, errGuarded)
-		}
-		var findings []string
-		touched, findings, err = g.roles.WorkflowGate(ctx, b.Repo, pr)
+		// with both reviews' approval of this head, a guarded one only with
+		// its review quorum: the decider is no bypass
+		gs, err := g.roles.gate(ctx, b.Repo, pr)
 		if err != nil {
 			return err
 		}
-		if len(findings) > 0 {
-			return errors.New("MERGE refused: workflow safety check: " + strings.Join(findings, "; "))
+		touched, quorum = gs.touched, gs.quorum(g.cfg.quorumN())
+		if gs.hit != "" && !quorum {
+			return fmt.Errorf("MERGE refused: PR #%d changes the guarded path %s; a person merges it: %w", pr.Number, gs.hit, errGuarded)
+		}
+		if len(gs.findings) > 0 && !quorum {
+			return errors.New("MERGE refused: workflow safety check: " + strings.Join(gs.findings, "; "))
 		}
 	}
 	if closeNow {
@@ -931,6 +952,18 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	} else {
 		body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
 	}
+	// Rulings that keep work moving edit the item's status comment (posted
+	// once the ruling is applied, so it shows where the item went); a close
+	// and an escalation are new comments, for the record and the person.
+	// The store keeps every ruling's full text (the item's page shows them);
+	// the status comment shows the latest in short.
+	statusBody := ""
+	defer func() {
+		g.store.SetRunPosted(d.RunID, body)
+		if statusBody != "" {
+			g.status(ctx, d.RunID, b, strings.Replace(statusBody, d.Rationale, sentences(d.Rationale, 2), 1), "")
+		}
+	}()
 	// Any park label comes off on a ruling that moves the item, whoever put
 	// it there: another spoke's leftover label kept school's worker off
 	// escape-hatch#264 twice after a DIRECT.
@@ -957,12 +990,50 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if !baseMerged {
 			b.Retries = 0
 		}
+		if quorum {
+			n := g.cfg.quorumN()
+			if !quorumMet(g.store, b, pr.Head.SHA, n) {
+				// the decider is no bypass: the head goes to its review
+				// quorum, and back to the decider once the quorum approves
+				b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
+				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d reviewers of distinct model families approve this head and the decider rules MERGE again.", n)
+				unpark()
+				log.Printf("%s: decider MERGE of a guarded PR: to its review quorum first", b.ID)
+				return nil
+			}
+			if err := g.store.AddApproval(b.ID, pr.Head.SHA, deciderAgent, ""); err != nil {
+				return err
+			}
+			statusBody = body
+			unpark()
+			b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
+			if ci.State != "success" {
+				b.Stage = StPROpen // the merge gate merges it once CI is green
+				return nil
+			}
+			if g.store.Paused("merge") {
+				b.Stage, b.LastError = StMergeReady, "merges are paused"
+				return nil
+			}
+			if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
+				b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA)
+			} else if errors.Is(err, errConflict) {
+				b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
+			} else if err != nil {
+				b.Stage = StPROpen
+				return fmt.Errorf("merge: %w", err)
+			} else {
+				b.Stage = StMerged
+				log.Printf("%s: decider merged guarded PR #%d on its review quorum", b.ID, pr.Number)
+			}
+			return nil
+		}
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
 			// the gate passed but this head lacks both reviews: send it to
 			// them, and the merge gate merges it once both approve. Refusing
 			// spent two rulings on escape-hatch#238 (2026-12-19).
 			b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
-			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body+"\n\nIt changes a workflow, so it merges once the reviewer and the workflow security review approve this head.")
+			statusBody = body + "\n\nIt changes a workflow, so it merges once the reviewer and the workflow security review approve this head."
 			unpark()
 			log.Printf("%s: decider MERGE of a workflow change: to the reviews first", b.ID)
 			return nil
@@ -970,7 +1041,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		// The ruling is the maintainer's approval of this head.
 		b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
 		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
-		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		statusBody = body
 		unpark()
 		if ci.State == "pending" {
 			b.Stage = StPROpen // the merge gate merges it once CI is green
@@ -1038,7 +1109,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if err := g.startRun(ctx, b, d); err != nil {
 			return err
 		}
-		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		statusBody = body
 		unpark()
 	case "WAIT_UNTIL":
 		until, why := checkWaitUntil(d, time.Now())
@@ -1052,7 +1123,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if wasEscalated {
 			g.queue(ctx, b, "", false)
 		}
-		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		statusBody = body
 		b.Stage = StWaiting
 		b.WaitUntil = until.Unix()
 		b.WaitThen = strings.TrimSpace(d.Then)
@@ -1061,14 +1132,18 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		log.Printf("%s: WAIT_UNTIL %s", b.ID, until.UTC().Format(time.RFC3339))
 	case "ESCALATE":
 		b.Decisions = g.cfg.Governor.MaxDecisions // the decider's own call: no more rulings
+		// re-ruling on a person's reply to an escalation and escalating
+		// again continues that escalation: no new comment, no new ping
+		// (about 14 items re-pinged in 3 minutes on 2026-12-20)
+		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy)
 		b.DecideWhy = ""
 		wasEscalated := b.Escalated
-		g.escalateWith(ctx, b, d.who(), "the decider escalated: "+d.Rationale, formatFollowUps(filed))
+		g.escalateWith(ctx, b, d.who(), "the decider escalated: "+d.Rationale, formatFollowUps(filed), continuing)
 		if wasEscalated && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
 	default: // DIRECT
-		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		statusBody = body
 		unpark()
 		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError = d.Direction, "", 0, 0, ""
 		b.Stage = StActionable
@@ -1098,7 +1173,7 @@ func (d *Decision) who() string {
 }
 
 // escalate parks a bead for a person: one label and one comment, ever. These
-// are hive-lite's own mechanical stops (a guarded path, a round cap, a check
+// are hive-lite's own mechanical stops (a round cap, a check
 // that never reports, a refused merge, a decider that keeps failing): an
 // operator's work. Without a decider nothing sorts owner from operator, so
 // the owner gets them as before.
@@ -1107,10 +1182,12 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 	if g.deciderOn() {
 		who = whoOperator
 	}
-	g.escalateWith(ctx, b, who, why, "")
+	g.escalateWith(ctx, b, who, why, "", false)
 }
 
-func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra string) {
+// continuing: this re-escalates an item whose escalation a person answered,
+// so it is the same episode however long ago it began.
+func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra string, continuing bool) {
 	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, ""
 	if b.Escalated {
 		return
@@ -1148,10 +1225,129 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	if g.cfg.mode() != "advisory" && g.forge.AddLabel(ctx, "", b.Repo, b.Issue, label) == nil {
 		b.Escalated = true
 	}
-	_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, body)
+	// One comment per escalation episode, so one notification and one ping.
+	// The same item escalated again to the same person edits it: after
+	// they answered (continuing), or within a day for the same reason
+	// (tunaOS#4154 got two operator escalations 56 minutes apart). An
+	// unchanged reason is not even an edit.
+	key := who + "\x00" + why
+	m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker)
+	mWho, mWhy, _ := strings.Cut(m.Key, "\x00")
+	same := m.ID != 0 && mWho == who &&
+		(continuing || (escalationClass(mWhy) == escalationClass(why) && time.Since(time.Unix(m.At, 0)) < escalationWindow))
+	body = escalationMarker + "\n" + body
+	switch {
+	case same && mWhy == why:
+	case same:
+		body += fmt.Sprintf("\n\n<sub>escalated again %s</sub>", time.Now().UTC().Format("2006-01-02 15:04 UTC"))
+		if _, err := g.forge.UpsertComment(ctx, "", b.Repo, b.Issue, escalationMarker, body); err == nil {
+			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{ID: m.ID, At: time.Now().Unix(), Key: key})
+		}
+	default:
+		if id, err := g.forge.post(ctx, "", b.Repo, b.Issue, body); err == nil {
+			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{ID: id, At: time.Now().Unix(), Key: key})
+		}
+	}
 	if g.cfg.mode() == "advisory" {
 		b.Escalated = false
 	}
+}
+
+// answeredWhy starts the decider's reason when a person replied to an escalation.
+const answeredWhy = "the maintainer answered on the issue after it was escalated"
+
+const (
+	statusMarker     = "<!-- hive-lite:status -->"
+	escalationMarker = "<!-- hive-lite:escalation -->"
+	escalationWindow = 24 * time.Hour
+)
+
+// escalationClass is what an escalation is about, without its details: the
+// reason up to its first colon or parenthesis ("the decider escalated",
+// "3 fix rounds did not converge").
+func escalationClass(why string) string {
+	if i := strings.IndexAny(why, ":("); i > 0 {
+		why = why[:i]
+	}
+	return strings.TrimSpace(trunc(why, 80))
+}
+
+// status edits the item's one living status comment, creating it the first
+// time: the stage, the latest event in short with its evidence, CI and the
+// next step. Progress goes here, not into new comments: an edit notifies
+// nobody. The history stays in the store, on the item's page.
+// next says what happens now; empty, it follows from the bead.
+func (g *Governor) status(ctx context.Context, runID string, b *Bead, detail, next string) {
+	if next == "" {
+		next = nextStep(b)
+	}
+	var s strings.Builder
+	fmt.Fprintf(&s, "%s\n🐝 **hive-lite status** · stage `%s`", statusMarker, stageName(b.Stage))
+	if b.PR != 0 && b.PR != b.Issue {
+		fmt.Fprintf(&s, " · PR #%d", b.PR)
+		if b.HeadSHA != "" {
+			if ci, err := g.forge.CIState(ctx, b.Repo, b.HeadSHA); err == nil && ci.State != "" {
+				fmt.Fprintf(&s, " · CI `%s` on %s", ci.State, short(b.HeadSHA))
+			}
+		}
+	}
+	fmt.Fprintf(&s, " · updated %s\n\n%s\n\n**Next:** %s", time.Now().UTC().Format("2006-01-02 15:04 UTC"), strings.TrimSpace(detail), next)
+	if u := g.cfg.Contribute.PublicURL; u != "" {
+		fmt.Fprintf(&s, "\n\n<sub>[every ruling and run on this item](%s)</sub>", itemURL(u, b))
+	}
+	if _, err := g.forge.UpsertComment(ctx, runID, b.Repo, b.Issue, statusMarker, s.String()); err != nil {
+		log.Printf("%s: status comment: %v", b.ID, err)
+	}
+}
+
+// sentences keeps the first n sentences of s.
+func sentences(s string, n int) string {
+	s = strings.TrimSpace(s)
+	for i, c := 0, 0; i < len(s)-1; i++ {
+		if (s[i] == '.' || s[i] == '!' || s[i] == '?') && (s[i+1] == ' ' || s[i+1] == '\n') {
+			if c++; c == n {
+				return s[:i+1]
+			}
+		}
+	}
+	return s
+}
+
+func itemURL(base string, b *Bead) string {
+	return fmt.Sprintf("%s/items/%s/%d", strings.TrimRight(base, "/"), b.Repo, b.Issue)
+}
+
+func stageName(st string) string {
+	if _, name, ok := strings.Cut(st, "-"); ok {
+		return name
+	}
+	return st
+}
+
+func nextStep(b *Bead) string {
+	switch {
+	case b.Plumb != "":
+		return "hive-lite waits for the run, then the decider rules again with its result."
+	case b.Stage == StActionable:
+		return "a worker takes it."
+	case b.Stage == StPROpen && b.DirectionPending:
+		return "a worker reworks the PR to follow the ruling."
+	case b.Stage == StPROpen:
+		return "review and CI, then the merge gate."
+	case b.Stage == StFixing:
+		return "a fix round on the PR."
+	case b.Stage == StWaiting:
+		return "it rests until " + time.Unix(b.WaitUntil, 0).UTC().Format("2006-01-02") + ", then the decider looks again."
+	case b.Stage == StMergeReady:
+		return "it merges once CI or the merge queue lets it."
+	case b.Stage == StMerged:
+		return "nothing: merged."
+	case b.Stage == StClosed:
+		return "nothing: closed."
+	case b.Stage == StNeedsHuman:
+		return "a person (see the escalation comment)."
+	}
+	return "hive-lite picks it up on its next pass."
 }
 
 // unlabel takes the park labels off the issue: those it carries, or both
@@ -1375,8 +1571,11 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 			if !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
 				b.Decisions++
 			}
-			if b.Decisions >= g.cfg.Governor.MaxDecisions || errors.Is(err, errGuarded) {
-				// a guarded PR is a person's to merge: asking again repeats the MERGE
+			if errors.Is(err, errGuarded) {
+				// a guarded PR is the owner's to merge: asking again repeats the MERGE
+				b.DecideWhy = ""
+				g.escalateWith(ctx, b, whoOwner, b.LastError, "", false)
+			} else if b.Decisions >= g.cfg.Governor.MaxDecisions {
 				b.DecideWhy = ""
 				g.escalate(ctx, b, b.LastError)
 			}
@@ -1457,20 +1656,25 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if b.Verdict != "APPROVE" || b.ReviewSHA != p.Head.SHA {
 				continue
 			}
-			if hit, err := g.guardedTouch(ctx, repo, p); err != nil || hit != "" {
-				if hit != "" {
-					g.escalate(ctx, b, fmt.Sprintf("PR #%d changes the guarded path %s: hive-lite never merges a change to its guardrails; a person reviews and merges it", p.Number, hit))
-					_ = g.store.Save(b)
-				}
+			gs, err := g.roles.gate(ctx, repo, p)
+			if err != nil {
 				continue
 			}
-			if _, findings, err := g.roles.WorkflowGate(ctx, repo, p); err != nil || len(findings) > 0 {
-				if len(findings) > 0 {
-					b.LastError = "workflow safety check: " + strings.Join(findings, "; ")
-					b.Stage, b.Verdict, b.VerdictBody = StPROpen, "REQUEST_CHANGES", wfFindingsBody(findings)
-					_ = g.store.Save(b)
-				}
+			n := g.cfg.quorumN()
+			if gs.hit != "" && !gs.quorum(n) {
+				g.guarded(ctx, b, p, gs.hit)
+				_ = g.store.Save(b)
+				continue
+			}
+			if len(gs.findings) > 0 && !gs.quorum(n) {
+				b.LastError = "workflow safety check: " + strings.Join(gs.findings, "; ")
+				b.Stage, b.Verdict, b.VerdictBody = StPROpen, "REQUEST_CHANGES", wfFindingsBody(gs.findings)
+				_ = g.store.Save(b)
 				continue // never merged past the workflow gate
+			}
+			if gs.quorum(n) && !g.quorumReady(ctx, b, p, gs) {
+				_ = g.store.Save(b)
+				continue
 			}
 			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
@@ -1689,34 +1893,51 @@ func anyReported(checks []CheckRun) bool {
 // person's decision.
 const triageDecision = "triage found that this issue needs the maintainer's decision before any work (its question is in the Discussion). Make that decision on their behalf: DIRECT the first slice, CLOSE_ISSUE if it is not wanted or already done, RUN if a CI run would settle it, ESCALATE only if it truly needs the person"
 
-// errGuarded: a MERGE ruling on a PR that only a person may merge.
-var errGuarded = errors.New("guarded path")
-
-// guardedTouch names the first guarded path a PR changes, or "" (also when
-// the files cannot be read: then the caller does not merge either).
-func (g *Governor) guardedTouch(ctx context.Context, repo string, pr *PRState) (string, error) {
-	var mine []string
-	for _, gp := range g.cfg.Governor.GuardedPaths {
-		if r, path, ok := strings.Cut(gp, ":"); ok && strings.EqualFold(r, repo) {
-			mine = append(mine, path)
-		}
+// guarded parks an approved PR that changes a guarded path a person must
+// merge: an owner-only path, or any guarded path with the review quorum off
+// (quorum.go). The decider rules first, because the guarded change may not
+// be needed (hive-lite#2: one optional CI hunk sent a whole PR to the owner;
+// dropping it let the rest merge). What is left is the owner's: he reserved
+// guarded paths for himself (2026-12-19), so it is not an operator's merge
+// (hive-lite#85).
+func (g *Governor) guarded(ctx context.Context, b *Bead, pr *PRState, hit string) {
+	why := fmt.Sprintf("PR #%d changes the guarded path %s: only a person merges it", pr.Number, hit)
+	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+		b.Stage, b.LastError = StNeedsHuman, why
+		b.DecideWhy = why + ". If the issue's done-when does not need that change, DIRECT the worker to drop it so the rest can merge; if it does, ESCALATE to the owner, who merges guarded paths himself."
+		return
 	}
-	if len(mine) == 0 {
-		return "", nil
-	}
-	files, err := g.forge.PRFiles(ctx, repo, pr.Number)
-	if err != nil {
-		return "", err
-	}
-	for _, f := range files {
-		for _, path := range mine {
-			if strings.HasPrefix(f, path) {
-				return f, nil
-			}
-		}
-	}
-	return "", nil
+	g.escalateWith(ctx, b, whoOwner, why+"; the owner reviews and merges it", "", false)
 }
+
+// quorumReady says whether a guarded PR the reviews approved may merge now:
+// its review quorum approved this head and the decider ruled MERGE on it.
+// Otherwise it sends the head back to its quorum, or to the decider.
+func (g *Governor) quorumReady(ctx context.Context, b *Bead, pr *PRState, gs gateState) bool {
+	n := g.cfg.quorumN()
+	if !quorumMet(g.store, b, pr.Head.SHA, n) {
+		// approved before the quorum, or by one reviewer: review it again
+		b.Stage, b.Verdict, b.ReviewSHA = StPROpen, "", ""
+		return false
+	}
+	if deciderMerged(g.store, b, pr.Head.SHA) {
+		return true
+	}
+	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+		why := quorumWhy(pr, gs, n)
+		b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, why
+		return false
+	}
+	what := gs.hit
+	if what == "" {
+		what = "a workflow the safety check flags"
+	}
+	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("PR #%d changes %s and its review quorum approved it, but no decider ruling is left to merge it; the owner reviews and merges it", pr.Number, what), "", false)
+	return false
+}
+
+// errGuarded: a MERGE ruling on a PR that only the owner may merge.
+var errGuarded = errors.New("guarded path")
 
 // assigned: the login is among the issue's assignees.
 func assigned(is *Issue, login string) bool {

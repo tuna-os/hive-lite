@@ -1,0 +1,2 @@
+go test fuzz v1
+string("name: X\non: [push]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n")

@@ -40,7 +40,7 @@ type Config struct {
 		Hold       string `toml:"hold"`
 		NeedsHuman string `toml:"needs_human"`
 		// Operator: the label for work a person must do that is not the
-		// owner's call (a guarded-path review, an admin merge, a VM test,
+		// owner's call (an admin merge, a VM test,
 		// host access). It stays off the owner's queue and board.
 		Operator string `toml:"operator"`
 		// Extra labels put on every PR hive-lite opens, in the same write as
@@ -77,12 +77,25 @@ type Config struct {
 		// 2026-12-18), behind the workflow safety check (workflows.go). Off by
 		// default: workflows are then a denied path. deny_paths still wins.
 		AllowWorkflows bool `toml:"allow_workflows"`
-		// GuardedPaths: "owner/repo:path" prefixes hive-lite never merges a
-		// change to; such a PR goes to an operator (hive-lite's
-		// own guardrails, now that its code goes through its own pipeline).
-		GuardedPaths   []string `toml:"guarded_paths"`
-		BudgetUSDDaily float64  `toml:"budget_usd_daily"` // 0 = unlimited
-		MergeMethod    string   `toml:"merge_method"`
+		// GuardedPaths: "owner/repo:path" prefixes of guardrails (hive-lite's
+		// own, now that its code goes through its own pipeline). A PR that
+		// changes one merges only by review quorum (guarded_reviews) or,
+		// with the quorum off, by a person. The decider may cut the guarded
+		// change out instead.
+		GuardedPaths []string `toml:"guarded_paths"`
+		// GuardedReviews: a PR that changes a guarded path, or that the
+		// workflow safety check flags, merges without a person once this many
+		// reviewers of distinct model families approve its exact head, CI is
+		// green and the decider rules MERGE (quorum.go). Default 2; below 0
+		// turns the quorum off, and such PRs wait for a person again.
+		GuardedReviews int `toml:"guarded_reviews"`
+		// GuardedPathsOwnerOnly: "owner/repo:path" prefixes that only a
+		// person merges, quorum or not. Good candidates: hive-lite's
+		// credential proxy ("tuna-os/hive-lite:proxy.go") and a cluster's
+		// sops rules ("tuna-os/cluster:.sops.yaml").
+		GuardedPathsOwnerOnly []string `toml:"guarded_paths_owner_only"`
+		BudgetUSDDaily        float64  `toml:"budget_usd_daily"` // 0 = unlimited
+		MergeMethod           string   `toml:"merge_method"`
 		// PostReviews: "final" posts the reviewer's verdict once, when it
 		// approves or when the bead escalates; "all" posts every verdict.
 		PostReviews string `toml:"post_reviews"`
@@ -208,6 +221,11 @@ type Agent struct {
 	// Fallback agents run only when every other agent of the role is
 	// cooling down or not set up (a free tier, say).
 	Fallback bool `toml:"fallback"`
+	// Family: the model family (claude, gemini, openai, meta, amazon, ...)
+	// for a guarded PR's review quorum, which needs approvals from distinct
+	// families. Empty: guessed from the name, model, command and provider
+	// (agentFamily); an agent whose family cannot be told is not counted.
+	Family string `toml:"family"`
 }
 
 // ready says whether an agent can run now, and if not, what is missing:
@@ -366,6 +384,9 @@ func (c *Config) defaults() {
 	}
 	if g.MergeMethod == "" {
 		g.MergeMethod = "squash"
+	}
+	if g.GuardedReviews == 0 {
+		g.GuardedReviews = 2
 	}
 	if g.PostReviews == "" {
 		g.PostReviews = "final"

@@ -1,0 +1,195 @@
+{
+  "name": "tunaos-5608",
+  "repo": "tuna-os/tunaOS",
+  "source": "https://github.com/tuna-os/tunaOS/issues/5608",
+  "pattern": "failing gate logs never fetched; fix rounds exhausted and escalated",
+  "issue": {
+    "number": 5608,
+    "title": "Snapper: strict confinement for the in-house session snaps",
+    "body": "Follow-up of #5428 / PR #5605 (epic #5317).\n\nThe in-house session snaps of Snapper (`snapper/snaps/`: Xfce, COSMIC, Niri, Tuna, Pantheon) ship with `confinement: devmode`. The GNOME and KDE session snaps of upstream are `strict`.\n\n## What a strict session needs\n\nThe model is `canonical/ubuntu-desktop-session-snap` (`desktop/26`): each long-running component is its own app with its own plugs and slots (about 60 apps for GNOME), and the gadget connections list wires them (`gnome_gadget_connections` in upstream `build.sh`, `snapper-connect` here).\n\nFor each in-house snap:\n\n1. Split the session into apps: compositor, panel/shell, settings daemon, notification daemon, portals.\n2. Give each app its plugs (`login-session-control`, `opengl`, `hardware-observe`, `wayland` slot, `desktop`, `dbus` slots for the names it owns) and add the connections to `snapper/ci.sh` (the connections list that `snapper-connect` applies).\n3. Run once in complain mode and collect the AppArmor `ALLOWED` lines from the gate's evidence (`snapper-report` prints the denials).\n4. Switch to `strict` when the gate passes with no denials.\n\n## Done when\n\nEach in-house snap is `confinement: strict`, and its gate in `build-snapper.yml` passes.\n",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7566981289,
+      "body": "<!-- hive:blocked-on pr=tuna-os/tunaos#5605 -->\nBlocked on PR #5605. The in-house session snaps (`snapper/snaps/{xfce,cosmic,niri,tuna,pantheon}-desktop-session`) exist only on that PR's branch. They are not on `main` (`snapper/snaps/` is absent at 1ae2ac472), so there is nothing to switch to `strict` yet. The work also needs real snapd/AppArmor complain-mode runs from the `build-snapper.yml` gate, and that gate comes from #5605 too. I will pick this up once #5605 merges.\n\n-- hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `1c78da188`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-09T21:51:17Z"
+    },
+    {
+      "id": 7567417228,
+      "body": "<!-- hive:unpark-notice:9879 -->\n> [!TIP]\n> **What to reply**\n> - `/hive decision <your instructions>` → go ahead, following your instructions\n> - `/hive help` → show these again\n\nIf what this issue waited on has been done (a merged fix, or an action taken outside this repository), a maintainer can reply `/fixed` to close it as completed; Hive clears its park labels.\n\n_Only a maintainer with write access can un-park; everything else is ignored. Full command reference: https://github.com/hivecommons/hive/blob/v5/src/docs/maintainer-commands.md._",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-09T22:08:59Z"
+    },
+    {
+      "id": 7587500069,
+      "body": "<!-- hive:status -->\n**Hive status** — updated in place; edits do not notify. Full history is in the Activity Monitor.\n\n<!-- hive:status:section=unblocked -->\n<!-- hive:unblocked -->\nUnblocked: tuna-os/tunaos#5605 is no longer open; re-triaging.\n<!-- /hive:status:section -->\n",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-10T13:24:52Z"
+    },
+    {
+      "id": 7839352463,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The Xfce strict slice is sound. The new regression test and every test that reads a changed file pass locally, and all in-house snaps already declare the plugs that the new connection loop wires. The worker must now find out whether the red Unit Tests check comes from this diff: fix only failures that do, and otherwise leave the change as it is. The issue stays open for the COSMIC, Niri, Tuna and Pantheon flips.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [snapper/snaps/xfce-desktop-session/snap/snapcraft.yaml:42](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/snaps/xfce-desktop-session/snap/snapcraft.yaml#L42): The PR sets the Xfce session snap to confinement: strict\n- file [snapper/ci.sh:530](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/ci.sh#L530): seed_overlay() appends login-session-control and hardware-observe connections for each LOCAL_SNAPS entry to connections.txt\n- file [snapper/rootfs/usr/libexec/snapper-connect:11](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/rootfs/usr/libexec/snapper-connect#L11): A failed snap connect is logged and skipped, and the script exits 0, so an extra connection line cannot block boot\n- file [snapper/snaps/cosmic-desktop-session/snap/snapcraft.yaml:107](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/snaps/cosmic-desktop-session/snap/snapcraft.yaml#L107): The devmode sessions (COSMIC here, and Niri, Tuna and Pantheon likewise) already declare login-session-control and hardware-observe, so the generic loop wires valid plugs\n- file [tests/regressions/test_issue_5608_xfce_session_snap_is_strict.py:52](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/tests/regressions/test_issue_5608_xfce_session_snap_is_strict.py#L52): The regression test pins Xfce as strict and the other four in-house snaps as devmode; it passes locally (4 passed)\n- check [Unit Tests](https://github.com/tuna-os/tunaOS/actions/runs/50251974744/job/154997112557): failed\n- pr [#5845](https://github.com/tuna-os/tunaos/pull/5845): Open PR with the first slice of #5608 (Xfce only), described as Refs #5608\n- comment [issuecomment-7566981289](https://github.com/tuna-os/tunaos/issues/5608#issuecomment-7566981289): The maintainer said the work was \"Blocked\n…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T11:43:13Z"
+    },
+    {
+      "id": 7840385324,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The Xfce strict slice is sound: every test that reads a file this PR changes passes locally, and shellcheck reports the same findings before and after the change. The red Unit Tests check does not come from this diff, so the worker may now fix a deterministic base failure in this repo with a minimal change, or report that the failure is flaky. COSMIC, Niri, Tuna and Pantheon still need their strict flips, so the issue stays open.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [snapper/snaps/xfce-desktop-session/snap/snapcraft.yaml:42](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/snaps/xfce-desktop-session/snap/snapcraft.yaml#L42): The PR sets the Xfce session snap to confinement: strict\n- file [snapper/snaps/cosmic-desktop-session/snap/snapcraft.yaml:36](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/snaps/cosmic-desktop-session/snap/snapcraft.yaml#L36): COSMIC stays devmode (Niri, Tuna and Pantheon likewise), so the issue is only partly done\n- file [snapper/ci.sh:531](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/ci.sh#L531): seed_overlay() loops over login-session-control and hardware-observe for each LOCAL_SNAPS entry\n- file [snapper/bootcify.sh:169](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/bootcify.sh#L169): The display manager drop-in orders After=snapper-connect.service, so the connections apply before the session starts\n- file [.github/workflows/test.yml:316](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/.github/workflows/test.yml#L316): Unit Tests runs the whole pytest suite over tests/, so a failure anywhere in the repo turns the check red\n- file [tests/regressions/test_issue_5608_xfce_session_snap_is_strict.py:52](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/tests/regressions/test_issue_5608_xfce_session_snap_is_strict.py#L52): The regression test pins Xfce as strict and the other four as devmode; it passed in this ruling's local run\n- check [Unit Tests](https://github.com/tuna-os/tunaOS/actions/runs/50251974744/job/154997112557): failed\n- pr [#5845](https://github.com/tuna-os/tunaos/pull/5845): Open PR with the Xfce-only first slice of #5608\n\n</details>\n\n<details><summary>direction to the worker</su\n…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T12:29:27Z"
+    },
+    {
+      "id": 7844796987,
+      "body": "🐝 hive-lite needs a human here: decider: opus-b: timeout: the backend did not finish within 30m0s\n\nRemove the `hive-lite/needs-human` label to let it try again.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T15:23:03Z"
+    },
+    {
+      "id": 7861174376,
+      "body": "Deliberated on James's behalf (hive-lite board): verdict **DO**.\n\nFollow-up of #5428/PR #5605 (epic #5317): the in-house session snaps (Xfce, COSMIC, Niri, Tuna, Pantheon) ship `confinement: devmode`; upstream GNOME/KDE session snaps are `strict`. The model is canonical's ubuntu-desktop-session-snap: split each session into apps with their own plugs, wire connections in `snapper/ci.sh`, run once in complain mode, switch to strict when the gate passes with no denials. The Xfce strict slice is sound and every test reading a changed file passes locally; the red Unit Tests check does not come from this diff.\n\nNext step: determine whether that red check is a deterministic base failure (fix it minimally) or a flake, then land the slice and continue per snap.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T04:56:13Z"
+    },
+    {
+      "id": 7861458345,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The maintainer said to land the Xfce strict slice and to find out whether the red Unit Tests check is a deterministic base failure or a flake. No worker has run since that answer, so this ruling sends the triage and the minimal fix to the worker. COSMIC, Niri, Tuna and Pantheon still need their strict flips, so the issue stays open.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- comment [issuecomment-7861174376](https://github.com/tuna-os/tunaos/issues/5608#issuecomment-7861174376): The maintainer's comment says \"the red Unit Tests check does not come from this diff\" and the next step is to \"determine whether that red check is a deterministic base failure (fix it minimally) or a flake, then land the slice and continue per snap.\"\n- file [snapper/snaps/xfce-desktop-session/snap/snapcraft.yaml:42](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/snaps/xfce-desktop-session/snap/snapcraft.yaml#L42): The PR sets the Xfce session snap to confinement: strict\n- file [snapper/snaps/cosmic-desktop-session/snap/snapcraft.yaml:36](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/snaps/cosmic-desktop-session/snap/snapcraft.yaml#L36): COSMIC is still devmode, and Niri, Tuna and Pantheon are too, so the issue is only partly done\n- file [snapper/ci.sh:530](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/snapper/ci.sh#L530): seed_overlay() loops over LOCAL_SNAPS and appends login-session-control and hardware-observe connections to connections.txt\n- file [.github/workflows/test.yml:316](https://github.com/tuna-os/tunaos/blob/08ef16684abeb55bd45ee2edc0bb489d049577c3/.github/workflows/test.yml#L316): Unit Tests runs pytest over all of tests/ and tests/pytest/, so a failure anywhere in the repo turns the check red\n- check [Unit Tests](https://github.com/tuna-os/tunaOS/actions/runs/50251974744/job/154997112557): failed\n- pr [#5845](https://github.com/tuna-os/tunaos/pull/5845): Open PR with the Xfce-only first slice of #5608, described as Refs #5608\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nDo not change the Xfce slice. Keep PR #5845's code and test diff exactly as it is: Xfce set to strict, the LOCAL_SNAPS connection loop in snapper/ci.sh seed_overlay(), the comments in the other four recipes, the line in docs/UBUNTU-CORE-DESKTOP.md and tests/\n…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T05:17:41Z"
+    }
+  ],
+  "why": "3 fix rounds on PR #5845 did not converge (last feedback: review). The last review requested changes because gate (xfce) failed on the head, along with every other gate and Ratchet; the reviewer did not fetch the gate logs, so nobody knows whether the failures are a base-branch failure or caused by the PR's seed_overlay() change.",
+  "pr": {
+    "number": 5845,
+    "title": "feat(snapper): strict confinement for the Xfce session snap",
+    "body": "Refs #5608 (part of it: the issue stays open for the rest)\n\nFirst slice of #5608: the Xfce session snap is now `confinement: strict`, with the connections a strict session needs.\n\n**What changed**\n- `snapper/snaps/xfce-desktop-session/snap/snapcraft.yaml`: `devmode` → `strict`. The session runs as one app on a private bus, so the existing 8-plug set covers every component; a per-component app split (upstream's ~60-app model) is recorded as later hardening, not a condition of strict.\n- `snapper/ci.sh` `seed_overlay()`: appends `login-session-control` and `hardware-observe` connections for each of this desktop's `LOCAL_SNAPS` to `connections.txt`, which `snapper-connect` applies before the display manager starts (ordering already guaranteed by `bootcify.sh`). These two plugs never auto-connect; without them a strict session has no logind seat. The loop is generic, so the other four desktops get the same wiring when they flip.\n- The other four recipes keep `devmode` with an updated comment (their old \"as for xfce\" note would now lie), and `docs/UBUNTU-CORE-DESKTOP.md` states the new per-desktop confinement in two short sentences.\n- New regression test `tests/regressions/test_issue_5608_xfce_session_snap_is_strict.py`: pins the strict set (xfce only — a new snap or a flip forces an explicit update), the seat/hardware plugs, the `seed_overlay` wiring, and the display-manager-after-`snapper-connect` ordering. It fails on the pre-change tree (xfce `devmode`, no wiring) and passes after — by construction; see below.\n\n**Not verified locally — CI must confirm.** The first shell command in this environment failed with a read-only-filesystem environment failure and later commands were refused, so I ran nothing: no pytest, no shellcheck/shfmt/yamllint/ste, no snapcraft pack, no boot. CI must run the pytest suite (new test + `test_regression_convention.py`), `just check`, and the `build-snapper.yml` xfce gate; a human must also check the gate's `snapper-report` evidence for AppArmor `DENIED` lines before merge (the gate itself only checks that the session starts).\n\n**Next slices:** cosmic, niri, tuna, pantheon flip one per PR the same way (one word + add to the test's `STRICT` set) once the xfce gate proves the shared plug set denial-free.\n\n---\n🐝 hive-lite · worker `muse-spark` · an independent reviewer runs next; CI and the reviewer's approval gate the merge.",
+    "head_ref": "hive-lite/5608",
+    "base_ref": "main",
+    "ci_state": "failure",
+    "checks": [
+      {
+        "conclusion": "success",
+        "name": "test / Upload coverage",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "gate (niri)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "gate (xfce)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "gate (gnome)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "gate (cosmic)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "gate (pantheon)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "gate (kde)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "gate (tuna)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "test / Unit Tests",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "test / Primary config (Python 3.10 and 3.15)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "lint / Lint",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "changes / Detect changes",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "ste / Simplified Technical English",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Resolve desktops",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "format-pr",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Ratchet",
+        "status": "completed"
+      }
+    ]
+  },
+  "runs_used": 0,
+  "decisions_made": 3,
+  "managed_repos": [
+    "tuna-os/tunaOS"
+  ],
+  "expect": {
+    "decisions": [
+      "DIRECT",
+      "RUN"
+    ],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

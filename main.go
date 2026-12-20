@@ -153,6 +153,7 @@ func cmdRun(cfgPath string) error {
 	if a.contrib != nil && a.cfg.Contribute.Listen != "" {
 		m := http.NewServeMux()
 		a.contrib.routes(m)
+		m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
 		servers = append(servers, &http.Server{Addr: a.cfg.Contribute.Listen, Handler: m, ReadHeaderTimeout: 10 * time.Second})
 	}
 	if a.contrib != nil {
@@ -490,6 +491,7 @@ func (a *app) routes() http.Handler {
 		_ = json.NewEncoder(w).Encode(a.status())
 	})
 	m.HandleFunc("POST /webhook", a.webhook)
+	m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
 	if a.contrib != nil && a.cfg.Contribute.Listen == "" {
 		a.contrib.routes(m)
 	}
@@ -499,6 +501,39 @@ func (a *app) routes() http.Handler {
 	})
 	return m
 }
+
+// itemPage shows one item's history from the store: every run, and the full
+// text of each ruling. GitHub's status comment shows only the latest, in
+// short. Read-only, and only for public repos: the page may be served on
+// the public contribute listener.
+func (a *app) itemPage(w http.ResponseWriter, r *http.Request) {
+	n, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	repo := r.PathValue("owner") + "/" + r.PathValue("repo")
+	id := beadID(repo, n)
+	b, err := a.store.Bead(id)
+	if err != nil || b == nil || !a.forge.Public(r.Context(), repo) {
+		http.NotFound(w, r)
+		return
+	}
+	runs, err := a.store.ItemRuns(id)
+	if err != nil {
+		http.Error(w, "store", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = itemTmpl.Execute(w, map[string]any{"B": b, "Runs": runs})
+}
+
+var itemTmpl = template.Must(template.New("i").Funcs(template.FuncMap{"when": func(t int64) string { return time.Unix(t, 0).UTC().Format("2006-01-02 15:04 UTC") }}).Parse(`<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.B.ID}} · hive-lite</title>
+<style>:root{color-scheme:light dark;font:14px/1.45 system-ui,sans-serif}body{max-width:1000px;margin:2rem auto;padding:0 1rem}pre{white-space:pre-wrap}</style></head><body>
+<h1>{{.B.ID}}</h1><p>{{.B.Title}} · stage <code>{{.B.Stage}}</code>{{if .B.PR}} · PR #{{.B.PR}}{{end}}</p>
+{{range .Runs}}<h3>{{when .Started}} · {{.Role}} · {{.Agent}} · {{.Status}}</h3>{{if .Posted}}<pre>{{.Posted}}</pre>{{end}}
+{{else}}<p>No runs yet.</p>{{end}}</body></html>`))
 
 // webhook only triggers a tick: the payload is not trusted or parsed.
 func (a *app) webhook(w http.ResponseWriter, r *http.Request) {

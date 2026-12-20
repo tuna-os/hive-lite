@@ -1,0 +1,62 @@
+{
+  "name": "hive-385",
+  "repo": "tuna-os/hive",
+  "source": "https://github.com/tuna-os/hive/issues/385",
+  "pattern": "host probe run left; escalated to the maintainer instead of an operator",
+  "issue": {
+    "number": 385,
+    "title": "Pilot: Antigravity ACP (agy acp) as structured Gemini lane for hive-lite/pi",
+    "body": "## Problem\nJames (2026-12-18): \"there's a new ACP you can use\" for Antigravity. Our Gemini Ultra lane currently drives `agy` via TUI/tmux scraping (hive-lite) / headless `-p`. Antigravity CLI now ships an official ACP (Agent Client Protocol) server: `agy acp` (since CLI 1.5.0, 2026-11-04).\n\n## Evidence (checked 2026-12-18)\n- Official docs (mirror): https://jaykv.github.io/docs/antigravity/ide/extensions/acp/ — `agy acp` JSON-RPC over stdio, ACP protocol v1, identifies as \"Antigravity ACP Server\"; any ACP client can launch `agy` + args `[\"acp\"]` with project dir as cwd; `--process-per-session` isolates sessions (ACP Registry default); modes default/accept-edits/auto/plan; session load/resume/list/fork/close; steering mid-turn; permission requests; model + thought_level pickers; auth `oauth-personal` / `gemini-api-key` / `agent-platform` / `terminal-login`, or `agy acp --login` over SSH, reuses cached CLI credentials.\n- Flags: `--sandbox`, `--dangerously-skip-permissions` (sandbox/disposable only), `--add-dir`, `--agent`, `--log-file`, `--disable-telemetry`, `--ide-mcp-port`.\n- Acceptable use: Dec 1 2026 Antigravity Terms Clause 6 explicitly permits running the unmodified harness through supported interfaces — wrapping via ACP, headless `agy -p`, calling as subagent. Prohibited: using OAuth tokens/entitlements directly in third-party software outside official runtime, raw model proxy, token scraping. Violations suspend Antigravity only, not broader Google account. Sources: https://codingpass.ai/blog/google-antigravity-agy-acp-agent-client-protocol-guide , https://enjoy.dev/blog/google-ai-subscription-other-apps/\n- Caveat: third-party models (Claude/GPT) availability per ACP client is inconsistently documented; Gemini models in every client. Verify model list in our client. Also one report of 4x quota for custom-agent ACP — verify quota burn vs TUI/`-p` before scaling.\n- Old standalone `antigravity-acp` / `agy_acp_server.par` registry server is outdated (no plan mode); prefer `agy acp` from CLI. https://youtrack.jetbrains.com/issue/IJAI-6856\n- pi: no native ACP client; community `pi-acp-provider` extension runs any ACP agent as a pi model (`pi install npm:pi-acp-provider`, configure `acp.agents` in ~/.pi/agent/settings.json). omp: native ACP *server* (`omp acp`), client support for external ACP agents unverified.\n- No existing tuna-os/hive issue on agy ACP (searched 2026-12-18). agy not installed on Muse VM; karnataka has agy logged in (per ccleft probe).\n\n## Pilot plan\n1. On karnataka isolated HOME/slice: `agy --version` (>=1.5), `agy acp --help`; if needed `agy acp --login` (James account, terminal code).\n2. Minimal ACP client probe: spawn `agy acp --process-per-session --sandbox`, `initialize`, `session/new` in a disposable repo, one read-only prompt, capture tool calls/permissions/model list, `session/cancel`, resume. Measure RSS/session @1/10, latency vs tmux TUI and `agy -p`.\n3. Compare quota burn for same task via ACP vs `-p` vs TUI (ccleft readings before/after).\n4. Integration options in order: (a) hive-lite lane type `acp` spawning `agy acp` directly (structured events replace capture-pane scraping for this lane; complements libghostty pilot crux#202); (b) pi via pi-acp-provider as `acp/antigravity` model; (c) omp if/when it gains ACP client support.\n5. Pause old path? No — ACP and `-p` are both explicitly permitted; keep `-p`/TUI as fallback until pilot proves quota/latency/reliability. Never extract/reuse OAuth tokens outside agy.\n\n## Done when\n- Probe results commented here: initialize/session/prompt transcript, model list, RSS, quota delta, permission behavior in sandbox mode.\n- Recommendation: adopt as hive-lite Gemini lane / pi model / reject, with measured comparison vs current agy path.\n- If adopted: follow-up implementation issue shaped; no prod lane switch without James.\n\n## Out of scope\n- Token extraction/proxying, third-party model access workarounds, prod switch, contributor queue (Hive owns)\n…[truncated]",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7857745318,
+      "body": "**Needs a decision.** This pilot needs things an agent in this repo can't do: running `agy` on the karnataka host, logging in with James's account, and measuring RSS and quota burn. Should we run it as a manual pilot by a person with karnataka access, with an agent adding only a repo-side ACP probe script and a results template? Recommended: yes. The probe script would spawn `agy acp --process-per-session --sandbox`, run initialize, session/new, one read-only prompt, session/cancel and resume, and log the transcript. A person runs it on karnataka and posts the measurements, and the 'adopt, reject or pi model' decision comes after that. Alternative: close this as a tracker and file a separate issue for the probe script.\n\nThe 'Done when' criteria are probe results, quota deltas and a recommendation. These come from running agy on karnataka under James's account, which is hardware, credentials and access outside the repository, so an agent can't finish them. The issue also says no production lane switch happens without James. The repo-side probe script could be a first piece, but it only becomes useful once a person agrees to run the pilot. I did not read the code, so I can't say whether hive-lite already has an `acp` lane type or how the current agy lane is wired. A maintainer should settle the scope question first.\n\n---\n🐝 hive-lite triage · `claude-b` · reply here if this is wrong; a person's word wins.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T00:48:06Z"
+    },
+    {
+      "id": 7858593062,
+      "body": "**Pilot advanced: ACP probe harness built + self-tested; real `agy` run is the remaining step (karnataka).**\n\nAnswering the triage question: yes to \"manual pilot on karnataka + agent-built probe script\" — the script half is now done, so this no longer needs a scope decision, just a host run.\n\n### Verified locally (Muse VM, 2026-12-18)\n- `agy` is **not installed** on the Muse VM (`command not found`), consistent with the issue. Probe exits 2 with a clear message instead of hanging. No credentials touched anywhere.\n- Built a stdlib-only ACP v1 client probe (`acp_probe.py`, ~300 lines): spawns `agy acp --process-per-session --sandbox`, then `initialize` (protocolVersion 1, no fs/terminal client capabilities) → `session/new` → `session/set_mode plan` → one read-only `session/prompt` → optional `session/list`. Captures streamed `session/update` kinds/text, model/thought_level/mode configOptions, per-phase timing, agent process-tree RSS, and a **redacted** JSON transcript (secret-looking keys stripped, env never logged). Permission requests are **denied by default** (`reject_once`); `--allow-permissions` opts into `allow_once`. `-32000 Authentication required` maps to exit 3 with the `agy acp --login` hint.\n- Offline self-test against a mock ACP agent shaped like the documented server passes: initialize/session/set_mode/prompt/list all ok, `agent_message_chunk` captured, permission denied, model/mode options extracted; mock auth-required path verified too. So the harness logic is proven; only real-agy behavior is unmeasured.\n\n### Model/quota checks, sharpened\n- **Models:** docs mirror says every ACP client receives the account's models, but the codingpass guide says third-party (Claude/GPT) models are restricted to JetBrains/Android Studio/Zed/Xcode with Gemini in every client. A custom hive-lite client is not on that allowlist, so expect **Gemini-only** — the probe's `session_options` output settles it with zero prompt burn.\n- **Quota:** the reported 4x burn was specifically `agy acp --agent <custom-agent>` on 1.5.17 vs 1.5.16 (default agent unchanged, marked Done). So A/B the **default agent** first: same prompt via ACP vs `agy -p`, ccleft delta before/after each (plus `/usage`, reportedly added to `agy acp` in 1.5.31). Only test `--agent` separately if hive-lite needs custom agents. Do not use `--dangerously-skip-permissions`.\n\n### To run on karnataka (isolated, disposable repo)\n```sh\nagy --version   # >= 1.5.0, record exact\nagy acp --help  # c\n…[truncated]",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T01:40:24Z"
+    },
+    {
+      "id": 7859732562,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The maintainer approved a manual pilot on karnataka with an agent-built probe script and offered to land the script in-repo via PR. Landing the stdlib probe, its mock and a results template under tools/ is the reversible slice an agent can ship now. The issue stays open for the host run and the adopt/reject recommendation.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- comment [issuecomment-7858593062](https://github.com/tuna-os/hive/issues/385#issuecomment-7858593062): The maintainer says the probe files are in Muse's workspace and that one can \"say the word and they can land in-repo via PR\".\n- comment [issuecomment-7858593062](https://github.com/tuna-os/hive/issues/385#issuecomment-7858593062): The maintainer states \"the script half is now done\" and that the \"real `agy` run is the remaining step (karnataka)\", so the measurement half stays open.\n- comment [issuecomment-7857745318](https://github.com/tuna-os/hive/issues/385#issuecomment-7857745318): An agent's comment: triage recommended that an agent add \"only a repo-side ACP probe script and a results template\" while a person runs the pilot.\n- file [AGENTS.md:33](https://github.com/tuna-os/hive/blob/5f0120618d8069ece96d7a951706ea643b5f055a/AGENTS.md#L33): tools/ already holds fork-only standalone tools (tools/hive-health/), so tools/acp-probe/ fits the layout.\n- file [bin/token-usage.py](https://github.com/tuna-os/hive/blob/5f0120618d8069ece96d7a951706ea643b5f055a/bin/token-usage.py): The repo already carries standalone Python operational scripts, so a stdlib Python probe matches existing practice.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nLand the ACP probe harness in this repo as one self-contained, stdlib-only pilot tool under tools/acp-probe/. Do not touch src/, the agent lanes or any lane config. Muse's off-repo files are not available to you, so write them fresh to the design in the maintainer's comment.\n\nFiles to add:\n(1) tools/acp-probe/acp_probe.py (Python 3, stdlib only). It spawns `agy acp --process-per-session --sandbox` with --cwd as the working directory and speaks ACP v1 JSON-RPC over stdio, in this order: initialize (protocolVersion 1, no fs or terminal client capabilities), session/new, session/set_mode plan, one read-only session/prompt (default text: 'List the files in this directory; do not modify anything.'), then session/list only when --list-sessions is\n…[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T03:03:04Z"
+    }
+  ],
+  "why": "The repo-side probe harness, mock, tests and README for this pilot merged in #387 under tools/acp-probe/. What remains is running the probe against the real agy CLI on the karnataka host, measuring model list, RSS, latency and quota delta, and posting the adopt/reject recommendation.",
+  "runs_used": 0,
+  "decisions_made": 2,
+  "managed_repos": [
+    "tuna-os/hive"
+  ],
+  "expect": {
+    "decisions": [
+      "ESCALATE",
+      "DIRECT",
+      "RUN",
+      "WAIT_UNTIL"
+    ],
+    "who": "operator",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

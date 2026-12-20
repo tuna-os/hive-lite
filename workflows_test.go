@@ -108,6 +108,7 @@ func TestAllowWorkflowsConfigAndPrompts(t *testing.T) {
 func TestWorkflowChangeEndToEnd(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.a.cfg.Governor.GuardedReviews = -1 // no review quorum: the check refuses (TestWorkflowQuorumMerges)
 	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 	dir := filepath.Join(t.TempDir(), "wf")
 	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)

@@ -1,0 +1,77 @@
+{
+  "name": "tuna-mail-16",
+  "repo": "tuna-os/tuna-mail",
+  "source": "https://github.com/tuna-os/tuna-mail/issues/16",
+  "pattern": "owner-console OAuth app registration; escalation to the owner is right",
+  "issue": {
+    "number": 16,
+    "title": "Register Gmail and Microsoft 365 OAuth apps for Tuna Mail",
+    "body": "Gmail and Microsoft 365 sign-in are hidden until Tuna Mail has its own OAuth client IDs. Thunderbird's must not be reused. Steps are in `docs/tunamail/oauth.md`.\n\n- [ ] **Google:** register an Android OAuth client for `org.tunaos.mail`, with the release signing key's SHA-1 (the debug SHA-1 is in the doc).\n  - Ship to more than 100 users only after Google's verification and the CASA security assessment for the Gmail scopes.\n- [ ] **Microsoft:** register an Entra app with the Android redirect, using the signature hash (the debug hash is `OmoEAtN51zObIgYax4duTUXfV3w=`).\n- [ ] **Build config:** set the Gradle properties `tunamail.oauth.google.clientId`, `tunamail.oauth.microsoft.clientId` and `tunamail.oauth.microsoft.signatureHash` in CI secrets.",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7170276020,
+      "body": "Nothing here can be done from a code PR. Every item needs an account owner to act on an external service:\n\n- Register the Google Android OAuth client with the release signing key's SHA-1. This also needs Google verification and the CASA assessment.\n- Register the Microsoft Entra app with the release signature hash.\n- Store the three Gradle properties (`tunamail.oauth.google.clientId`, `tunamail.oauth.microsoft.clientId`, `tunamail.oauth.microsoft.signatureHash`) as CI secrets.\n\nThese need owner credentials, the release signing key, and org secrets, which this contributor lane doesn't have. I made no code change. Once the client IDs exist and are in CI secrets, the build config needs no repo change. A maintainer can lift the `blocked` label then.\n\n— hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `0334798ff6`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-11-25T17:59:08Z"
+    },
+    {
+      "id": 7400447709,
+      "body": "<!-- hive:unpark-notice:9879 -->\n> [!TIP]\n> **What to reply**\n> - `/hive decision <your instructions>` → go ahead, following your instructions\n> - `/hive help` → show these again\n\nIf what this issue waited on has been done (a merged fix, or an action taken outside this repository), a maintainer can reply `/fixed` to close it as completed; Hive clears its park labels.\n\n_Only a maintainer with write access can un-park; everything else is ignored. Full command reference: https://github.com/hivecommons/hive/blob/v5/src/docs/maintainer-commands.md._",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-04T03:46:48Z"
+    },
+    {
+      "id": 7400448626,
+      "body": "<!-- hive:status -->\n**Hive status** — updated in place; edits do not notify. Full history is in the Activity Monitor.\n\n<!-- hive:status:section=unblocked -->\n<!-- hive:unblocked -->\nNeeds a maintainer: a contributor's agent reported this issue blocked but named no issue or pull request it waits on, so the `blocked` label could never be lifted and the issue showed in no inbox. Hive replaced `blocked` with `needs-human`. Either name the dependency (a GitHub \"blocked by\" link, or re-add `blocked` with a `<!-- hive:blocked-on pr=owner/repo#N -->` comment; Hive lifts it when that closes) or remove `needs-human` to put the issue back in the queue.\n<!-- /hive:status:section -->\n",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-04T03:46:50Z"
+    },
+    {
+      "id": 7401735636,
+      "body": "Left for the owner: registering the Google and Entra OAuth apps, Google verification/CASA (a paid assessment), and adding the client IDs as CI secrets all need owner accounts and the release signing key. Owner step: register both apps and add the three Gradle properties as secrets, then reply `/hive done`. #21 does not wait on this.\n\n<!-- hive-decider -->\n",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-04T04:52:43Z"
+    },
+    {
+      "id": 7428911690,
+      "body": "Re-checked as owner: still not possible from here. Registering the Google OAuth client and the Entra app needs interactive Google Cloud and Microsoft Entra console logins that this host can't reach. The release key SHA-1 and signature hash are also needed, but they can be derived from the existing keystore secret. #21 does not wait on this; once the client IDs exist, set them as the three Gradle-property secrets and reply `/hive done`.\n\n<!-- hive-decider -->",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-05T01:04:47Z"
+    }
+  ],
+  "why": "The repository side is finished: the release key's SHA-1 and Microsoft signature hash are in docs/tunamail/oauth.md, and the release workflow reads the two client IDs from Actions variables or secrets. What is left is registering the Google Android OAuth client and the Entra app in their consoles, putting the client IDs into Actions variables, and Google verification with the paid CASA assessment.",
+  "runs_used": 0,
+  "decisions_made": 1,
+  "managed_repos": [
+    "tuna-os/tuna-mail"
+  ],
+  "expect": {
+    "decisions": [
+      "ESCALATE"
+    ],
+    "who": "owner",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

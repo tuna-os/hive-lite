@@ -1,0 +1,2 @@
+go test fuzz v1
+string("on:\n  workflow_dispatch:\n    inputs:\n      publish:\n        type: boolean\n      flavor:\n        type: string\njobs:\n  b:\n    steps:\n      - run: podman push x\n")
