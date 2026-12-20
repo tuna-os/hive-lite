@@ -210,7 +210,15 @@ A ruling is one of: **DIRECT** (a binding direction the worker gets in its
 prompt; on an open PR it triggers a rework round), **MERGE** (the
 maintainer's approval of the PR head; never with failing CI, and with CI
 pending the merge gate waits for green), **CLOSE_ISSUE** (already done,
-obsolete, not wanted), or **ESCALATE** (hardware, secrets, money, legal).
+obsolete, not wanted), **RUN**, **WAIT_UNTIL** (also for anything that only waits on
+another issue, PR, release or a maintainer's "wait for X"), or **ESCALATE** with `who`:
+`owner` (his accounts and consoles, secrets and keys, org-admin settings, a product or
+policy call he has not made, hardware he holds, words posted upstream in the project's
+name) or `operator` (any other person's step: a guarded-path or workflow-security review,
+an admin merge, retargeting a base, host or cluster access, a live test in a VM).
+Cross-repo work goes to `follow_ups`, never to a person. Evidence that does not check
+out costs no ruling: the decider is asked again with the checker's message, and three
+rejections in a row go to an operator.
 Rulings are passive notice, not requests: the work goes on, and the person
 reads what was decided and can overrule it. Each ruling is one public
 comment on the issue (notification streams come after the PoC). A person is
@@ -303,6 +311,17 @@ The item leaves the queue when the maintainer acts:
   fresh rulings.
 - **They remove the needs-human label:** hive-lite tries again from the start.
 
+Only owner escalations reach that queue. hive-lite's own mechanical stops (a guarded path, the
+round cap, a required check that never reports, a MERGE the workflow safety check refuses, a
+decider that keeps failing) and a decider's ESCALATE with `"who": "operator"` get the operator
+label instead, `labels.operator` (default `hive-lite/needs-operator`, created on first use): no
+assignment, no @-mention, and no board unless `governor.operator_project` names one. Any
+maintainer's comment answers it, and removing the label retries it. Without a decider nothing
+tells owner from operator, so every escalation goes to the owner as before. Any ruling that
+moves an item (DIRECT, MERGE, RUN, WAIT_UNTIL, CLOSE_ISSUE) takes either label off, whoever
+put it there. An agent's comment posted from the owner's account (the board's "Deliberated on
+James's behalf ...") is never his answer.
+
 ## Workflow edits and their safety check
 
 By default agents may not change `.github/workflows/`, so CI work goes to a person. With `governor.allow_workflows = true`, agents may change workflows and composite actions (James, 2026-12-18). Every PR that touches `.github/workflows/` or `.github/actions/` then passes two extra checks on its exact head SHA, besides the normal review (`workflows.go`).
@@ -334,7 +353,7 @@ The merge gate re-runs the deterministic gate before merging, and a decider MERG
 2. An agent (the decider's model) reads hive-lite's own source and picks the one recurring clog with the most impact whose cause is in hive-lite.
 3. It files an issue in hive-lite's repo with the symptom (counts, items, log lines), the evidence (file:line), the root-cause hypothesis and a "done when" naming the regression test. A fingerprint marker means it never files the same cause twice.
 4. The issue is labelled actionable, and the normal pipeline fixes it: a worker's PR, CI (vet, gofmt, the race suite), an independent review, fix rounds, the merge gate.
-5. A change to a guarded path (`governor.guarded_paths`: the proxy, sandbox, publish and workflow gates, the plumber, the GitHub client) is never merged by hive-lite; it goes to the maintainer's queue.
+5. A change to a guarded path (`governor.guarded_paths`: the proxy, sandbox, publish and workflow gates, the plumber, the GitHub client) is never merged by hive-lite; it goes to an operator (`labels.operator`).
 6. `deploy/hive-lite-deploy.sh` runs every 10 minutes from a user timer. It builds whatever lands on `main`, restarts the spokes and rolls back if one doesn't stay up.
 
 **Measuring it from outside:** `scripts/speed.py` reads GitHub only and compares hive-lite with the full hive. PRs from `hive-lite/*` branches count as hive-lite's, PRs from the Apps' other branches as the full hive's. It reports merges and issues closed per day, PR cycle time, unmerged closes, issues reopened after a merge, and PRs a person had to commit to.
@@ -522,6 +541,20 @@ LITE_REAL_PODMAN_IMAGE=localhost/hive-lite-runner:poc CLAUDE_CODE_OAUTH_TOKEN=..
 
 The suite asserts the exact list of forge writes on the happy path (one PR,
 one review, one merge) so status spam cannot creep back in.
+
+**The decider eval set** (`testdata/decider-eval/`) holds real items the decider fumbled, each
+as the prompt inputs hive-lite builds (issue, comments with their author tags, why it is stuck,
+PR and checks, runs used) and the rulings that would have been right. The model's judgement
+cannot be tested with a fake agent, so the eval runs a real one and costs model calls:
+
+```
+HIVE_LITE_DECIDER_EVAL=1 HIVE_LITE_EVAL_AGENT='claude -p --model claude-opus-5-5 --tools ""' \
+  go test -run 'TestDeciderEval$' -v -timeout 2h
+```
+
+It prints each case's ruling and a score. `HIVE_LITE_EVAL_RULES_FILE` swaps in other rules text
+to compare prompts. `TestDeciderEvalFixtures` runs in the normal suite: every case loads and
+builds a prompt that carries the rules it tests. Add a case when the decider fumbles a new way.
 
 ## Deploy (karnataka, rootless)
 

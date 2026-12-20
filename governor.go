@@ -213,7 +213,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		switch {
 		case is == nil && len(issues) < 100: // closed or unlabelled (the list is one page)
 			b.Stage, b.LastError = StClosed, "the issue is closed or no longer labelled actionable"
-		case is != nil && hasLabel(is.Labels, g.cfg.Labels.NeedsHuman):
+		case is != nil && g.cfg.parkedFor(is.Labels):
 			// a person parked it: it waits on them, not in the queue
 			b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, parkedByLabel
 		default:
@@ -237,7 +237,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		if known, err := g.store.Bead(beadID(repo, is.Number)); err != nil {
 			return out, err
 		} else if known == nil {
-			if hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) {
+			if g.cfg.parkedFor(is.Labels) {
 				continue
 			}
 			if room <= 0 {
@@ -314,7 +314,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if g.contrib != nil && g.store.Leased(b.ID) {
 		return candidate{}, false // a contributor holds it
 	}
-	needsHuman := hasLabel(is.Labels, g.cfg.Labels.NeedsHuman)
+	needsHuman := g.cfg.parkedFor(is.Labels)
 	if b.Stage == StWaiting {
 		if needsHuman || time.Now().Unix() < b.WaitUntil {
 			return candidate{}, false
@@ -331,14 +331,20 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
-		// In the maintainer's queue: frozen until they act. Their comment is
+		// Parked for the owner or an operator: frozen until they act. Their comment is
 		// their answer, and the decider takes it from there.
-		if g.cfg.Governor.Maintainer != "" && !g.queued(b) {
-			g.queue(ctx, b, true) // once per start: assignee and board (idempotent)
+		if !g.queued(b) {
+			// once per start: assignee and board (idempotent). An operator's
+			// item never goes on the owner's board.
+			if hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) && g.cfg.Governor.Maintainer != "" {
+				g.queue(ctx, b, whoOwner, true)
+			} else if hasLabel(is.Labels, g.cfg.Labels.Operator) && g.cfg.Governor.OperatorProject != "" {
+				g.queue(ctx, b, whoOperator, true)
+			}
 		}
 		if c := g.maintainerAnswer(ctx, b, is); c != nil {
-			_ = g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman)
-			g.queue(ctx, b, false)
+			_ = g.unlabel(ctx, "", b, is)
+			g.queue(ctx, b, "", false)
 			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
 			// The answer is spent once the decider has it. The bead stays in
 			// its stage, so without a fresh start a re-escalation would
@@ -393,14 +399,14 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// the slot until someone notices (tunaOS PR #5820).
 		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
 		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" {
-			if err := g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman); err == nil {
+			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")
 				_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf(
 					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why))
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
 				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed = 0, false, "", 0, 0, "", 0
 				b.Stage, needsHuman = StPROpen, false
-				g.queue(ctx, b, false)
+				g.queue(ctx, b, "", false)
 			}
 		}
 	}
@@ -409,7 +415,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds = 0, false, "", 0, 0, 0, 0
 		b.Direction, b.DirectionPending = "", false
 		if assigned(is, g.cfg.Governor.Maintainer) {
-			g.queue(ctx, b, false)
+			g.queue(ctx, b, "", false)
 		}
 		b.Stage = StActionable
 		if pr != nil {
@@ -517,7 +523,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	fix := func(fb *Feedback) (candidate, bool) {
 		// A fix round that changed nothing says why: the decider rules on
 		// that instead of the worker being re-dispatched blindly.
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < gc.MaxDecisions {
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
 			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
@@ -699,6 +705,31 @@ func nextPartAfter(b *Bead) int {
 
 func conflictMark(sha string) string { return "merge conflict @" + sha }
 
+// evidenceRejectMark prefixes LastError after the decider's evidence was
+// rejected, carrying the count in a row: "decider: evidence rejected (2): ...".
+const (
+	evidenceRejectMark    = "decider: evidence rejected ("
+	maxEvidenceRejections = 3
+)
+
+func evidenceRejections(lastErr string) int {
+	var n int
+	if _, err := fmt.Sscanf(lastErr, evidenceRejectMark+"%d):", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+// evidenceRejected: the ruling failed only because its evidence did not
+// check out (not an outage, not a bad ruling of another kind).
+func evidenceRejected(err error) bool {
+	if errors.Is(err, errInfra) {
+		return false
+	}
+	m := err.Error()
+	return strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+}
+
 // reviewFailMark prefixes LastError after a failed review run, carrying the
 // count of consecutive failures: "review failed (3): <error>".
 const reviewFailMark = "review failed ("
@@ -824,7 +855,7 @@ func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, wh
 
 // applyDecision carries out the decider's ruling. One comment records it on
 // the issue: the maintainer reads rulings, not status updates.
-func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *Decision) error {
+func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PRState, d *Decision) error {
 	if why := checkFollowUps(g.cfg, d); why != "" {
 		return errors.New("follow_ups refused: " + why)
 	}
@@ -872,6 +903,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
 	b.Decisions++
+	if evidenceRejections(b.LastError) > 0 {
+		b.LastError = "" // a ruling went through: the rejections in a row end
+	}
 	what := map[string]string{
 		"DIRECT":      "go ahead, as directed",
 		"MERGE":       "merge",
@@ -908,9 +942,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 	} else {
 		body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
 	}
+	// Any park label comes off on a ruling that moves the item, whoever put
+	// it there: another spoke's leftover label kept school's worker off
+	// escape-hatch#264 twice after a DIRECT.
 	unpark := func() {
-		if b.Escalated {
-			if err := g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Labels.NeedsHuman); err == nil {
+		if b.Escalated || (is != nil && g.cfg.parkedFor(is.Labels)) {
+			if err := g.unlabel(ctx, d.RunID, b, is); err == nil {
 				b.Escalated = false
 			}
 		}
@@ -1027,7 +1064,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		wasEscalated := b.Escalated
 		unpark()
 		if wasEscalated {
-			g.queue(ctx, b, false)
+			g.queue(ctx, b, "", false)
 		}
 		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
 		b.Stage = StWaiting
@@ -1040,7 +1077,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 		b.Decisions = g.cfg.Governor.MaxDecisions // the decider's own call: no more rulings
 		b.DecideWhy = ""
 		wasEscalated := b.Escalated
-		g.escalateWith(ctx, b, "the decider escalated: "+d.Rationale, formatFollowUps(filed))
+		g.escalateWith(ctx, b, d.who(), "the decider escalated: "+d.Rationale, formatFollowUps(filed))
 		if wasEscalated && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
@@ -1056,24 +1093,62 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, pr *PRState, d *D
 	return nil
 }
 
-// escalate parks a bead for a human: one label and one comment, ever.
-func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
-	g.escalateWith(ctx, b, why, "")
+// Who an escalation is for. The owner gets only what needs him: his
+// accounts and consoles, secrets and keys, org-admin settings, a product or
+// policy call he has not made, hardware he holds, and words posted upstream
+// in the project's name. Anything else a person must do is an operator's:
+// any maintainer with write access can do it. An audit of the owner's queue
+// on 2026-12-19 found 15 of 66 items truly his.
+const (
+	whoOwner    = "owner"
+	whoOperator = "operator"
+)
+
+func (d *Decision) who() string {
+	if d.Who == whoOperator {
+		return whoOperator
+	}
+	return whoOwner
 }
 
-func (g *Governor) escalateWith(ctx context.Context, b *Bead, why, extra string) {
+// escalate parks a bead for a person: one label and one comment, ever. These
+// are hive-lite's own mechanical stops (a guarded path, a round cap, a check
+// that never reports, a refused merge, a decider that keeps failing): an
+// operator's work. Without a decider nothing sorts owner from operator, so
+// the owner gets them as before.
+func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
+	who := whoOwner
+	if g.deciderOn() {
+		who = whoOperator
+	}
+	g.escalateWith(ctx, b, who, why, "")
+}
+
+func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra string) {
 	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, ""
 	if b.Escalated {
 		return
 	}
-	body := fmt.Sprintf("🐝 hive-lite needs a human here: %s\n\nRemove the `%s` label to let it try again.", why, g.cfg.Labels.NeedsHuman)
-	if m := g.cfg.Governor.Maintainer; m != "" && g.cfg.mode() != "advisory" {
-		board := g.queue(ctx, b, true)
+	label := g.cfg.Labels.NeedsHuman
+	if who == whoOperator {
+		label = g.cfg.Labels.Operator
+	}
+	body := fmt.Sprintf("🐝 hive-lite needs a human here: %s\n\nRemove the `%s` label to let it try again.", why, label)
+	if who == whoOperator {
+		body = fmt.Sprintf("🐝 hive-lite needs an operator here: %s\n\nAny maintainer with write access can do this; it is not the owner's call.", why)
+		if g.cfg.mode() != "advisory" {
+			if board := g.queue(ctx, b, whoOperator, true); board != "" {
+				body += " It is on the [" + g.cfg.Governor.OperatorProject + "](" + board + ") board."
+			}
+		}
+		body += fmt.Sprintf(" **Comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", label)
+	} else if m := g.cfg.Governor.Maintainer; m != "" && g.cfg.mode() != "advisory" {
+		board := g.queue(ctx, b, whoOwner, true)
 		body = fmt.Sprintf("@%s 🙋 **hive-lite needs you here.** %s\n\nThis is in your queue", m, why)
 		if board != "" {
 			body += " ([" + g.cfg.Governor.QueueProject + "](" + board + "))"
 		}
-		body += fmt.Sprintf(". No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", g.cfg.Labels.NeedsHuman)
+		body += fmt.Sprintf(". No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", label)
 	}
 	if extra != "" {
 		body += extra
@@ -1081,16 +1156,31 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, why, extra string)
 	if b.VerdictBody != "" && b.PostedReviewSHA != b.ReviewSHA {
 		body += "\n\n<details><summary>last review</summary>\n\n" + b.VerdictBody + "\n</details>"
 	}
-	// Escalated means "the needs-human label is on the issue": removing it
-	// is the human's retry signal. Advisory mode cannot label, so there a
-	// parked bead stays parked.
-	if g.cfg.mode() != "advisory" && g.forge.AddLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman) == nil {
+	// Escalated means "a park label is on the issue": removing it is the
+	// person's retry signal. Advisory mode cannot label, so there a parked
+	// bead stays parked. GitHub creates a missing label on first use.
+	if g.cfg.mode() != "advisory" && g.forge.AddLabel(ctx, "", b.Repo, b.Issue, label) == nil {
 		b.Escalated = true
 	}
 	_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, body)
 	if g.cfg.mode() == "advisory" {
 		b.Escalated = false
 	}
+}
+
+// unlabel takes the park labels off the issue: those it carries, or both
+// when the issue is not at hand.
+func (g *Governor) unlabel(ctx context.Context, runID string, b *Bead, is *Issue) error {
+	var err error
+	for _, l := range []string{g.cfg.Labels.NeedsHuman, g.cfg.Labels.Operator} {
+		if is != nil && !hasLabel(is.Labels, l) && !(b.Escalated && !g.cfg.parkedFor(is.Labels)) {
+			continue
+		}
+		if e := g.forge.RemoveLabel(ctx, runID, b.Repo, b.Issue, l); e != nil {
+			err = e
+		}
+	}
+	return err
 }
 
 const followUpMarker = "<!-- hive-lite:follow-up fp=%s -->"
@@ -1259,7 +1349,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 		case "decider":
 			var d *Decision
 			if d, err = g.roles.Decide(ctx, b, c.issue, c.pr); err == nil {
-				err = g.applyDecision(ctx, b, c.pr, d)
+				err = g.applyDecision(ctx, b, c.issue, c.pr, d)
 			}
 		default:
 			err = g.roles.Work(ctx, b, c.issue, c.pr, c.fb)
@@ -1275,6 +1365,19 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 				b.Stage = prevStage
 			}
 			log.Printf("%s: %s interrupted by shutdown", b.ID, c.kind())
+		} else if err != nil && c.role == "decider" && evidenceRejected(err) {
+			// Evidence that does not check out costs no ruling: the decider
+			// is asked again with the checker's message (rejectedNote), and
+			// only maxEvidenceRejections in a row reach a person. Each had
+			// spent a ruling (spindle#112, tuna-remote#14, compass#558).
+			n := evidenceRejections(b.LastError) + 1
+			b.LastError = fmt.Sprintf("%s%d): %s", evidenceRejectMark, n, err.Error())
+			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
+			if n >= maxEvidenceRejections {
+				b.DecideWhy = ""
+				g.escalate(ctx, b, b.LastError)
+			}
+			log.Printf("%s: decider's evidence rejected (%d in a row): %v", b.ID, n, err)
 		} else if err != nil && c.role == "decider" {
 			// A failed ruling counts (the cap bounds what a stuck item costs);
 			// an outage does not.

@@ -61,6 +61,7 @@ var deciderSchema = json.RawMessage(`{
     "direction":    {"type": "string"},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "keep_issue_open": {"type": "boolean"},
+    "who":          {"type": "string", "enum": ["owner", "operator"]},
     "follow_ups":   {"type": "array", "items": {"type": "object", "required": ["repo", "title", "body"],
                      "properties": {"repo":        {"type": "string"},
                                     "title":       {"type": "string"},
@@ -90,6 +91,7 @@ type Decision struct {
 	Direction   string     `json:"direction"`
 	CloseReason string     `json:"close_reason"`
 	KeepOpen    bool       `json:"keep_issue_open"` // the open PR must not close the issue
+	Who         string     `json:"who,omitempty"`   // ESCALATE: "owner" or "operator"
 	Until       string     `json:"until,omitempty"` // WAIT_UNTIL: RFC 3339 date to check back
 	Then        string     `json:"then,omitempty"`  // WAIT_UNTIL: what to check when the date arrives
 	FollowUps   []FollowUp `json:"follow_ups,omitempty"`
@@ -191,12 +193,21 @@ What the control plane and the worker can and cannot do (rule within this):
   closing keywords for the issue to "Refs #<issue>" itself. Never direct the worker to do it.
 - When remaining work belongs in another managed repository (listed below), include
   "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": true | false}]
-  (at most 10, on DIRECT, MERGE, CLOSE_ISSUE, or ESCALATE). Set "actionable": true only when an
+  (at most 10, on DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE). Set "actionable": true only when an
   agent can do that follow-up in that repository (it gets stage/010-actionable); otherwise omit it
   or set false. hive-lite links each new issue back to this issue, deduplicates retries, and
   comments here with what was filed; it refuses any repo outside the managed rosters. If nothing
   is left in this repo once the follow-ups are filed, rule CLOSE_ISSUE (or MERGE without
-  keep_issue_open); if work remains here too, rule DIRECT or MERGE with keep_issue_open: true.
+  keep_issue_open); if work remains here too, rule DIRECT or MERGE with keep_issue_open: true;
+  if this issue must wait for the follow-ups to land, rule WAIT_UNTIL with them. Never ESCALATE
+  because another managed repository must be edited: that is what follow_ups are for.
+- Full job logs, artifacts, cache usage and check-run output are readable through the GitHub
+  API (a RUN reports them to you): never escalate for access to them.
+- A live desktop session, a portal dialog or a two-machine network test runs in a VM (KubeVirt
+  or corral on the cluster), and a GPU runner set exists (tuna-iso-gpu). Physical hardware means
+  a named device the maintainer holds, nothing less.
+- When directing a workflow change, prefer GITHUB_TOKEN with the narrowest "permissions:". A
+  new secret is an owner ask: choose it only if no existing token works.
 - A PR that conflicts with its base is rebased by hive-lite itself (it merges the base in and the
   worker resolves the markers). Never DIRECT a rebase; rule on the change itself.
 - "CI on the head" counts only the checks that gate the merge. A check listed under "CI checks
@@ -235,14 +246,27 @@ Rule exactly one way:
   satisfies a PR's required check: GitHub gates the merge on the PR's own run. When that run
   failed or was cancelled for a reason the diff cannot cause, give "rerun": true (with
   "dispatch": false and no inputs): hive-lite re-runs its failed jobs and waits for the result.
+  Pipelines-as-Code checks (the PR's "Pipelines as Code CI / <pipelinerun>" checks, from files
+  in .tekton/) are not workflows and have no dispatch: to re-run one, give "workflow":
+  ".tekton/<file>.yaml" (dispatch false, no inputs). hive-lite comments "/retest <pipelinerun>"
+  on the PR and waits for that check to finish on the head.
 - WAIT_UNTIL: the work so far is in place and the item only needs time to pass before a check or
-  measurement (such as a 7- or 14-day before/after comparison). Give "until" (an RFC 3339
+  measurement (such as a 7- or 14-day before/after comparison), or the only remaining step waits
+  on something else: another issue or PR, a release or image, an upstream fix, or a maintainer's
+  DEFER or "wait for X". Waiting is never a reason to ESCALATE, and a maintainer's answer to wait
+  is final: do not ask again. Give "until" (an RFC 3339
   timestamp in the future, at most 30 days ahead) and "then" (what to check when that date
   arrives — often a RUN to take the measurement). It rests without using a ruling and comes back
   to you on that date with your note.
-- ESCALATE: only when no ruling can move it: it needs physical hardware or a person's account,
-  secrets hive-lite cannot hold, spending money, or a legal or licensing call. Even then prefer
-  DIRECT with the reversible slice that can be done now.
+- ESCALATE: only when no ruling can move it, and say who: "who": "owner" | "operator".
+  "owner" is only for: the maintainer's personal accounts or consoles (registering an OAuth app,
+  billing, paid services), creating or adding a secret or key, org-admin settings, a product or
+  policy choice he has not made, physical hardware he holds, text posted upstream (hivecommons)
+  or representing the project to a third party, or a legal or licensing call.
+  "operator" is any other person's step: a workflow-security or guarded-path review, an admin
+  merge, retargeting a PR's base, cluster or host access, a live test in a VM, closing or merging
+  PRs that a decided checklist names, rulesets. Even then prefer DIRECT with the reversible slice
+  that can be done now.
 
 Evidence (required for every ruling except ESCALATE): list what your ruling rests on, as items
 hive-lite can check before it acts. A ruling whose evidence does not check out is rejected.
@@ -281,6 +305,7 @@ Your final message must be only this JSON object:
    "direction": "<for DIRECT>", "run": {"workflow": "...", "dispatch": true | false},
    "until": "<RFC 3339 for WAIT_UNTIL>", "then": "<what to check for WAIT_UNTIL>",
    "close_reason": "completed" | "not_planned", "keep_issue_open": true | false,
+   "who": "<for ESCALATE: owner | operator>",
    "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": false}],
    "rationale": "<1-3 sentences, public>",
    "evidence": [{"kind": "...", "ref": "...", "claim": "..."}]}
@@ -596,6 +621,26 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
+			if errors.Is(res.Err, errNoChange) && fb != nil && pr != nil && metadataFixable(fb.Why) && (ans.Partial || keepsOpen(ans.Summary, b.Issue)) && closingRE(b.Issue).MatchString(pr.Body) {
+				// the fix is metadata only: the PR must stop closing the
+				// issue. Workers have no forge access; the control plane
+				// rewrites the description.
+				if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, b.Issue); err != nil {
+					return err
+				}
+				wt.Reset(ctx)
+				b.Retries++
+				if fb.Why == "decision" {
+					b.DirectionPending = false
+				}
+				if fb.Why == "human" && fb.Human != nil {
+					b.HumanReviewID = fb.Human.ID
+				}
+				// the description changed at the same head: review it again
+				b.Verdict, b.ReviewSHA, b.VerdictBody = "", "", ""
+				b.Stage, b.LastError = StPROpen, ""
+				return nil
+			}
 			if errors.Is(res.Err, errNoChange) && ans.Summary != "" {
 				// why it stopped is what the decider needs to rule on it
 				res.Err = fmt.Errorf("%w; the agent said: %s", res.Err, trunc(ans.Summary, 1500))
@@ -626,6 +671,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		return r.publish(ctx, b, issue, pr, fb, wt, a.Name, runID, ans)
 	}
 	return limitedErr(errs, limited, "every worker agent is cooling down")
+}
+
+// metadataFixable: feedback a rewritten PR description can satisfy (not CI or conflicts).
+func metadataFixable(why string) bool {
+	return why == "review" || why == "decision" || why == "human"
 }
 
 func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) error {
@@ -660,6 +710,11 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
+		if ans.Partial || keepsOpen(ans.Summary, b.Issue) {
+			if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, b.Issue); err != nil {
+				return err
+			}
+		}
 		f := *fb
 		b.Retries++
 		if f.Why == "conflict" {
@@ -922,54 +977,32 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		return nil, fmt.Errorf("%w: %w", errInfra, err)
 	}
 	defer wt.Remove()
-	var s strings.Builder
-	fmt.Fprintf(&s, wfRules(r.cfg, deciderRules), b.Repo)
-	if repos := r.cfg.allManagedRepos(); len(repos) > 0 {
-		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups may target only these)\n%s\n", strings.Join(repos, ", "))
-	}
-	if f := facts(r.cfg, wt.Dir); f != "" {
-		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
-	}
-	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", issue.Number, issue.Title, trunc(issue.Body, 12000))
-	s.WriteString(maintainerFiled(issue))
+	in := deciderInput{Repo: b.Repo, Issue: issue, Facts: facts(r.cfg, wt.Dir), Why: b.DecideWhy, Retries: b.Retries,
+		Decisions: b.Decisions, RunsUsed: b.RunsUsed, Direction: b.Direction, LastError: b.LastError,
+		Base: base, PR: pr, VerdictBody: b.VerdictBody, Now: time.Now()}
 	if cs, err := r.forge.IssueComments(ctx, b.Repo, issue.Number); err == nil {
-		writeComments(&s, cs)
-	}
-	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(b.DecideWhy, 4000))
-	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
-		time.Now().UTC().Format(time.RFC3339), b.Retries, b.Decisions, r.cfg.Governor.MaxDecisions)
-	fmt.Fprintf(&s, "%s", runsNote(b.RunsUsed))
-	if b.Direction != "" {
-		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", b.Direction)
-	}
-	s.WriteString(rejectedNote(b.LastError))
-	if r.cfg.Governor.AllowPublish {
-		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
+		in.Comments = cs
 	}
 	if pr != nil {
 		// the PR's own change is against its base, which is not always the
 		// default branch (tuna-os/hive#395 targets v4); the mirror fetches
 		// every branch, so the base ref is there
-		diff, commits := wt.RangeDiff(ctx, pr.Base.Ref)
-		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, pr.Head.Ref, base, pr.Base.Ref, trunc(pr.Body, 4000))
+		in.Diff, in.Commits = wt.RangeDiff(ctx, pr.Base.Ref)
 		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil {
-			s.WriteString(ciNote(ci))
+			in.CI = &ci
 		}
 		if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
-			s.WriteString(notPassedNote(latestRuns(runs)))
+			in.Checks = latestRuns(runs)
 		}
-		if b.VerdictBody != "" {
-			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(b.VerdictBody, 6000))
-		}
-		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), pr.Base.Ref, fence(trunc(diff, 60000)))
 	}
+	prompt := deciderPrompt(r.cfg, in)
 	var errs []string
 	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling
 	for _, name := range r.order("decider", r.cfg.Roles.Decider) {
 		if r.cooling(name) {
 			continue
 		}
-		res, runID := r.step(ctx, b, "decider", r.cfg.Agents[name], wt.Dir, s.String(), deciderSchema)
+		res, runID := r.step(ctx, b, "decider", r.cfg.Agents[name], wt.Dir, prompt, deciderSchema)
 		if res.Err != nil && !outage(res) && !errors.Is(res.Err, errLimit) {
 			infra = false
 		}
@@ -1025,6 +1058,63 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		return nil, fmt.Errorf("%w: %s", errInfra, strings.Join(errs, "; "))
 	}
 	return nil, errors.New(strings.Join(errs, "; "))
+}
+
+// deciderInput is everything the decider's prompt is built from: what
+// Decide reads from the forge and the checkout, and what an eval fixture
+// (testdata/decider-eval) holds.
+type deciderInput struct {
+	Repo                         string
+	Issue                        *Issue
+	Comments                     []Comment
+	Facts                        string
+	Why                          string // why it is stuck
+	Retries, Decisions, RunsUsed int
+	Direction, LastError         string
+	Base                         string // the default branch
+	PR                           *PRState
+	CI                           *CI
+	Checks                       []CheckRun // the head's latest check runs
+	VerdictBody, Diff, Commits   string
+	Now                          time.Time
+}
+
+// deciderPrompt builds the decider's prompt; it reads nothing itself.
+func deciderPrompt(cfg *Config, in deciderInput) string {
+	var s strings.Builder
+	fmt.Fprintf(&s, wfRules(cfg, deciderRules), in.Repo)
+	if repos := cfg.allManagedRepos(); len(repos) > 0 {
+		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups may target only these)\n%s\n", strings.Join(repos, ", "))
+	}
+	if in.Facts != "" {
+		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", cfg.Facts.Path, in.Facts)
+	}
+	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", in.Issue.Number, in.Issue.Title, trunc(in.Issue.Body, 12000))
+	s.WriteString(maintainerFiled(in.Issue))
+	writeComments(&s, in.Comments)
+	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, 4000))
+	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
+		in.Now.UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
+	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed))
+	if in.Direction != "" {
+		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", in.Direction)
+	}
+	s.WriteString(rejectedNote(in.LastError))
+	if cfg.Governor.AllowPublish {
+		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
+	}
+	if pr := in.PR; pr != nil {
+		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, pr.Head.Ref, in.Base, pr.Base.Ref, trunc(pr.Body, 4000))
+		if in.CI != nil {
+			s.WriteString(ciNote(*in.CI))
+		}
+		s.WriteString(notPassedNote(in.Checks))
+		if in.VerdictBody != "" {
+			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(in.VerdictBody, 6000))
+		}
+		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(in.Commits), pr.Base.Ref, fence(trunc(in.Diff, 60000)))
+	}
+	return s.String()
 }
 
 // outage: the run ended for a reason that says nothing about the item, so it
@@ -1178,9 +1268,12 @@ var (
 	maintainerRE = regexp.MustCompile(`(?i)\b(maintainer|owner|approv)`)
 	// agentSigRE spots a comment an agent posted from a person's account:
 	// the full hive's contributor footer and its <!-- hive-decider -->,
-	// <!-- hive:… --> markers (docs#906), or hive-lite's own marker.
+	// <!-- hive:… --> markers (docs#906), hive-lite's own marker, or the
+	// board deliberation posted as "Deliberated on James's behalf (hive-lite
+	// board): verdict ..." (ohio#82: read as his answer, it re-queued the
+	// item minutes later).
 	agentWordRE = regexp.MustCompile(`(?i)\b(agent|bot|hive|decider|automat)`)
-	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]`)
+	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]|^Deliberated on \S+ behalf`)
 )
 
 func prNumber(pr *PRState) int {
@@ -1504,7 +1597,7 @@ func checkFollowUps(cfg *Config, d *Decision) string {
 		return ""
 	}
 	if d.Decision == "RUN" {
-		return "RUN cannot file follow-up issues; rule DIRECT, MERGE, CLOSE_ISSUE, or ESCALATE"
+		return "RUN cannot file follow-up issues; rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL, or ESCALATE"
 	}
 	if len(d.FollowUps) > maxFollowUps {
 		return fmt.Sprintf("too many follow-up issues (%d, max %d)", len(d.FollowUps), maxFollowUps)

@@ -225,7 +225,7 @@ func (in *Intake) untriaged(is *Issue) bool {
 		if strings.HasPrefix(n, "stage/") && l.Name != c.Intake.Covered && l.Name != c.Intake.Decision {
 			return false
 		}
-		if l.Name == c.Labels.Actionable || l.Name == c.Labels.Hold || l.Name == c.Labels.NeedsHuman ||
+		if l.Name == c.Labels.Actionable || l.Name == c.Labels.Hold || l.Name == c.Labels.NeedsHuman || l.Name == c.Labels.Operator ||
 			slices.Contains(c.Intake.SkipLabels, n) {
 			return false
 		}

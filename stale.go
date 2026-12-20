@@ -59,7 +59,7 @@ func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
 	}
 	for _, l := range p.Labels {
 		n := strings.ToLower(l.Name)
-		if l.Name == g.cfg.Labels.Hold || l.Name == g.cfg.Labels.NeedsHuman || n == "do-not-merge" || slices.Contains(g.cfg.Intake.SkipLabels, n) {
+		if l.Name == g.cfg.Labels.Hold || l.Name == g.cfg.Labels.NeedsHuman || l.Name == g.cfg.Labels.Operator || n == "do-not-merge" || slices.Contains(g.cfg.Intake.SkipLabels, n) {
 			return false
 		}
 	}
@@ -100,7 +100,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 		g.triedLeft[key] = true // once per start, whatever happens
 		g.mu.Unlock()
 		is, err := g.forge.GetIssue(ctx, repo, issue)
-		if err != nil || is.PullRequest != nil || is.State != "open" || hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) || hasLabel(is.Labels, g.cfg.Labels.Hold) {
+		if err != nil || is.PullRequest != nil || is.State != "open" || g.cfg.parkedFor(is.Labels) || hasLabel(is.Labels, g.cfg.Labels.Hold) {
 			continue
 		}
 		b, err := g.store.Ensure(repo, issue, is.Title, is.HTMLURL)

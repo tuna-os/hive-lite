@@ -426,6 +426,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
 		case "matrix-no-lint-red": // the required check never reports; another check the PR broke failed
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
+		case "pac-old": // a failed Pipelines-as-Code check
+			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
+		case "pac-new": // its re-run, started by /retest
+			runs = append(runs, CheckRun{ID: 9, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "success"},
+				CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
 		case "rerun-red": // passed once, then a re-run failed
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "success"})
@@ -1435,7 +1440,7 @@ func TestDeciderCannotMergeRedCI(t *testing.T) {
 	r.fk.syncHeads(t, r.remote, "failure")
 	pr := r.fk.onlyPR()
 	b := r.bead(t, 7)
-	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err == nil || pr.Merged {
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err == nil || pr.Merged {
 		t.Fatalf("merged on red CI: %v", err)
 	}
 }
@@ -1963,8 +1968,8 @@ func TestDeciderEvidenceIsChecked(t *testing.T) {
 			if closed := r.fk.closed[7] != ""; closed != tc.ok {
 				t.Fatalf("closed=%v, want %v (stage %s, last error %q)", closed, tc.ok, b.Stage, b.LastError)
 			}
-			if !tc.ok && (b.Decisions != 1 || !strings.Contains(b.LastError, "evidence")) {
-				t.Fatalf("a rejected ruling must count and say why: %+v", b)
+			if !tc.ok && (b.Decisions != 0 || !strings.Contains(b.LastError, "evidence")) {
+				t.Fatalf("a rejected ruling must say why and cost no ruling: %+v", b)
 			}
 			if tc.ok && !strings.Contains(comments(r, 7), "evidence (checked by hive-lite)") {
 				t.Fatalf("ruling comment lacks the evidence:\n%s", comments(r, 7))
@@ -4522,7 +4527,7 @@ func TestDeciderFilesCrossRepoFollowUps(t *testing.T) {
 	for i := 0; i < 11; i++ {
 		eleven = append(eleven, FollowUp{Repo: "o/other", Title: fmt.Sprintf("Item %d", i), Body: "body"})
 	}
-	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), nil, &Decision{
+	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), nil, nil, &Decision{
 		Decision: "CLOSE_ISSUE", CloseReason: "completed", Rationale: "Too many.", FollowUps: eleven, Agent: "fake",
 	}); err == nil || len(other.issues) != 0 {
 		t.Fatalf("11 follow-ups were not refused: err=%v issues=%d", err, len(other.issues))
@@ -4583,7 +4588,7 @@ func TestDeciderFilesCrossRepoFollowUps(t *testing.T) {
 		},
 		Agent: "fake",
 	}
-	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), nil, retry); err != nil {
+	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), nil, nil, retry); err != nil {
 		t.Fatalf("retry failed: %v", err)
 	}
 	if len(other.issues) != 2 {
@@ -4598,7 +4603,7 @@ func TestDeciderFollowUpsWithKeepOpenAndEscalate(t *testing.T) {
 	other := r.fk.addRepo("o/other")
 	pr := approvedPR(t, r)
 	b := r.bead(t, 7)
-	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{
 		Decision:  "MERGE",
 		KeepOpen:  true,
 		Rationale: "Land this part and track the rest in o/other.",
@@ -4762,7 +4767,7 @@ func TestDeciderMergeAlreadyMergedConflictEscalates(t *testing.T) {
 	r.fk.conflict = true
 	b := r.bead(t, 7)
 	b.LastError = errBaseMerged + " (3 rounds at abc)" // as park leaves it
-	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
 		t.Fatal(err)
 	}
 	if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "already merged in") {
@@ -4808,7 +4813,7 @@ func TestDeciderMergePendingKeepsBaseMergedRounds(t *testing.T) {
 	pr := r.fk.onlyPR()
 	b := r.bead(t, 7)
 	b.LastError, b.Retries = errBaseMerged+" (3 rounds at abc)", r.a.cfg.Governor.MaxRetries
-	if err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
 		t.Fatal(err)
 	}
 	if b.Retries != r.a.cfg.Governor.MaxRetries || !strings.HasPrefix(b.LastError, errBaseMerged) {
@@ -4895,7 +4900,7 @@ func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	r.fk.syncHeads(t, r.remote, "")
 	pr := r.fk.onlyPR()
 	b := r.bead(t, 7)
-	err := r.a.gov.applyDecision(context.Background(), b, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"})
+	err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"})
 	if err == nil || pr.Merged || !errors.Is(err, errGuarded) {
 		t.Fatalf("want a guarded refusal, got %v (merged %v)", err, pr.Merged)
 	}
@@ -5113,4 +5118,398 @@ func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
 		r.tick(t) // review of the new head
 	}
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+func TestFailureExcerptKeepsEarlyError(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; i < 50; i++ {
+		fmt.Fprintf(&sb, "setup line %d\n", i)
+	}
+	sb.WriteString("[00:00:28] FAILURE kde-buildstream.bst:qt/qtdeclarative.bst: Running commands\n")
+	sb.WriteString("/usr/lib/libexec/qlalr: error while loading shared libraries: libQt6Core.so.6\n")
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&sb, "cleanup %d\n", i)
+	}
+	log := sb.String()
+	if strings.Contains(tail(log, 2500), "FAILURE") {
+		t.Fatal("fixture: tail should miss the error")
+	}
+	got := failureExcerpt(log, 2500)
+	if !strings.Contains(got, "FAILURE kde-buildstream.bst:qt/qtdeclarative.bst") || !strings.Contains(got, "cleanup 399") {
+		t.Fatalf("excerpt lacks error or tail:\n%s", got)
+	}
+	if len(got) > 2500 {
+		t.Fatalf("over budget: %d", len(got))
+	}
+}
+
+// tunaos-packages#1260: a RUN of .tekton/lint.yaml was refused as "not a file
+// name in .github/workflows". A Pipelines-as-Code check is re-run by a
+// "/retest <pipelinerun>" comment on the PR; hive-lite then waits for a new
+// check run of it to finish on the head.
+func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	b := r.bead(t, 7)
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, ".tekton"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".tekton", "lint.yaml"), []byte("kind: PipelineRun\nmetadata:\n  name: tunaos-lint\n  annotations:\n    a: b\nspec: {}\n"), 0o644)
+	spec := RunSpec{Workflow: ".tekton/lint.yaml"}
+	if why := checkRun(&spec, dir, "main", &pr.PRState, false); why != "" || spec.Check != "tunaos-lint" {
+		t.Fatalf("PaC target: refused %q, check %q", why, spec.Check)
+	}
+	if why := checkRun(&RunSpec{Workflow: ".tekton/missing.yaml"}, dir, "main", &pr.PRState, false); why == "" {
+		t.Fatal("a missing .tekton file was accepted")
+	}
+	ctx := context.Background()
+	r.fk.checks[pr.Head.SHA] = "pac-old"
+	if err := r.a.gov.startRun(ctx, b, &Decision{Run: &spec}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(comments(r, b.PR), "/retest tunaos-lint") {
+		t.Fatalf("no /retest comment on the PR: %s", comments(r, b.PR))
+	}
+	var p plumbing
+	json.Unmarshal([]byte(b.Plumb), &p)
+	if !p.PaC || p.MinID != 5 {
+		t.Fatalf("plumbing %+v", p)
+	}
+	if res := r.a.gov.followPaC(ctx, b, p); res != "" {
+		t.Fatalf("the old failed check ended the wait: %s", res)
+	}
+	r.fk.checks[pr.Head.SHA] = "pac-new"
+	if res := r.a.gov.followPaC(ctx, b, p); !strings.Contains(res, "tunaos-lint: completed success") {
+		t.Fatalf("the re-run's result: %q", res)
+	}
+}
+
+// A review that asks for "Refs #7" instead of "Closes #7" gives the worker
+// nothing to change in code: the control plane rewrites the description.
+func TestFixRoundWithoutDiffRewritesClosesToRefs(t *testing.T) {
+	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"partial: use Refs #7"}`)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	if !strings.Contains(pr.Body, "Closes #7") {
+		t.Fatalf("setup: %s", pr.Body)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo '{"summary":"Refs #7 (does not close it).","partial":true}'`}
+	b := r.bead(t, 7)
+	b.Stage, b.ReviewSHA, b.Verdict, b.VerdictBody = StPROpen, pr.Head.SHA, "REQUEST_CHANGES", "say Refs #7"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if strings.Contains(r.fk.onlyPR().Body, "Closes #7") || !strings.Contains(r.fk.onlyPR().Body, "Refs #7") {
+		t.Fatalf("still closes: %s (bead %+v)", r.fk.onlyPR().Body, r.bead(t, 7))
+	}
+	// the rewritten description is reviewed again, not sent back to a worker
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat); case "$p" in *"independent reviewer"*) echo '{"verdict":"APPROVE","summary":"ok"}';; *) echo '{"summary":"x"}';; esac`}
+	r.tick(t)
+	if b := r.bead(t, 7); b.Verdict != "APPROVE" || strings.Contains(b.LastError, "no change") {
+		t.Fatalf("not re-reviewed: %+v", b)
+	}
+}
+
+// The same rewrite when the fix round also changes code goes through publish.
+func TestFixRoundWithDiffRewritesClosesToRefs(t *testing.T) {
+	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"partial: use Refs #7"}`)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo "more $(date +%N)" >> README.md; echo '{"summary":"Refs #7 (does not close it).","partial":true}'`}
+	b := r.bead(t, 7)
+	b.Stage, b.ReviewSHA, b.Verdict, b.VerdictBody = StPROpen, pr.Head.SHA, "REQUEST_CHANGES", "say Refs #7"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if strings.Contains(r.fk.onlyPR().Body, "Closes #7") || !strings.Contains(r.fk.onlyPR().Body, "Refs #7") {
+		t.Fatalf("still closes: %s (bead %+v)", r.fk.onlyPR().Body, r.bead(t, 7))
+	}
+}
+
+// With no rulings left, a fix round that changed nothing escalates instead of
+// dispatching the worker again.
+func TestFixNoChangeEscalatesWhenRulingsExhausted(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"fix it"}`))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	b := r.bead(t, 7)
+	b.Stage, b.ReviewSHA, b.Verdict, b.VerdictBody = StPROpen, pr.Head.SHA, "REQUEST_CHANGES", "fix it"
+	b.HeadSHA, b.Retries, b.LastError, b.Decisions = pr.Head.SHA, 1, "the agent made no change", r.a.cfg.Governor.MaxDecisions
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated {
+		t.Fatalf("not escalated: %+v", b)
+	}
+}
+
+// ---- escalation discipline: only what needs the owner reaches him ----
+
+// "Deliberated on James's behalf (hive-lite board): verdict ..." is agent text
+// posted from the owner's account. Read as his answer it reset the ruling
+// budget and re-queued the item minutes later (ohio#82, tuna-desktop#1111,
+// tuna-remote#5): it is neither his answer nor cited as his word.
+func TestDeliberationIsNotTheMaintainersAnswer(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, `DECISION_JSON={"decision":"ESCALATE","who":"owner","rationale":"Only the owner can generate the backup key."}`))
+	r.a.cfg.Governor.Maintainer = "hanthor"
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Backup signing key", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider: ESCALATE
+	b := r.bead(t, 7)
+	if !b.Escalated {
+		t.Fatalf("not escalated: %+v", b)
+	}
+	b.RunsUsed = 2
+	r.a.store.Save(b)
+	decides := func() int {
+		p, _ := os.ReadFile(log)
+		return strings.Count(string(p), "You decide on behalf of the maintainer")
+	}
+	before := decides()
+	deliberation := "Deliberated on James's behalf (hive-lite board): verdict **NEEDS-JAMES**.\n\nQuestion for James: generate the backup key pair, or decline it?"
+	r.fk.mu.Lock()
+	r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 7861192668, Body: deliberation, User: User{"hanthor"}, AuthorAssociation: "MEMBER", CreatedAt: time.Now().Add(time.Minute)})
+	r.fk.issues[7].UpdatedAt = time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339)
+	r.fk.mu.Unlock()
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if decides() != before || !b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions || b.RunsUsed != 2 {
+		t.Fatalf("the deliberation was taken for the owner's answer: %d decider runs (want %d), %+v", decides(), before, b)
+	}
+	var s strings.Builder
+	c := Comment{ID: 7861192668, Body: deliberation, User: User{"hanthor"}, AuthorAssociation: "MEMBER"}
+	writeComments(&s, []Comment{c})
+	if strings.Contains(s.String(), "(maintainer)") || !strings.Contains(s.String(), "an agent") {
+		t.Fatalf("the deliberation is cited as the owner's word:\n%s", s.String())
+	}
+}
+
+// Evidence that does not check out costs no ruling: the decider is asked
+// again with the checker's message, and only three rejections in a row reach
+// a person, an operator (spindle#112, tuna-remote#14, compass#558).
+func TestEvidenceRejectionsAreFreeUntilThreeInARow(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log,
+		`DECISION_JSON={"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Done.","evidence":[{"kind":"file","ref":"src/gone.rs","claim":"x"}]}`))
+	r.a.cfg.Governor.Maintainer = "boss"
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	for i := 1; i <= 2; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.Decisions != 0 || b.Escalated || b.DecideWhy == "" || evidenceRejections(b.LastError) != i {
+			t.Fatalf("rejection %d: spent a ruling or parked: %+v", i, b)
+		}
+	}
+	if p, _ := os.ReadFile(log); !strings.Contains(string(p), `rejected because its evidence did not check out: file "src/gone.rs"`) {
+		t.Fatal("the decider was not told why its evidence was rejected")
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	b := r.bead(t, 7)
+	if !b.Escalated || b.Decisions != 0 || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("three rejections in a row did not go to an operator: %+v labels %v", b, r.fk.issues[7].Labels)
+	}
+}
+
+// Another spoke's needs-human label is not hive-lite's to keep: a ruling that
+// moves the item takes it off, or the worker never starts (escape-hatch#264,
+// twice).
+func TestRulingClearsAnotherSpokesLabel(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "A or B", Labels: []Label{{"hive/actionable"}, {r.a.cfg.Labels.NeedsHuman}}}
+	b, err := r.a.store.Ensure("o/r", 7, "Do the thing", "u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Stage, b.DecideWhy = StNeedsHuman, "the worker made no change"
+	r.a.store.Save(b)
+	r.tick(t) // decider: DIRECT
+	if b := r.bead(t, 7); b.Decisions != 1 || b.Direction == "" {
+		t.Fatalf("no ruling: %+v", b)
+	}
+	if hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("the DIRECT ruling left the other spoke's label on: %v", r.fk.issues[7].Labels)
+	}
+	r.tick(t) // the worker, as directed
+	if r.fk.onlyPR() == nil {
+		t.Fatalf("the worker did not start after the ruling: %+v", r.bead(t, 7))
+	}
+}
+
+// operatorOnly: the item carries the operator's label, not the owner's, and
+// never reached the owner (no assignment, no @-mention, no board).
+func operatorOnly(t *testing.T, r *rig, n int) {
+	t.Helper()
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	ls := r.fk.issues[n].Labels
+	writes := strings.Join(r.fk.writes, "\n")
+	var cs []string
+	for _, c := range r.fk.comments[n] {
+		cs = append(cs, c.Body)
+	}
+	if !hasLabel(ls, r.a.cfg.Labels.Operator) || hasLabel(ls, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("want the operator's label only, got %v", ls)
+	}
+	if strings.Contains(writes, "/assignees") || strings.Contains(writes, "/graphql") || strings.Contains(strings.Join(cs, "\n"), "@boss") {
+		t.Fatalf("an operator's item reached the owner's queue:\nwrites %s\ncomments %v", writes, cs)
+	}
+}
+
+// hive-lite's own mechanical stops are an operator's work, not the owner's:
+// a guarded path, a required check that never reports, the decider out of
+// rulings (the round cap), and a MERGE the workflow safety check refuses.
+func TestMechanicalEscalationsGoToTheOperator(t *testing.T) {
+	setup := func(t *testing.T, r *rig) *rig {
+		r.a.cfg.Governor.Maintainer, r.a.cfg.Governor.QueueProject = "boss", "Needs you"
+		return r
+	}
+	t.Run("guarded path", func(t *testing.T) {
+		r := setup(t, withDecider(newRig(t, "auto-merge")))
+		r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+		approvedPR(t, r)
+		r.tick(t)
+		if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "guarded path") {
+			t.Fatalf("not parked: %+v", b)
+		}
+		operatorOnly(t, r, 7)
+	})
+	t.Run("required check never reports", func(t *testing.T) {
+		r := setup(t, withDecider(newRig(t, "auto-merge")))
+		r.fk.required = []string{"actionlint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "success")
+		r.tick(t)
+		r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-2*time.Hour).Unix())
+		r.tick(t)
+		if b := r.bead(t, 7); !b.Escalated || !gateParked(b.LastError) {
+			t.Fatalf("not parked: %+v", b)
+		}
+		operatorOnly(t, r, 7)
+	})
+	t.Run("round cap", func(t *testing.T) {
+		r := setup(t, withDecider(newRig(t, "auto-merge")))
+		r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+		b, _ := r.a.store.Ensure("o/r", 7, "x", "u")
+		b.Decisions = r.a.cfg.Governor.MaxDecisions
+		r.a.gov.park(context.Background(), b, r.fk.issues[7], nil, "3 fix rounds did not converge")
+		if !b.Escalated {
+			t.Fatalf("not parked: %+v", b)
+		}
+		operatorOnly(t, r, 7)
+	})
+	t.Run("workflow safety refusal", func(t *testing.T) {
+		r := setup(t, withDecider(newRig(t, "auto-merge")))
+		r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
+		r.a.cfg.Agents["fake"].Env["BAD"] = strings.Replace(wfBase, "  pull_request:\n", "  pull_request_target:\n", 1)
+		r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat)
+case "$p" in
+*"You decide on behalf of the maintainer"*) echo '{"decision":"MERGE","rationale":"Ship it.","evidence":[{"kind":"file","ref":".github/workflows/ci.yml","claim":"the change"}]}' ;;
+*"You are the independent reviewer"*) echo '{"verdict":"APPROVE","summary":"ok"}' ;;
+*) mkdir -p .github/workflows; printf '%s' "$BAD" > .github/workflows/ci.yml; echo '{"summary":"Changed CI."}' ;;
+esac`}
+		r.a.cfg.Agents["judge"].Cmd = r.a.cfg.Agents["fake"].Cmd
+		r.fk.issues[7] = &Issue{Number: 7, Title: "CI", Body: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t) // worker: a workflow change the safety check refuses
+		r.fk.syncHeads(t, r.remote, "success")
+		b := r.bead(t, 7)
+		b.Stage, b.DecideWhy, b.Decisions = StNeedsHuman, "stuck", r.a.cfg.Governor.MaxDecisions-1
+		r.a.store.Save(b)
+		r.fk.mu.Lock()
+		r.fk.writes = nil
+		r.fk.mu.Unlock()
+		r.tick(t) // decider: MERGE, refused by the workflow safety check, its last ruling
+		if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "workflow safety check") {
+			t.Fatalf("not parked over the refused MERGE: %+v", b)
+		}
+		operatorOnly(t, r, 7)
+	})
+}
+
+// The decider's ESCALATE says who: "operator" stays off the owner's queue;
+// "owner" reaches him as before.
+func TestEscalateSaysWho(t *testing.T) {
+	for who, owner := range map[string]bool{"operator": false, "owner": true} {
+		t.Run(who, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
+				`DECISION_JSON={"decision":"ESCALATE","who":"`+who+`","rationale":"A person must run the portal consent test in a VM."}`))
+			r.a.cfg.Governor.Maintainer = "boss"
+			r.fk.issues[7] = &Issue{Number: 7, Title: "Portal consent", Body: "x", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			r.clearBackoff(t)
+			r.tick(t)
+			if !r.bead(t, 7).Escalated {
+				t.Fatalf("not escalated: %+v", r.bead(t, 7))
+			}
+			if !owner {
+				operatorOnly(t, r, 7)
+				return
+			}
+			if !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) || !strings.Contains(comments(r, 7), "@boss") {
+				t.Fatalf("an owner escalation did not reach the owner: %v\n%s", r.fk.issues[7].Labels, comments(r, 7))
+			}
+		})
+	}
+}
+
+// follow_ups work with WAIT_UNTIL: the cross-repo rollout is filed and this
+// issue waits for it, instead of escalating because other repos must change
+// (ci#28, ci#29, ci#32). The rules say so, and so does a refusal.
+func TestFollowUpsWithWaitUntil(t *testing.T) {
+	until := time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
+		`DECISION_JSON={"decision":"WAIT_UNTIL","until":"`+until+`","then":"check the rollout issues landed","rationale":"The rest is in o/other.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"follow_ups":[{"repo":"o/other","title":"Roll out the schedule","body":"Do it here too","actionable":true}]}`))
+	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
+	other := r.fk.addRepo("o/other")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Roll out", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StWaiting || b.Escalated {
+		t.Fatalf("not waiting: %+v", b)
+	}
+	if len(other.issues) != 1 || !strings.Contains(comments(r, 7), "Roll out the schedule") {
+		t.Fatalf("follow-up not filed with the wait: %d issues\n%s", len(other.issues), comments(r, 7))
+	}
+	if !strings.Contains(deciderRules, "CLOSE_ISSUE, WAIT_UNTIL or ESCALATE)") || !strings.Contains(checkFollowUps(r.a.cfg, &Decision{Decision: "RUN", FollowUps: []FollowUp{{}}}), "WAIT_UNTIL") {
+		t.Fatal("the decider is not told follow_ups work with WAIT_UNTIL")
+	}
+}
+
+// The rules that keep the owner's queue to what needs him.
+func TestDeciderRulesKeepTheOwnersQueueNarrow(t *testing.T) {
+	for _, want := range []string{
+		"Waiting is never a reason to ESCALATE",
+		"a maintainer's answer to wait\n  is final",
+		"Never ESCALATE\n  because another managed repository must be edited",
+		"readable through the GitHub\n  API",
+		"runs in a VM",
+		"tuna-iso-gpu",
+		"Physical hardware means\n  a named device the maintainer holds",
+		`prefer GITHUB_TOKEN with the narrowest "permissions:"`,
+		`"who": "owner" | "operator"`,
+	} {
+		if !strings.Contains(deciderRules, want) {
+			t.Errorf("deciderRules lacks %q", want)
+		}
+	}
+	if !strings.Contains(string(deciderSchema), `"who"`) {
+		t.Error("the schema has no who")
+	}
 }

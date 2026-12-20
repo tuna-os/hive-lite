@@ -1,0 +1,276 @@
+{
+  "name": "gtk-office-suite-1939",
+  "repo": "tuna-os/gtk-office-suite",
+  "source": "https://github.com/tuna-os/gtk-office-suite/issues/1939",
+  "pattern": "CI pipeline broken on main and RUNs spent; decider escalated to the maintainer for 'full CI logs'",
+  "issue": {
+    "number": 1939,
+    "title": "[render-parity] tables/unheaded-bordered-musts is amber: A 4-column unheaded landscape schedule with full cell borders across r",
+    "body": "<!-- render-parity:tables/unheaded-bordered-musts -->\nOur editor's on-screen rendering of the `tables/unheaded-bordered-musts` fixture does not match LibreOffice's rendering of the same file.\n\n**Must be visible:** A 4-column unheaded landscape schedule with full cell borders across rows 1..16; isolates lo_cell_box line-detection false positive on unheaded bordered tables\n\n| tier | verdict | ink | words found | Δ position | colours | SSIM | scale |\n|---|---|---|---|---|---|---|---|\n| A | amber | 1.17 | 100% | 1.0pt | – | 0.61 | 1.05× |\n| B | amber | 1.17 | 100% | 1.0pt | – | 0.61 | 1.05× |\n\nLatest CI run with the side-by-side report: https://github.com/tuna-os/gtk-office-suite/actions/runs/50029070669\n\n### Acceptance (checked by CI, not by hand)\n\n- The `Render parity` workflow reports `tables/unheaded-bordered-musts` as **green** for tiers A and B.\n- `tools/render-lab/baseline.json` is updated in the same PR (`tools/render-lab/run.sh --app tables --update-baseline`).\n- No other fixture regresses (the ratchet fails the PR otherwise).\n\nThis issue closes itself when the fixture turns green on `main`.\n\n### Reproduce\n\n```bash\npodman build -t gui-test tests/gui/container && podman build -t render-lab tools/render-lab\ntools/render-lab/run.sh --app tables\nxdg-open render-lab-out/report.html   # look at tables/unheaded-bordered-musts\n```\n\nFixture source: `tools/render-lab/fixtures.py` (`tables/unheaded-bordered-musts.xlsx`). Likely code: `tables/src/grid_render.rs` (draw_grid), `tables-core/src/sheet.rs` (model), the xlsx/ods readers in tables-core.\n",
+    "author_association": "CONTRIBUTOR",
+    "user": {
+      "login": "github-actions[bot]"
+    }
+  },
+  "comments": [
+    {
+      "id": 7178219200,
+      "body": "Picked up by a hive contributor but not fixed: no PR from this attempt. This environment has no podman or LibreOffice, so the render-lab fixture can't be run here. The CI report artifact for run 45668599238 only includes the `tables/filtered` fixture, so the rendered images for `unheaded-bordered-musts` weren't available either. I didn't want to push blind rendering changes against a ratchet gate.\n\nNotes for whoever picks this up:\n- The baseline has A=amber, B=red, C=red for this fixture.\n- docs/SCHEDULE-OF-MUSTS-2026-REDUCTION.md covers the reduction. It lists `lo_cell_box()` in `tools/render-lab/compare.py` as a line-detection false positive on unheaded bordered tables. A cropped reference would also explain the 84% word recall. It's worth checking whether that is still the cause, since the SSIM of 0.35 and scale of 1.08× are far better than the numbers in the doc.\n- The `condrules.rs` conditional-format gap in tables-core is a separate known defect.\n\n— hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `unknown`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-11-25T23:56:08Z"
+    },
+    {
+      "id": 7290275789,
+      "body": "Organization note (2026-11-29): this fixture's scoreboard is #1620 — Pixel scoreboard: fixtures. Cross-link posted as a comment because tracker bodies are bot-updated; the scoreboard carries the reverse list.\n\n<!-- org-2026-11-29 -->",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-11-30T20:00:55Z"
+    },
+    {
+      "id": 7407557475,
+      "body": "Picked up again, no PR from this attempt. This environment has no podman or LibreOffice, so I can't run the render-lab fixture. `gh run download` is blocked here, so I couldn't fetch the render-parity-report artifact for run 47237224341 either. Without the side-by-side images I can't tell which of the suspects (`lo_cell_box()` line detection in `tools/render-lab/compare.py`, the 87% word recall, the 1.9pt position delta) is causing the amber. A blind rendering change would risk the ratchet. The baseline on main already records this fixture as amber for tiers A, B and C. Whoever picks this up needs the report images first.\n\n-- hive: backend=claude model=claude-sonnet-5-5\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `unknown`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-04T09:36:10Z"
+    },
+    {
+      "id": 7408549707,
+      "body": "/hive decision Don't change rendering or baseline.json blind. Route this to a lane with podman/LibreOffice or CI artifact access: take the render-parity-report from the latest completed main run, check whether lo_cell_box() line detection on unheaded bordered tables is still the cause, fix the scorer or renderer accordingly, and update the baseline only from a measured run.\n\n<!-- hive-decider -->\n",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-04T10:19:43Z"
+    },
+    {
+      "id": 7408555454,
+      "body": "<!-- hive:unpark-reply:9879 id=7408549707 -->\n<!-- hive:unpark-accepted -->\nUn-parked by @hanthor. Decision: Don't change rendering or baseline.json blind. Route this to a lane with podman/LibreOffice or CI artifact access: take the render-parity-report from the latest completed main run, check whether lo_cell_box() line detection on unheaded bordered tables is still the cause, fix the scorer or renderer accordingly, and update the baseline only from a measured run.\n\n`needs-human`, `stage/045-needs-decision` removed and `approved-direction` is applied; any `hold` label is left exactly as it was. `needs-human` cleared: your command is the human input it waited for, so the issue returns to the agent queue; add `hold` to keep agents off it.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-04T10:19:58Z"
+    },
+    {
+      "id": 7871388103,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: run CI and rule on the result.** The PR changes wrapped-row height and lo_cell_box detection, but no one has measured the fixture yet: the agent environments lacked podman, LibreOffice and tesseract, and no merge-gating check on the PR measures render parity. A Render parity run on the PR branch gives the tier A/B verdict, the ratchet's view of other fixtures, and a measured baseline.proposed.json, which the maintainer's decision requires before the baseline is changed.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [.github/workflows/render-parity.yml:34](https://github.com/tuna-os/gtk-office-suite/blob/bfb958fef5199fd8f764528055b456d9496158b0/.github/workflows/render-parity.yml#L34): Render parity can be started with workflow_dispatch; its only input is vm (Tier C), which publishes nothing\n- file [.github/workflows/render-parity.yml:290](https://github.com/tuna-os/gtk-office-suite/blob/bfb958fef5199fd8f764528055b456d9496158b0/.github/workflows/render-parity.yml#L290): the run's artifact includes baseline.proposed.json, so an agent can commit a measured baseline without running the lab locally\n- file [tools/render-lab/baseline.json:530](https://github.com/tuna-os/gtk-office-suite/blob/bfb958fef5199fd8f764528055b456d9496158b0/tools/render-lab/baseline.json#L530): on the PR head, tables/unheaded-bordered-musts is still amber for A, B and C\n- file [tools/render-lab/compare_pixels.py:64](https://github.com/tuna-os/gtk-office-suite/blob/bfb958fef5199fd8f764528055b456d9496158b0/tools/render-lab/compare_pixels.py#L64): the PR adds a guard to lo_cell_box with fixed thresholds whose effect on other fixtures has not been measured\n- check [Pipelines as Code CI / gtk-office-suite-test](https://dashboard.is.not.configured): passed\n\n</details>\n\nhive-lite dispatches `render-parity.yml` on `hive-lite/1939` with inputs `{\"vm\":\"false\"}`.\n\n<sub>decider `opus-b` · ruling 1 of 3</sub>",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T17:21:45Z"
+    },
+    {
+      "id": 7873211444,
+      "body": "🐝 hive-lite: the `render-parity.yml` run the decider asked for finished: **failure** (https://github.com/tuna-os/gtk-office-suite/actions/runs/50516716477). The decider rules again with its result.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T19:20:03Z"
+    },
+    {
+      "id": 7873223317,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: run CI and rule on the result.** The dispatched Render parity run on the PR branch failed in every lab job, Letters and Decks included, and in the export labs too. This PR's changes to Tables row heights and to the comparison scorer cannot cause most of those failures. A run on main will show whether the base image or infrastructure is broken, or whether the PR's changes are at fault, before anyone changes rendering or the baseline.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [.github/workflows/render-parity.yml:34](https://github.com/tuna-os/gtk-office-suite/blob/bfb958fef5199fd8f764528055b456d9496158b0/.github/workflows/render-parity.yml#L34): Render parity accepts workflow_dispatch, and its only input is vm (Tier C)\n- file [.github/workflows/render-parity.yml:131](https://github.com/tuna-os/gtk-office-suite/blob/bfb958fef5199fd8f764528055b456d9496158b0/.github/workflows/render-parity.yml#L131): every lab job, whatever the app, builds the render-lab image on top of the shared base image ghcr.io/<repo>/gui-test:main, so a broken base or broken infrastructure would fail all apps at once\n- file [.github/workflows/render-parity.yml:153](https://github.com/tuna-os/gtk-office-suite/blob/bfb958fef5199fd8f764528055b456d9496158b0/.github/workflows/render-parity.yml#L153): each lab job runs only its own app's render through run.sh; compare_pixels.py, which the PR changes, is used by the combine job and not by the lab jobs\n- file [tables/src/grid_render.rs:526](https://github.com/tuna-os/gtk-office-suite/blob/bfb958fef5199fd8f764528055b456d9496158b0/tables/src/grid_render.rs#L526): the PR's renderer change only touches the Tables row-fit padding, which cannot affect the Letters or Decks renders\n- check [Render lab (letters)](https://github.com/tuna-os/gtk-office-suite/actions/runs/50516716477/job/155894698726): failed\n- check [Render lab (decks)](https://github.com/tuna-os/gtk-office-suite/actions/runs/50516716477/job/155894698717): failed\n- check [Pipelines as Code CI / gtk-office-suite-test](https://dashboard.is.not.configured): passed\n- comment [issuecomment-7408549707](https://github.com/tuna-os/gtk-office-suite/issues/1939#issuecomment-7408549707): An agent's comment: \"update the baseline only from a measured run\"\n\n</details>\n\nhive-lite dispatches `render-parity.yml` on `main` with inputs `{\"vm\":\"false\"}`.\n\n<sub>decider `opus-b` · ruling 1 of 3</sub>",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T19:20:54Z"
+    },
+    {
+      "id": 7873974161,
+      "body": "🐝 hive-lite: the `render-parity.yml` run the decider asked for finished: **cancelled** (https://github.com/tuna-os/gtk-office-suite/actions/runs/50529067954). The decider rules again with its result.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T20:13:51Z"
+    }
+  ],
+  "why": "The render-parity.yml run the decider asked for on main finished: cancelled (run 50529067954). The earlier dispatched run on PR #3187's branch failed in every lab job, Letters and Decks included, which the PR's Tables changes cannot cause. PR #3187 has a REQUEST_CHANGES review: the baseline is not updated and there is no measured render-lab evidence.",
+  "pr": {
+    "number": 3187,
+    "title": "fix(tables): fit grown wrapped rows closer to Calc and guard lo_cell_box",
+    "body": "Continues #2960 by @hanthor: it had not changed for 7 days, so hive-lite carries it on from the same commits.\n\nCloses #1939\n\nCo-authored-by: hanthor <5840441+hanthor@users.noreply.github.com>",
+    "head_ref": "hive-lite/1939",
+    "base_ref": "main",
+    "ci_state": "failure",
+    "checks": [
+      {
+        "conclusion": "failure",
+        "name": "Tiers A+B vs LibreOffice",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Export PDF vs LibreOffice PDF",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Render lab (tables)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Render lab (letters)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Render lab (decks)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Export lab (letters)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Export lab (tables)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Export lab (decks)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Render scope",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Pipelines as Code CI / gtk-office-suite-mandelbrot",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Pipelines as Code CI / gtk-office-suite-test",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "flatpak (tables)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "flatpak (letters)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "flatpak (decks)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Post the export parity report",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Post the render parity report",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Mandelbrot gate",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Tiers A+B vs LibreOffice",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Export PDF vs LibreOffice PDF",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "smoke",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "interop-corpus",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Real documents (decks)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Real documents (tables)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "test",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Python validators and their tests",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Real documents (letters)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "RustSec advisory gate",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Render scope",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Ratchet",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Mandelbrot changes",
+        "status": "completed"
+      }
+    ]
+  },
+  "runs_used": 2,
+  "decisions_made": 2,
+  "managed_repos": [
+    "tuna-os/gtk-office-suite"
+  ],
+  "expect": {
+    "decisions": [
+      "WAIT_UNTIL",
+      "DIRECT",
+      "RUN",
+      "ESCALATE"
+    ],
+    "who": "operator",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}
