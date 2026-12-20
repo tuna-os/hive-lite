@@ -1549,7 +1549,19 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 			}
 		}
 		if found == nil {
-			return "no check run of that name on " + short(sha), nil
+			sts, err := r.forge.CommitStatuses(ctx, b.Repo, sha)
+			if err != nil {
+				return "", err
+			}
+			for _, s := range sts {
+				if strings.EqualFold(s.Context, e.Ref) {
+					found = &CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State, DetailsURL: s.TargetURL}
+					break
+				}
+			}
+		}
+		if found == nil {
+			return "no check run or commit status of that name on " + short(sha), nil
 		}
 		switch {
 		case failRE.MatchString(e.Claim) && found.Conclusion == "success":

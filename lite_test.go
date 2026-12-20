@@ -42,10 +42,11 @@ type fakeGH struct {
 	issues                           map[int]*Issue
 	prs                              map[int]*fakePR
 	comments                         map[int][]Comment
-	checks                           map[string]string // sha -> "success" | "failure" | "pending"
-	required                         []string          // checks the default branch requires (a ruleset)
-	rulesErr                         bool              // reading the rules fails
-	force422, listPRsErr, patchPRErr bool              // the PR list / PATCH answers 500
+	checks                           map[string]string         // sha -> "success" | "failure" | "pending"
+	statuses                         map[string][]commitStatus // sha -> commit statuses
+	required                         []string                  // checks the default branch requires (a ruleset)
+	rulesErr                         bool                      // reading the rules fails
+	force422, listPRsErr, patchPRErr bool                      // the PR list / PATCH answers 500
 	next                             int
 	writes                           []string         // every non-GET, in order
 	closed                           map[int]string   // closed issues -> state_reason
@@ -459,6 +460,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(map[string]any{"check_runs": runs})
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "status":
+		if sts := f.statuses[seg[1]]; len(sts) > 0 {
+			out(map[string]any{"state": "failure", "statuses": sts})
+			return
+		}
 		out(map[string]any{"state": "pending", "statuses": []any{}})
 	default:
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "projectsV2(") {
@@ -2080,6 +2085,45 @@ func TestDeciderCheckEvidence(t *testing.T) {
 	d := &Decision{Decision: "MERGE", Evidence: []Evidence{{Kind: "check", Ref: "lint", Claim: "passed"}}}
 	if err := r.a.roles.checkEvidence(context.Background(), b, ps, wt, d); err == nil {
 		t.Error("a check that does not exist was accepted")
+	}
+}
+
+// A commit status (a DCO bot, external CI) is a check the decider may cite.
+func TestDeciderCheckEvidenceCommitStatus(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.statuses = map[string][]commitStatus{pr.Head.SHA: {
+		{Context: "dco", State: "failure", TargetURL: "https://dco.example/1"},
+		{Context: "ext", State: "error"},
+		{Context: "ok", State: "success"},
+	}}
+	b := r.bead(t, 7)
+	wt := &Worktree{Dir: r.remote, g: r.a.roles.git}
+	ps := &PRState{}
+	ps.Number = pr.Number
+	ps.Head.SHA = pr.Head.SHA
+	for _, tc := range []struct {
+		ref, claim string
+		ok         bool
+	}{
+		{"dco", "dco failed", true},
+		{"ext", "failed", true}, // error counts as failed
+		{"dco", "dco passed", false},
+		{"ok", "passed", true},
+		{"ok", "failed", false},
+		{"nope", "failed", false},
+	} {
+		e := Evidence{Kind: "check", Ref: tc.ref, Claim: tc.claim}
+		d := &Decision{Decision: "MERGE", Evidence: []Evidence{e}}
+		err := r.a.roles.checkEvidence(context.Background(), b, ps, wt, d)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s %q: err %v, want ok=%v", tc.ref, tc.claim, err, tc.ok)
+		}
+		if tc.ok && tc.ref == "dco" && d.Evidence[0].URL != "https://dco.example/1" {
+			t.Errorf("url = %q", d.Evidence[0].URL)
+		}
 	}
 }
 

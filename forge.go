@@ -256,6 +256,18 @@ func latestRuns(runs []CheckRun) []CheckRun {
 	return out
 }
 
+// CommitStatuses lists the commit statuses on a sha, the newest per context
+// (the combined-status API already collapses them).
+func (f *Forge) CommitStatuses(ctx context.Context, repo, sha string) ([]commitStatus, error) {
+	var st struct {
+		Statuses []commitStatus `json:"statuses"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, sha), nil, &st); err != nil {
+		return nil, err
+	}
+	return st.Statuses, nil
+}
+
 // CI is the combined state of check runs and commit statuses on a sha.
 type CI struct {
 	State  string // none | pending | success | failure
