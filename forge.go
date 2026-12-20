@@ -471,7 +471,13 @@ func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
 		// Other check apps have no job log to fetch, but may put one in
 		// the check's text: Pipelines-as-Code writes the failing step's
 		// tail there, and its details link is often not reachable.
-		return checkText(c.Output.Text, 12000)
+		t := checkText(c.Output.Text, 12000)
+		if isPaCCheck(c, "") && !failureMarkRE.MatchString(t) {
+			if lg := pacClusterLog(ctx, c.Output.Text); lg != "" {
+				return failureExcerpt(lg, 12000)
+			}
+		}
+		return t
 	}
 	s, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, c.ID), 8<<20)
 	if err != nil {

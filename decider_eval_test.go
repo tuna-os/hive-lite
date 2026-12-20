@@ -49,6 +49,8 @@ type evalCase struct {
 		BaseRef string     `json:"base_ref"`
 		CIState string     `json:"ci_state"`
 		Checks  []CheckRun `json:"checks"`
+		// FailLogs: the failed checks' log excerpts hive-lite hands the decider
+		FailLogs string `json:"fail_logs"`
 	} `json:"pr"`
 	RunsUsed      int      `json:"runs_used"`
 	DecisionsMade int      `json:"decisions_made"`
@@ -99,7 +101,7 @@ func (c evalCase) prompt() string {
 				ci.Failed = append(ci.Failed, ch)
 			}
 		}
-		in.PR, in.CI, in.Checks = pr, &ci, p.Checks
+		in.PR, in.CI, in.Checks, in.FailLogs = pr, &ci, p.Checks, p.FailLogs
 	}
 	s := deciderPrompt(cfg, in)
 	if f := os.Getenv("HIVE_LITE_EVAL_RULES_FILE"); f != "" {
