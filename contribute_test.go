@@ -214,19 +214,27 @@ func TestContributeCompletionAdoptsVerifiedPR(t *testing.T) {
 	_ = a.WriteJSON(wsMsg{Type: "ready"})
 	task = next(t, a)
 	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: task.TaskID, TaskGen: 1, PRURL: "https://github.com/o/r/pull/55", Verdict: "shipped"})
-	// adoption is asynchronous: wait for it (a fixed 200ms flaked on a busy host)
-	for i := 0; i < 50 && cr.bead(t, 7).PR != 55; i++ {
-		time.Sleep(100 * time.Millisecond)
+	// adoption is asynchronous, and the PR number is saved before the body is
+	// stamped and the label added: wait for all three, under a deadline.
+	var body string
+	var labels []Label
+	adopted := func() bool {
+		if cr.bead(t, 7).PR != 55 {
+			return false
+		}
+		cr.fk.mu.Lock()
+		defer cr.fk.mu.Unlock()
+		body, labels = cr.fk.prs[55].Body, cr.fk.prs[55].Labels
+		return strings.Contains(body, "-- hive: agent=contributor backend=claude model=claude-sonnet-5-5") && hasLabel(labels, "author/clanker")
+	}
+	for deadline := time.Now().Add(10 * time.Second); !adopted() && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
 	}
 	b := cr.bead(t, 7)
 	if b.PR != 55 || b.Stage != StPROpen || b.AuthorAgent != "contributor:alice" {
 		t.Fatalf("not adopted into the pipeline: %+v", b)
 	}
-	cr.fk.mu.Lock()
-	body := cr.fk.prs[55].Body
-	labels := cr.fk.prs[55].Labels
-	cr.fk.mu.Unlock()
-	if !strings.Contains(body, "-- hive: agent=contributor backend=claude model=claude-sonnet-5-5") || !hasLabel(labels, "author/clanker") {
+	if !adopted() {
 		t.Fatalf("no attribution: body %q labels %v", body, labels)
 	}
 	if c, _ := cr.a.store.Contributor("alice"); c.CompletedPR != 1 {
