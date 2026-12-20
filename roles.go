@@ -858,7 +858,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	case "ci":
 		where := ".github/workflows"
 		for _, c := range fb.Checks {
-			if isPaCCheck(c, "") {
+			if isPaCCheck(c, "", r.cfg.PaC()) {
 				where = ".tekton (Pipelines-as-Code checks are defined in .tekton/*.yaml; the check text below holds the failing step's log), and for GitHub Actions checks .github/workflows"
 				break
 			}
@@ -1073,7 +1073,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			infra = false
 		}
 		if res.Err == nil && d.Decision == "RUN" {
-			why := checkRun(d.Run, wt.Dir, base, pr, r.cfg.Governor.AllowPublish)
+			why := checkRun(d.Run, wt.Dir, base, pr, r.cfg.Governor.AllowPublish, r.cfg.PaC())
 			if b.RunsUsed >= maxRuns {
 				why = fmt.Sprintf("this item has had its %d runs; rule on what they showed", maxRuns)
 			}

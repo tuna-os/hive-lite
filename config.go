@@ -29,6 +29,10 @@ type Config struct {
 		InstallationID  int64    `toml:"installation_id"`
 		KeyFile         string   `toml:"key_file"`
 		WebhookSecret   string   `toml:"webhook_secret_env"`
+		// Pipelines-as-Code checks: the GitHub app behind them (0: recognize
+		// them by name prefix only) and the prefix of their check names.
+		PaCAppID       int64  `toml:"pac_app_id"`
+		PaCCheckPrefix string `toml:"pac_check_prefix"` // default "Pipelines as Code CI / "
 	} `toml:"forge"`
 
 	Labels struct {
@@ -339,6 +343,9 @@ func (c *Config) defaults() {
 		f.BaseURL = "https://api.github.com"
 	}
 	f.BaseURL = strings.TrimRight(f.BaseURL, "/")
+	if f.PaCCheckPrefix == "" {
+		f.PaCCheckPrefix = defaultPaCPrefix
+	}
 	if f.GitURL == "" {
 		f.GitURL = "https://github.com"
 	}

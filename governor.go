@@ -641,7 +641,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// nothing: /retest it once per head, spending no fix round and
 			// no RUN. 24 items got no-change fix rounds for exactly this on
 			// 2026-12-20, and most then escalated.
-			if names := pacInfraOnly(ci.Failed); len(names) > 0 {
+			if names := pacInfraOnly(ci.Failed, g.cfg.PaC().Prefix); len(names) > 0 {
 				if rerunTried(b, pr.Head.SHA) {
 					if g.deciderOn() && b.Decisions < gc.MaxDecisions {
 						b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
@@ -821,10 +821,10 @@ var pacInfraRE = regexp.MustCompile(`PipelineRunTimeout|TaskRunCancelled|Pipelin
 // is a Pipelines-as-Code check the cluster ended (cancelled, timed out, or a
 // timeout or eviction in its output); nil when any failure may be the
 // change's own.
-func pacInfraOnly(failed []CheckRun) []string {
+func pacInfraOnly(failed []CheckRun, prefix string) []string {
 	var names []string
 	for _, c := range failed {
-		n, ok := strings.CutPrefix(c.Name, pacPrefix)
+		n, ok := strings.CutPrefix(c.Name, prefix)
 		if !ok || n == "" {
 			return nil
 		}
