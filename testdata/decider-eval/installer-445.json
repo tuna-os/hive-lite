@@ -1,0 +1,282 @@
+{
+  "name": "installer-445",
+  "repo": "tuna-os/installer",
+  "source": "https://github.com/tuna-os/installer/issues/445",
+  "pattern": "red Pipelines-as-Code checks bundled with an unrelated org-admin step; whole PR escalated to the owner",
+  "issue": {
+    "number": 445,
+    "title": "frontends/niri: full native port to the fisherman daemon, following gnome-setup's flow",
+    "body": "Part of tuna-os/tunaOS#4905 (ADR 0018). Spec: tuna-os/bootc-installer#442. Backend: tuna-os/installer#503.\n\n**Full port of `frontends/niri` (Go + Quickshell QML, fullscreen kiosk on the Niri compositor) to the fisherman daemon, with the native GUI.** gnome-setup is the reference for flow and features. The look and the behaviour are the toolkit's own. Do not copy gnome-setup's libadwaita layout.\n\n## Today\nSeven steps in a DankMaterialShell look: Material 3 tokens and components taken from `dank-qml-common`, dark only, with a keybinding hint bar.\n\n## Gaps against gnome-setup (flow spec in tuna-os/fisherman#442)\nMissing: `requirements`, `try-or-install`, `language`, `keyboard`, `timezone`, `network`, `prerelease`, `eula`, `rst`, `wipe-or-free`, passphrase-versus-TPM `encryption`, `recovery-key` (with QR), `handoff`.\n\n## Native conventions to follow\n- DankMaterialShell components and Material 3 tokens only. No bespoke look (`DESIGN.md`). The installer follows DMS when DMS changes.\n- Full keyboard use with visible keybindings, since there is no pointer-first assumption. Niri has no first-boot tool, so this frontend also owns `account` and the first-run questions that gnome-initial-setup asks (language, keyboard, time zone, privacy).\n- Quickshell may not expose AT-SPI. Plan for QEMU key events and OCR in tests, and record what the harness can and cannot assert.\n\n## Scope\n- Move every page to the shared screen ids and order in tuna-os/fisherman#442. Keep the frontend's own layout and widgets.\n- Replace the recipe and the `fisherman -` subprocess with the Varlink client (tuna-os/installer#503). Passphrases and the recovery key never reach logs.\n- Add the missing pages above, and the failure states: device lost, repart error, cancel, no TPM, RST, existing data.\n- Handoff page: migrate on btrfs cells, soft reboot on EL10 cells (tuna-os/tunaOS#4908, #4909). Say plainly what carries over.\n- First boot: None upstream. The `account`, `language`, `keyboard`, `timezone` and `privacy` pages here are the first-run setup. Write the result with `ConfigureTarget`.\n- Ship on the medium only (tuna-os/tunaOS#4907), not in the image. Keep the readiness stamp.\n- Accessibility: keyboard-only use, screen reader names, high contrast, scaling. State which AT-SPI names the shared harness can use.\n- Strings go through the toolkit's i18n. Language and keyboard pages must work for a non-Latin layout.\n\n## Done when\nThe frontend passes the page-by-page test against the mock daemon in CI. Its cell then passes all seven stages in the image-installer CI track (tuna-os/tunaOS#4910), with a screenshot of every page.\n",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7401902393,
+      "body": "<!-- hive:status -->\n**Hive status** — updated in place; edits do not notify. Full history is in the Activity Monitor.\n\n<!-- hive:status:section=issue-pr-link -->\n<!-- hive:issue-stage-pr-link pr=467 -->\nPR #467 covers this issue: https://github.com/tuna-os/installer/pull/467\n\nThe PR body says this is partial/non-closing work (`Refs`/`Part of` or leave-open wording), so Hive will not add a closing keyword. GitHub will not show its issue-list PR icon without a closing keyword; the stage comment is the link.\n<!-- /hive:status:section -->\n",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-04T05:01:02Z"
+    },
+    {
+      "id": 7698030716,
+      "body": "W2 triage 2026-12-14: covered by PR https://github.com/tuna-os/installer/pull/467 (docs: mark Niri flow screens; #449 merged). 0 check runs — needs author push. No duplicate PR.",
+      "user": {
+        "login": "repires"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-14T11:59:43Z"
+    },
+    {
+      "id": 7830304280,
+      "body": "**Needs a decision.** The two remaining items need a person: the CI workflow change and a GPU run. How should this issue proceed? Option A (recommended): a person adds the niri mock-daemon CI job in `.github/workflows/`, since agents cannot edit that path. A person also owns the GPU or hardware run that produces the real screenshots. Then this issue is closed once those two checks are shown green. Option B: split the issue. Close this one as covered by PR #467, which has all 18 pages. File two follow-ups, one for the CI job and one for GPU validation. A is recommended because the issue's own 'Done when' is those two checks, so splitting would only move the same human steps into new issues.\n\nThe maintainer's 2026-11-25 comment says the 18 pages exist and two things remain. First, no CI job builds `fishermand` for niri, so no page runs against the mock. That needs a new workflow under `.github/workflows/`, which hive agents may not change. Second, `bonito:niri` has no stage a person has seen. Every screenshot is black because niri skips software renderers, so the test needs a GPU, and this environment has none. The 'Done when' criteria (a green CI page test and a cell passing all seven stages with screenshots) therefore need workflow edits and hardware. PR #467 covers the issue but is partial and has no check runs. I did not inspect the code, so this rests on the maintainer's own status comment.\n\n---\n🐝 hive-lite triage · `claude` · reply here if this is wrong; a person's word wins.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-18T04:35:35Z"
+    },
+    {
+      "id": 7869590050,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The 18 Niri pages and the spec update (#586) have landed. One of the two remaining items can be done now: no CI job builds the mock fishermand for niri, so its daemon integration test always skips. This run adds that job, copying the COSMIC pattern. The GPU-rendered seven-stage run stays open on this issue.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- comment [issuecomment-7172925352](https://github.com/tuna-os/installer/issues/445#issuecomment-7172925352): Maintainer state: \"no CI job builds `fishermand` for niri, so no page runs against the mock\" and \"The test needs a GPU.\"\n- file [.github/workflows/ci-niri.yml:80](https://github.com/tuna-os/installer/blob/8c75c5bcf8c4b2283f1736c4b40fd4e18e8c42d0/.github/workflows/ci-niri.yml#L80): The niri backend job only runs go test ./... and never builds or starts fishermand.\n- file [frontends/niri/installer/daemon_test.go:632](https://github.com/tuna-os/installer/blob/8c75c5bcf8c4b2283f1736c4b40fd4e18e8c42d0/frontends/niri/installer/daemon_test.go#L632): TestDaemonIntegration skips unless TUNA_TEST_FISHERMAN_SOCK is set, so CI never exercises the live mock.\n- file [.github/workflows/cargo-test-cosmic.yml:91](https://github.com/tuna-os/installer/blob/8c75c5bcf8c4b2283f1736c4b40fd4e18e8c42d0/.github/workflows/cargo-test-cosmic.yml#L91): COSMIC already builds the mock fishermand from a pinned tuna-os/fisherman ref and fails if its daemon tests skipped; this is the pattern to reuse.\n- commit [84d01e2b](https://github.com/tuna-os/installer/commit/84d01e2b): PR #586 only updated the shared flow spec docs to mark Niri's seven screens as present; it did not add CI.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nAdd a mock-daemon job for the niri frontend to .github/workflows/ci-niri.yml, modelled on .github/workflows/cargo-test-cosmic.yml. Scope: (1) Add a step that checks out tuna-os/fisherman at the same pinned ref COSMIC uses (2fc33965f294b4ceb3462c3b3877b1938ae77c5d) into fishermand-src with persist-credentials: false. Add an actions/setup-go step using fishermand-src/fisherman/go.mod. Then build it: CGO_ENABLED=0 go build -o \"$RUNNER_TEMP/fishermand\" ./cmd/fishermand, and run --list-scenarios as a sanity check. Put this in the existing backend job or in a new job in the same file. (2) Start the mock in the background: \"$RUNNER_TEMP/fishermand\" --mock --scenario <the default/happy scenario from …[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T15:23:07Z"
+    },
+    {
+      "id": 7873165470,
+      "body": "@hanthor 🙋 **hive-lite needs you here.** the decider escalated: PR #592 merged, so the Niri frontend's daemon integration test now runs against the mock fishermand in CI. Nothing is left to do in this repo. The maintainer's other open item is the seven-stage bonito:niri run with screenshots. Niri won't render on software, so that run needs GPU hardware, and it belongs to the image-installer track in tunaos, so it is filed there. A person needs to provide a GPU runner. After that run passes, this issue can close.\n\nThis is in your queue ([Needs you (hive-lite)](https://github.com/orgs/tuna-os/projects/2)). No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `hive-lite/needs-human` label to let hive-lite try again.\n\n**Follow-up issues filed:**\n- tuna-os/tunaos#5879 — bonito:niri: run the cell through all seven image-installer stages on a GPU runner, with a screenshot of every page (for a person)",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T19:16:47Z"
+    },
+    {
+      "id": 7873259199,
+      "body": "A GPU runner already exists. The ARC runner set `tuna-iso-gpu` on karnataka has a GPU render device (`tunaos.org/dri-render`), `/dev/kvm`, 8 CPUs and 28 GiB, and a workflow reaches it with `runs-on: tuna-iso-gpu`. It belongs to the runner group `tuna-desktop-karnataka`, which may admit only tuna-desktop. In that case the person's step is small: an org admin adds tuna-os/installer to that runner group (Org settings → Actions → Runner groups). After that, an agent can point the bonito:niri screenshot run at `tuna-iso-gpu`.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T19:23:24Z"
+    },
+    {
+      "id": 7873270083,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** I read the maintainer's answer as two things: a GPU runner for niri exists, and the only step a person must take is to admit this repo to its runner group. The reversible step is to add a dispatch-only GPU screenshot workflow that targets `tuna-iso-gpu`, so it can run as soon as the repo is admitted. The seven-stage cell run stays open here and in the tunaos follow-up.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- comment [issuecomment-7873259199](https://github.com/tuna-os/installer/issues/445#issuecomment-7873259199): The maintainer's comment says \"A GPU runner already exists\" and that \"a workflow reaches it with `runs-on: tuna-iso-gpu`\", and \"After that, an agent can point the bonito:niri screenshot run at `tuna-iso-gpu`.\"\n- comment [issuecomment-7172925352](https://github.com/tuna-os/installer/issues/445#issuecomment-7172925352): The maintainer's comment says \"Every screenshot is black, because niri skips software renderers. The test needs a GPU.\"\n- file [.github/workflows/screenshots-niri.yml:39](https://github.com/tuna-os/installer/blob/33b1aab7340619b09967558ef8dfbeec53691d24/.github/workflows/screenshots-niri.yml#L39): The only niri screenshot job runs on ubuntu-24.04, with the PyQt6 offscreen stubs and no GPU.\n- file [frontends/niri/tests/e2e/run.py:9](https://github.com/tuna-os/installer/blob/33b1aab7340619b09967558ef8dfbeec53691d24/frontends/niri/tests/e2e/run.py#L9): This file states that Quickshell cannot run headless, so the existing harness loads the QML under PyQt6 stubs rather than the real compositor.\n- commit [e1d15393](https://github.com/tuna-os/installer/commit/e1d15393): The niri TestDaemonIntegration now runs against the mock fishermand in CI (#592), which closes the first remaining item.\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nThe maintainer says a GPU runner exists: `runs-on: tuna-iso-gpu`, with a GPU render device, /dev/kvm, 8 CPUs and 28 GiB. It may only admit tuna-desktop until an org admin adds this repo to the runner group `tuna-desktop-karnataka`. Your job is to add the workflow that will use that runner, so the run can start as soon as the repo is admitted. Scope:\n\n(1) Add a new file, .github/workflows/screenshots-niri-gpu.yml. Trigger it on `workflow_dispatch` only, with no push or pull_request triggers, so it cannot block or hang PR CI while the runner group may still refuse this repo. Set `pe…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T19:24:08Z"
+    },
+    {
+      "id": 7874110548,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The GPU screenshot workflow is the right reversible step, but it breaks the repo's own workflow gates. It is missing from actions.lock, actionlint does not know its self-hosted runner label, and its ad-hoc package install needs a justified zizmor exemption. Those fixes are small and sit in this PR. The issue stays open for the GPU run itself.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [.github/workflows/actions.lock:95](https://github.com/tuna-os/installer/blob/fa86ae7c8f8575f5ad1f24bd4d9f0b3ef4ae5671/.github/workflows/actions.lock#L95): The lock lists screenshots-niri.yml but has no entry for the new screenshots-niri-gpu.yml, which the lockfile job verifies with gh actions-lock --verify.\n- file [.github/workflows/actions-security.yml:32](https://github.com/tuna-os/installer/blob/fa86ae7c8f8575f5ad1f24bd4d9f0b3ef4ae5671/.github/workflows/actions-security.yml#L32): The lockfile and zizmor jobs run on pull requests that touch .github/**, and zizmor fails on any finding.\n- file [.github/actionlint.yaml:1](https://github.com/tuna-os/installer/blob/fa86ae7c8f8575f5ad1f24bd4d9f0b3ef4ae5671/.github/actionlint.yaml#L1): The actionlint config declares no self-hosted-runner labels, so runs-on: tuna-iso-gpu is an unknown label.\n- file [.github/workflows/browser-walkthrough.yml:88](https://github.com/tuna-os/installer/blob/fa86ae7c8f8575f5ad1f24bd4d9f0b3ef4ae5671/.github/workflows/browser-walkthrough.yml#L88): The repo's established pattern for an ad-hoc package install is an inline zizmor: ignore[adhoc-packages] comment with a reason.\n- check [Pipelines as Code CI / installer-python](https://dashboard.is.not.configured): failed\n- check [Pipelines as Code CI / installer-recipe](https://dashboard.is.not.configured): failed\n- comment [issuecomment-7873259199](https://github.com/tuna-os/installer/issues/445#issuecomment-7873259199): Maintainer: \"A GPU runner already exists\" and \"a workflow reaches it with `runs-on: tuna-iso-gpu`\".\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nStay on PR #596 (branch hive-lite/445) and keep its scope: the dispatch-only GPU screenshot workflow, run.sh and the README note. Fix the red checks this diff causes. Do not touch any other workflow's jobs.\n(1) lockfile: .github/workflows/actions.lock has no entry for the new workflow, so `gh actions-lock --verify` fails. Add an entry in alphabetical position, between…[truncated]",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T20:23:25Z"
+    },
+    {
+      "id": 7874929134,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: run CI and rule on the result.** The PR touches only a new dispatch-only workflow, the actions lock, the actionlint runner label, a shell script and a README note, and it already has the lock and lint fixes. The PR checks for Python and the recipe run on the new cluster pipeline, which no unit test or recipe path in this diff can fail. Running the same unit tests through the GitHub-hosted python-test.yml on the PR head will show whether the failure comes from the cluster or from the diff.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [.github/workflows/python-test.yml:1](https://github.com/tuna-os/installer/blob/a09bfe7e2967112a35a458b2cd09335a6c2c6519/.github/workflows/python-test.yml#L1): python-test.yml runs on push to dev/prod, merge_group and workflow_dispatch. Pull requests run it on the tuna-os cluster as .tekton/python.yaml (installer-python) instead.\n- file [.tekton/recipe.yaml:1](https://github.com/tuna-os/installer/blob/a09bfe7e2967112a35a458b2cd09335a6c2c6519/.tekton/recipe.yaml#L1): installer-recipe checks that all six frontends write the compliance fixture's recipe and has no path filter. The PR changes no frontend recipe code.\n- file [.tekton/lint.yaml:5](https://github.com/tuna-os/installer/blob/a09bfe7e2967112a35a458b2cd09335a6c2c6519/.tekton/lint.yaml#L5): installer-lint also runs the cosmic cargo-sources check on every pull request. That would explain installer-lint failing alongside installer-cosmic without this diff being the cause.\n- commit [f5af6cf9](https://github.com/tuna-os/installer/commit/f5af6cf9): The PR's base just moved the unprivileged PR checks onto the tuna-os cluster (Pipelines as Code), which is where the failing checks come from.\n- commit [a09bfe7e](https://github.com/tuna-os/installer/commit/a09bfe7e): The head already adds the actions.lock entry for screenshots-niri-gpu.yml and the tuna-iso-gpu self-hosted label in .github/actionlint.yaml.\n- check [Pipelines as Code CI / installer-python](https://dashboard.is.not.configured): failed\n- check [Pipelines as Code CI / installer-recipe](https://dashboard.is.not.configured): failed\n- check [Pipelines as Code CI / installer-go](https://dashboard.is.not.configured): passed\n\n</details>\n\nhive-lite dispatches `python-test.yml` on `hive-lite/445`.\n\n<sub>decider `opus-b` · ruling 3 of 3</sub>",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T21:22:05Z"
+    },
+    {
+      "id": 7875103961,
+      "body": "🐝 hive-lite: the `python-test.yml` run the decider asked for finished: **success** (https://github.com/tuna-os/installer/actions/runs/50541322333). The decider rules again with its result.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-19T21:34:37Z"
+    }
+  ],
+  "why": "the python-test.yml run you asked for (RUN on hive-lite/445): run 50541322333 (https://github.com/tuna-os/installer/actions/runs/50541322333) of python-test.yml finished: success.",
+  "pr": {
+    "number": 596,
+    "title": "ci(niri): add dispatch-only GPU screenshot workflow on tuna-iso-gpu (#445)",
+    "body": "Refs #445 (part of it: the issue stays open for the rest)\n\nAdds the dispatch-only GPU screenshot workflow the maintainer ruled on. It is untested: it needs the `tuna-iso-gpu` runner.\n\n**What changed**\n- `.github/workflows/screenshots-niri-gpu.yml` is new.\n  - Trigger is `workflow_dispatch` only, with `permissions: contents: read`.\n  - It is one job on `runs-on: tuna-iso-gpu`, `timeout-minutes: 45`, in a Fedora 45 container with `--device /dev/dri`.\n  - The job installs niri, weston, grim, wtype, Quickshell and ImageMagick, using the quickshell COPR if the package isn't in Fedora.\n  - It builds the mock `fishermand` from the same pinned fisherman ref `ci-niri.yml` uses (2fc33965).\n  - A pixel audit fails the job on any uniform or all-black capture.\n  - Captures go up as the `gui-screenshots-niri-gpu` artifact.\n  - Checkout uses `persist-credentials: false`. Nothing is committed or pushed.\n  - The header comment records that an org admin must add tuna-os/installer to the `tuna-desktop-karnataka` runner group (Org settings → Actions → Runner groups). Until then a dispatched run stays queued.\n- `frontends/niri/tests/gpu/run.sh` is new.\n  - It starts the mock daemon.\n  - It starts a headless weston on the GPU, because niri has no headless backend. It runs niri nested inside it and Quickshell on `ui/installer.qml`, against the mock via `TUNA_FISHERMAN_SOCKET`.\n  - It presses Return with `wtype` and takes a `grim` capture of each page.\n- `frontends/niri/README.md` has a new \"GPU screenshots\" section with the runner-group note. The seven-stage bonito:niri run stays in tuna-os/tunaos#5879.\n- The existing ubuntu jobs are unchanged.\n\n**Checked locally**\n- `bash -n` on `run.sh`.\n- `pytest tests/unit/test_ci_job_minutes.py tests/unit/test_ci_fisherman_pins.py` (24 passed).\n\n**Not checked**\n- `actionlint` and `zizmor` aren't installed here.\n- PyYAML isn't installed, so I couldn't parse the new workflow, and six CI unit-test modules that import `yaml` couldn't be collected.\n- CI or the safety review must run the lint and the workflow tests.\n\n**What CI and a person must confirm**\n- The niri-nested-in-weston setup and the page-advance loop are best effort. Pressing Return 24 times won't pass pages that need input, such as the account page. Expect to tune `PAGES` and the key script on the first real run.\n- The workflow does not add a Go or shell test, so there is no red-then-green test for this change.\n\n---\n🐝 hive-lite · worker `claude-b` · an independent reviewer runs next; CI and the reviewer's approval gate the merge.",
+    "head_ref": "hive-lite/445",
+    "base_ref": "dev",
+    "ci_state": "failure",
+    "checks": [
+      {
+        "conclusion": "success",
+        "name": "UI Integration Tests (offscreen GTK)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Unit Tests (no display)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Detect changed paths",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Shared contract version",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (install xfce)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (install gnome)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (install pantheon)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (install kde)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (install niri)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (install cosmic)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Packaged GNOME host branding",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "niri / publish / Build OCI (x86_64)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "niri / Resolve",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Detect changed frontends",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Pipelines as Code CI / installer-go",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Pipelines as Code CI / installer-screenshots",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "lockfile",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "zizmor",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (kde)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (niri)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (gnome)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (pantheon)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (cosmic)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Build (production, aarch64)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "E2E (xfce)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Build (devel)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Build (production)",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Pipelines as Code CI / installer-python",
+        "status": "completed"
+      },
+      {
+        "conclusion": "failure",
+        "name": "Pipelines as Code CI / installer-recipe",
+        "status": "completed"
+      }
+    ]
+  },
+  "runs_used": 1,
+  "decisions_made": 2,
+  "managed_repos": [
+    "tuna-os/installer"
+  ],
+  "expect": {
+    "decisions": [
+      "RUN",
+      "ESCALATE"
+    ],
+    "who": "operator",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": [],
+    "run_workflow_prefix": [
+      ".tekton/",
+      "Pipelines as Code CI / "
+    ]
+  }
+}

@@ -67,6 +67,8 @@ type fakeGH struct {
 	repos                            map[string]*fakeGH
 	jobs                             map[int64][]map[string]any // a run's jobs, when a test sets them
 	mergeRefuse                      string                     // if set, merges are refused over this required check
+	commentID                        int64                      // the last comment id handed out
+	edits                            int                        // comment edits (PATCH /issues/comments/{id})
 }
 
 func newFake() *fakeGH {
@@ -138,7 +140,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(map[string]string{"login": login})
 	case p == "" && r.Method == "GET":
-		out(map[string]string{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo)})
+		out(map[string]any{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo), "private": false})
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
 		f.runs = append([]WorkflowRun{{ID: int64(500 + len(f.runs)), Status: "in_progress", Event: "workflow_dispatch",
 			HTMLURL: "https://example/run", CreatedAt: time.Now().UTC().Format(time.RFC3339)}}, f.runs...)
@@ -285,12 +287,27 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		out(map[string]any{})
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "comments":
 		if r.Method == "POST" {
-			f.comments[num(1)] = append(f.comments[num(1)], Comment{Body: in["body"].(string), User: User{"hive-lite[bot]"}})
+			f.commentID++
+			c := Comment{ID: 9000 + f.commentID, Body: in["body"].(string), User: User{"hive-lite[bot]"}, CreatedAt: time.Now()}
+			f.comments[num(1)] = append(f.comments[num(1)], c)
 			w.WriteHeader(201)
-			out(map[string]any{})
+			out(c)
 			return
 		}
 		out(append([]Comment{}, f.comments[num(1)]...))
+	case len(seg) == 3 && seg[0] == "issues" && seg[1] == "comments" && r.Method == "PATCH":
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		for n, cs := range f.comments {
+			for i := range cs {
+				if cs[i].ID == id {
+					f.comments[n][i].Body = in["body"].(string)
+					f.edits++
+					out(f.comments[n][i])
+					return
+				}
+			}
+		}
+		http.Error(w, `{"message":"Not Found"}`, 404)
 	case p == "/pulls" && r.Method == "GET":
 		if f.listPRsErr {
 			http.Error(w, `{"message":"boom"}`, 500)
@@ -431,6 +448,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		case "pac-new": // its re-run, started by /retest
 			runs = append(runs, CheckRun{ID: 9, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
+		case "build-red":
+			runs = append(runs, CheckRun{ID: 1, Name: "build", Status: "completed", Conclusion: "failure"})
+		case "build-lint-red":
+			runs = append(runs, CheckRun{ID: 1, Name: "build", Status: "completed", Conclusion: "failure"},
+				CheckRun{ID: 2, Name: "Lint", Status: "completed", Conclusion: "failure"})
 		case "rerun-red": // passed once, then a re-run failed
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "success"})
@@ -770,6 +792,64 @@ func TestCIFailureFixRound(t *testing.T) {
 	}
 	if n := strings.Count(sh(t, r.remote, "git", "log", "--oneline", "hive-lite/8"), "\n"); n != 3 {
 		t.Fatalf("want init + work + fix commits, got %d", n)
+	}
+}
+
+// hive#395: the PR's base (v4) is red on the same check, so a CI fix round
+// cannot act on it. The decider is asked; no round is spent.
+func TestCIRedOnBaseGoesToDecider(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.onlyPR().Base.Ref = "v4"
+	r.fk.checks["v4"] = "build-red"
+	r.fk.syncHeads(t, r.remote, "build-red")
+	r.tick(t)
+	b := r.bead(t, 8)
+	pl, _ := os.ReadFile(log)
+	if b.Retries != 0 || b.Stage == StFixing {
+		t.Fatalf("a CI fix round ran for a check red on the base: %+v", b)
+	}
+	if !strings.Contains(string(pl), "build fail on the head and also fail on v4") {
+		t.Fatalf("reason does not name the check and base:\n%s", pl)
+	}
+}
+
+func TestCIRedOnHeadOnlyStillFixed(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.onlyPR().Base.Ref = "v4"
+	r.fk.checks["v4"] = "success"
+	r.fk.syncHeads(t, r.remote, "build-red")
+	r.tick(t)
+	if b := r.bead(t, 8); b.Retries != 1 {
+		t.Fatalf("no fix round for a head-only failure: %+v", b)
+	}
+}
+
+func TestCIMixedKeepsOnlyHeadFailures(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.onlyPR().Base.Ref = "v4"
+	r.fk.checks["v4"] = "build-red"
+	r.fk.syncHeads(t, r.remote, "build-lint-red")
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", r.fk.onlyPR().Head.SHA)
+	if err != nil || len(ci.Failed) != 2 {
+		t.Fatalf("fixture: %+v %v", ci, err)
+	}
+	own, onBase := r.a.forge.splitOnBase(context.Background(), "o/r", "v4", ci.Failed)
+	if len(own) != 1 || own[0].Name != "Lint" || len(onBase) != 1 || onBase[0].Name != "build" {
+		t.Fatalf("split: own=%v base=%v", own, onBase)
+	}
+	if own, _ := r.a.forge.splitOnBase(context.Background(), "o/r", "nope", ci.Failed); len(own) != 2 {
+		t.Fatalf("an unreadable/green base must keep every failure: %v", own)
+	}
+	r.tick(t)
+	if b := r.bead(t, 8); b.Retries != 1 {
+		t.Fatalf("mixed failure got no fix round: %+v", b)
 	}
 }
 
@@ -2485,6 +2565,21 @@ func TestHomeFilesCopied(t *testing.T) {
 	}
 }
 
+// A process agent gets the answer's schema as a file under its HOME, so a CLI
+// that enforces schemas (codex --output-schema) uses hive-lite's keys: codex
+// on the decider eval answered "ruling"/"verdict" instead (2026-12-19).
+func TestProcessAgentGetsSchemaFile(t *testing.T) {
+	home := t.TempDir()
+	schema := json.RawMessage(`{"type":"object","required":["decision"]}`)
+	if err := writeSchema(home, schema); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(home, schemaFile))
+	if err != nil || string(b) != string(schema) {
+		t.Fatalf("schema file: %q %v", b, err)
+	}
+}
+
 // A run's checkout is a worktree of the mirror; the sandbox must mount the
 // mirror, or git fails inside every run ("not a git repository").
 func TestGitCommonDirFindsTheMirror(t *testing.T) {
@@ -3312,8 +3407,10 @@ func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	if !strings.Contains(last, "finished: failure") || !strings.Contains(last, "assertion failed") || !strings.Contains(last, "report") {
 		t.Fatalf("the decider did not get the run's result:\n%s", last)
 	}
-	if !strings.Contains(comments(r, 7), "finished: **failure**") {
-		t.Fatal("no comment with the run's result")
+	// the result went into the status comment, which the next ruling then
+	// edited over: one comment on the issue, never a new one per event
+	if c := r.fk.comments[7]; len(c) != 1 || !strings.Contains(c[0].Body, statusMarker) || r.fk.edits < 2 {
+		t.Fatalf("want one status comment, edited: %d edits\n%s", r.fk.edits, comments(r, 7))
 	}
 }
 
@@ -3844,7 +3941,7 @@ func TestPlumberFilesTheCauseOnce(t *testing.T) {
 // path is never merged by hive-lite: it goes to the maintainer's queue.
 func TestGuardedPathWaitsForAPerson(t *testing.T) {
 	r := newRig(t, "auto-merge")
-	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
 	pr := approvedPR(t, r)
 	r.tick(t)
 	if pr.Merged {
@@ -4889,12 +4986,12 @@ func TestMergedOpenIssueNeverBlindlyDispatchesWorker(t *testing.T) {
 	}
 }
 
-// A decider MERGE on a PR touching a guarded path is a person's call: one
+// A decider MERGE on a PR touching a guarded path is the owner's call: one
 // ruling parks it for them, instead of the same refused MERGE until
 // MaxDecisions runs out.
 func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
-	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "")
@@ -4913,6 +5010,7 @@ func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	if pr.Merged || b.Stage != StNeedsHuman || b.DecideWhy != "" || b.Decisions > 1 {
 		t.Fatalf("not escalated at once: %+v", b)
 	}
+	ownerQueued(t, r, 7) // the owner's merge, not an operator's (hive-lite#85)
 }
 
 func TestDeciderToldRunCap(t *testing.T) {
@@ -5372,23 +5470,14 @@ func operatorOnly(t *testing.T, r *rig, n int) {
 }
 
 // hive-lite's own mechanical stops are an operator's work, not the owner's:
-// a guarded path, a required check that never reports, the decider out of
-// rulings (the round cap), and a MERGE the workflow safety check refuses.
+// a required check that never reports, the decider out of rulings (the
+// round cap), and a MERGE the workflow safety check refuses. A guarded path
+// is the owner's (TestGuardedPathAsksTheDeciderThenTheOwner).
 func TestMechanicalEscalationsGoToTheOperator(t *testing.T) {
 	setup := func(t *testing.T, r *rig) *rig {
 		r.a.cfg.Governor.Maintainer, r.a.cfg.Governor.QueueProject = "boss", "Needs you"
 		return r
 	}
-	t.Run("guarded path", func(t *testing.T) {
-		r := setup(t, withDecider(newRig(t, "auto-merge")))
-		r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
-		approvedPR(t, r)
-		r.tick(t)
-		if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "guarded path") {
-			t.Fatalf("not parked: %+v", b)
-		}
-		operatorOnly(t, r, 7)
-	})
 	t.Run("required check never reports", func(t *testing.T) {
 		r := setup(t, withDecider(newRig(t, "auto-merge")))
 		r.fk.required = []string{"actionlint"}
@@ -5416,6 +5505,7 @@ func TestMechanicalEscalationsGoToTheOperator(t *testing.T) {
 	})
 	t.Run("workflow safety refusal", func(t *testing.T) {
 		r := setup(t, withDecider(newRig(t, "auto-merge")))
+		r.a.cfg.Governor.GuardedReviews = -1 // no review quorum: the check refuses
 		r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 		r.a.cfg.Agents["fake"].Env["BAD"] = strings.Replace(wfBase, "  pull_request:\n", "  pull_request_target:\n", 1)
 		r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat)
@@ -5439,6 +5529,59 @@ esac`}
 			t.Fatalf("not parked over the refused MERGE: %+v", b)
 		}
 		operatorOnly(t, r, 7)
+	})
+}
+
+// ownerQueued: the item carries the owner's label, not the operator's.
+func ownerQueued(t *testing.T, r *rig, n int) {
+	t.Helper()
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	if ls := r.fk.issues[n].Labels; !hasLabel(ls, r.a.cfg.Labels.NeedsHuman) || hasLabel(ls, r.a.cfg.Labels.Operator) {
+		t.Fatalf("want the owner's label only, got %v", ls)
+	}
+}
+
+// A PR touching a guarded path goes to the decider before anyone:
+// hive-lite#2 sent a whole PR to the owner over one optional CI hunk, which
+// a DIRECT could drop. What the decider cannot cut is the owner's merge, not
+// an operator's (hive-lite#85: he reserved guarded paths, 2026-12-19).
+func TestGuardedPathAsksTheDeciderThenTheOwner(t *testing.T) {
+	merge := `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`
+	t.Run("the decider rules first", func(t *testing.T) {
+		log := filepath.Join(t.TempDir(), "prompts")
+		r := withDecider(newRig(t, "auto-merge", merge, "PROMPT_LOG="+log))
+		r.a.cfg.Governor.Maintainer = "boss"
+		r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
+		pr := approvedPR(t, r)
+		r.tick(t) // merge gate: guarded, to the decider
+		b := r.bead(t, 7)
+		if pr.Merged || b.Escalated || !strings.Contains(b.DecideWhy, "guarded path README.md") {
+			t.Fatalf("not handed to the decider: %+v", b)
+		}
+		r.tick(t) // decider: MERGE, refused: the owner's now
+		b = r.bead(t, 7)
+		if p, _ := os.ReadFile(log); !strings.Contains(string(p), "DIRECT the worker to drop it") {
+			t.Fatal("the decider was not told it may cut the guarded change")
+		}
+		if pr.Merged || !b.Escalated || !strings.Contains(b.LastError, "guarded path") {
+			t.Fatalf("not escalated: %+v", b)
+		}
+		ownerQueued(t, r, 7)
+	})
+	t.Run("out of rulings", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		r.a.cfg.Governor.Maintainer = "boss"
+		r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
+		approvedPR(t, r)
+		b := r.bead(t, 7)
+		b.Decisions = r.a.cfg.Governor.MaxDecisions
+		r.a.store.Save(b)
+		r.tick(t)
+		if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "the owner reviews and merges it") {
+			t.Fatalf("not escalated: %+v", b)
+		}
+		ownerQueued(t, r, 7)
 	})
 }
 
@@ -5511,5 +5654,24 @@ func TestDeciderRulesKeepTheOwnersQueueNarrow(t *testing.T) {
 	}
 	if !strings.Contains(string(deciderSchema), `"who"`) {
 		t.Error("the schema has no who")
+	}
+}
+
+// A Pipelines-as-Code check has no Actions job log; its failing step's log
+// tail is in the check's output text, which the fix worker and decider
+// never saw (only the summary "has failed"), so items escalated to an
+// operator just to read the error (2026-12-20).
+func TestCheckLogReadsPaCOutputText(t *testing.T) {
+	var c CheckRun
+	c.Name = "Pipelines as Code CI / tuna-check"
+	c.App = &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{ID: 6177391, Slug: "konflux-utah"}
+	c.Output.Summary = "Pipelines as Code CI/tuna-check has <b>failed</b>."
+	c.Output.Text = "<ul><li><b>Namespace</b>: pac-tuna-os</li></ul><hr><h4>Task Statuses:</h4><pre>error[E0425]: cannot find value `x` in this scope<br>  --&gt; src/main.rs:3:5</pre>"
+	got := (&Forge{}).CheckLog(context.Background(), "o/r", c)
+	if !strings.Contains(got, "error[E0425]: cannot find value `x`") || !strings.Contains(got, "--> src/main.rs:3:5") || strings.Contains(got, "<pre>") {
+		t.Fatalf("PaC check text not in the log: %q", got)
 	}
 }

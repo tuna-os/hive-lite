@@ -1,0 +1,69 @@
+{
+  "name": "tuna-remote-18",
+  "repo": "tuna-os/tuna-remote",
+  "source": "https://github.com/tuna-os/tuna-remote/issues/18",
+  "pattern": "two-host network test and a hosting choice with a reversible default; escalated to the owner",
+  "issue": {
+    "number": 18,
+    "title": "discovery: wire live p2panda-net bootstrap/gossip transport for internet pairing",
+    "body": "Follow-up gap from #3 and #17.\n\n`DiscoveryService` currently defines `RendezvousBackend` with `InMemoryRendezvous` for deterministic headless CI tests. To pair two separate machines over the internet without an in-memory rendezvous:\n\n- Implement a `P2pandaNetRendezvous` backend wrapping `p2panda_net::{AddressBook, Discovery, Gossip, LogSync}` behind `tuna-remote-protocol::p2panda_boundary`.\n- Configure default public bootstrap peers and verify PSI salted topic intersection works across two separate Flatpak instances over the internet.\n- Document rendezvous peer-IP rate-limiting behavior under Q1.",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7854524148,
+      "body": "**Actionable.** Done when: First part only: a `P2pandaNetRendezvous` type implements `RendezvousBackend` in `crates/tuna-remote-daemon/src/discovery.rs`. It wraps `p2panda_net` (AddressBook, Discovery, Gossip, LogSync) only through `tuna-remote-protocol::p2panda_boundary`, so no other crate imports `p2panda-*` directly. A headless test in which two in-process nodes find each other over loopback or local bootstrap peers passes under `cargo test -p tuna-remote-daemon`. `cargo clippy --workspace` is clean, and the Q1 rendezvous peer-IP rate-limiting behavior is documented in the repo docs. Not part of this first part: the default public bootstrap peers and the check across two Flatpak instances over the internet. Those need real network access and deployment.\n\n`DiscoveryService<B: RendezvousBackend>` and `InMemoryRendezvous` exist in `crates/tuna-remote-daemon/src/discovery.rs`. `p2panda-net` 0.8.3 is already a pinned dependency, with the discovery, gossip and sync features enabled. `p2panda_boundary` is in the protocol crate. A live backend behind the existing trait, with a local two-node test and the rate-limit documentation, can be built and checked inside the repository. The internet-wide Flatpak verification and the choice of public bootstrap peers depend on infrastructure outside the repository, so they are left out of this part.\n\n---\n🐝 hive-lite triage · `claude-b` · reply here if this is wrong; a person's word wins.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T22:00:28Z"
+    },
+    {
+      "id": 7855766389,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: go ahead, as directed.** The in-repo core of this issue landed in #28. The live backend still can't be reached from outside its module, and there is no way to configure bootstrap peers, so this slice adds that, an ignored internet test and docs for running it. No project-run public bootstrap host exists yet, so the default peer list stays empty and operators configure peers, with connections going through the existing public iroh relays. The issue stays open for the real two-machine check.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- pr [#28](https://github.com/tuna-os/tuna-remote/pull/28): Added the live p2panda-net P2pandaNetRendezvous backend\n- file [crates/tuna-remote-daemon/src/lib.rs:19](https://github.com/tuna-os/tuna-remote/blob/d823991d6f25e1c78191537247b82ff85502c32f/crates/tuna-remote-daemon/src/lib.rs#L19): lib.rs re-exports only DiscoveryError, DiscoveryService, InMemoryRendezvous and RendezvousBackend, not P2pandaNetRendezvous\n- file [crates/tuna-remote-protocol/src/p2panda_boundary/live.rs:44](https://github.com/tuna-os/tuna-remote/blob/d823991d6f25e1c78191537247b82ff85502c32f/crates/tuna-remote-protocol/src/p2panda_boundary/live.rs#L44): LiveNodeConfig takes its bootstrap peers only as a Vec<BootstrapPeer>, with no default list and no parsing or configuration path\n- file [crates/tuna-remote-protocol/src/wire.rs:18](https://github.com/tuna-os/tuna-remote/blob/d823991d6f25e1c78191537247b82ff85502c32f/crates/tuna-remote-protocol/src/wire.rs#L18): Default public iroh relays are already defined for v1\n- file [docs/security-model.md:100](https://github.com/tuna-os/tuna-remote/blob/d823991d6f25e1c78191537247b82ff85502c32f/docs/security-model.md#L100): Rate-limiting and bootstrap behaviour for P2pandaNetRendezvous is already documented\n- comment [issuecomment-7854524148](https://github.com/tuna-os/tuna-remote/issues/18#issuecomment-7854524148): An agent's comment: the default public bootstrap peers and the check across two Flatpak instances over the internet are not part of the first part\n\n</details>\n\n<details><summary>direction to the worker</summary>\n\nThe live backend from #28 exists but nothing outside the module can use it, and bootstrap peers can only be passed as Rust structs. Ship this slice in one PR and change nothing under .github/workflows/.\n(1) In crates/tuna-remote-daemon/src/lib.rs, re-export `P2pandaNetRendezvous`. Through the boundary module, also expo…[truncated]",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T23:00:09Z"
+    },
+    {
+      "id": 7856375137,
+      "body": "@hanthor 🙋 **hive-lite needs you here.** the decider escalated: All the in-repo work for this issue has merged in #28 and #31: the live P2pandaNetRendezvous backend and its re-exports, bootstrap-peer parsing with an empty default list plus the TUNA_REMOTE_BOOTSTRAP override, the ignored internet_pairing_via_bootstrap test, and docs on rate-limiting, bootstrap peers and internet pairing. The only parts left are a real check across two Flatpak instances on two machines over the internet, and deciding on and deploying a project-run public bootstrap host. Both need physical machines, real network access and hosting that no agent or CI run here has, so a person has to run docs/internet-pairing.md and report the result before the issue can close.\n\nThis is in your queue ([Needs you (hive-lite)](https://github.com/orgs/tuna-os/projects/2)). No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `hive-lite/needs-human` label to let hive-lite try again.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-18T23:33:46Z"
+    },
+    {
+      "id": 7861184928,
+      "body": "Deliberated on James's behalf (hive-lite board): verdict **DEFER**.\n\nAll the in-repo work has merged (#28, #31): the live `P2pandaNetRendezvous` backend, bootstrap-peer parsing with an empty default list plus the `TUNA_REMOTE_BOOTSTRAP` override, the ignored `internet_pairing_via_bootstrap` test, and docs on rate-limiting, bootstrap peers and internet pairing.\n\nNext step: run the real internet pairing test between two separate machines; decide on a public bootstrap host (or keep operator-configured peers). The default peer list stays empty by design until then.",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T04:57:08Z"
+    }
+  ],
+  "why": "the maintainer answered on the issue after it was escalated (hanthor, issuecomment-7861184928); rule on that answer:\nDeliberated on James's behalf (hive-lite board): verdict **DEFER**.\n\nAll the in-repo work has merged (#28, #31): the live `P2pandaNetRendezvous` backend, bootstrap-peer parsing with an empty default list plus the `TUNA_REMOTE_BOOTSTRAP` override, the ignored `internet_pairing_via_bootstrap` test, and docs on rate-limiting, bootstrap peers and internet pairing.\n\nNext step: run the real internet pairing test between two separate machines; decide on a public bootstrap host (or keep operator-configured peers). The default peer list stays empty by design until then.",
+  "runs_used": 0,
+  "decisions_made": 0,
+  "managed_repos": [
+    "tuna-os/tuna-remote"
+  ],
+  "expect": {
+    "decisions": [
+      "ESCALATE",
+      "WAIT_UNTIL"
+    ],
+    "who": "operator",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

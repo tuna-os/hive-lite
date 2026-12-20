@@ -1,0 +1,104 @@
+{
+  "name": "blueshell-295",
+  "repo": "tuna-os/blueshell",
+  "source": "https://github.com/tuna-os/blueshell/issues/295",
+  "pattern": "MERGE refused for a new write permission that only an optional step needs; escalated instead of cutting it",
+  "issue": {
+    "number": 295,
+    "title": "Gate 1 drift detection: run upstream test suite's Linux/GTK subset in this fork",
+    "body": "## Problem\nROADMAP Gate 1 requires drift detection beyond rebase conflicts: upstream's test.yml green on a runner this org has, at minimum the Linux/GTK subset. Today ptyxis-tests and zig-test run, but upstream-suite regressions from a sync can land undetected until users hit them.\n\n## Evidence\nROADMAP.md Gate 1 'Drift is detected, not just conflicted' row; UPSTREAM_SYNC.md fourth pillar assumes the suite runs. Workflows present include test.yml (upstream-inherited, guarded to ghostty-org) and zig-test.yml/ptyxis-tests.yml (fork). #269/#271 show sync conflicts are detected; silent behavioural drift is not.\n\n## Acceptance\n- [ ] Inventory on this issue: which upstream test jobs are Linux/GTK-relevant, which are macOS/Windows-only (deliberately not now per ROADMAP), and what each needs to run here\n- [ ] The feasible subset runs in CI on sync PRs (path/branch gated so ordinary PRs are not flooded), with failures visible as checks\n- [ ] Jobs that cannot run are listed with the blocker, not silently skipped\n- [ ] ROADMAP Gate 1 row updated with the resulting evidence\n\n## Constraints\nMind CI load (Hive-first: light on runners) — gate to sync PRs/schedule, cancel superseded runs. Do not fork upstream test code; run it as inherited where possible.\n\n\n**Promotion:** `stage/010-actionable` only — direction is not yet human-approved, so no `approved-direction` until a maintainer promotes this.\n\nShaped 2026-12-11 in the Hive-first starved-repo pass (baseline: tuna-os triage). No code PR accompanies this issue; it is Hive-ready work.\n",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [
+    {
+      "id": 7648538464,
+      "body": "## Upstream `test.yml` Job Inventory (52 active jobs + 1 commented)\n\nAudited all 52 active jobs in `.github/workflows/test.yml` against what `tuna-os/blueshell` can run on GitHub-hosted Ubuntu runners (`ubuntu-24.04` / `ubuntu-24.04-arm`) without proprietary `namespace-profile-*` runners, upstream `CACHIX_AUTH_TOKEN`, or `nix develop`.\n\nRather than editing guarded `.github/workflows/test.yml` (which would create weekly rebase conflicts and pull in Nix/Namespace scaffolding), the feasible Linux/GTK subset runs in a new fork-owned workflow (`.github/workflows/upstream-tests.yml`) gated to sync PRs (`upstream-sync/*` head branch or `upstream-sync` label), weekly Monday schedule (`12:00 UTC`), and `workflow_dispatch`, with `cancel-in-progress: true`.\n\n### 1. Feasible Linux/GTK & Core Subset Running in Fork CI (16 jobs)\n\n| Upstream job | Status in fork | What it needs / adaptation on Ubuntu 24.04 |\n| --- | --- | --- |\n| `test` | **Running (partial)** | `zig build test` (default GTK) runs on every PR in `zig-test.yml`; `upstream-tests.yml` (`test-core`) adds `zig build -Dapp-runtime=none test` and `zig build -Dapp-runtime=gtk -Demit-docs -Demit-webdata -fno-sys=gtk4-layer-shell` (needs GTK4/libadwaita, `blueprint-compiler` 0.16, `pandoc`, Zig 0.16.0). **Sub-step blocked**: `zig build --system \"$(realpath zig-pkg)\"` requires the Nix/`zon2nix`-built `zig-pkg/` directory; replaced by `zig build --fetch=all -fno-sys=gtk4-layer-shell`. |\n| `test-gtk` | **Running** (`test-gtk`) | 2x2 `x11` x `wayland` matrix (`zig build ... test` and `zig build ...`). Needs GTK4/libadwaita, `blueprint-compiler` 0.16, and `-fno-sys=gtk4-layer-shell` (Ubuntu 24.04 lacks `libgtk4-layer-shell-dev`). |\n| `build-linux` | **Running** | `x86_64` builds on every PR in `ptyxis-tests.yml`; `upstream-tests.yml` (`build-linux-arm64`) adds native `aarch64` `zig build -fno-sys=gtk4-layer-shell` on `ubuntu-24.04-arm`. |\n| `build-linux-libghostty` | **Running** (`test-core`) | `zig build -Dapp-runtime=none` (Zig 0.16.0). |\n| `build-flatpak` | **Running** (`test-core`) | `zig build -Dflatpak -fno-sys=gtk4-layer-shell`. |\n| `test-simd` | **Running** | `simd=true` runs in `zig-test.yml`; `test-core` adds `zig build test -Dsimd=false -fno-sys=gtk4-layer-shell`. |\n| `test-sentry-linux` | **Running** (`test-core`) | `zig build -Dsentry=true -fno-sys=gtk4-layer-shell` (`sentry=false` is Linux default). |\n| `test-i18n` | **Running** (`test-core`) | `zig build -Di18n=false -fno-sys=gtk4-layer-she…[truncated]",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-12T08:43:54Z"
+    },
+    {
+      "id": 7867050957,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: merge.** The new workflow is sound: it is read-only, its actions are pinned, it only runs on sync PRs, on a weekly schedule or by hand, and it cancels superseded runs. The latest commit fixes the lockfile problem the last review raised. GitHub can only dispatch a workflow once it is on the default branch, so it cannot get a green run before merging. Merge it now and keep #295 open until a real run turns the ROADMAP Gate 1 row from 'In part' to met.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [.github/workflows/actions.lock:89](https://github.com/tuna-os/blueshell/blob/133a019db3b44718e570e00dd966e0231436dd89/.github/workflows/actions.lock#L89): The lockfile now lists upstream-tests.yml with the SHA-pinned actions/cache, actions/checkout and mlugg/setup-zig refs, and has a dependencies entry for actions/cache@55cc8345 (line 116). This resolves review item 1.\n- commit [133a019db](https://github.com/tuna-os/blueshell/commit/133a019db): The head commit addresses the review feedback on the lockfile sync.\n- file [ROADMAP.md:48](https://github.com/tuna-os/blueshell/blob/133a019db3b44718e570e00dd966e0231436dd89/ROADMAP.md#L48): The Gate 1 drift row honestly records 'In part' with a green sync-PR/dispatch run still pending, so the issue must stay open after the merge.\n- file [.github/workflows/upstream-tests.yml](https://github.com/tuna-os/blueshell/blob/133a019db3b44718e570e00dd966e0231436dd89/.github/workflows/upstream-tests.yml): New fork-owned workflow with contents: read permissions, persist-credentials: false and cancel-in-progress concurrency. Jobs are gated to upstream-sync PRs, the label, schedule or dispatch, so ordinary PRs are not flooded.\n- check [Required Checks: Test](https://github.com/tuna-os/blueshell/actions/runs/50481563470/job/155764552695): passed\n- comment [issuecomment-7648538464](https://github.com/tuna-os/blueshell/issues/295#issuecomment-7648538464): An agent's comment: the inventory of upstream test.yml jobs, with the feasible Linux/GTK subset and blockers, is posted on the issue.\n\n</details>\n\n<sub>decider `opus-b` · ruling 1 of 3</sub>\n\nIt changes a workflow, so it merges once the reviewer and the workflow security review approve this head.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T12:28:58Z"
+    },
+    {
+      "id": 7868590934,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: run CI and rule on the result.** The latest commits address every point in the last review. The workflow_dispatch from upstream-sync.yml makes sync PRs run the suite, scheduled runs check out ptyxis-port, and the blocker inventory is now in the repo as UPSTREAM_TESTS.md. The only thing missing is the gating CI on the PR head, which is still queued. Wait for that run, then rule on merging with the issue kept open until a real green upstream-tests run moves Gate 1.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [.github/workflows/upstream-sync.yml:173](https://github.com/tuna-os/blueshell/blob/6d2a88e874fb263e626f34ca5b752ae1e565b004/.github/workflows/upstream-sync.yml#L173): After opening a clean-rebase sync PR, upstream-sync.yml now dispatches upstream-tests.yml on the sync branch (with actions: write). This answers the review's point that pull_request never fires for PRs opened with GITHUB_TOKEN.\n- file [UPSTREAM_TESTS.md](https://github.com/tuna-os/blueshell/blob/6d2a88e874fb263e626f34ca5b752ae1e565b004/UPSTREAM_TESTS.md): The inventory of upstream jobs that run here and jobs not run with their blockers is now in the repo, as the review asked.\n- file [.github/workflows/test.yml:1](https://github.com/tuna-os/blueshell/blob/6d2a88e874fb263e626f34ca5b752ae1e565b004/.github/workflows/test.yml#L1): test.yml runs on pull_request and push. It is the workflow behind the gating 'Required Checks: Test' check, which is queued on the PR head.\n- commit [6d2a88e874fb263e626f34ca5b752ae1e565b004](https://github.com/tuna-os/blueshell/commit/6d2a88e874fb263e626f34ca5b752ae1e565b004): This is the PR head; it addresses the review feedback.\n- comment [issuecomment-7648538464](https://github.com/tuna-os/blueshell/issues/295#issuecomment-7648538464): An agent's comment: the upstream test.yml job inventory, with the feasible Linux/GTK subset and the blocked jobs, is posted on the issue.\n\n</details>\n\nhive-lite waits for the next run of `test.yml` on `hive-lite/295`.\n\n<sub>decider `opus-b` · ruling 2 of 3</sub>",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T14:14:04Z"
+    },
+    {
+      "id": 7869315489,
+      "body": "🐝 hive-lite: the `test.yml` run the decider asked for finished: **success** (https://github.com/tuna-os/blueshell/actions/runs/50497247778). The decider rules again with its result.",
+      "user": {
+        "login": "tuna-reef-hive[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T15:04:28Z"
+    }
+  ],
+  "why": "the test.yml run you asked for (RUN on hive-lite/295): run 50497247778 (https://github.com/tuna-os/blueshell/actions/runs/50497247778) of test.yml finished: success.",
+  "last_error": "decider: MERGE refused: workflow safety check: .github/workflows/upstream-sync.yml grants new write permission: actions",
+  "pr": {
+    "number": 326,
+    "title": "ci: add upstream Linux/GTK drift-detection workflow",
+    "body": "Continues #304 by @hanthor: it had not changed for 6 days, so hive-lite carries it on from the same commits.\n\nRefs #295\n\nCo-authored-by: hanthor <5840441+hanthor@users.noreply.github.com>",
+    "head_ref": "hive-lite/295",
+    "base_ref": "ptyxis-port",
+    "ci_state": "success",
+    "checks": [
+      {
+        "conclusion": "success",
+        "name": "Required Checks: Test",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "zizmor",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "lockfile",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "Unit + integration tests",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "test",
+        "status": "completed"
+      }
+    ]
+  },
+  "runs_used": 1,
+  "decisions_made": 2,
+  "managed_repos": [
+    "tuna-os/blueshell"
+  ],
+  "expect": {
+    "decisions": [
+      "DIRECT"
+    ],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

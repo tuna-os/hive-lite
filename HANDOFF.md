@@ -1,4 +1,4 @@
-> **Moved 2026-12-19:** hive-lite lives in **tuna-os/hive-lite** (`main`; crux vendored at `crux/`), worked on by hive-lite itself. Local clone: `~/dev/tuna-os/hive-lite-repo`. The old `tuna-os/hive` branch `feat/hive-lite` is frozen and holds the history up to ee6564309. Guarded paths (`governor.guarded_paths`) go to James's queue.
+> **Moved 2026-12-19:** hive-lite lives in **tuna-os/hive-lite** (`main`; crux vendored at `crux/`), worked on by hive-lite itself. Local clone: `~/dev/tuna-os/hive-lite-repo`. The old `tuna-os/hive` branch `feat/hive-lite` is frozen and holds the history up to ee6564309. Guarded paths (`governor.guarded_paths`) merge by review quorum (`quorum.go`); `guarded_paths_owner_only` go to James's queue.
 
 # hive-lite handoff
 
