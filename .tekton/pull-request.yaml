@@ -77,11 +77,14 @@ spec:
               script: |
                 set -eu
                 git config --global --add safe.directory "$PWD"
-                out=$(gofmt -l $(git ls-files '*.go' | grep -v '^crux/'))
+                out=$(gofmt -l $(git ls-files '*.go'))
                 if [ -n "$out" ]; then echo "not gofmt-clean:"; echo "$out"; exit 1; fi
             - name: vet
               image: mirror.gcr.io/library/golang:1.26
               script: go vet ./...
+            - name: vet-crux
+              image: mirror.gcr.io/library/golang:1.26
+              script: cd crux && go vet ./...
             - name: test-race
               image: mirror.gcr.io/library/golang:1.26
               # Measured: ~0.2 CPU typical, 0.5 peak, over a 3-minute run.
