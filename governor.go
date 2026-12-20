@@ -121,6 +121,7 @@ func (g *Governor) Tick(ctx context.Context) {
 	if quota {
 		errs = append([]string{"github quota exhausted (shared App installation); waiting for reset"}, errs...)
 	}
+	go g.roles.probeCooled(ctx)
 	since, _ := g.store.StageSince()
 	rank(cands, since)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))

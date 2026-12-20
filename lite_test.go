@@ -5922,3 +5922,49 @@ func TestPaCInfraFailureRetestsOncePerHead(t *testing.T) {
 		}
 	})
 }
+
+// A long cooldown parks an agent that may still work (agy-gemini, 2026-12-20:
+// a 140h limit, yet runs kept succeeding). A cooled agent whose probe
+// succeeds becomes ready; one whose probe hits the limit stays cooling.
+func TestProbeClearsLongCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name, cmd string
+		ready     bool
+	}{
+		{"works", `cat >/dev/null; echo '{"reply":"OK"}'`, true},
+		{"limited", `cat >/dev/null; echo "usage limit reached. Resets in 16h"; exit 1`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", tc.cmd}
+			until := time.Now().Add(140 * time.Hour)
+			r.a.roles.cool["fake"] = until
+			r.a.store.SetCooling("fake", until)
+			r.a.roles.probeCooled(context.Background())
+			if got := !r.a.roles.cooling("fake"); got != tc.ready {
+				t.Fatalf("ready after probe = %v, want %v", got, tc.ready)
+			}
+			if got := len(r.a.store.Cooling()) == 0; got != tc.ready {
+				t.Fatalf("store cleared = %v, want %v", got, tc.ready)
+			}
+			// at most one probe an hour
+			r.a.roles.cool["fake"] = until
+			r.a.store.SetCooling("fake", until)
+			r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo '{"reply":"OK"}'`}
+			r.a.roles.probeCooled(context.Background())
+			if !r.a.roles.cooling("fake") {
+				t.Fatal("probed twice within an hour")
+			}
+		})
+	}
+}
+
+func TestProbeSkipsShortCooldown(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	until := time.Now().Add(30 * time.Minute)
+	r.a.roles.cool["fake"] = until
+	r.a.roles.probeCooled(context.Background())
+	if !r.a.roles.cooling("fake") {
+		t.Fatal("a short cooldown was probed")
+	}
+}

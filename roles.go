@@ -374,6 +374,7 @@ type Roles struct {
 	coolMu sync.Mutex
 	cool   map[string]time.Time
 	used   map[string]time.Time // when each agent last started a run
+	probed map[string]time.Time // when each cooled agent was last probed
 	broken map[string]int       // backend failures in a row, per agent
 	pushed map[string]push      // each bead's last push by hive-lite
 
@@ -557,6 +558,56 @@ func (r *Roles) Cooling() map[string]time.Time {
 		}
 	}
 	return m
+}
+
+const probePrompt = "Reply with exactly: OK"
+
+// the backends insist on a structured answer; the probe only needs one to arrive
+var probeSchema = json.RawMessage(`{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}`)
+
+// probeCooled tries each agent whose cooldown is longer than probe_after, at
+// most once an hour, with a minimal prompt. A usage limit does not always
+// cover every request (agy-gemini, 2026-12-20): a success clears the cooldown,
+// a failure keeps it.
+func (r *Roles) probeCooled(ctx context.Context) {
+	now := time.Now()
+	var names []string
+	r.coolMu.Lock()
+	if r.probed == nil {
+		r.probed = map[string]time.Time{}
+	}
+	for n, until := range r.cool {
+		if until.Sub(now) <= r.cfg.probeAfter() || now.Sub(r.probed[n]) < time.Hour {
+			continue
+		}
+		if a := r.cfg.Agents[n]; a == nil {
+			continue
+		} else if ok, _ := r.cfg.ready(a); !ok {
+			continue
+		}
+		r.probed[n] = now
+		names = append(names, n)
+	}
+	r.coolMu.Unlock()
+	sort.Strings(names)
+	for _, n := range names {
+		dir, err := os.MkdirTemp(r.cfg.DataDir, "probe-")
+		if err != nil {
+			log.Printf("agent %s: probe: %v", n, err)
+			continue
+		}
+		res := r.sb.Run(ctx, newRunID(), "", r.cfg.Agents[n], dir, probePrompt, probeSchema, 0)
+		os.RemoveAll(dir)
+		if res.Err != nil {
+			log.Printf("agent %s: probe failed, still cooling: %v", n, res.Err)
+			continue
+		}
+		r.coolMu.Lock()
+		delete(r.cool, n)
+		r.coolMu.Unlock()
+		r.store.ClearCooling(n)
+		log.Printf("agent %s: probe succeeded, cooldown cleared", n)
+	}
 }
 
 // step runs one agent and records it in runs.
