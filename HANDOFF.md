@@ -79,6 +79,7 @@ triage = true
 scan_hours = 24
 ```
 
+- **Backlog** (2026-12-20, James: "intake all issues and identify if they are good or bad, dropping bad ones"): staged issues with no hive-lite verdict are judged once, `backlog_per_tick = 2`, `focus_repos = ["tuna-os/tuna-desktop", "tuna-os/tunaos"]` first. Bad ones close with category (a)-(e) (`hive-lite status` counts them per repo). Spot-check backlog closes in the spoke logs (`triage (backlog)`).
 - **Triage** takes issues with no stage label, stale `stage/040-covered-by-pr` issues and answered `stage/045-needs-decision` issues. Each gets a verdict: ACTIONABLE (with a "Done when"), NEEDS_DECISION (asked once), CLOSE (evidence checked) or SKIP. Verdicts are in SQLite (`triage` table).
 - **Scan** runs on a repo with fewer than 5 actionable issues, once a day, and files up to 3 findings as `stage/010-actionable`. Each finding is filed once, tracked in the `findings` table.
 - `hive-lite status` shows the 24-hour counts.

@@ -16,6 +16,7 @@ import (
 	"html/template"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
@@ -195,14 +196,16 @@ type statusView struct {
 	Cooling    []string          `json:"cooling"`
 	Pauses     []string          `json:"pauses"`
 	Intake     map[string]int    `json:"intake,omitempty"`
-	Jobs       []Job             `json:"jobs"`
-	Beads      []*Bead           `json:"beads"`
-	Runs       []Run             `json:"runs"`
-	API        APIStats          `json:"github_api"`
-	Pipeline   []StageCount      `json:"pipeline"`
-	DoneToday  map[string]int    `json:"done_24h"` // beads that reached merged / closed in the last 24 h
-	Held       map[string]int    `json:"held"`     // open beads of repos not worked now (held or out of the config)
-	Agents     []AgentState      `json:"agents"`
+	// IntakeRepos: every verdict kept, per repo (the backlog's progress).
+	IntakeRepos map[string]map[string]int `json:"intake_repos,omitempty"`
+	Jobs        []Job                     `json:"jobs"`
+	Beads       []*Bead                   `json:"beads"`
+	Runs        []Run                     `json:"runs"`
+	API         APIStats                  `json:"github_api"`
+	Pipeline    []StageCount              `json:"pipeline"`
+	DoneToday   map[string]int            `json:"done_24h"` // beads that reached merged / closed in the last 24 h
+	Held        map[string]int            `json:"held"`     // open beads of repos not worked now (held or out of the config)
+	Agents      []AgentState              `json:"agents"`
 }
 
 // stageLabels name the pipeline stages for people.
@@ -296,6 +299,7 @@ func (a *app) status() statusView {
 		v.Pauses = a.store.Pauses()
 	}
 	v.Intake = a.store.TriageCounts(time.Now().Add(-24 * time.Hour))
+	v.IntakeRepos = a.store.TriageByRepo()
 	return v
 }
 
@@ -373,6 +377,12 @@ func printStatus(v statusView) {
 			}
 		}
 		fmt.Println("\nintake, 24h: " + strings.Join(parts, " · "))
+	}
+	if len(v.IntakeRepos) > 0 {
+		fmt.Println("intake verdicts by repo, all time (close: a done, b duplicate, c obsolete, d unactionable, e low value)")
+		for _, repo := range slices.Sorted(maps.Keys(v.IntakeRepos)) {
+			fmt.Printf("  %-32s %s\n", repo, verdictLine(v.IntakeRepos[repo]))
+		}
 	}
 	printPipeline(v.Pipeline, v.DoneToday)
 	for r, n := range v.Held {
@@ -670,4 +680,26 @@ func waited(d time.Duration) string {
 		days := int(d.Hours()) / 24
 		return fmt.Sprintf("%dd %dh", days, int(d.Hours())-24*days)
 	}
+}
+
+// verdictLine shows one repo's triage verdicts, a CLOSE split by category.
+func verdictLine(m map[string]int) string {
+	var parts []string
+	for _, k := range []string{"ACTIONABLE", "NEEDS_DECISION", "CLOSE", "SKIP", "COVERED", "FAILED"} {
+		if m[k] == 0 {
+			continue
+		}
+		p := fmt.Sprintf("%s %d", strings.ToLower(k), m[k])
+		var cats []string
+		for _, c := range []string{"done", "duplicate", "obsolete", "unactionable", "low_value"} {
+			if n := m[k+"/"+c]; n > 0 {
+				cats = append(cats, fmt.Sprintf("%s %d", closeCategories[c], n))
+			}
+		}
+		if len(cats) > 0 {
+			p += " (" + strings.Join(cats, ", ") + ")"
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, " · ")
 }

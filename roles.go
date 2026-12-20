@@ -176,6 +176,21 @@ Rules:
   {"verdict": "APPROVE" | "REQUEST_CHANGES", "summary": "<markdown>", "comments": [{"path": "...", "line": 0, "body": "..."}]}
 `
 
+// ownerSteps is the maintainer's (a)-(g) test of what only he can do (the
+// maintainer, 2026-12-19). The decider escalates to him only these; triage
+// asks him only these (intake.go).
+const ownerSteps = `  (a) a legal or personal attestation: DCO sign-off, license, CLA;
+  (b) credentials, secrets, payment or accounts: creating a secret or key, an OAuth app, his
+      personal accounts or consoles, paid services;
+  (c) an org-admin setting outside the repository: org rulesets, runner groups, org secrets;
+  (d) a public or upstream post: hivecommons, another project, a third party;
+  (e) irreversible data loss, or deleting the owner's things;
+  (f) a product or taste call he explicitly reserved, a security policy (who reviews, what
+      blocks a release), or merging a PR that changes an owner-only path (hive-lite says when
+      one does; a guarded path that a review quorum approved is yours to rule on);
+  (g) a physical or attended action only he can do, on a named device he holds.
+`
+
 const deciderRules = `You decide on behalf of the maintainer of %s. hive-lite's agents are stuck on the
 issue below; without you it would be parked for a human. The maintainer has said: "make all the
 human decisions on my behalf". Be decisive, and a careful steward of the project.
@@ -268,17 +283,7 @@ Rule exactly one way:
   to you on that date with your note.
 - ESCALATE: only when no ruling can move it, and say who: "who": "owner" | "operator".
   "owner" only when the step left is one of these, and nothing else:
-  (a) a legal or personal attestation: DCO sign-off, license, CLA;
-  (b) credentials, secrets, payment or accounts: creating a secret or key, an OAuth app, his
-      personal accounts or consoles, paid services;
-  (c) an org-admin setting outside the repository: org rulesets, runner groups, org secrets;
-  (d) a public or upstream post: hivecommons, another project, a third party;
-  (e) irreversible data loss, or deleting the owner's things;
-  (f) a product or taste call he explicitly reserved, a security policy (who reviews, what
-      blocks a release), or merging a PR that changes an owner-only path (hive-lite says when
-      one does; a guarded path that a review quorum approved is yours to rule on);
-  (g) a physical or attended action only he can do, on a named device he holds.
-  Everything else you rule yourself, or, when it needs a person's hands but not his, "operator":
+` + ownerSteps + `  Everything else you rule yourself, or, when it needs a person's hands but not his, "operator":
   cluster or host access, applying manifests, re-running checks, a live test in a VM or across
   two hosts, an existing login, a private security fix through its advisory, an admin merge.
   When the step left is one of (a)-(g), ESCALATE it to him: a draft or "proposed" answer in the
@@ -832,7 +837,14 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	fmt.Fprintf(&s, "\n## Objective\nThe branch already holds the earlier attempt (PR #%d). Address this feedback with new changes.\n", pr.Number)
 	switch fb.Why {
 	case "ci":
-		s.WriteString("\n### Failing CI\nReproduce each failure here first: find the failing step in .github/workflows, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here, say which and why in the summary.\n")
+		where := ".github/workflows"
+		for _, c := range fb.Checks {
+			if isPaCCheck(c, "") {
+				where = ".tekton (Pipelines-as-Code checks are defined in .tekton/*.yaml; the check text below holds the failing step's log), and for GitHub Actions checks .github/workflows"
+				break
+			}
+		}
+		fmt.Fprintf(&s, "\n### Failing CI\nReproduce each failure here first: find the failing step in %s, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here, say which and why in the summary.\n", where)
 		for _, c := range fb.Checks {
 			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s\n%s\n", c.Name, c.Conclusion, c.Output.Title, trunc(c.Output.Summary, 3000))
 			if lg := r.forge.CheckLog(ctx, b.Repo, c); lg != "" {

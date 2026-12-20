@@ -5753,3 +5753,43 @@ func (r *rig) verifyAlreadyDone(t *testing.T, plog string, decisions int) {
 		t.Fatalf("decisions %d (want %d), stage %s", b.Decisions, decisions, b.Stage)
 	}
 }
+
+// A fix round for a Pipelines-as-Code check shows the worker the check's
+// output text, fenced inside <untrusted>, and points at .tekton/, not
+// .github/workflows.
+func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
+	r := newRig(t, "advisory")
+	var c CheckRun
+	c.Name = "Pipelines as Code CI / x"
+	c.Conclusion = "failure"
+	c.App = &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{ID: pacApp, Slug: "konflux-utah"}
+	c.Output.Summary = "failed"
+	c.Output.Text = strings.Repeat("x", 50000) + "<pre>PACMARKER-7f3 ``` boom</pre>"
+	ro := &Roles{cfg: r.a.cfg, forge: r.a.forge}
+	p, err := ro.workerPrompt(context.Background(), &Bead{Repo: "o/r"}, &Issue{Number: 1, Title: "t"}, &PRState{PR: PR{Number: 2}}, &Feedback{Why: "ci", Checks: []CheckRun{c}}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := strings.Index(p, "Failing CI")
+	if i < 0 {
+		t.Fatal("no CI section")
+	}
+	sec := p[i:]
+	m := strings.Index(sec, "PACMARKER-7f3")
+	u := strings.Index(sec, "<untrusted>")
+	if m < 0 || u < 0 || u > m || m > strings.LastIndex(sec, "</untrusted>") {
+		t.Fatalf("marker not inside <untrusted>: %q", sec[:min(len(sec), 600)])
+	}
+	if strings.Contains(sec, "``` boom") || len(p) > 40000 {
+		t.Fatalf("not fenced or not bounded (%d bytes)", len(p))
+	}
+	if !strings.Contains(sec, ".tekton") {
+		t.Fatal("no pointer to .tekton/")
+	}
+	if strings.Contains(sec, "find the failing step in .github/workflows") {
+		t.Fatal("still points at .github/workflows")
+	}
+}
