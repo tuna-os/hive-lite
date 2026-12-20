@@ -2565,6 +2565,21 @@ func TestHomeFilesCopied(t *testing.T) {
 	}
 }
 
+// A process agent gets the answer's schema as a file under its HOME, so a CLI
+// that enforces schemas (codex --output-schema) uses hive-lite's keys: codex
+// on the decider eval answered "ruling"/"verdict" instead (2026-12-19).
+func TestProcessAgentGetsSchemaFile(t *testing.T) {
+	home := t.TempDir()
+	schema := json.RawMessage(`{"type":"object","required":["decision"]}`)
+	if err := writeSchema(home, schema); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(home, schemaFile))
+	if err != nil || string(b) != string(schema) {
+		t.Fatalf("schema file: %q %v", b, err)
+	}
+}
+
 // A run's checkout is a worktree of the mirror; the sandbox must mount the
 // mirror, or git fails inside every run ("not a git repository").
 func TestGitCommonDirFindsTheMirror(t *testing.T) {
