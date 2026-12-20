@@ -1073,7 +1073,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			infra = false
 		}
 		if res.Err == nil && d.Decision == "RUN" {
-			why := checkRun(d.Run, wt.Dir, base, pr, r.cfg.Governor.AllowPublish)
+			why := checkRun(d.Run, wt.Dir, base, pr, r.cfg.Governor.AllowPublish, r.cfg.PaC())
 			if b.RunsUsed >= maxRuns {
 				why = fmt.Sprintf("this item has had its %d runs; rule on what they showed", maxRuns)
 			}

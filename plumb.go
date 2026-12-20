@@ -68,23 +68,22 @@ var (
 )
 
 const (
-	pacApp     = 6177391 // the GitHub app behind Pipelines-as-Code checks (konflux-utah)
-	pacPrefix  = "Pipelines as Code CI / "
-	maxRuns    = 2 // RUNs an item may have before a person (they use no ruling)
-	plumbPoll  = 5 * time.Minute
-	plumbStart = 30 * time.Minute // a dispatch must start a run by then
-	plumbWait  = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
+	defaultPaCPrefix = "Pipelines as Code CI / "
+	maxRuns          = 2 // RUNs an item may have before a person (they use no ruling)
+	plumbPoll        = 5 * time.Minute
+	plumbStart       = 30 * time.Minute // a dispatch must start a run by then
+	plumbWait        = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
 )
 
 // checkRun refuses a RUN that is not safe and sound: the workflow exists, the
 // ref is the default branch or the PR's head, and a dispatch publishes
 // nothing (publishing needs a person). It fills in a missing ref.
-func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) string {
+func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, pac pacConf) string {
 	if spec == nil {
 		return `RUN needs "run"`
 	}
-	if isPaC(spec.Workflow) {
-		return checkPaC(spec, dir, pr)
+	if isPaC(spec.Workflow, pac.Prefix) {
+		return checkPaC(spec, dir, pr, pac.Prefix)
 	}
 	if !workflowFileRE.MatchString(spec.Workflow) {
 		return fmt.Sprintf("workflow %q is not a file name in .github/workflows", spec.Workflow)
@@ -154,14 +153,14 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) s
 }
 
 // isPaC: the target is a Pipelines-as-Code pipeline, re-run by a "/retest" comment.
-func isPaC(w string) bool {
-	return strings.HasPrefix(w, ".tekton/") || strings.HasPrefix(w, pacPrefix)
+func isPaC(w, prefix string) bool {
+	return strings.HasPrefix(w, ".tekton/") || strings.HasPrefix(w, prefix)
 }
 
 // pacCheck is the check name a PaC target stands for ("" when the pipeline's
 // name cannot be read: /retest then re-runs them all).
-func pacCheck(w, dir string) string {
-	if n, ok := strings.CutPrefix(w, pacPrefix); ok {
+func pacCheck(w, dir, prefix string) string {
+	if n, ok := strings.CutPrefix(w, prefix); ok {
 		return n
 	}
 	src, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(w)))
@@ -174,7 +173,7 @@ func pacCheck(w, dir string) string {
 	return ""
 }
 
-func checkPaC(spec *RunSpec, dir string, pr *PRState) string {
+func checkPaC(spec *RunSpec, dir string, pr *PRState, prefix string) string {
 	if pr == nil {
 		return "a Pipelines-as-Code check is re-run on a PR; this item has none"
 	}
@@ -189,15 +188,30 @@ func checkPaC(spec *RunSpec, dir string, pr *PRState) string {
 	if spec.Dispatch || spec.Rerun || len(spec.Inputs) > 0 {
 		return "a Pipelines-as-Code check is re-run by a /retest comment: no dispatch, rerun or inputs"
 	}
-	spec.Ref, spec.Check = pr.Head.Ref, pacCheck(spec.Workflow, dir)
+	spec.Ref, spec.Check = pr.Head.Ref, pacCheck(spec.Workflow, dir, prefix)
 	return ""
 }
 
-func isPaCCheck(c CheckRun, name string) bool {
-	if name != "" {
-		return c.Name == pacPrefix+name
+// pacConf says which checks are Pipelines-as-Code's: the app that posts them
+// (0: none, match by name prefix only) and the prefix of their names.
+type pacConf struct {
+	AppID  int64
+	Prefix string
+}
+
+func (c *Config) PaC() pacConf {
+	p := pacConf{c.Forge.PaCAppID, c.Forge.PaCCheckPrefix}
+	if p.Prefix == "" {
+		p.Prefix = defaultPaCPrefix
 	}
-	return (c.App != nil && c.App.ID == pacApp) || strings.HasPrefix(c.Name, pacPrefix)
+	return p
+}
+
+func isPaCCheck(c CheckRun, name string, pac pacConf) bool {
+	if name != "" {
+		return c.Name == pac.Prefix+name
+	}
+	return (pac.AppID != 0 && c.App != nil && c.App.ID == pac.AppID) || strings.HasPrefix(c.Name, pac.Prefix)
 }
 
 func falsy(v string) bool {
@@ -405,7 +419,7 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 // startRun carries out a RUN ruling.
 func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix()}
-	if isPaC(p.Workflow) {
+	if isPaC(p.Workflow, g.cfg.PaC().Prefix) {
 		return g.startPaC(ctx, b, d, p)
 	}
 	if p.Rerun {
@@ -445,7 +459,7 @@ func (g *Governor) startPaC(ctx context.Context, b *Bead, d *Decision, p plumbin
 		return err
 	}
 	for _, c := range runs {
-		if isPaCCheck(c, p.Check) && c.ID > p.MinID {
+		if isPaCCheck(c, p.Check, g.cfg.PaC()) && c.ID > p.MinID {
 			p.MinID = c.ID
 		}
 	}
@@ -473,7 +487,7 @@ func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) string {
 	age := time.Since(time.Unix(p.Since, 0))
 	var mine []CheckRun
 	for _, c := range latestRuns(runs) {
-		if isPaCCheck(c, p.Check) && c.ID > p.MinID {
+		if isPaCCheck(c, p.Check, g.cfg.PaC()) && c.ID > p.MinID {
 			mine = append(mine, c)
 		}
 	}
