@@ -445,6 +445,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
 		case "matrix-no-lint-red": // the required check never reports; another check the PR broke failed
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
+		case "pac-cancelled": // the cluster cancelled a Pipelines-as-Code run
+			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "cancelled"})
+		case "pac-evicted": // a run the cluster timed out before it tested anything
+			c := CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"}
+			c.Output.Text = "PipelineRun tunaos-lint-x7 failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"
+			runs = append(runs, c)
 		case "pac-old": // a failed Pipelines-as-Code check
 			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
 		case "pac-new": // its re-run, started by /retest
@@ -5832,4 +5838,48 @@ func (s *syncBuf) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.b.String()
+}
+
+// A Pipelines-as-Code check the cluster cancelled or timed out tested
+// nothing: hive-lite posts /retest once per head instead of a fix round
+// (24 items got no-change fix rounds for it on 2026-12-20, most then
+// escalated). A second infra failure on the head goes to the decider; a
+// real PaC failure still gets a fix round.
+func TestPaCInfraFailureRetestsOncePerHead(t *testing.T) {
+	for _, state := range []string{"pac-cancelled", "pac-evicted"} {
+		t.Run(state, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			r.fk.syncHeads(t, r.remote, state)
+			pr := r.fk.onlyPR().Number
+			r.tick(t)
+			if got := comments(r, pr); strings.Count(got, "/retest tunaos-lint") != 1 {
+				t.Fatalf("want one /retest on the PR, got %q", got)
+			}
+			if b := r.bead(t, 8); b.Retries != 0 || b.Stage == StFixing || b.Decisions != 0 {
+				t.Fatalf("an infra failure spent a fix round or a ruling: %+v", b)
+			}
+			r.tick(t) // the re-run ended the same way: the decider, not a second /retest
+			if got := comments(r, pr); strings.Count(got, "/retest") != 1 {
+				t.Fatalf("re-ran twice on one head: %q", got)
+			}
+			if b := r.bead(t, 8); b.Retries != 0 || b.Decisions != 1 {
+				t.Fatalf("a second infra failure was not ruled on: %+v", b)
+			}
+		})
+	}
+	t.Run("real failure", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "pac-old")
+		r.tick(t)
+		if got := comments(r, r.fk.onlyPR().Number); strings.Contains(got, "/retest") {
+			t.Fatalf("re-ran a real failure: %q", got)
+		}
+		if b := r.bead(t, 8); b.Retries != 1 {
+			t.Fatalf("a real PaC failure got no fix round: %+v", b)
+		}
+	})
 }
