@@ -812,6 +812,10 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	case "ci":
 		s.WriteString("\n### Failing CI\nReproduce each failure here first: find the failing step in .github/workflows, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here, say which and why in the summary.\n")
 		for _, c := range fb.Checks {
+			if pacNeverRan(c) {
+				fmt.Fprintf(&s, "\nNote: %s was %s", c.Name, neverRanNote)
+				s.WriteString(": do not treat it as a failure of the change.\n")
+			}
 			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s\n%s\n", c.Name, c.Conclusion, c.Output.Title, trunc(c.Output.Summary, 3000))
 			if lg := r.forge.CheckLog(ctx, b.Repo, c); lg != "" {
 				fmt.Fprintf(&s, "\nLog tail:\n```\n%s\n```\n", fence(lg))
@@ -1510,6 +1514,9 @@ func ciNote(ci CI) string {
 				break
 			}
 			fmt.Fprintf(&s, "\n- %s: %s", c.Name, firstNonEmpty(c.Conclusion, c.Status))
+			if pacNeverRan(c) {
+				s.WriteString(" (never ran: " + neverRanNote + ")")
+			}
 		}
 	}
 	s.WriteString("\n")
@@ -1531,6 +1538,9 @@ func notPassedNote(runs []CheckRun) string {
 		}
 		n++
 		fmt.Fprintf(&s, "\n- %s: %s", c.Name, firstNonEmpty(c.Conclusion, c.Status))
+		if pacNeverRan(c) {
+			s.WriteString(" (never ran: " + neverRanNote + ")")
+		}
 	}
 	if n == 0 {
 		return ""

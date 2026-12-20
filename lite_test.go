@@ -428,6 +428,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
 		case "pac-old": // a failed Pipelines-as-Code check
 			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
+		case "pac-timeout": // a PipelineRun that timed out in the queue: no step ever started
+			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / hive-lite-test", Status: "completed", Conclusion: "failure",
+				Output: struct {
+					Title   string `json:"title"`
+					Summary string `json:"summary"`
+				}{"Failed", "PipelineRun hive-lite-test-qwj8x failed: PipelineRunTimeout. TaskRun test was cancelled."}})
 		case "pac-new": // its re-run, started by /retest
 			runs = append(runs, CheckRun{ID: 9, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
@@ -5481,5 +5487,56 @@ func TestDeciderRulesKeepTheOwnersQueueNarrow(t *testing.T) {
 	}
 	if !strings.Contains(string(deciderSchema), `"who"`) {
 		t.Error("the schema has no who")
+	}
+}
+
+// hive-lite#104: a PaC run that timed out before any step started tested
+// nothing. It is re-run with /retest, a bounded number of times, without a
+// fix round or a RUN, then reported to the decider as infrastructure.
+func TestPaCTimeoutBeforeAnyStepIsInfrastructure(t *testing.T) {
+	if pacNeverRan(CheckRun{Name: "Pipelines as Code CI / x", Status: "completed", Conclusion: "failure"}) {
+		t.Fatal("a plain failure counts as never ran")
+	}
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pac-timeout")
+	r.tick(t)
+	b := r.bead(t, 8)
+	if n := strings.Count(comments(r, b.PR), "/retest"); n != 1 || b.Retries != 0 || b.RunsUsed != 0 || b.Stage == StFixing {
+		t.Fatalf("first timeout: %d /retest, bead %+v", n, b)
+	}
+	r.tick(t) // no new check yet: wait, no second /retest
+	if n := strings.Count(comments(r, b.PR), "/retest"); n != 1 {
+		t.Fatalf("%d /retest while waiting", n)
+	}
+	// the re-run timed out too (a newer check id)
+	for i := 2; i <= maxInfraRetests; i++ {
+		b = r.bead(t, 8)
+		n, _, _, _ := parseInfraMark(b.CIHandledSHA, b.HeadSHA)
+		b.CIHandledSHA = infraMark(b.HeadSHA, n, 1) // the failed check (id 5) is newer than the one seen at the last /retest
+		r.a.store.Save(b)
+		r.tick(t)
+	}
+	b = r.bead(t, 8)
+	if n := strings.Count(comments(r, b.PR), "/retest"); n != maxInfraRetests || b.Retries != 0 || b.RunsUsed != 0 {
+		t.Fatalf("after retries: %d /retest, bead %+v", n, b)
+	}
+	b.CIHandledSHA = infraMark(b.HeadSHA, maxInfraRetests, 1)
+	r.a.store.Save(b)
+	r.tick(t)
+	b = r.bead(t, 8)
+	if b.Retries != 0 || b.Decisions != 1 || b.CIHandledSHA != b.HeadSHA {
+		t.Fatalf("not reported as infrastructure: %+v", b)
+	}
+	if n := strings.Count(comments(r, b.PR), "/retest"); n != maxInfraRetests {
+		t.Fatalf("%d /retest, want %d", n, maxInfraRetests)
+	}
+	if note := notPassedNote([]CheckRun{{Name: "Pipelines as Code CI / hive-lite-test", Status: "completed", Conclusion: "failure",
+		Output: struct {
+			Title   string `json:"title"`
+			Summary string `json:"summary"`
+		}{"Failed", "PipelineRunTimeout"}}}); !strings.Contains(note, "never ran") {
+		t.Fatalf("decider note: %s", note)
 	}
 }

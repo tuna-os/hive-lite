@@ -680,3 +680,87 @@ func runCancelledOnly(jobs []runJob) bool {
 	}
 	return false
 }
+
+// maxInfraRetests bounds the /retest comments hive-lite posts for one head
+// whose PaC check never ran.
+const maxInfraRetests = 2
+
+var (
+	pacTimeoutRE = regexp.MustCompile(`(?i)PipelineRunTimeout|timed out|timeout|cancel`)
+	// evidence that a step of some task started: a step container, a log
+	// snippet or an exit code.
+	pacStepRE = regexp.MustCompile(`(?i)\bstep-[\w-]+|failure snippet|exit code|exited with|\blog tail\b`)
+)
+
+// pacNeverRan: a failed Pipelines-as-Code check whose PipelineRun timed out
+// or was cancelled before any step started (it waited out its timeout in the
+// queue). It tested nothing: infrastructure, not a failing change.
+func pacNeverRan(c CheckRun) bool {
+	if c.Status != "completed" || (c.Conclusion != "failure" && c.Conclusion != "timed_out" && c.Conclusion != "cancelled") {
+		return false
+	}
+	if !isPaCCheck(c, "") {
+		return false
+	}
+	text := c.Output.Title + "\n" + c.Output.Summary
+	return pacTimeoutRE.MatchString(text) && !pacStepRE.MatchString(text)
+}
+
+// neverRan: every failed check is one that never ran.
+func neverRan(failed []CheckRun) bool {
+	for _, c := range failed {
+		if !pacNeverRan(c) {
+			return false
+		}
+	}
+	return len(failed) > 0
+}
+
+const neverRanNote = "it timed out or was cancelled before any step started, so it never ran: infrastructure, not a test failure"
+
+// infraMark records n /retest comments on a head; id is the newest failed
+// check seen then and at the time they were posted.
+func infraMark(sha string, n int, id int64) string {
+	return fmt.Sprintf("pacretest:%d:%d:%d@%s", n, id, time.Now().Unix(), sha)
+}
+
+func parseInfraMark(mark, sha string) (n int, id, at int64, ok bool) {
+	rest, found := strings.CutSuffix(mark, "@"+sha)
+	if !found {
+		return
+	}
+	k, err := fmt.Sscanf(rest, "pacretest:%d:%d:%d", &n, &id, &at)
+	return n, id, at, err == nil && k == 3
+}
+
+// retestInfra handles failed checks that never ran: it re-runs them with
+// /retest, spending no RUN and no fix round, at most maxInfraRetests times
+// per head. It reports whether it acted (or is waiting for the re-run).
+// Past the bound it returns a reason to report the checks as infrastructure.
+func (g *Governor) retestInfra(ctx context.Context, b *Bead, pr *PRState, failed []CheckRun) (acted bool, exhausted string) {
+	var newest int64
+	for _, c := range failed {
+		newest = max(newest, c.ID)
+	}
+	n, id, at, ok := parseInfraMark(b.CIHandledSHA, pr.Head.SHA)
+	if ok && newest <= id && time.Since(time.Unix(at, 0)) < plumbStart {
+		return true, "" // the /retest has not produced a new check yet
+	}
+	if !ok {
+		n = 0
+	}
+	if n >= maxInfraRetests {
+		var names []string
+		for _, c := range failed {
+			names = append(names, c.Name)
+		}
+		return false, fmt.Sprintf("CI infrastructure: %s %s; hive-lite re-ran it %d times with /retest and it still never ran", strings.Join(names, ", "), neverRanNote, n)
+	}
+	if err := g.forge.Comment(ctx, "", b.Repo, b.PR, "/retest"); err != nil {
+		log.Printf("%s: /retest: %v", b.ID, err)
+		return false, ""
+	}
+	b.CIHandledSHA = infraMark(pr.Head.SHA, n+1, newest)
+	log.Printf("%s: PR #%d: PaC check never ran: /retest %d of %d", b.ID, pr.Number, n+1, maxInfraRetests)
+	return true, ""
+}

@@ -605,6 +605,19 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 					return candidate{}, false
 				}
 			}
+			if neverRan(ci.Failed) {
+				// a PaC run that timed out before any step started tested
+				// nothing: re-run it, no RUN and no fix round
+				acted, why := g.retestInfra(ctx, b, pr, ci.Failed)
+				if acted {
+					b.Stage = StPROpen
+					return candidate{}, false
+				}
+				if why != "" {
+					b.CIHandledSHA = pr.Head.SHA // reported once; not again for this head
+					return g.park(ctx, b, is, pr, why)
+				}
+			}
 			return fix(&Feedback{Why: "ci", Checks: ci.Failed})
 		}
 		return candidate{}, false
