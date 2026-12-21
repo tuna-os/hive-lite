@@ -6384,6 +6384,35 @@ func TestTrimCleanupKeepsEarlierExactMatch(t *testing.T) {
 	}
 }
 
+// The runner may fold a cleanup section in a log group, or head it with the
+// post step's name.
+func TestTrimCleanupHeaderForms(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	cause := ts + "build\n" + ts + "##[error]Process completed with exit code 1."
+	for _, h := range []string{
+		"Post job cleanup.",
+		"##[group]Post job cleanup.",
+		"Post Run actions/checkout@v4",
+		"##[group]Post Run actions/checkout@v4",
+		"##[group]Post Run ./.github/actions/setup",
+	} {
+		if got := trimCleanup(cause + "\n" + ts + h + "\n" + ts + "[command]/usr/bin/git version\n"); got != cause {
+			t.Errorf("header %q: got %q", h, got)
+		}
+	}
+	for _, l := range []string{
+		"Post Run summary: 3 failed",
+		"Post Run hooks failed in a/b",
+		"see Post Run actions/checkout@v4",
+		"##[group]Run actions/checkout@v4",
+	} {
+		in := ts + "build\n" + ts + l + "\n" + ts + "cause"
+		if got := trimCleanup(in); got != in {
+			t.Errorf("output line %q was taken for a header: got %q", l, got)
+		}
+	}
+}
+
 // Each action with a post step (checkout, buildx, cache) prints its own
 // "Post job cleanup." header: all of them go, not only the last.
 func TestJobLogDropsEveryPostStep(t *testing.T) {

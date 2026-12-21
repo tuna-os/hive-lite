@@ -657,11 +657,17 @@ func boundedAnnotationText(annotations string, budget int) string {
 	return prefix + marker
 }
 
+// postStepRE matches the line that opens a post step's output: "Post job
+// cleanup." or "Post Run <action>", either of them in a log group or not. An
+// action reference has a slash and no space, which build output that only
+// starts with "Post Run" does not.
+var postStepRE = regexp.MustCompile(`^(?:##\[group\])?(?:Post job cleanup\.|Post Run [^\s/]+/\S+)$`)
+
 // trimCleanup drops the post-job steps at the end of a job log, so a tail of
-// it reaches the failing step. The runner prints a plain "Post job cleanup."
-// header for every action with a post step, so the cut is at the first header
-// after the last ##[error] line: a build that prints the same words before it
-// fails keeps its error.
+// it reaches the failing step. The runner prints a header (postStepRE) for
+// every action with a post step, so the cut is at the first one after the last
+// ##[error] line: a build that prints the same words before it fails keeps its
+// error.
 func trimCleanup(log string) string {
 	lines := strings.Split(log, "\n")
 	cut := -1
@@ -669,7 +675,7 @@ func trimCleanup(log string) string {
 		t := strings.TrimSpace(stripTS(l))
 		if strings.HasPrefix(t, "##[error]") {
 			cut = -1
-		} else if cut < 0 && t == "Post job cleanup." {
+		} else if cut < 0 && postStepRE.MatchString(t) {
 			cut = i
 		}
 	}
