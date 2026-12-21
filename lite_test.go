@@ -4018,6 +4018,128 @@ func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	}
 }
 
+func TestGreenRunRefreshesRunBudget(t *testing.T) {
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","inputs":{"publish":"false"},"dispatch":true},"rationale":"Measure it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+run))
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".github", "workflows", "check.yml"), []byte("on:\n  workflow_dispatch:\n    inputs:\n      publish:\n        default: 'true'\njobs: {}\n"), 0o644)
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "wf")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	issue := &Issue{Number: 7, Title: "Measure it", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.fk.issues[7] = issue
+	r.tick(t)
+	b := r.bead(t, 7)
+	r.fk.runs = []WorkflowRun{{ID: 77, Status: "completed", Conclusion: "success", HTMLURL: "https://example/run"}}
+	p, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true,
+		Inputs: map[string]string{"publish": "false"}}, Since: time.Now().Unix(), RunID: 77})
+	b.RunsUsed, b.RunsTotal, b.Plumb, b.Stage, b.BackoffUntil = maxRuns, maxRuns, string(p), StNeedsHuman, 0
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.a.gov.followRun(context.Background(), b, issue, nil); !ok {
+		t.Fatal("finished green RUN did not return to the decider")
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Plumb == "" || b.RunsUsed != 1 || b.RunsTotal != maxRuns+1 || b.Escalated ||
+		!strings.Contains(strings.Join(r.fk.writes, "\n"), "POST /actions/workflows/check.yml/dispatches") {
+		t.Fatalf("green run did not refresh the budget for a follow-up RUN: %+v", b)
+	}
+	b.RunsTotal = 1
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	complete := func(id int64, workflow, conclusion string, used int) {
+		t.Helper()
+		spec := RunSpec{Workflow: workflow, Ref: "main", Dispatch: true, Inputs: map[string]string{"publish": "false"}}
+		run := WorkflowRun{ID: id, Status: "completed", Conclusion: conclusion, HTMLURL: "https://example/run"}
+		r.fk.runs = []WorkflowRun{run}
+		p, _ := json.Marshal(plumbing{RunSpec: spec, Since: time.Now().Unix(), RunID: id})
+		b.RunsUsed, b.RunsTotal, b.Plumb, b.Stage, b.BackoffUntil = used, b.RunsTotal+1, string(p), StNeedsHuman, 0
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := r.a.gov.followRun(context.Background(), b, issue, nil); !ok {
+			t.Fatalf("run %d did not return to the decider", id)
+		}
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		b = r.bead(t, 7)
+	}
+	complete(78, "different.yml", "timed_out", 1)
+	if b.RunsUsed != 1 {
+		t.Fatalf("timed-out RUN refreshed the failure budget: %+v", b)
+	}
+	complete(79, "startup.yml", "startup_failure", 1)
+	if b.RunsUsed != 1 {
+		t.Fatalf("startup-failed RUN refreshed the failure budget: %+v", b)
+	}
+	noStart := plumbing{RunSpec: RunSpec{Workflow: "not-started.yml", Ref: "main", Dispatch: true,
+		Inputs: map[string]string{"publish": "false"}},
+		Since: time.Now().Add(-plumbStart - time.Minute).Unix()}
+	r.fk.runs = nil
+	p, _ = json.Marshal(noStart)
+	b.RunsUsed, b.RunsTotal, b.Plumb = 2, b.RunsTotal+1, string(p)
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.a.gov.followRun(context.Background(), b, issue, nil); !ok || b.RunsUsed != 2 {
+		t.Fatalf("dispatch that started no run refreshed the failure budget: %+v", b)
+	}
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	complete(80, "not-started.yml", "success", 2)
+	if b.RunsUsed != 2 {
+		t.Fatalf("repeated identical RUN spec refreshed the failure budget: %+v", b)
+	}
+	if _, err := r.a.roles.Decide(context.Background(), b, issue, nil); err == nil ||
+		!strings.Contains(err.Error(), "2 RUNs in this failure streak") {
+		t.Fatalf("third RUN with the same spec was not refused: %v", err)
+	}
+	b.RunsUsed, b.RunsTotal = 0, maxRunAttempts
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.roles.Decide(context.Background(), b, issue, nil); err == nil ||
+		!strings.Contains(err.Error(), "6 total RUNs") {
+		t.Fatalf("per-item RUN loop guard did not refuse another RUN: %v", err)
+	}
+}
+
+func TestRunConclusionFailureClassification(t *testing.T) {
+	for conclusion, wantFailed := range map[string]bool{
+		"success":         false,
+		"cancelled":       false,
+		"failure":         true,
+		"timed_out":       true,
+		"startup_failure": true,
+		"neutral":         true,
+		"":                true,
+	} {
+		if got := runConclusionFailed(conclusion); got != wantFailed {
+			t.Errorf("runConclusionFailed(%q) = %t, want %t", conclusion, got, wantFailed)
+		}
+	}
+}
+
+func TestFailedRunDispatchConsumesRunBudget(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_NOCHANGE=1")
+	b := &Bead{ID: beadID("missing/repo", 7), Repo: "missing/repo", Issue: 7, Stage: StNeedsHuman}
+	d := &Decision{Decision: "RUN", Run: &RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true}, RunID: "test"}
+	if err := r.a.gov.applyDecision(context.Background(), b, &Issue{Number: 7}, nil, d); err == nil {
+		t.Fatal("dispatch to a missing repository succeeded")
+	}
+	if b.RunsUsed != 1 || b.RunsTotal != 1 {
+		t.Fatalf("failed dispatch did not consume the RUN guard: %+v", b)
+	}
+}
+
 // A RUN that publishes, or runs on a ref other than main or the PR's
 // head, is refused before anything is dispatched.
 func TestRunThatPublishesIsRefused(t *testing.T) {
@@ -4344,7 +4466,8 @@ func TestRunWaitTakesTheRunInProgress(t *testing.T) {
 
 // gtk-office-suite#3041: a RUN was the item's third and last ruling, so the
 // run's result went to a person instead of back to the decider. A RUN only
-// gathers facts: it uses no ruling, and an item gets at most two.
+// gathers facts: it uses no ruling, and an item gets at most two failing
+// RUNs per streak (with a separate six-RUN total loop guard).
 func TestRunUsesNoRuling(t *testing.T) {
 	run := `{"decision":"RUN","run":{"workflow":"check.yml","dispatch":false},"rationale":"Measure it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+run))
@@ -4362,7 +4485,7 @@ func TestRunUsesNoRuling(t *testing.T) {
 	r.a.store.Save(b)
 	finish := func() {
 		r.fk.mu.Lock()
-		r.fk.runs = []WorkflowRun{{ID: int64(900 + len(r.fk.writes)), Status: "completed", Conclusion: "success", CreatedAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339)}}
+		r.fk.runs = []WorkflowRun{{ID: int64(900 + len(r.fk.writes)), Status: "completed", Conclusion: "failure", CreatedAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339)}}
 		r.fk.mu.Unlock()
 	}
 	r.clearBackoff(t)
@@ -4376,7 +4499,7 @@ func TestRunUsesNoRuling(t *testing.T) {
 		r.tick(t) // the result goes back to the decider, which asks for another run
 	}
 	b = r.bead(t, 7)
-	if b.RunsUsed != maxRuns || !strings.Contains(b.LastError, "run refused: this item has had its 2 runs") {
+	if b.RunsUsed != maxRuns || b.RunsTotal != maxRuns || !strings.Contains(b.LastError, "run refused: this item has had its 2 RUNs in this failure streak") {
 		t.Fatalf("want two RUNs then a refusal: %+v", b)
 	}
 }
@@ -5320,7 +5443,7 @@ func TestWaitUntilWithOpenPRAndMigration(t *testing.T) {
 	}
 	defer st.Close()
 	mb, err := st.Bead("o/r#1")
-	if err != nil || mb == nil || mb.RunsUsed != 2 {
+	if err != nil || mb == nil || mb.RunsUsed != 2 || mb.RunsTotal != 2 {
 		t.Fatalf("migrated bead: %+v %v", mb, err)
 	}
 	mb.Stage, mb.WaitUntil, mb.WaitThen = StWaiting, time.Now().Add(time.Hour).Unix(), "check later"
@@ -6086,7 +6209,7 @@ func TestDeciderToldRunCap(t *testing.T) {
 	if p := prompt(maxRuns); !strings.Contains(p, "RUNs used: 2 of 2") || !strings.Contains(p, "No RUNs remain") {
 		t.Fatalf("spent prompt:\n%s", p)
 	}
-	if !strings.Contains(deciderRules, "at most 2 RUNs") {
+	if !strings.Contains(deciderRules, "At most 2 RUNs that fail") || !strings.Contains(deciderRules, "6 RUNs total") {
 		t.Fatal("deciderRules omits the RUN cap")
 	}
 }
@@ -6164,13 +6287,15 @@ func TestMergedOpenFreshBudgetIsBounded(t *testing.T) {
 	}
 	b.Decisions = r.a.cfg.Governor.MaxDecisions
 	b.MergedOpenRounds = maxMergedOpenRounds
+	b.RunsUsed, b.RunsTotal = maxRuns, 4
 	r.a.store.Save(b)
 	for i := 0; i < 2; i++ {
 		r.tick(t)
 		r.clearBackoff(t)
 	}
 	b = r.bead(t, 7)
-	if b.Stage != StNeedsHuman || !b.Escalated || b.MergedOpenRounds != maxMergedOpenRounds {
+	if b.Stage != StNeedsHuman || !b.Escalated || b.MergedOpenRounds != maxMergedOpenRounds ||
+		b.RunsUsed != 0 || b.RunsTotal != 4 {
 		t.Fatalf("loop not bounded: %+v", b)
 	}
 }
@@ -6332,11 +6457,11 @@ func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
 	if !p.PaC || p.MinID != 5 {
 		t.Fatalf("plumbing %+v", p)
 	}
-	if res := r.a.gov.followPaC(ctx, b, p); res != "" {
+	if res, _ := r.a.gov.followPaC(ctx, b, p); res != "" {
 		t.Fatalf("the old failed check ended the wait: %s", res)
 	}
 	r.fk.checks[pr.Head.SHA] = "pac-new"
-	if res := r.a.gov.followPaC(ctx, b, p); !strings.Contains(res, "tunaos-lint: completed success") {
+	if res, failed := r.a.gov.followPaC(ctx, b, p); !strings.Contains(res, "tunaos-lint: completed success") || failed {
 		t.Fatalf("the re-run's result: %q", res)
 	}
 }

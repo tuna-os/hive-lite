@@ -70,11 +70,22 @@ var (
 
 const (
 	defaultPaCPrefix = "Pipelines as Code CI / "
-	maxRuns          = 2 // RUNs an item may have before a person (they use no ruling)
+	maxRuns          = 2 // RUNs whose result fails before a fresh budget is needed
+	maxRunAttempts   = 6 // per-item loop guard, including green and infrastructure-ended runs
 	plumbPoll        = 5 * time.Minute
 	plumbStart       = 30 * time.Minute // a dispatch must start a run by then
 	plumbWait        = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
 )
+
+func runConclusionFailed(conclusion string) bool {
+	// Unknown conclusions, timeouts and startup failures must not refresh it.
+	return conclusion != "success" && conclusion != "cancelled"
+}
+
+func runSpecKey(spec RunSpec) string {
+	b, _ := json.Marshal(spec)
+	return string(b)
+}
 
 // checkRun refuses a RUN that is not safe and sound: the workflow exists, the
 // ref is the default branch or the PR's head, and a dispatch publishes
@@ -505,10 +516,10 @@ func (g *Governor) startPaC(ctx context.Context, b *Bead, d *Decision, p plumbin
 
 // followPaC is the result of the re-run once its checks finish ("" while it
 // is still going).
-func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) string {
+func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) (string, bool) {
 	runs, err := g.forge.CheckRuns(ctx, b.Repo, p.SHA)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	age := time.Since(time.Unix(p.Since, 0))
 	var mine []CheckRun
@@ -519,15 +530,19 @@ func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) string {
 	}
 	if len(mine) == 0 {
 		if age > plumbStart {
-			return fmt.Sprintf("the /retest of %s started no check within %s.", p.Workflow, plumbStart)
+			return fmt.Sprintf("the /retest of %s started no check within %s.", p.Workflow, plumbStart), true
 		}
-		return ""
+		return "", false
 	}
 	var s strings.Builder
 	done := true
+	failed := false
 	for _, c := range mine {
 		if c.Status != "completed" {
 			done = false
+		}
+		if c.Status == "completed" && runConclusionFailed(c.Conclusion) {
+			failed = true
 		}
 		fmt.Fprintf(&s, "\n- %s: %s %s", c.Name, c.Status, c.Conclusion)
 		if c.Status == "completed" && c.Conclusion != "success" && c.Output.Summary != "" {
@@ -536,11 +551,11 @@ func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) string {
 	}
 	if !done {
 		if age <= plumbWait {
-			return ""
+			return "", false
 		}
-		return fmt.Sprintf("the re-run of %s did not finish within %s.%s", p.Workflow, plumbWait, s.String())
+		return fmt.Sprintf("the re-run of %s did not finish within %s.%s", p.Workflow, plumbWait, s.String()), true
 	}
-	return "the re-run of " + p.Workflow + " finished:" + s.String()
+	return "the re-run of " + p.Workflow + " finished:" + s.String(), failed
 }
 
 // followRun watches a bead's RUN; once the run is over (or never came), the
@@ -557,8 +572,9 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 	}
 	age := time.Since(time.Unix(p.Since, 0))
 	result := ""
+	failed := false
 	if p.PaC {
-		if result = g.followPaC(ctx, b, p); result == "" {
+		if result, failed = g.followPaC(ctx, b, p); result == "" {
 			return candidate{}, false
 		}
 		g.status(ctx, "", b, fmt.Sprintf("🐝 hive-lite: the `%s` re-run the decider asked for finished. The decider rules again with its result.", p.Workflow), "the decider rules again with its result.")
@@ -573,8 +589,10 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 			b.Plumb = string(j)
 		case p.Dispatch && age > plumbStart:
 			result = fmt.Sprintf("the dispatch of %s on %s started no run within %s.", p.Workflow, p.Ref, plumbStart)
+			failed = true
 		case age > plumbWait:
 			result = fmt.Sprintf("no run of %s on %s started within %s.", p.Workflow, p.Ref, plumbWait)
+			failed = true
 		default:
 			return candidate{}, false
 		}
@@ -589,14 +607,22 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 				return candidate{}, false
 			}
 			result = fmt.Sprintf("run %d (%s) of %s did not finish within %s.", run.ID, run.HTMLURL, p.Workflow, plumbWait)
+			failed = true
 		} else {
 			result = g.forge.RunReport(ctx, b.Repo, run)
+			failed = runConclusionFailed(run.Conclusion)
 			g.status(ctx, "", b, fmt.Sprintf("🐝 hive-lite: the `%s` run the decider asked for finished: **%s** (%s). The decider rules again with its result.", p.Workflow, run.Conclusion, run.HTMLURL), "the decider rules again with its result.")
 		}
 	}
 	why := fmt.Sprintf("the %s run you asked for (RUN on %s): %s", p.Workflow, p.Ref, result)
 	log.Printf("%s: RUN %s done: %s", b.ID, p.Workflow, firstLine(result))
 	b.Plumb, b.BackoffUntil = "", 0
+	specKey := runSpecKey(p.RunSpec)
+	repeatedSpec := specKey != "" && specKey == b.RunsLastSpec
+	if !failed && !repeatedSpec {
+		b.RunsUsed = 0
+	}
+	b.RunsLastSpec = specKey
 	if b.Decisions >= g.cfg.Governor.MaxDecisions {
 		g.escalate(ctx, b, why)
 		return candidate{}, false

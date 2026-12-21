@@ -480,7 +480,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// to do, so start again. The grace keeps an issue list read just
 		// before our own close from restarting it.
 		log.Printf("%s: reopened: starting again", b.ID)
-		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable}
+		totalRuns := b.RunsTotal
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns}
 	}
 	if b.Stage == StMerged && !needsHuman && b.PR != 0 {
 		// The PR merged but the issue is still open (a partial PR, or one
@@ -504,15 +505,17 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// merge, still open, rule must reach a person in the end.
 			if b.MergedOpenRounds < maxMergedOpenRounds {
 				b.MergedOpenRounds++
-				b.Decisions, b.RunsUsed, b.Retries = 0, 0, 0
+				b.Decisions, b.Retries = 0, 0
 			}
+			b.RunsUsed, b.RunsLastSpec = 0, ""
 			b.PR, b.HeadSHA = 0, ""
 			b.Direction, b.DirectionPending = "", false
 			return g.park(ctx, b, is, nil, fmt.Sprintf("PR #%d merged and the issue is still open: is anything left to do (DIRECT), something to run or wait for, or is it done (CLOSE_ISSUE)?", merged))
 		}
 		log.Printf("%s: PR #%d merged and the issue is still open: next part", b.ID, b.PR)
+		totalRuns := b.RunsTotal
 		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue,
-			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR)}
+			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR), RunsTotal: totalRuns}
 	}
 	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StWaiting || b.Stage == StMerged || b.Stage == StClosed {
 		return candidate{}, false
@@ -1306,12 +1309,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	case "RUN":
 		// a RUN gathers facts for the next ruling: it uses none (gtk-office-suite#3041)
 		b.Decisions--
-		b.RunsUsed++
+		b.RunsUsed, b.RunsTotal = b.RunsUsed+1, b.RunsTotal+1
 		if err := g.startRun(ctx, b, d); err != nil {
 			if errors.Is(err, errRerunRefused) {
-				// GitHub refused: no run was used, and the refusals in a
-				// row keep counting toward the bound.
+				// GitHub's refusal to re-run is evidence for the next ruling,
+				// not a started RUN.
 				b.RunsUsed--
+				b.RunsTotal--
 				if evidenceRejections(rejectedBefore) > 0 {
 					b.LastError = rejectedBefore
 				}
