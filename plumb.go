@@ -687,6 +687,7 @@ const maxInfraRetests = 2
 
 var (
 	pacTimeoutRE = regexp.MustCompile(`(?i)PipelineRunTimeout|timed out|timeout|cancel`)
+	pacNoStepRE  = regexp.MustCompile(`(?i)\bno (?:(?:pod (?:was )?created and )?(?:any |the )?steps? (?:ever )?(?:was )?started|pod and no steps? (?:ever )?(?:was )?started)\b|\bbefore (?:any |the )?steps? started\b|\bsteps? never started\b`)
 	// evidence that a step of some task started: a step container, a log
 	// snippet or an exit code.
 	pacStepRE = regexp.MustCompile(`(?i)\bstep-[\w-]+|failure snippet|exit code|exited with|\blog tail\b`)
@@ -703,10 +704,11 @@ func pacNeverRan(c CheckRun) bool {
 		return false
 	}
 	text := c.Output.Title + "\n" + c.Output.Summary
-	if pacStepRE.MatchString(text) {
+	if !pacNoStepRE.MatchString(text) || pacStepRE.MatchString(text) {
 		return false
 	}
-	// a timed_out or cancelled conclusion needs no wording in the output
+	// A timeout/cancellation conclusion is not evidence that no step started.
+	// Require explicit no-step-started wording from PaC's output for all cases.
 	return c.Conclusion != "failure" || pacTimeoutRE.MatchString(text)
 }
 

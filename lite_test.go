@@ -433,7 +433,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 				Output: struct {
 					Title   string `json:"title"`
 					Summary string `json:"summary"`
-				}{"Failed", "PipelineRun hive-lite-test-qwj8x failed: PipelineRunTimeout. TaskRun test was cancelled."}})
+				}{"Failed", "PipelineRun hive-lite-test-qwj8x failed: PipelineRunTimeout. TaskRun test was cancelled; no pod was created and no step ever started."}})
 		case "pac-new": // its re-run, started by /retest
 			runs = append(runs, CheckRun{ID: 9, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
@@ -5536,29 +5536,40 @@ func TestPaCTimeoutBeforeAnyStepIsInfrastructure(t *testing.T) {
 		Output: struct {
 			Title   string `json:"title"`
 			Summary string `json:"summary"`
-		}{"Failed", "PipelineRunTimeout"}}}); !strings.Contains(note, "never ran") {
+		}{"Failed", "PipelineRunTimeout; no pod was created and no step ever started"}}}); !strings.Contains(note, "never ran") {
 		t.Fatalf("decider note: %s", note)
 	}
 }
 
-// Review of #112: a timed_out/cancelled PaC check with empty output never ran;
-// a step that started did; the notes read cleanly.
+// Review of #112: only affirmative evidence that no step started classifies a
+// timed_out/cancelled PaC check as infrastructure.
 func TestPaCNeverRanClassificationAndNotes(t *testing.T) {
 	mk := func(concl, title, sum string) CheckRun {
 		c := CheckRun{Name: "Pipelines as Code CI / x", Status: "completed", Conclusion: concl}
 		c.Output.Title, c.Output.Summary = title, sum
 		return c
 	}
-	if !pacNeverRan(mk("timed_out", "Failed", "")) || !pacNeverRan(mk("cancelled", "", "")) {
-		t.Fatal("empty-output timed_out/cancelled PaC check should count as never ran")
+	if pacNeverRan(mk("timed_out", "Failed", "")) || pacNeverRan(mk("cancelled", "", "")) {
+		t.Fatal("ambiguous timed_out/cancelled PaC check must not count as never ran")
+	}
+	if !pacNeverRan(mk("timed_out", "Failed", "PipelineRunTimeout; no pod was created and no step ever started")) ||
+		!pacNeverRan(mk("cancelled", "", "TaskRun cancelled with no pod and no step ever started")) {
+		t.Fatal("affirmative no-step-started evidence should count as never ran")
 	}
 	if pacNeverRan(mk("timed_out", "Failed", "PipelineRunTimeout\nstep-test exited with code 1")) {
 		t.Fatal("a run with a started step never ran")
+	}
+	if pacNeverRan(mk("cancelled", "", "TaskRun cancelled after the build step started")) {
+		t.Fatal("a run cancelled after a step started never ran")
 	}
 	if pacNeverRan(mk("failure", "Failed", "tests failed")) {
 		t.Fatal("plain failure")
 	}
 	c := mk("failure", "Failed", "PipelineRunTimeout")
+	if n := notPassedNote([]CheckRun{c}); strings.Contains(n, "never ran") {
+		t.Fatalf("ambiguous timeout was labelled never ran: %s", n)
+	}
+	c.Output.Summary += "; no step ever started"
 	if n := notPassedNote([]CheckRun{c}); !strings.Contains(n, "never ran") {
 		t.Fatalf("decider note: %s", n)
 	}
