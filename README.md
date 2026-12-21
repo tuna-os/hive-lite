@@ -9,7 +9,8 @@ Implementation Specification*; where it deviates, the reason is below.
 Code moves every item through fixed stages, and agents do the work inside each stage. When an
 item stalls, it gets a ruling, never a silent wait. Square boxes are hive-lite's deterministic
 code; rounded boxes are LLM agents, each run in a sandbox with no forge access.
-Hive-lite's internal agents always start from a cleared context with fed prompts and knowledge; external agents may contribute only through the contributor lane (relay or hive-mcp).
+Hive-lite's internal agents always start from a cleared context with fed prompts and knowledge;
+external agents may contribute only through the contributor lane (relay or hive-mcp).
 
 ```mermaid
 flowchart TD
