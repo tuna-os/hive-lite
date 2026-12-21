@@ -6004,14 +6004,14 @@ func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if len(c.Agents) != 2 || c.Agents["claude"] == nil || c.Agents["opus"] == nil {
+	if len(c.Agents) != 3 || c.Agents["claude"] == nil || c.Agents["opus"] == nil || c.Agents["copilot-luna"] == nil {
 		t.Fatalf("reef agents changed: %v", c.Agents)
 	}
 	if c.Agents["claude"].MaxParallel != 0 || c.Agents["opus"].MaxParallel != 0 {
 		t.Fatalf("reef existing agent caps changed: claude=%d opus=%d", c.Agents["claude"].MaxParallel, c.Agents["opus"].MaxParallel)
 	}
-	if strings.Join(c.Roles.Worker, ",") != "claude" ||
-		strings.Join(c.Roles.Reviewer, ",") != "claude" ||
+	if strings.Join(c.Roles.Worker, ",") != "claude,copilot-luna" ||
+		strings.Join(c.Roles.Reviewer, ",") != "claude,copilot-luna" ||
 		strings.Join(c.Roles.Decider, ",") != "opus" {
 		t.Fatalf("reef roles changed: worker=%v reviewer=%v decider=%v", c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider)
 	}
