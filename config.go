@@ -54,6 +54,11 @@ type Config struct {
 		MaxOpenPRs   int    `toml:"max_open_prs"`  // per repo; at or above it the repo drains
 		// MaxOpenPRsRepo overrides max_open_prs for one repo ("owner/name").
 		MaxOpenPRsRepo map[string]int `toml:"max_open_prs_repo"`
+		// BundleMaxRepo turns bundling on for one repo ("owner/name" = 2 or
+		// 3): a worker on a small issue takes up to that many related small
+		// issues, its own included, into one PR (bundle.go). Off for a repo
+		// that is not listed.
+		BundleMaxRepo  map[string]int `toml:"bundle_max_repo"`
 		MaxQueued      int            `toml:"max_queued"` // per repo: issues admitted but not yet started (default max_open_prs + 2)
 		MaxParallel    int            `toml:"max_parallel"`
 		RunTimeoutSec  int            `toml:"run_timeout_sec"`
@@ -543,6 +548,11 @@ func (c *Config) validate() error {
 	if len(c.Roles.Worker) == 0 {
 		return fmt.Errorf("roles.worker is empty")
 	}
+	for r, n := range c.Governor.BundleMaxRepo {
+		if strings.Count(r, "/") != 1 || n < 0 || n > bundleMost {
+			return fmt.Errorf("governor.bundle_max_repo: %q = %d: want \"owner/name\" = 0 to %d (0 or 1: off)", r, n, bundleMost)
+		}
+	}
 	for n, a := range c.Agents {
 		if a.MaxParallel < 0 {
 			return fmt.Errorf("agents.%s.max_parallel %d: must be >= 0 (0 means unlimited)", n, a.MaxParallel)
@@ -620,6 +630,16 @@ func (c *Config) openPRCap(repo string) int {
 		}
 	}
 	return c.Governor.MaxOpenPRs
+}
+
+// bundleCap is how many issues one PR may take on in repo; below 2 is off.
+func (c *Config) bundleCap(repo string) int {
+	for r, n := range c.Governor.BundleMaxRepo {
+		if strings.EqualFold(r, repo) {
+			return min(n, bundleMost)
+		}
+	}
+	return 0
 }
 
 // queueCap is how many not-yet-started issues repo admits: max_queued, or

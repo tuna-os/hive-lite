@@ -78,6 +78,8 @@ type candidate struct {
 	pr    *PRState
 	role  string
 	fb    *Feedback
+	// covered: an open PR names the issue already (set where bundling is on)
+	covered bool
 }
 
 func (g *Governor) Tick(ctx context.Context) {
@@ -131,7 +133,7 @@ func (g *Governor) Tick(ctx context.Context) {
 		if overBudget {
 			break
 		}
-		if g.dispatch(ctx, c) {
+		if g.dispatch(ctx, c, cands...) {
 			dispatched++
 		}
 	}
@@ -173,11 +175,15 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	if err != nil {
 		return nil, err
 	}
+	follows, err := g.reconcileBundles(ctx, repo, issues, prs)
+	if err != nil {
+		return nil, err
+	}
 	// a contributor's PR (from their fork) that an item has adopted is that
 	// item's PR, though it is not on a hive-lite/ branch
 	if adopted, err := g.store.Beads("repo = ? AND pr_number > 0 AND stage IN (?, ?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman, StWaiting); err == nil {
 		for _, b := range adopted {
-			if prs[b.Issue] == nil && all[b.PR] != nil {
+			if prs[b.Issue] == nil && all[b.PR] != nil && !follows[b.Issue] {
 				prs[b.Issue] = all[b.PR]
 			}
 		}
@@ -232,7 +238,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		listed[issues[i].Number] = &issues[i]
 	}
 	for _, b := range queued {
-		if g.running(b.ID) {
+		if g.running(b.ID) || follows[b.Issue] {
 			room--
 			continue
 		}
@@ -255,9 +261,16 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	waiting := 0
 
 	var out []candidate
+	var named map[int]bool
+	if g.cfg.bundleCap(repo) > 1 {
+		named = namedByPRs(all)
+	}
 	seen := map[string]bool{}
 	for i := range issues {
 		is := &issues[i]
+		if follows[is.Number] {
+			continue // it shares another issue's PR, and moves with it
+		}
 		if hasLabel(is.Labels, g.cfg.Labels.Hold) {
 			continue // hold on the issue: bypass entirely
 		}
@@ -289,7 +302,8 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			}
 			continue
 		}
-		if c, ok := g.step(ctx, b, is, pr, load); ok {
+		if c, ok := g.step(ctx, b, is, pr, load); ok && !g.guardedBundle(ctx, c) {
+			c.covered = named[is.Number]
 			out = append(out, c)
 		}
 		if err := g.store.Save(b); err != nil {
@@ -317,7 +331,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		return out, err
 	}
 	for _, b := range open {
-		if b.PR == 0 || prs[b.Issue] != nil || g.running(b.ID) {
+		if b.PR == 0 || prs[b.Issue] != nil || g.running(b.ID) || follows[b.Issue] {
 			continue
 		}
 		p, err := g.forge.GetPR(ctx, repo, b.PR)
@@ -1052,6 +1066,9 @@ func decidable(b *Bead) bool {
 // behalf; a human gets it only when the decider is off, out of rulings, or
 // itself escalates.
 func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, why string) (candidate, bool) {
+	if g.splitBundle(ctx, b, why) {
+		return candidate{}, false // several issues in one PR: each goes on alone instead
+	}
 	if !g.deciderOn() || b.Decisions >= g.cfg.Governor.MaxDecisions {
 		if g.deciderOn() {
 			why = fmt.Sprintf("%s (after %d rulings by the decider)", why, b.Decisions)
@@ -1401,6 +1418,9 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 // continuing: this re-escalates an item whose escalation a person answered,
 // so it is the same episode however long ago it began.
 func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra string, continuing bool) {
+	if g.splitBundle(ctx, b, why) {
+		return
+	}
 	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, ""
 	if b.Escalated {
 		return
@@ -1717,7 +1737,13 @@ func formatFollowUps(filed []filedFollowUp) string {
 	return strings.TrimRight(s.String(), "\n")
 }
 
-func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
+// dispatch starts c's run if a slot is free. peers are the tick's candidates,
+// from which a small issue may take companions along (bundle.go).
+func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate) bool {
+	fresh := c.role == "worker" && c.fb == nil
+	if fresh && g.store.bundleState(c.bead.ID) == "open" {
+		return false // it went into another candidate's PR this tick
+	}
 	g.mu.Lock()
 	if len(g.jobs) >= g.cfg.Governor.MaxParallel || g.jobs[c.bead.ID] != nil {
 		g.mu.Unlock()
@@ -1752,6 +1778,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 	}
 	_ = g.store.Save(b)
 	log.Printf("%s: dispatch %s %s", b.ID, c.kind(), j.Why)
+	if fresh {
+		g.openBundle(c, peers)
+	}
 	go func() {
 		var err error
 		switch c.role {
