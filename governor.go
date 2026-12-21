@@ -1707,7 +1707,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 			// is asked again with the checker's message (rejectedNote), and
 			// only maxDeciderRejections in a row reach a person. Each had
 			// spent a ruling (spindle#112, tuna-remote#14, compass#558).
-			n := evidenceRejections(b.LastError) + 1
+			n := deciderRejections(b.LastError) + 1
 			b.LastError = fmt.Sprintf("%s%d): %s", evidenceRejectMark, n, err.Error())
 			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
 			if n >= maxDeciderRejections {

@@ -5617,6 +5617,31 @@ func TestEvidenceRejectionsAreFreeUntilThreeInARow(t *testing.T) {
 	}
 }
 
+func TestAlternatingDeciderRejectionsReachRetryCap(t *testing.T) {
+	far := time.Now().UTC().Add(31 * 24 * time.Hour).Format(time.RFC3339)
+	wait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"check metrics","rationale":"Wait 31 days.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, far)
+	evidence := `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Done.","evidence":[{"kind":"file","ref":"src/gone.rs","claim":"x"}]}`
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+wait))
+	r.a.cfg.Governor.Maintainer = "boss"
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
+
+	r.tick(t) // worker: no change
+	for i, response := range []string{wait, evidence, wait} {
+		r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = response
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if i < 2 && (b.Decisions != 0 || b.Escalated || b.DecideWhy == "") {
+			t.Fatalf("rejection %d prematurely spent a ruling or parked: %+v", i+1, b)
+		}
+	}
+
+	b := r.bead(t, 7)
+	if !b.Escalated || b.Decisions != 0 || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("three alternating rejections did not go to an operator: %+v labels %v", b, r.fk.issues[7].Labels)
+	}
+}
+
 // Another spoke's needs-human label is not hive-lite's to keep: a ruling that
 // moves the item takes it off, or the worker never starts (escape-hatch#264,
 // twice).
