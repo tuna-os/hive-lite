@@ -1451,8 +1451,24 @@ func creditsBot(claim, login string) bool {
 // direction, or authorship to a maintainer instead of merely mentioning one.
 func botMaintainerClaim(claim string) string {
 	claim = stripQuotes(claim)
-	for _, re := range botMaintainerOKRE {
-		claim = re.ReplaceAllString(claim, " ")
+	for i, re := range botMaintainerOKRE {
+		matches := re.FindAllStringIndex(claim, -1)
+		for j := len(matches) - 1; j >= 0; j-- {
+			start, end := matches[j][0], matches[j][1]
+			// A recipient phrase followed by a comma may continue by
+			// attributing an action back to that recipient. Keep its actor
+			// visible so the fail-closed mention check rejects the claim.
+			if i != len(botMaintainerOKRE)-1 {
+				tail := claim[end:]
+				if clauseEnd := strings.IndexAny(tail, ".!?;\n"); clauseEnd >= 0 {
+					tail = tail[:clauseEnd]
+				}
+				if strings.Contains(tail, ",") {
+					continue
+				}
+			}
+			claim = claim[:start] + " " + claim[end:]
+		}
 	}
 	if actor := botMaintainerMentionRE.FindStringIndex(claim); actor != nil {
 		end := len(claim)
