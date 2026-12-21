@@ -162,7 +162,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	case err != nil && step.Status == "":
 		res.Err = err
 	case res.Idle:
-		res.Err = fmt.Errorf("watchdog: no model traffic for %ds", s.cfg.Governor.IdleTimeoutSec)
+		res.Err = fmt.Errorf("watchdog: no model traffic for %ds (in-flight requests: %d)", s.cfg.Governor.IdleTimeoutSec, l.idleKillInFlight.Load())
 	case step.Status == api.StepSucceeded || step.Status == api.StepSchemaMismatch:
 	default:
 		res.Err = fmt.Errorf("%s: %s", step.Status, step.Reason)
@@ -219,11 +219,12 @@ func (s *Sandbox) own(path string) error {
 // idle watchdog: polled every 5s, it kills a run whose model traffic (seen
 // by the proxy) has been silent for idle_timeout_sec.
 type watchLauncher struct {
-	s        *Sandbox
-	g        *grant
-	home     string
-	cache    string // shared build cache, mounted at the same path
-	idleKill atomic.Bool
+	s                *Sandbox
+	g                *grant
+	home             string
+	cache            string // shared build cache, mounted at the same path
+	idleKill         atomic.Bool
+	idleKillInFlight atomic.Int64
 }
 
 func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
@@ -239,6 +240,7 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 					return
 				case <-t.C:
 					if l.g.idle() > idle {
+						l.idleKillInFlight.Store(l.g.inFlight.Load())
 						l.idleKill.Store(true)
 						cancel()
 						return
