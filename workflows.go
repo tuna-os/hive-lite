@@ -276,7 +276,7 @@ func (r *Roles) WorkflowGate(ctx context.Context, repo string, pr *PRState) (tou
 	if err != nil {
 		return false, nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
-	git := func(args ...string) (string, error) { return r.git.run(ctx, mirror, args...) }
+	git := func(args ...string) (string, error) { return r.git.runBare(ctx, mirror, args...) }
 	base, err := git("merge-base", "refs/heads/"+pr.Base.Ref, pr.Head.SHA)
 	if err != nil {
 		return false, nil, err

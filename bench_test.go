@@ -118,7 +118,7 @@ func runBenchCase(t *testing.T, c benchCase, model string) benchResult {
 		t.Fatalf("replay remote leaks refs: %v", refs)
 	}
 	if c.RefHead != "" {
-		if err := exec.Command("git", "-C", r.remote, "cat-file", "-e", c.RefHead).Run(); err == nil {
+		if err := exec.Command("git", "--git-dir="+r.remote, "cat-file", "-e", c.RefHead).Run(); err == nil {
 			t.Fatalf("replay remote contains the reference PR head %s", c.RefHead)
 		}
 	}

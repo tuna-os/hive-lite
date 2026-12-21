@@ -540,6 +540,12 @@ func (f *fakeGH) onlyPR() *fakePR {
 
 func sh(t *testing.T, dir string, args ...string) string {
 	t.Helper()
+	if len(args) > 1 && args[0] == "git" {
+		if _, err := os.Stat(filepath.Join(dir, "HEAD")); err == nil {
+			args = append([]string{"git", "--git-dir=" + dir}, args[1:]...)
+			dir = filepath.Dir(dir)
+		}
+	}
 	c := exec.Command(args[0], args[1:]...)
 	c.Dir = dir
 	b, err := c.CombinedOutput()
@@ -2659,7 +2665,7 @@ func TestGitCommonDirFindsTheMirror(t *testing.T) {
 	m := filepath.Join(root, "mirrors", "o", "r.git")
 	for _, c := range [][]string{
 		{"init", "-q", "--bare", m},
-		{"-C", m, "worktree", "add", "-q", "--orphan", filepath.Join(root, "work", "o_r-1")},
+		{"--git-dir=" + m, "worktree", "add", "-q", "--orphan", filepath.Join(root, "work", "o_r-1")},
 	} {
 		if out, err := exec.Command("git", c...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v %s", c, err, out)
@@ -2672,6 +2678,19 @@ func TestGitCommonDirFindsTheMirror(t *testing.T) {
 	if got := gitCommonDir(root); got != "" {
 		t.Fatalf("not a worktree: got %q", got)
 	}
+}
+
+func TestGitCheckoutWithExplicitBareRepositorySafety(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "safe.bareRepository")
+	t.Setenv("GIT_CONFIG_VALUE_0", "explicit")
+
+	wt, err := r.a.roles.git.Checkout(context.Background(), "o/r", "main", "explicit-safe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt.Remove()
 }
 
 // Right after a fix round pushes, GitHub may still report the old head. The

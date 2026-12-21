@@ -27,6 +27,18 @@ type Git struct {
 var errNoChange = errors.New("the agent made no change")
 
 func (g *Git) run(ctx context.Context, dir string, args ...string) (string, error) {
+	return g.runWithArgs(ctx, dir, nil, args...)
+}
+
+func (g *Git) runBare(ctx context.Context, dir string, args ...string) (string, error) {
+	gitDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	return g.runWithArgs(ctx, dir, []string{"--git-dir=" + gitDir}, args...)
+}
+
+func (g *Git) runWithArgs(ctx context.Context, dir string, prefix []string, args ...string) (string, error) {
 	pre := []string{"-c", "safe.directory=*", "-c", "user.name=" + g.cfg.Commit.Name, "-c", "user.email=" + g.cfg.Commit.Email}
 	if args[0] == "fetch" || args[0] == "push" || args[0] == "clone" {
 		tok, err := g.gh.Token(ctx)
@@ -35,7 +47,9 @@ func (g *Git) run(ctx context.Context, dir string, args ...string) (string, erro
 		}
 		pre = append(pre, "-c", "http.extraheader=AUTHORIZATION: basic "+base64.StdEncoding.EncodeToString([]byte("x-access-token:"+tok)))
 	}
-	cmd := exec.CommandContext(ctx, "git", append(pre, args...)...)
+	cmdArgs := append(pre, prefix...)
+	cmdArgs = append(cmdArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", cmdArgs...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	b, err := cmd.CombinedOutput()
@@ -76,7 +90,7 @@ func (g *Git) mirror(ctx context.Context, repo string) (string, error) {
 			return "", err
 		}
 	}
-	_, err := g.run(ctx, dir, "fetch", "--prune", "--force", g.remote(repo), "+refs/heads/*:refs/heads/*")
+	_, err := g.runBare(ctx, dir, "fetch", "--prune", "--force", g.remote(repo), "+refs/heads/*:refs/heads/*")
 	return dir, err
 }
 
@@ -108,12 +122,12 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	}
 	// a checkout killed mid-way leaves its worktree locked, and prune
 	// skips locked ones: unlock it first
-	_, _ = g.run(ctx, mirror, "worktree", "unlock", dir)
-	_, _ = g.run(ctx, mirror, "worktree", "prune")
+	_, _ = g.runBare(ctx, mirror, "worktree", "unlock", dir)
+	_, _ = g.runBare(ctx, mirror, "worktree", "prune")
 	// Detached, not on a local branch: the mirror's fetch --prune of
 	// refs/heads/* deletes any local branch the remote lacks, so a run
 	// refreshing the mirror would orphan another run's HEAD mid-flight.
-	if _, err := g.run(ctx, mirror, "worktree", "add", "--force", "--detach", dir, ref); err != nil {
+	if _, err := g.runBare(ctx, mirror, "worktree", "add", "--force", "--detach", dir, ref); err != nil {
 		return nil, err
 	}
 	w := &Worktree{g: g, Dir: dir, mirror: mirror}
@@ -134,14 +148,14 @@ func (g *Git) PRRef(ctx context.Context, repo string, pr *PRState) (string, erro
 		return "", fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
 	ref := fmt.Sprintf("refs/pull/%d/head", pr.Number)
-	if _, err := g.run(ctx, mirror, "fetch", "--force", g.remote(repo), "+"+ref+":"+ref); err != nil {
+	if _, err := g.runBare(ctx, mirror, "fetch", "--force", g.remote(repo), "+"+ref+":"+ref); err != nil {
 		return "", fmt.Errorf("%w: fetch %s: %w", errForgeDown, ref, err)
 	}
 	return ref, nil
 }
 
 func (w *Worktree) Remove() {
-	_, _ = w.g.run(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
+	_, _ = w.g.runBare(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
 	_ = removeTree(w.Dir)
 }
 
