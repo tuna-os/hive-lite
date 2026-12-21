@@ -1,0 +1,86 @@
+name: Publish images
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build daemon and runner
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Buildx
+        run: docker buildx create --driver docker-container --name hive-lite --use
+      - name: Build daemon
+        run: docker buildx build --file deploy/Containerfile.daemon --output=type=cacheonly .
+      - name: Build runner
+        run: docker buildx build --file deploy/Containerfile.runner --output=type=cacheonly .
+  publish:
+    name: Publish daemon and runner
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: publish-images
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Buildx
+        run: docker buildx create --name hive-lite --use
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_USER: ${{ github.actor }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_USER" --password-stdin
+      - name: Build and publish daemon
+        id: daemon
+        env:
+          IMAGE: ghcr.io/tuna-os/hive-lite
+        run: |
+          set -euo pipefail
+          short_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
+          docker buildx build \
+            --file deploy/Containerfile.daemon \
+            --tag "$IMAGE:testing" \
+            --tag "$IMAGE:sha-$short_sha" \
+            --metadata-file /tmp/daemon-metadata.json \
+            --push .
+          digest=$(jq -er '."containerimage.digest"' /tmp/daemon-metadata.json)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Daemon: \`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build and publish runner
+        id: runner
+        env:
+          IMAGE: ghcr.io/tuna-os/hive-lite-runner
+        run: |
+          set -euo pipefail
+          short_sha=$(printf '%s' "$GITHUB_SHA" | cut -c1-12)
+          docker buildx build \
+            --file deploy/Containerfile.runner \
+            --tag "$IMAGE:testing" \
+            --tag "$IMAGE:sha-$short_sha" \
+            --metadata-file /tmp/runner-metadata.json \
+            --push .
+          digest=$(jq -er '."containerimage.digest"' /tmp/runner-metadata.json)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Runner: \`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"
