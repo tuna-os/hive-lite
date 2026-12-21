@@ -219,6 +219,9 @@ func openStore(path string) (*Store, error) {
 	if _, err := db.Exec(contributeSchema); err != nil {
 		return nil, fmt.Errorf("store: contribute: %w", err)
 	}
+	if _, err := db.Exec(bundleSchema); err != nil {
+		return nil, fmt.Errorf("store: bundles: %w", err)
+	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
@@ -475,10 +478,13 @@ func nullZero(v int64) any {
 	return v
 }
 
-// ClearLeases releases every claim: on start, nothing can be running.
+// ClearLeases releases every claim: on start, nothing can be running. A
+// bundle's companion stays claimed until the governor's first tick sees
+// whether its lead has a PR.
 func (s *Store) ClearLeases() error {
 	_, err := s.db.Exec(`UPDATE beads SET owner_role = NULL, lease_expires_at = NULL,
-		stage = CASE WHEN stage = ? THEN ? ELSE stage END WHERE owner_role IS NOT NULL OR stage = ?`, StClaimed, StActionable, StClaimed)
+		stage = CASE WHEN stage = ? AND id NOT IN (SELECT bead_id FROM bundles WHERE state = 'open' AND bead_id != lead) THEN ? ELSE stage END
+		WHERE owner_role IS NOT NULL OR stage = ?`, StClaimed, StActionable, StClaimed)
 	return err
 }
 

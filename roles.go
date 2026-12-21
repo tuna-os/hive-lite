@@ -112,6 +112,8 @@ type workerAnswer struct {
 	// satisfies the task, so there is nothing to change. A claim, never proof:
 	// the decider verifies it.
 	AlreadyDone bool `json:"already_done"`
+	// NotDone: a bundle's issues the change leaves out (bundle.go).
+	NotDone []int `json:"not_done"`
 }
 
 type verdict struct {
@@ -806,6 +808,14 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	if err != nil {
 		return err
 	}
+	others, err := r.bundled(b)
+	if err != nil {
+		return err
+	}
+	schema := workerSchema
+	if len(others) > 0 {
+		schema = bundleWorkerSchema
+	}
 	var errs []string
 	limited := true
 	capacityBlocked := false
@@ -814,7 +824,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if r.cooling(name) {
 			continue
 		}
-		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt, workerSchema)
+		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt, schema)
 		if !acquired {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -826,12 +836,22 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
-			if errors.Is(res.Err, errNoChange) && fb != nil && pr != nil && metadataFixable(fb.Why) && (ans.Partial || keepsOpen(ans.Summary, b.Issue)) && closingRE(b.Issue).MatchString(pr.Body) {
+			var wrong []int // issues the PR says it closes and must not
+			if pr != nil {
+				for _, n := range leftOpen(b, others, ans) {
+					if closingRE(n).MatchString(pr.Body) {
+						wrong = append(wrong, n)
+					}
+				}
+			}
+			if errors.Is(res.Err, errNoChange) && fb != nil && metadataFixable(fb.Why) && len(wrong) > 0 {
 				// the fix is metadata only: the PR must stop closing the
 				// issue. Workers have no forge access; the control plane
 				// rewrites the description.
-				if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, b.Issue); err != nil {
-					return err
+				for _, n := range wrong {
+					if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
+						return err
+					}
 				}
 				wt.Reset(ctx)
 				b.Retries++
@@ -909,10 +929,22 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			subject = fmt.Sprintf("Merge %s into %s", pr.Base.Ref, pr.Head.Ref)
 		}
 	}
+	others, err := r.bundled(b)
+	if err != nil {
+		return err
+	}
+	open := leftOpen(b, others, ans)
+	nums := append([]int{b.Issue}, others...)
 	// GitHub closes issues from commit messages too (a squash merge carries
 	// them): only the PR description may close the issue.
-	keep := func(t string) string { return closingRE(b.Issue).ReplaceAllString(t, "Refs #"+strconv.Itoa(b.Issue)) }
-	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%d\nHive-Lite-Agent: %s\n", keep(trunc(subject, 72)), keep(trunc(ans.Summary, 4000)), b.Issue, agent)
+	keep := func(t string, ns []int) string {
+		for _, n := range ns {
+			t = closingRE(n).ReplaceAllString(t, "Refs #"+strconv.Itoa(n))
+		}
+		return t
+	}
+	refs := strings.Trim(strings.ReplaceAll(fmt.Sprint(nums), " ", ", #"), "[]")
+	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%s\nHive-Lite-Agent: %s\n", keep(trunc(subject, 72), nums), keep(trunc(ans.Summary, 4000), nums), refs, agent)
 	if err := wt.Commit(ctx, msg); err != nil {
 		return err
 	}
@@ -921,8 +953,8 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
-		if ans.Partial || keepsOpen(ans.Summary, b.Issue) {
-			if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, b.Issue); err != nil {
+		for _, n := range open {
+			if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
 				return err
 			}
 		}
@@ -947,12 +979,19 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if err != nil {
 		return err
 	}
-	link := fmt.Sprintf("Closes #%d", b.Issue)
-	if ans.Partial || keepsOpen(ans.Summary, b.Issue) {
-		link = fmt.Sprintf("Refs #%d (part of it: the issue stays open for the rest)", b.Issue)
-		// the summary must not close it either
-		ans.Summary = closingRE(b.Issue).ReplaceAllString(ans.Summary, "Refs #"+strconv.Itoa(b.Issue))
+	var links []string
+	for _, n := range nums {
+		if n != b.Issue && slices.Contains(ans.NotDone, n) {
+			continue // nothing of it is in this PR
+		}
+		if slices.Contains(open, n) {
+			links = append(links, fmt.Sprintf("Refs #%d (part of it: the issue stays open for the rest)", n))
+		} else {
+			links = append(links, fmt.Sprintf("Closes #%d", n))
+		}
 	}
+	link := strings.Join(links, "\n")
+	ans.Summary = keep(ans.Summary, open) // the summary must not close them either
 	body := fmt.Sprintf("%s\n\n%s\n\n---\n🐝 hive-lite · worker `%s` · an independent reviewer runs next; CI and %s gate the merge.",
 		link, ans.Summary, agent, map[string]string{"pr-hold": "a human (remove `" + r.cfg.Labels.Hold + "`)", "auto-merge": "the reviewer's approval"}[r.cfg.mode()])
 	p, err := r.forge.OpenPR(ctx, runID, b.Repo, branchFor(b.Issue), base, trunc(subject, 100), body)
@@ -970,6 +1009,14 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
+	for _, n := range others {
+		if slices.Contains(ans.NotDone, n) {
+			// left out of the PR altogether: it need not wait for the merge
+			if err := r.store.splitOff(beadID(b.Repo, n)); err != nil {
+				log.Printf("%s: leaving #%d out of the bundle: %v", b.ID, n, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -1010,6 +1057,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	writeComments(&s, cs)
 	if b.Direction != "" {
 		fmt.Fprintf(&s, "\n## Maintainer's ruling (binding; made by hive-lite's decider on the maintainer's behalf)\n%s\n", b.Direction)
+	}
+	if err := r.bundleText(ctx, &s, b, bundleObjective); err != nil {
+		return "", err
 	}
 	if fb == nil {
 		if strings.Contains(b.LastError, api.StepTimeout+":") {
@@ -1110,6 +1160,9 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		fmt.Fprintf(&s, "\n## Project facts (%s)\n%s\n", r.cfg.Facts.Path, f)
 	}
 	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", issue.Number, issue.Title, trunc(issue.Body, 6000))
+	if err := r.bundleText(ctx, &s, b, bundleReviewNote); err != nil {
+		return err
+	}
 	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 6000))
 	if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 		s.WriteString(notPassedNote(latestRuns(runs)))
