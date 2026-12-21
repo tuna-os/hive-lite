@@ -29,6 +29,10 @@ type Config struct {
 		InstallationID  int64    `toml:"installation_id"`
 		KeyFile         string   `toml:"key_file"`
 		WebhookSecret   string   `toml:"webhook_secret_env"`
+		// Pipelines-as-Code checks: the GitHub app behind them (0: recognize
+		// them by name prefix only) and the prefix of their check names.
+		PaCAppID       int64  `toml:"pac_app_id"`
+		PaCCheckPrefix string `toml:"pac_check_prefix"` // default "Pipelines as Code CI / "
 	} `toml:"forge"`
 
 	Labels struct {
@@ -81,7 +85,7 @@ type Config struct {
 		GuardedPaths []string `toml:"guarded_paths"`
 		// GuardedReviews: a PR that changes a guarded path, or that the
 		// workflow safety check flags, merges without a person once this many
-		// reviewers of distinct model families approve its exact head, CI is
+		// independent reviews (a model may repeat) approve its exact head, CI is
 		// green and the decider rules MERGE (quorum.go). Default 2; below 0
 		// turns the quorum off, and such PRs wait for a person again.
 		GuardedReviews int `toml:"guarded_reviews"`
@@ -95,6 +99,10 @@ type Config struct {
 		// PostReviews: "final" posts the reviewer's verdict once, when it
 		// approves or when the bead escalates; "all" posts every verdict.
 		PostReviews string `toml:"post_reviews"`
+		// ProbeAfter: a cooldown with more than this left gets a probe about
+		// hourly ("Reply with exactly: OK"); a success clears it. A Go
+		// duration, default "2h"; a huge value turns probing off.
+		ProbeAfter string `toml:"probe_after"`
 	} `toml:"governor"`
 
 	// Roles name agents in fallback order.
@@ -126,6 +134,15 @@ type Config struct {
 		Decision    string   `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
 		Covered     string   `toml:"covered_label"`    // re-triaged once no open PR covers it (default stage/040-covered-by-pr)
 		SkipLabels  []string `toml:"skip_labels"`
+		// BacklogPerTick: issues that already carry a stage label (from the
+		// full hive, or an agent) but have no hive-lite verdict, judged per
+		// intake tick, after new issues (default 2; below 0: none).
+		BacklogPerTick int `toml:"backlog_per_tick"`
+		// FocusRepos: repos whose backlog is judged first, in this order.
+		FocusRepos []string `toml:"focus_repos"`
+		// Decisions: the maintainer's project-wide decisions triage weighs
+		// (an issue resting on a dropped plan is obsolete), one line each.
+		Decisions []string `toml:"decisions"`
 	} `toml:"intake"`
 
 	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
@@ -214,6 +231,8 @@ type Agent struct {
 	// run's private HOME: the login of a CLI that holds its own credentials
 	// and cannot go through the proxy (agy). The agent can read them.
 	HomeFiles []string `toml:"home_files"`
+	// MaxParallel caps concurrent runs for this agent; zero means unlimited.
+	MaxParallel int `toml:"max_parallel"`
 	// Fallback agents run only when every other agent of the role is
 	// cooling down or not set up (a free tier, say).
 	Fallback bool `toml:"fallback"`
@@ -330,6 +349,9 @@ func (c *Config) defaults() {
 		f.BaseURL = "https://api.github.com"
 	}
 	f.BaseURL = strings.TrimRight(f.BaseURL, "/")
+	if f.PaCCheckPrefix == "" {
+		f.PaCCheckPrefix = defaultPaCPrefix
+	}
 	if f.GitURL == "" {
 		f.GitURL = "https://github.com"
 	}
@@ -365,6 +387,9 @@ func (c *Config) defaults() {
 	}
 	if g.RunTimeoutSec <= 0 {
 		g.RunTimeoutSec = 600
+	}
+	if g.ProbeAfter == "" {
+		g.ProbeAfter = "2h"
 	}
 	if g.IdleTimeoutSec == 0 {
 		g.IdleTimeoutSec = 120
@@ -402,6 +427,9 @@ func (c *Config) defaults() {
 	}
 	if in.Parallel <= 0 {
 		in.Parallel = 2
+	}
+	if in.BacklogPerTick == 0 {
+		in.BacklogPerTick = 2
 	}
 	if in.Actionable == "" {
 		in.Actionable = "stage/010-actionable"
@@ -515,6 +543,11 @@ func (c *Config) validate() error {
 	if len(c.Roles.Worker) == 0 {
 		return fmt.Errorf("roles.worker is empty")
 	}
+	for n, a := range c.Agents {
+		if a.MaxParallel < 0 {
+			return fmt.Errorf("agents.%s.max_parallel %d: must be >= 0 (0 means unlimited)", n, a.MaxParallel)
+		}
+	}
 	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner) {
 		a := c.Agents[n]
 		if a == nil {
@@ -560,6 +593,14 @@ func (c *Config) validate() error {
 
 func (c *Config) runTimeout() time.Duration {
 	return time.Duration(c.Governor.RunTimeoutSec) * time.Second
+}
+
+// probeAfter is the cooldown length that earns a probe; a bad value is the default.
+func (c *Config) probeAfter() time.Duration {
+	if d, err := time.ParseDuration(c.Governor.ProbeAfter); err == nil && d > 0 {
+		return d
+	}
+	return 2 * time.Hour
 }
 
 func (c *Config) mode() string { return c.Governor.AutonomyMode }

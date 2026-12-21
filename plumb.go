@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -68,23 +69,33 @@ var (
 )
 
 const (
-	pacApp     = 6177391 // the GitHub app behind Pipelines-as-Code checks (konflux-utah)
-	pacPrefix  = "Pipelines as Code CI / "
-	maxRuns    = 2 // RUNs an item may have before a person (they use no ruling)
-	plumbPoll  = 5 * time.Minute
-	plumbStart = 30 * time.Minute // a dispatch must start a run by then
-	plumbWait  = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
+	defaultPaCPrefix = "Pipelines as Code CI / "
+	maxRuns          = 2 // RUNs whose result fails before a fresh budget is needed
+	maxRunAttempts   = 6 // per-item loop guard, including green and infrastructure-ended runs
+	plumbPoll        = 5 * time.Minute
+	plumbStart       = 30 * time.Minute // a dispatch must start a run by then
+	plumbWait        = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
 )
+
+func runConclusionFailed(conclusion string) bool {
+	// Unknown conclusions, timeouts and startup failures must not refresh it.
+	return conclusion != "success" && conclusion != "cancelled"
+}
+
+func runSpecKey(spec RunSpec) string {
+	b, _ := json.Marshal(spec)
+	return string(b)
+}
 
 // checkRun refuses a RUN that is not safe and sound: the workflow exists, the
 // ref is the default branch or the PR's head, and a dispatch publishes
 // nothing (publishing needs a person). It fills in a missing ref.
-func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) string {
+func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, pac pacConf) string {
 	if spec == nil {
 		return `RUN needs "run"`
 	}
-	if isPaC(spec.Workflow) {
-		return checkPaC(spec, dir, pr)
+	if isPaC(spec.Workflow, pac.Prefix) {
+		return checkPaC(spec, dir, pr, pac.Prefix)
 	}
 	if !workflowFileRE.MatchString(spec.Workflow) {
 		return fmt.Sprintf("workflow %q is not a file name in .github/workflows", spec.Workflow)
@@ -96,8 +107,8 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) s
 	if spec.Ref == "" {
 		spec.Ref = base
 	}
-	if spec.Ref != base && (pr == nil || spec.Ref != pr.Head.Ref) {
-		return fmt.Sprintf("ref %q is neither the default branch %q nor the PR's head branch", spec.Ref, base)
+	if why := runRefRefusal(spec.Ref, base, pr); why != "" {
+		return why
 	}
 	if spec.Rerun && (spec.Dispatch || len(spec.Inputs) > 0) {
 		return "a rerun takes no dispatch and no inputs"
@@ -153,15 +164,28 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool) s
 	return ""
 }
 
+func runRefRefusal(ref, base string, pr *PRState) string {
+	if ref == base {
+		return ""
+	}
+	if pr == nil {
+		return fmt.Sprintf("no open PR is available; only the default branch %q is allowed", base)
+	}
+	if ref != pr.Head.Ref {
+		return fmt.Sprintf("ref %q is neither the default branch %q nor the PR's head branch", ref, base)
+	}
+	return ""
+}
+
 // isPaC: the target is a Pipelines-as-Code pipeline, re-run by a "/retest" comment.
-func isPaC(w string) bool {
-	return strings.HasPrefix(w, ".tekton/") || strings.HasPrefix(w, pacPrefix)
+func isPaC(w, prefix string) bool {
+	return strings.HasPrefix(w, ".tekton/") || strings.HasPrefix(w, prefix)
 }
 
 // pacCheck is the check name a PaC target stands for ("" when the pipeline's
 // name cannot be read: /retest then re-runs them all).
-func pacCheck(w, dir string) string {
-	if n, ok := strings.CutPrefix(w, pacPrefix); ok {
+func pacCheck(w, dir, prefix string) string {
+	if n, ok := strings.CutPrefix(w, prefix); ok {
 		return n
 	}
 	src, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(w)))
@@ -174,7 +198,7 @@ func pacCheck(w, dir string) string {
 	return ""
 }
 
-func checkPaC(spec *RunSpec, dir string, pr *PRState) string {
+func checkPaC(spec *RunSpec, dir string, pr *PRState, prefix string) string {
 	if pr == nil {
 		return "a Pipelines-as-Code check is re-run on a PR; this item has none"
 	}
@@ -189,15 +213,33 @@ func checkPaC(spec *RunSpec, dir string, pr *PRState) string {
 	if spec.Dispatch || spec.Rerun || len(spec.Inputs) > 0 {
 		return "a Pipelines-as-Code check is re-run by a /retest comment: no dispatch, rerun or inputs"
 	}
-	spec.Ref, spec.Check = pr.Head.Ref, pacCheck(spec.Workflow, dir)
+	spec.Ref, spec.Check = pr.Head.Ref, pacCheck(spec.Workflow, dir, prefix)
 	return ""
 }
 
-func isPaCCheck(c CheckRun, name string) bool {
-	if name != "" {
-		return c.Name == pacPrefix+name
+// pacConf says which checks are Pipelines-as-Code's: the app that posts them
+// (0: none, match by name prefix only) and the prefix of their names.
+type pacConf struct {
+	AppID  int64
+	Prefix string
+}
+
+func (c *Config) PaC() pacConf {
+	if c == nil {
+		return pacConf{Prefix: defaultPaCPrefix}
 	}
-	return (c.App != nil && c.App.ID == pacApp) || strings.HasPrefix(c.Name, pacPrefix)
+	p := pacConf{c.Forge.PaCAppID, c.Forge.PaCCheckPrefix}
+	if p.Prefix == "" {
+		p.Prefix = defaultPaCPrefix
+	}
+	return p
+}
+
+func isPaCCheck(c CheckRun, name string, pac pacConf) bool {
+	if name != "" {
+		return c.Name == pac.Prefix+name
+	}
+	return (pac.AppID != 0 && c.App != nil && c.App.ID == pac.AppID) || strings.HasPrefix(c.Name, pac.Prefix)
 }
 
 func falsy(v string) bool {
@@ -402,10 +444,13 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 
 // ---- governor ----
 
+// errRerunRefused: GitHub answered that the run cannot be re-run.
+var errRerunRefused = errors.New("GitHub refused the re-run")
+
 // startRun carries out a RUN ruling.
 func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix()}
-	if isPaC(p.Workflow) {
+	if isPaC(p.Workflow, g.cfg.PaC().Prefix) {
 		return g.startPaC(ctx, b, d, p)
 	}
 	if p.Rerun {
@@ -417,6 +462,12 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 			return fmt.Errorf("rerun %s: no finished run on %s to re-run", p.Workflow, p.Ref)
 		}
 		if err := g.forge.Rerun(ctx, d.RunID, b.Repo, run.ID); err != nil {
+			var he *HTTPError
+			if errors.As(err, &he) && he.Status == 403 && strings.Contains(he.Body, "cannot be retried") {
+				// GitHub will not re-run this run (too old, archived): a fact
+				// for the next ruling, not a failed ruling.
+				return fmt.Errorf("%w: re-run of %s was refused by GitHub: %s", errRerunRefused, p.Workflow, he.Body)
+			}
 			return fmt.Errorf("rerun %s: %w", p.Workflow, err)
 		}
 		p.RunID, p.Attempt = run.ID, run.RunAttempt+1
@@ -445,7 +496,7 @@ func (g *Governor) startPaC(ctx context.Context, b *Bead, d *Decision, p plumbin
 		return err
 	}
 	for _, c := range runs {
-		if isPaCCheck(c, p.Check) && c.ID > p.MinID {
+		if isPaCCheck(c, p.Check, g.cfg.PaC()) && c.ID > p.MinID {
 			p.MinID = c.ID
 		}
 	}
@@ -465,29 +516,33 @@ func (g *Governor) startPaC(ctx context.Context, b *Bead, d *Decision, p plumbin
 
 // followPaC is the result of the re-run once its checks finish ("" while it
 // is still going).
-func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) string {
+func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) (string, bool) {
 	runs, err := g.forge.CheckRuns(ctx, b.Repo, p.SHA)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	age := time.Since(time.Unix(p.Since, 0))
 	var mine []CheckRun
 	for _, c := range latestRuns(runs) {
-		if isPaCCheck(c, p.Check) && c.ID > p.MinID {
+		if isPaCCheck(c, p.Check, g.cfg.PaC()) && c.ID > p.MinID {
 			mine = append(mine, c)
 		}
 	}
 	if len(mine) == 0 {
 		if age > plumbStart {
-			return fmt.Sprintf("the /retest of %s started no check within %s.", p.Workflow, plumbStart)
+			return fmt.Sprintf("the /retest of %s started no check within %s.", p.Workflow, plumbStart), true
 		}
-		return ""
+		return "", false
 	}
 	var s strings.Builder
 	done := true
+	failed := false
 	for _, c := range mine {
 		if c.Status != "completed" {
 			done = false
+		}
+		if c.Status == "completed" && runConclusionFailed(c.Conclusion) {
+			failed = true
 		}
 		fmt.Fprintf(&s, "\n- %s: %s %s", c.Name, c.Status, c.Conclusion)
 		if c.Status == "completed" && c.Conclusion != "success" && c.Output.Summary != "" {
@@ -496,11 +551,11 @@ func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) string {
 	}
 	if !done {
 		if age <= plumbWait {
-			return ""
+			return "", false
 		}
-		return fmt.Sprintf("the re-run of %s did not finish within %s.%s", p.Workflow, plumbWait, s.String())
+		return fmt.Sprintf("the re-run of %s did not finish within %s.%s", p.Workflow, plumbWait, s.String()), true
 	}
-	return "the re-run of " + p.Workflow + " finished:" + s.String()
+	return "the re-run of " + p.Workflow + " finished:" + s.String(), failed
 }
 
 // followRun watches a bead's RUN; once the run is over (or never came), the
@@ -517,8 +572,9 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 	}
 	age := time.Since(time.Unix(p.Since, 0))
 	result := ""
+	failed := false
 	if p.PaC {
-		if result = g.followPaC(ctx, b, p); result == "" {
+		if result, failed = g.followPaC(ctx, b, p); result == "" {
 			return candidate{}, false
 		}
 		g.status(ctx, "", b, fmt.Sprintf("🐝 hive-lite: the `%s` re-run the decider asked for finished. The decider rules again with its result.", p.Workflow), "the decider rules again with its result.")
@@ -533,8 +589,10 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 			b.Plumb = string(j)
 		case p.Dispatch && age > plumbStart:
 			result = fmt.Sprintf("the dispatch of %s on %s started no run within %s.", p.Workflow, p.Ref, plumbStart)
+			failed = true
 		case age > plumbWait:
 			result = fmt.Sprintf("no run of %s on %s started within %s.", p.Workflow, p.Ref, plumbWait)
+			failed = true
 		default:
 			return candidate{}, false
 		}
@@ -549,14 +607,22 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 				return candidate{}, false
 			}
 			result = fmt.Sprintf("run %d (%s) of %s did not finish within %s.", run.ID, run.HTMLURL, p.Workflow, plumbWait)
+			failed = true
 		} else {
 			result = g.forge.RunReport(ctx, b.Repo, run)
+			failed = runConclusionFailed(run.Conclusion)
 			g.status(ctx, "", b, fmt.Sprintf("🐝 hive-lite: the `%s` run the decider asked for finished: **%s** (%s). The decider rules again with its result.", p.Workflow, run.Conclusion, run.HTMLURL), "the decider rules again with its result.")
 		}
 	}
 	why := fmt.Sprintf("the %s run you asked for (RUN on %s): %s", p.Workflow, p.Ref, result)
 	log.Printf("%s: RUN %s done: %s", b.ID, p.Workflow, firstLine(result))
 	b.Plumb, b.BackoffUntil = "", 0
+	specKey := runSpecKey(p.RunSpec)
+	repeatedSpec := specKey != "" && specKey == b.RunsLastSpec
+	if !failed && !repeatedSpec {
+		b.RunsUsed = 0
+	}
+	b.RunsLastSpec = specKey
 	if b.Decisions >= g.cfg.Governor.MaxDecisions {
 		g.escalate(ctx, b, why)
 		return candidate{}, false

@@ -65,7 +65,9 @@ CREATE TABLE IF NOT EXISTS beads (
     direction_pending INTEGER NOT NULL DEFAULT 0, -- an open PR still has to act on it
     stage_since INTEGER NOT NULL DEFAULT 0,         -- when the bead entered its stage
     plumb TEXT NOT NULL DEFAULT '',                 -- a CI run the decider asked for (RUN), as JSON
-    runs_used INTEGER NOT NULL DEFAULT 0,           -- RUNs since the last reset (they use no ruling)
+    runs_used INTEGER NOT NULL DEFAULT 0,           -- RUNs in the current failure streak
+    runs_total INTEGER NOT NULL DEFAULT 0,          -- hard per-item RUN loop guard
+    runs_last_spec TEXT NOT NULL DEFAULT '',        -- last RUN's normalized spec, for repeat detection
     wait_until INTEGER NOT NULL DEFAULT 0,          -- unix time a WAIT_UNTIL ruling wakes
     wait_then TEXT NOT NULL DEFAULT '',             -- what to check when wait_until arrives
     conflict_rounds INTEGER NOT NULL DEFAULT 0,     -- conflict rounds since the PR was opened or a person re-opened it; only a merge or a person resets it
@@ -119,7 +121,8 @@ CREATE TABLE IF NOT EXISTS triage (
     updated TEXT NOT NULL,
     verdict TEXT NOT NULL,
     why TEXT NOT NULL DEFAULT '',
-    at INTEGER NOT NULL
+    at INTEGER NOT NULL,
+    category TEXT NOT NULL DEFAULT ''  -- a CLOSE's reason: a done, b duplicate, c obsolete, d unactionable, e low value
 );
 CREATE TABLE IF NOT EXISTS findings (
     repo TEXT NOT NULL,
@@ -192,15 +195,22 @@ type Bead struct {
 	Decisions                        int
 	DirectionPending                 bool
 	Plumb                            string // a CI run the decider asked for (RUN), as JSON
-	RunsUsed                         int    // RUNs since the last reset; they use no ruling
+	RunsUsed                         int    // RUNs in the current failure streak; they use no ruling
+	RunsTotal                        int    // every RUN ruling started; never reset
+	RunsLastSpec                     string // last RUN spec, for detecting consecutive repeats
 	WaitUntil                        int64  // unix time a WAIT_UNTIL ruling wakes
 	WaitThen                         string // what to check when wait_until arrives
 	ConflictRounds                   int    // conflict rounds queued; never zeroed by the merge gate or the decider
 	MergedOpenRounds                 int    // merged-and-open questions that got a fresh ruling budget
 }
 
+// storePragmas are applied to every store connection. Tests add
+// synchronous(OFF): a throwaway database need not fsync each commit, and on a
+// busy disk those fsyncs were most of the suite's time.
+var storePragmas = "?_pragma=busy_timeout(5000)"
+
 func openStore(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", "file:"+path+storePragmas)
 	if err != nil {
 		return nil, err
 	}
@@ -213,6 +223,16 @@ func openStore(path string) (*Store, error) {
 	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
+	}
+	// columns added to tables an earlier build created
+	for _, c := range [][3]string{{"triage", "category", `TEXT NOT NULL DEFAULT ''`}} {
+		var n int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c[0], c[1]).Scan(&n)
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE ` + c[0] + ` ADD COLUMN ` + c[1] + ` ` + c[2]); err != nil {
+				return nil, fmt.Errorf("store: add %s.%s: %w", c[0], c[1], err)
+			}
+		}
 	}
 	// beads from before stage_since: the last update is the best guess
 	if _, err := db.Exec(`UPDATE beads SET stage_since = updated_at WHERE stage_since = 0`); err != nil {
@@ -232,7 +252,7 @@ func migrate(db *sql.DB) error {
 	}
 	var runsDDL string
 	_ = db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'`).Scan(&runsDDL)
-	if strings.Contains(ddl, "merged_open_rounds") && strings.Contains(ddl, "conflict_rounds") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") && strings.Contains(runsDDL, "posted") {
+	if strings.Contains(ddl, "merged_open_rounds") && strings.Contains(ddl, "conflict_rounds") && strings.Contains(ddl, "runs_total") && strings.Contains(ddl, "runs_last_spec") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") && strings.Contains(runsDDL, "posted") {
 		return nil
 	}
 	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
@@ -279,6 +299,7 @@ func migrate(db *sql.DB) error {
 	for _, q := range []string{
 		`CREATE INDEX IF NOT EXISTS idx_beads_stage ON beads(stage)`,
 		`CREATE INDEX IF NOT EXISTS idx_runs_bead ON runs(bead_id)`,
+		`UPDATE beads SET runs_total = runs_used WHERE runs_total < runs_used`,
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			return err
@@ -308,14 +329,14 @@ func (s *Store) Close() error { return s.db.Close() }
 
 const beadCols = `id, external_ref, title, stage, COALESCE(owner_role,''), COALESCE(lease_expires_at,0), COALESCE(pr_number,0), retries, updated_at,
  repo, issue, head_sha, review_sha, verdict, verdict_body, ci_handled_sha, human_review_id, author_agent, backoff_until, last_error, escalated, posted_review_sha,
- decide_why, decisions, direction, direction_pending, plumb, runs_used, wait_until, wait_then, merged_open_rounds, conflict_rounds`
+ decide_why, decisions, direction, direction_pending, plumb, runs_used, runs_total, runs_last_spec, wait_until, wait_then, merged_open_rounds, conflict_rounds`
 
 func scanBead(r interface{ Scan(...any) error }) (*Bead, error) {
 	b := &Bead{}
 	err := r.Scan(&b.ID, &b.Ref, &b.Title, &b.Stage, &b.OwnerRole, &b.Lease, &b.PR, &b.Retries, &b.Updated,
 		&b.Repo, &b.Issue, &b.HeadSHA, &b.ReviewSHA, &b.Verdict, &b.VerdictBody, &b.CIHandledSHA, &b.HumanReviewID,
 		&b.AuthorAgent, &b.BackoffUntil, &b.LastError, &b.Escalated, &b.PostedReviewSHA,
-		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds, &b.ConflictRounds)
+		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.RunsTotal, &b.RunsLastSpec, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds, &b.ConflictRounds)
 	return b, err
 }
 
@@ -335,6 +356,11 @@ func (s *Store) Bead(id string) (*Bead, error) {
 func (s *Store) SetCooling(agent string, t time.Time) {
 	_, _ = s.db.Exec(`INSERT INTO cooling (agent, until) VALUES (?, ?)
 		ON CONFLICT(agent) DO UPDATE SET until = excluded.until`, agent, t.Unix())
+}
+
+// ClearCooling forgets an agent's cooldown.
+func (s *Store) ClearCooling(agent string) {
+	_, _ = s.db.Exec(`DELETE FROM cooling WHERE agent = ?`, agent)
 }
 
 // Cooling returns the agents still resting.
@@ -437,10 +463,10 @@ func (s *Store) Save(b *Bead) error {
 	// stage_since moves only when the stage changes (SET reads the old row)
 	_, err := s.db.Exec(`UPDATE beads SET stage_since = CASE WHEN stage != ? THEN ? ELSE stage_since END, title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
-		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, wait_until=?, wait_then=?, merged_open_rounds=?, conflict_rounds=? WHERE id=?`,
+		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, runs_total=?, runs_last_spec=?, wait_until=?, wait_then=?, merged_open_rounds=?, conflict_rounds=? WHERE id=?`,
 		b.Stage, b.Updated, b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
-		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ConflictRounds, b.ID)
+		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.RunsTotal, b.RunsLastSpec, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ConflictRounds, b.ID)
 	return err
 }
 

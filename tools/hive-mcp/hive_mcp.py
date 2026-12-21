@@ -7,7 +7,7 @@ tasks directly: this stdlib-only server holds one contributor-protocol
 exposes it as MCP tools over stdio (default) or streamable HTTP
 (--http, bearer-token gated when HIVE_MCP_TOKEN is set).
 
-Tools: hive_whoami, hive_list_tasks, hive_claim, hive_progress,
+Tools: hive_enroll, hive_whoami, hive_list_tasks, hive_claim, hive_progress,
 hive_complete, hive_release, hive_status.
 
 Registration tokens are read from 0600 JSON files, never argv/logged:
@@ -17,7 +17,7 @@ Registration tokens are read from 0600 JSON files, never argv/logged:
 One identity, one client: do not run the relay container (or a second
 copy of this server) with the same registration token at the same time.
 """
-import hmac, json, os, sys, threading, urllib.parse, urllib.request
+import hmac, json, os, re, sys, threading, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -48,10 +48,70 @@ class Manager:
         with self.lock:
             s = self.sessions.get(spoke)
             if s is None:
-                s = self.factory(spoke)
+                try:
+                    s = self.factory(spoke)
+                except FileNotFoundError:
+                    raise ValueError(f"not enrolled on {spoke}: call hive_enroll")
                 s.connect()
                 self.sessions[spoke] = s
             return s
+
+    def enroll(self, spoke=None, github_username=None, invite=None, tier=None,
+               overwrite=False):
+        """Register on a spoke and save the registration token 0600. The
+        token is never returned. `tier` is informational: the hub takes the
+        tier from the invite (or newcomer without one)."""
+        spoke = spoke_or_default(spoke)
+        if not github_username:
+            raise ValueError("github_username is required")
+        path = SPOKES[spoke][1]
+        if os.path.exists(path) and not overwrite:
+            raise ValueError(f"already enrolled on {spoke}: {path} exists; "
+                             "pass overwrite=true to replace it")
+        headers = {"Content-Type": "application/json", "User-Agent": "hive-mcp/0.1"}
+        body = {"github_username": github_username}
+        if invite:
+            body["invite"] = invite
+        else:
+            tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+            if not tok:
+                raise ValueError("give an invite, or set GH_TOKEN/GITHUB_TOKEN "
+                                 "so the hub can verify the login is yours")
+            headers["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(register_url(SPOKES[spoke][0]), method="POST",
+                                     data=json.dumps(body).encode(), headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                reg = json.load(r)
+        except urllib.error.HTTPError as e:
+            try:
+                detail = json.loads(e.read(4096)).get("error", "")
+            except Exception:
+                detail = ""
+            raise ValueError(f"hub refused enrollment (HTTP {e.code}): {detail}")
+        except urllib.error.URLError as e:
+            raise ValueError(f"cannot reach {spoke}: {e.reason}")
+        if not reg.get("registration_token"):
+            raise ValueError("hub response has no registration_token")
+        os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+        tmp = f"{path}.tmp{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(reg, f)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+        with self.lock:
+            old = self.sessions.pop(spoke, None)
+        if old and hasattr(old, "close"):
+            try:
+                old.close()
+            except Exception:
+                pass
+        m = re.match(r"Registered as (\w+)", reg.get("message", ""))
+        return {"spoke": spoke, "login": github_username,
+                "tier": m.group(1) if m else tier or "newcomer",
+                "contributor_id": reg.get("contributor_id"),
+                "registration_file": path}
 
     def whoami(self, spoke=None):
         spokes = [spoke] if spoke else sorted(SPOKES)
@@ -142,6 +202,16 @@ class Manager:
                 for sp, s in self.sessions.items()} or {"connected": []}
 
 
+def register_url(ws_url):
+    """wss://h/api/contribute/ws -> https://h/api/contribute/register"""
+    u = urllib.parse.urlsplit(ws_url)
+    scheme = {"wss": "https", "ws": "http"}[u.scheme]
+    if not u.path.endswith("/api/contribute/ws"):
+        raise ValueError(f"spoke URL {ws_url!r} must end in /api/contribute/ws")
+    path = u.path[:-len("ws")] + "register"
+    return urllib.parse.urlunsplit((scheme, u.netloc, path, "", ""))
+
+
 MANAGER = Manager()
 _SPOKE = {"spoke": {"type": "string", "enum": sorted(SPOKES),
                     "description": "spoke name from HIVE_SPOKES (default: the first)"}}
@@ -149,6 +219,11 @@ TOOLS = [
     {"name": n, "description": d,
      "inputSchema": {"type": "object", "properties": p, "required": r}}
     for n, d, p, r in [
+        ("hive_enroll", "Register on a spoke (invite, or GH_TOKEN) and save the token file; "
+         "tier comes from the invite",
+         {**_SPOKE, "github_username": {"type": "string"},
+          "invite": {"type": "string"}, "tier": {"type": "string"},
+          "overwrite": {"type": "boolean"}}, ["github_username"]),
         ("hive_whoami", "Contributor identity, tier, managed repos per spoke",
          dict(_SPOKE), []),
         ("hive_list_tasks", "Preview actionable issues on a spoke (claim is hub-assigned)",
@@ -172,6 +247,9 @@ TOOLS = [
 def call_tool(name, a, manager=MANAGER):
     a = a or {}
     spoke = a.get("spoke")
+    if name == "hive_enroll":
+        return manager.enroll(spoke, a.get("github_username"), a.get("invite"),
+                              a.get("tier"), a.get("overwrite", False))
     if name == "hive_whoami":
         return manager.whoami(a.get("spoke"))
     if name == "hive_list_tasks":

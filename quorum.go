@@ -7,15 +7,16 @@ package main
 // these hold on its exact head:
 //
 //   - CI is green;
-//   - governor.guarded_reviews reviewers of distinct model families approve
-//     it, each told what is guarded and why, and asked to check for weakened
+//   - governor.guarded_reviews independent reviews approve it, each told what is guarded and why, and asked to check for weakened
 //     guardrails, exposed secrets and new permissions (and, for a workflow
 //     change, to weigh each of the safety check's findings);
 //   - the decider rules MERGE.
 //
-// Paths in governor.guarded_paths_owner_only still wait for a person, and a
-// quorum never counts the same family twice: with only one family free it
-// waits for another.
+// Paths in governor.guarded_paths_owner_only still wait for a person.
+// Reviews need not come from distinct model families (James, 2026-12-21:
+// "we dont need 2 model family reviews just 2 review it can be repeat
+// models. since llms are non deterministic"): a new family is preferred while
+// one is free, and a repeat run of the same model fills the rest.
 
 import (
 	"context"
@@ -28,7 +29,7 @@ import (
 	"time"
 )
 
-// quorumN is how many distinct-family approvals a guarded PR needs, or 0
+// quorumN is how many approvals a guarded PR needs, or 0
 // when the quorum is off (a person merges guarded PRs).
 func (c *Config) quorumN() int {
 	return max(c.Governor.GuardedReviews, 0)
@@ -156,7 +157,7 @@ func quorumBrief(repo string, s gateState, n int) string {
 		b.WriteString("Approve only if the issue needs each of these and it is as narrow as it can be (one job,\n" +
 			"not the whole workflow; never with code or text from a fork under that token or secret).\n")
 	}
-	fmt.Fprintf(&b, "hive-lite merges it without a person only if %d reviewers of distinct model families approve\n"+
+	fmt.Fprintf(&b, "hive-lite merges it without a person only if %d independent reviews approve\n"+
 		"this exact head, CI is green, and the decider rules MERGE. Besides the usual review, check\n"+
 		"specifically for, and say in your summary what you found on each:\n"+
 		"- weakened guardrails: a check, limit, denial, sandbox, allowlist or gate removed, loosened,\n"+
@@ -169,10 +170,11 @@ func quorumBrief(repo string, s gateState, n int) string {
 	return b.String()
 }
 
-// quorumReview runs reviewers of distinct model families on a guarded PR's
-// head until n of them approve it or one asks for changes. Approvals are
-// kept per head, so a run cut short resumes where it stopped. With no
-// reviewer of a missing family free, it waits (errLimit).
+// quorumReview runs independent reviews of a guarded PR's head until n
+// approve it or one asks for changes, preferring a family that has not
+// reviewed it yet and otherwise repeating a model (each run is its own
+// approval). Approvals are kept per head, so a run cut short resumes where
+// it stopped. With no reviewer free, it waits (errLimit).
 func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, prompt string, n int) error {
 	sha := pr.Head.SHA
 	have, err := r.store.Approvals(b.ID, sha)
@@ -180,9 +182,13 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		return err
 	}
 	fams := map[string]bool{}
+	got := 0
+	runs := map[string]int{}
 	for _, a := range have {
 		if a.Family != "" {
 			fams[a.Family] = true
+			got++
+			runs[approvalAgent(a.Agent)]++
 		}
 	}
 	pool := r.order("reviewer", r.cfg.Roles.Reviewer)
@@ -192,28 +198,36 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		}
 	}
 	var bodies []string
-	tried := map[string]bool{}
+	failed := map[string]bool{}
 	var errs []string
 	limited := true
-	for len(fams) < n {
+	for got < n {
 		name := ""
-		for _, c := range pool {
-			if f := agentFamily(r.cfg.Agents[c]); c != b.AuthorAgent && !tried[c] && f != "" && !fams[f] && !r.cooling(c) {
+		usable := func(c string) bool {
+			return c != b.AuthorAgent && !failed[c] && agentFamily(r.cfg.Agents[c]) != "" && !r.cooling(c) && runs[c] < n
+		}
+		for _, c := range pool { // a family that has not reviewed this head first
+			if usable(c) && !fams[agentFamily(r.cfg.Agents[c])] {
 				name = c
 				break
+			}
+		}
+		for _, c := range pool {
+			if name == "" && usable(c) {
+				name = c
 			}
 		}
 		if name == "" {
 			break
 		}
-		tried[name] = true
 		fam := agentFamily(r.cfg.Agents[name])
 		res, runID := r.step(ctx, b, "reviewer", r.cfg.Agents[name], dir, prompt, reviewerSchema)
 		var v verdict
-		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.Verdict == "") {
+		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.void()) {
 			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
 		}
 		if res.Err != nil {
+			failed[name] = true
 			errs = append(errs, name+": "+res.Err.Error())
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
@@ -231,20 +245,26 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 			}
 			return nil
 		}
-		if err := r.store.AddApproval(b.ID, sha, name, fam); err != nil {
+		key := name
+		if runs[name] > 0 {
+			key = fmt.Sprintf("%s#%d", name, runs[name]+1)
+		}
+		if err := r.store.AddApproval(b.ID, sha, key, fam); err != nil {
 			return err
 		}
+		runs[name]++
+		got++
 		fams[fam] = true
 		bodies = append(bodies, body)
 	}
-	if len(fams) < n {
-		var got []string
+	if got < n {
+		var fl []string
 		for f := range fams {
-			got = append(got, f)
+			fl = append(fl, f)
 		}
-		slices.Sort(got)
-		why := fmt.Sprintf("review quorum: %d of %d approvals from distinct model families on %s (have: %s); waiting for a free reviewer of another family",
-			len(fams), n, short(sha), strings.Join(got, ", "))
+		slices.Sort(fl)
+		why := fmt.Sprintf("review quorum: %d of %d approvals on %s (have: %s); waiting for a free reviewer",
+			got, n, short(sha), strings.Join(fl, ", "))
 		if len(errs) > 0 && !limited {
 			return errors.New(why + ": " + strings.Join(errs, "; "))
 		}
@@ -260,7 +280,7 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 			fl = append(fl, fmt.Sprintf("`%s` (%s)", a.Agent, a.Family))
 		}
 	}
-	body := fmt.Sprintf("🔐 **hive-lite review quorum: APPROVE** — %d reviewers of distinct model families approved this head: %s. It merges once CI is green and the decider rules MERGE.",
+	body := fmt.Sprintf("🔐 **hive-lite review quorum: APPROVE** — %d independent reviews approved this head: %s. It merges once CI is green and the decider rules MERGE.",
 		len(fl), strings.Join(fl, ", "))
 	if len(bodies) > 0 {
 		body += "\n\n---\n" + strings.Join(bodies, "\n\n---\n")
@@ -274,19 +294,26 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 	return nil
 }
 
-// quorumMet: n reviewers of distinct families approved sha.
+// quorumMet: n reviews approved sha (a repeated model counts once per run).
 func quorumMet(st *Store, b *Bead, sha string, n int) bool {
 	as, err := st.Approvals(b.ID, sha)
 	if err != nil || n <= 0 {
 		return false
 	}
-	fams := map[string]bool{}
+	got := 0
 	for _, a := range as {
-		if a.Family != "" {
-			fams[a.Family] = true
+		if a.Family != "" && a.Agent != deciderAgent {
+			got++
 		}
 	}
-	return len(fams) >= n
+	return got >= n
+}
+
+// approvalAgent is the agent behind an approvals row: a repeat run of one
+// model is stored as "name#2", "name#3", ...
+func approvalAgent(row string) string {
+	name, _, _ := strings.Cut(row, "#")
+	return name
 }
 
 // deciderAgent is the approvals row of a decider's MERGE ruling.
@@ -312,7 +339,7 @@ func quorumWhy(pr *PRState, s gateState, n int) string {
 			what += " and is flagged by the workflow safety check: " + strings.Join(s.findings, "; ")
 		}
 	}
-	return fmt.Sprintf("PR #%d %s. %d reviewers of distinct model families approved its head (%s), told what is guarded and asked to check for weakened guardrails, exposed secrets and new permissions. "+
+	return fmt.Sprintf("PR #%d %s. %d independent reviews approved its head (%s), told what is guarded and asked to check for weakened guardrails, exposed secrets and new permissions. "+
 		"Rule MERGE if CI is green, the issue's done-when needs the change and the reviews found nothing of the kind: hive-lite then merges it without a person. "+
 		"If the done-when does not need the guarded change, DIRECT the worker to drop it; ESCALATE only for one of (a)-(g)",
 		pr.Number, what, n, short(pr.Head.SHA))
@@ -344,7 +371,7 @@ func (g *Governor) unparkForQuorum(ctx context.Context, b *Bead, is *Issue, pr *
 	b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed = 0, false, "", 0, 0, "", 0
 	b.Stage, b.Verdict, b.ReviewSHA = StPROpen, "", ""
 	g.status(ctx, "", b, fmt.Sprintf(
-		"🐝 hive-lite: guarded PRs now merge by review quorum, so this PR goes back into the pipeline: %d reviewers of distinct model families review %s, then the decider rules.", n, short(pr.Head.SHA)), "")
+		"🐝 hive-lite: guarded PRs now merge by review quorum, so this PR goes back into the pipeline: %d independent reviews of %s, then the decider rules.", n, short(pr.Head.SHA)), "")
 	g.queue(ctx, b, "", false)
 	return true
 }

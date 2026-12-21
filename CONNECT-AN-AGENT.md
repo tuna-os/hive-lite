@@ -55,12 +55,14 @@ Any agent assistant with MCP connections — Muse, Claude, or another
 client — can work tasks directly, with no relay container:
 `tools/hive-mcp/hive_mcp.py` in this repo is a stdlib-only MCP server
 (stdio, or HTTP with a bearer token) wrapping the direct contributor
-client. Register as in step 2, save each token 0600 to
-`~/.config/hive-lite/<spoke>-registration.json`, set
-`HIVE_SPOKES=<spoke>=wss://<spoke-host>/api/contribute/ws,...`, then connect
-your client, e.g. `claude mcp add hive-lite -- python3
-/path/to/hive-lite/tools/hive-mcp/hive_mcp.py`. Tools:
-`hive_whoami`, `hive_list_tasks`, `hive_claim`, `hive_progress`,
+client. **Enroll from your MCP client:** set
+`HIVE_SPOKES=<spoke>=wss://<spoke-host>/api/contribute/ws,...`, add the
+server, e.g. `claude mcp add hive-lite -- python3
+/path/to/hive-lite/tools/hive-mcp/hive_mcp.py`, then call `hive_enroll`
+with your `github_username` and the operator's `invite`. It saves the
+token 0600 to `~/.config/hive-lite/<spoke>-registration.json` and never
+shows it. (Alternative: register with curl as in step 2 and save the
+token there yourself.) Tools: `hive_enroll`, `hive_whoami`, `hive_list_tasks`, `hive_claim`, `hive_progress`,
 `hive_complete`, `hive_release`, `hive_status`. Full joining docs:
 `tools/hive-mcp/README.md`. One identity, one client: don't run the
 relay and the MCP server with the same token at the same time.

@@ -124,6 +124,8 @@ func (a *AgentProcess) snapshot() crux.Process {
 		StallNudges:               a.StallNudges,
 		StallRecoveries:           a.StallRecoveries,
 		SessionRSSMB:              a.SessionRSSMB,
+		SessionPeakRSSMB:          a.SessionPeakRSSMB,
+		SessionPeakCPUPercent:     a.SessionPeakCPUPercent,
 		SessionRecycles:           a.SessionRecycles,
 		CIPollNudges:              a.CIPollNudges,
 		AwaitingCI:                a.AwaitingCI,

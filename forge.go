@@ -116,6 +116,18 @@ const BranchPrefix = "hive-lite/"
 
 func branchFor(issue int) string { return fmt.Sprintf("%s%d", BranchPrefix, issue) }
 
+func issueOfBranch(ref string) (int, bool) {
+	suffix, ok := strings.CutPrefix(ref, BranchPrefix)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(suffix)
+	if err != nil || n <= 0 || branchFor(n) != ref {
+		return 0, false
+	}
+	return n, true
+}
+
 type PRState struct {
 	PR
 	Draft  bool `json:"draft"`
@@ -140,16 +152,30 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 	return err
 }
 
+// ActionableIssues returns open issues that carry labels.actionable or
+// intake.actionable_label (what triage sets), each once.
 func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, error) {
-	var is []Issue
-	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues?state=open&per_page=100&labels=%s", repo, url.QueryEscape(f.cfg.Labels.Actionable)), nil, &is)
+	names := []string{f.cfg.Labels.Actionable}
+	if l := f.cfg.Intake.Actionable; l != "" && l != names[0] {
+		names = append(names, l)
+	}
 	var out []Issue
-	for _, i := range is {
-		if i.PullRequest == nil {
-			out = append(out, i)
+	seen := map[int]bool{}
+	var firstErr error
+	for _, name := range names {
+		var is []Issue
+		err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues?state=open&per_page=100&labels=%s", repo, url.QueryEscape(name)), nil, &is)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		for _, i := range is {
+			if i.PullRequest == nil && !seen[i.Number] {
+				seen[i.Number] = true
+				out = append(out, i)
+			}
 		}
 	}
-	return out, err
+	return out, firstErr
 }
 
 // OpenPRs returns hive-lite's open PRs keyed by issue number, and every
@@ -163,11 +189,10 @@ func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map
 	for i := range prs {
 		p := &prs[i]
 		all[p.Number] = p
-		if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) || !strings.HasPrefix(p.Head.Ref, BranchPrefix) {
+		if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) {
 			continue
 		}
-		var n int
-		if _, err := fmt.Sscanf(strings.TrimPrefix(p.Head.Ref, BranchPrefix), "%d", &n); err == nil && n > 0 {
+		if n, ok := issueOfBranch(p.Head.Ref); ok {
 			out[n] = p
 		}
 	}
@@ -198,6 +223,21 @@ func (f *Forge) GetPR(ctx context.Context, repo string, n int) (*PRState, error)
 	var p PRState
 	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d", repo, n), nil, &p)
 	return &p, err
+}
+
+// BehindBy is how many commits base has that head lacks (compare API).
+func (f *Forge) BehindBy(ctx context.Context, repo, base, head string) (int, error) {
+	var c struct {
+		BehindBy int `json:"behind_by"`
+	}
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(base), url.PathEscape(head)), nil, &c)
+	return c.BehindBy, err
+}
+
+// UpdateBranch merges the PR's base into its head on GitHub, if the head is
+// still sha. GitHub refuses (422) when the merge conflicts.
+func (f *Forge) UpdateBranch(ctx context.Context, repo string, pr int, sha string) error {
+	return f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, pr), repo, map[string]string{"expected_head_sha": sha}, nil)
 }
 
 func (f *Forge) GetIssue(ctx context.Context, repo string, n int) (*Issue, error) {
@@ -256,12 +296,26 @@ func latestRuns(runs []CheckRun) []CheckRun {
 	return out
 }
 
+// CommitStatuses lists the commit statuses on a sha, the newest per context
+// (the combined-status API already collapses them).
+func (f *Forge) CommitStatuses(ctx context.Context, repo, sha string) ([]commitStatus, error) {
+	var st struct {
+		Statuses []commitStatus `json:"statuses"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, sha), nil, &st); err != nil {
+		return nil, err
+	}
+	return st.Statuses, nil
+}
+
 // CI is the combined state of check runs and commit statuses on a sha.
 type CI struct {
-	State  string // none | pending | success | failure
-	Failed []CheckRun
-	Checks []CheckRun // the checks that gate the merge, newest run of each
-	Idle   bool       // nothing on the sha is still running
+	State        string // none | pending | success | failure
+	HeadState    string // state of every reported check and required check on this sha
+	Failed       []CheckRun
+	Checks       []CheckRun // the checks that gate the merge, newest run of each
+	HeadFailures []CheckRun
+	Idle         bool // nothing on the sha is still running
 }
 
 func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
@@ -284,10 +338,13 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 	required, err := f.RequiredChecks(ctx, repo)
 	if err != nil {
 		// cannot read what the branch requires: wait, never guess green
-		return CI{State: "pending"}, nil
+		return CI{State: "pending", HeadState: "pending"}, nil
 	}
+	headState, headChecks := allHeadCheckState(required, runs.CheckRuns, st.Statuses)
 	if len(required) > 0 {
 		ci := gateOnRequired(required, runs.CheckRuns, st.Statuses)
+		ci.HeadState, ci.Checks = headState, headChecks
+		ci.HeadFailures = failedHeadChecks(headChecks)
 		ci.Idle = idle(runs.CheckRuns, st.Statuses)
 		if ci.State == "pending" && ci.Idle {
 			// A required check is missing and nothing else runs, so it may
@@ -306,10 +363,9 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		return ci, nil
 	}
 	ci.Idle = idle(runs.CheckRuns, st.Statuses)
-	ci.Checks = runs.CheckRuns
-	for _, s := range st.Statuses {
-		ci.Checks = append(ci.Checks, CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State})
-	}
+	ci.HeadState = headState
+	ci.Checks = headChecks
+	ci.HeadFailures = failedHeadChecks(headChecks)
 	pending := false
 	for _, c := range runs.CheckRuns {
 		switch {
@@ -341,6 +397,58 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		ci.State = "success"
 	}
 	return ci, nil
+}
+
+// allHeadCheckState includes non-required checks because hive-lite's merge
+// gate must wait for every check reported on the exact head.
+func allHeadCheckState(required []string, runs []CheckRun, statuses []commitStatus) (string, []CheckRun) {
+	checks := append([]CheckRun(nil), runs...)
+	present := make(map[string]bool, len(runs)+len(statuses))
+	pending, failed := false, false
+	for _, c := range runs {
+		present[c.Name] = true
+		if c.Status != "completed" {
+			pending = true
+		} else if c.Conclusion != "success" && c.Conclusion != "skipped" && c.Conclusion != "neutral" {
+			failed = true
+		}
+	}
+	for _, s := range statuses {
+		present[s.Context] = true
+		checks = append(checks, CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State, DetailsURL: s.TargetURL})
+		switch s.State {
+		case "pending":
+			pending = true
+		case "failure", "error":
+			failed = true
+		}
+	}
+	for _, name := range required {
+		if !present[name] {
+			checks = append(checks, CheckRun{Name: name, Status: "expected"})
+			pending = true
+		}
+	}
+	switch {
+	case pending:
+		return "pending", checks
+	case failed:
+		return "failure", checks
+	case len(checks) > 0:
+		return "success", checks
+	default:
+		return "none", checks
+	}
+}
+
+func failedHeadChecks(checks []CheckRun) []CheckRun {
+	var failed []CheckRun
+	for _, c := range checks {
+		if c.Status == "completed" && c.Conclusion != "success" && c.Conclusion != "skipped" && c.Conclusion != "neutral" {
+			failed = append(failed, c)
+		}
+	}
+	return failed
 }
 
 // notOnBase drops the failures the default branch has too: with no required
@@ -444,7 +552,13 @@ func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
 		// Other check apps have no job log to fetch, but may put one in
 		// the check's text: Pipelines-as-Code writes the failing step's
 		// tail there, and its details link is often not reachable.
-		return checkText(c.Output.Text, 12000)
+		t := checkText(c.Output.Text, 12000)
+		if isPaCCheck(c, "", f.cfg.PaC()) && !failureMarkRE.MatchString(t) {
+			if lg := pacClusterLog(ctx, c.Output.Text); lg != "" {
+				return failureExcerpt(lg, 12000)
+			}
+		}
+		return t
 	}
 	s, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, c.ID), 8<<20)
 	if err != nil {
@@ -538,6 +652,11 @@ func (f *Forge) CloseIssue(ctx context.Context, runID, repo string, n int, reaso
 	}
 	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/issues/%d", repo, n), repo,
 		map[string]string{"state": "closed", "state_reason": reason}, nil)
+}
+
+func (f *Forge) UpdateIssue(ctx context.Context, runID, repo string, n int, title, body string) error {
+	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/issues/%d", repo, n), repo,
+		map[string]string{"title": title, "body": body}, nil)
 }
 
 func (f *Forge) ClosePR(ctx context.Context, runID, repo string, n int) error {
@@ -758,10 +877,9 @@ func idle(runs []CheckRun, statuses []commitStatus) bool {
 }
 
 // gateOnRequired is the CI state as GitHub gates the merge: only required
-// checks count. A required check that has not reported, or is still running,
-// is a wait; a failing one is a failure. A failing check that is not required
-// (tunaOS's image matrix, where one known-broken cell would otherwise block
-// every PR) does not block.
+// checks count. Hive-lite separately gates its merge on every head check.
+// A required check that has not reported, or is still running, is a wait;
+// a failing one is a failure.
 func gateOnRequired(required []string, runs []CheckRun, statuses []commitStatus) CI {
 	ci := CI{State: "success"}
 	pending := false

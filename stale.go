@@ -51,8 +51,11 @@ func leftPRIssue(body string) (int, string) {
 
 // left says whether p is a PR its author left, one hive-lite should carry on.
 func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
-	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) || strings.HasPrefix(p.Head.Ref, BranchPrefix) {
+	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) {
 		return false // a fork's PR is the contribute module's; hive-lite's own are driven already
+	}
+	if _, ok := issueOfBranch(p.Head.Ref); ok {
+		return false
 	}
 	if p.UpdatedAt.IsZero() || now.Sub(p.UpdatedAt) < leftAfter || strings.HasSuffix(p.User.Login, "[bot]") || p.User.Login == "" {
 		return false

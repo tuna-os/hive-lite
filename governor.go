@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,6 +121,7 @@ func (g *Governor) Tick(ctx context.Context) {
 	if quota {
 		errs = append([]string{"github quota exhausted (shared App installation); waiting for reset"}, errs...)
 	}
+	go g.roles.probeCooled(ctx)
 	since, _ := g.store.StageSince()
 	rank(cands, since)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
@@ -183,18 +185,34 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	if g.cfg.mode() != "advisory" {
 		g.carryOnLeft(ctx, repo, prs, all)
 	}
+	mainBreakages, err := g.groupMainBreakages(ctx, repo, issues, prs)
+	if err != nil {
+		log.Printf("%s: main-wide failure grouping: %v", repo, err)
+		mainBreakages = nil
+	}
 	// A PR whose item waits on a person (escalated: needs-human or
 	// needs-operator) holds no PR slot: one stuck item must not stop new
 	// work (James, 2026-12-20; 5 of 7 slots waited on him).
-	parked := 0
+	// A PR whose item sleeps on a WAIT_UNTIL ruling holds no slot either:
+	// tunaOS (cap 3) merged nothing on 2026-12-21 while two of its slots
+	// waited days for a base fix.
+	parked, sleeping := 0, 0
+	now := time.Now().Unix()
 	for issue := range prs {
-		if b, err := g.store.Bead(beadID(repo, issue)); err == nil && b != nil && b.Stage == StNeedsHuman && b.Escalated {
+		b, err := g.store.Bead(beadID(repo, issue))
+		switch {
+		case err != nil || b == nil:
+		case b.Stage == StNeedsHuman && b.Escalated:
 			parked++
+		case b.Stage == StWaiting && b.WaitUntil > now:
+			sleeping++
+		case mainBreakages[issue] > 0:
+			sleeping++
 		}
 	}
 	load := "idle"
 	switch {
-	case len(prs)-parked >= g.cfg.openPRCap(repo):
+	case len(prs)-parked-sleeping >= g.cfg.openPRCap(repo):
 		load = "drain"
 	case len(prs) > 0:
 		load = "busy"
@@ -264,6 +282,13 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		pr := prs[is.Number]
+		if issue, ok := mainBreakages[is.Number]; ok {
+			g.parkForMainBreakage(ctx, b, is, issue)
+			if err := g.store.Save(b); err != nil {
+				return out, err
+			}
+			continue
+		}
 		if c, ok := g.step(ctx, b, is, pr, load); ok {
 			out = append(out, c)
 		}
@@ -275,6 +300,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	show := load
 	if parked > 0 {
 		show += fmt.Sprintf(" · %d PRs wait on a person (no slot held)", parked)
+	}
+	if sleeping > 0 {
+		show += fmt.Sprintf(" · %d PRs wait on a ruling's date (no slot held)", sleeping)
 	}
 	if waiting > 0 {
 		show += fmt.Sprintf(" · %d waiting for a queue slot", waiting)
@@ -317,19 +345,39 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	needsHuman := g.cfg.parkedFor(is.Labels)
 	if b.Stage == StWaiting {
-		if needsHuman || time.Now().Unix() < b.WaitUntil {
-			return candidate{}, false
+		if issue, ok := mainBreakageWaitIssue(b.WaitThen); ok {
+			if needsHuman || time.Now().Unix() < b.WaitUntil {
+				return candidate{}, false
+			}
+			dependency, err := g.forge.GetIssue(ctx, b.Repo, issue)
+			if err != nil {
+				log.Printf("%s: check main-wide breakage issue #%d: %v", b.ID, issue, err)
+				b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
+				return candidate{}, false
+			}
+			if dependency.State != "closed" {
+				b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
+				return candidate{}, false
+			}
+			b.WaitUntil, b.WaitThen = 0, ""
+			b.Stage = StPROpen
+			b.LastError = fmt.Sprintf("main-wide breakage issue #%d closed; checking this item again", issue)
+			log.Printf("%s: main-wide breakage issue #%d closed: resuming", b.ID, issue)
+		} else {
+			if needsHuman || time.Now().Unix() < b.WaitUntil {
+				return candidate{}, false
+			}
+			why := fmt.Sprintf("the wait until %s ended; check what you noted:\n%s",
+				time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), b.WaitThen)
+			b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
+			log.Printf("%s: wait ended: back to the decider", b.ID)
+			if b.Decisions >= gc.MaxDecisions || !g.deciderOn() {
+				g.escalate(ctx, b, why)
+				return candidate{}, false
+			}
+			b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
+			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 		}
-		why := fmt.Sprintf("the wait until %s ended; check what you noted:\n%s",
-			time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), b.WaitThen)
-		b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
-		log.Printf("%s: wait ended: back to the decider", b.ID)
-		if b.Decisions >= gc.MaxDecisions || !g.deciderOn() {
-			g.escalate(ctx, b, why)
-			return candidate{}, false
-		}
-		b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
-		return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
 		// Parked for the owner or an operator: frozen until they act. Their comment is
@@ -375,7 +423,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// The stall sweep: whatever keeps an item in a PR stage this long,
 		// it gets a ruling (or a person). Parking changes the stage, so the
 		// clock restarts and the sweep cannot loop.
-		if d := g.store.InStageFor(b.ID); d > stallAfter {
+		// A usage-limit wait must reach its normal retry path before being called stuck.
+		coolingWait := b.LastError == errLimit.Error() || strings.HasPrefix(b.LastError, errLimit.Error()+":")
+		if d := g.store.InStageFor(b.ID); d > stallAfter && !coolingWait {
 			why := fmt.Sprintf("stalled in %s for %s with no progress", b.Stage, d.Round(time.Minute))
 			if b.LastError != "" {
 				why += "; last error: " + b.LastError
@@ -430,7 +480,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// to do, so start again. The grace keeps an issue list read just
 		// before our own close from restarting it.
 		log.Printf("%s: reopened: starting again", b.ID)
-		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable}
+		totalRuns := b.RunsTotal
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns}
 	}
 	if b.Stage == StMerged && !needsHuman && b.PR != 0 {
 		// The PR merged but the issue is still open (a partial PR, or one
@@ -454,15 +505,17 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// merge, still open, rule must reach a person in the end.
 			if b.MergedOpenRounds < maxMergedOpenRounds {
 				b.MergedOpenRounds++
-				b.Decisions, b.RunsUsed, b.Retries = 0, 0, 0
+				b.Decisions, b.Retries = 0, 0
 			}
+			b.RunsUsed, b.RunsLastSpec = 0, ""
 			b.PR, b.HeadSHA = 0, ""
 			b.Direction, b.DirectionPending = "", false
 			return g.park(ctx, b, is, nil, fmt.Sprintf("PR #%d merged and the issue is still open: is anything left to do (DIRECT), something to run or wait for, or is it done (CLOSE_ISSUE)?", merged))
 		}
 		log.Printf("%s: PR #%d merged and the issue is still open: next part", b.ID, b.PR)
+		totalRuns := b.RunsTotal
 		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue,
-			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR)}
+			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR), RunsTotal: totalRuns}
 	}
 	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StWaiting || b.Stage == StMerged || b.Stage == StClosed {
 		return candidate{}, false
@@ -487,6 +540,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		// "No change" is the agent saying it does not know what is wanted or
 		// thinks it cannot be done: a ruling helps; a blind retry rarely does.
+		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
+			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports the issue is already satisfied on the default branch and made no change: "+b.LastError)
+		}
 		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
 			if b.Direction != "" {
 				// already ruled on, and the worker still has nothing to do: a
@@ -526,6 +582,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	fix := func(fb *Feedback) (candidate, bool) {
 		// A fix round that changed nothing says why: the decider rules on
 		// that instead of the worker being re-dispatched blindly.
+		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
+			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
+		}
 		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
 			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
@@ -564,6 +623,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		if len(onBase) > 0 {
 			failed = own
+		}
+		if g.updateStale(ctx, b, pr) {
+			return candidate{}, false
 		}
 		return fix(&Feedback{Why: "ci", Checks: failed})
 	}
@@ -628,6 +690,21 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 						return g.park(ctx, b, is, pr, "CI failed again after hive-lite re-ran the cancelled jobs on this head")
 					}
 				} else if g.rerunRuns(ctx, b, pr, ids, "CI failed only through cancelled jobs") {
+					return candidate{}, false
+				}
+			}
+			// a Pipelines-as-Code check cancelled or timed out by the
+			// cluster (a k3s restart, a Kueue eviction, a full quota) tested
+			// nothing: /retest it once per head, spending no fix round and
+			// no RUN. 24 items got no-change fix rounds for exactly this on
+			// 2026-12-20, and most then escalated.
+			if names := pacInfraOnly(ci.Failed, g.cfg.PaC().Prefix); len(names) > 0 {
+				if rerunTried(b, pr.Head.SHA) {
+					if g.deciderOn() && b.Decisions < gc.MaxDecisions {
+						b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
+						return g.park(ctx, b, is, pr, "CI failed again through the cluster (cancelled or timed out) after hive-lite re-ran "+strings.Join(names, ", ")+" on this head")
+					}
+				} else if g.retestPaC(ctx, b, pr, names) {
 					return candidate{}, false
 				}
 			}
@@ -729,8 +806,10 @@ func conflictMark(sha string) string { return "merge conflict @" + sha }
 // evidenceRejectMark prefixes LastError after the decider's evidence was
 // rejected, carrying the count in a row: "decider: evidence rejected (2): ...".
 const (
-	evidenceRejectMark    = "decider: evidence rejected ("
-	maxEvidenceRejections = 3
+	evidenceRejectMark   = "decider: evidence rejected ("
+	waitRejectMark       = "decider: wait rejected ("
+	runRefRejectMark     = "decider: RUN ref rejected ("
+	maxDeciderRejections = 3
 )
 
 func evidenceRejections(lastErr string) int {
@@ -742,13 +821,44 @@ func evidenceRejections(lastErr string) int {
 }
 
 // evidenceRejected: the ruling failed only because its evidence did not
-// check out (not an outage, not a bad ruling of another kind).
+// check out, or GitHub refused the re-run it asked for (not an outage, not a bad ruling of another kind).
 func evidenceRejected(err error) bool {
 	if errors.Is(err, errInfra) {
 		return false
 	}
+	if errors.Is(err, errRerunRefused) {
+		return true
+	}
 	m := err.Error()
 	return strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+}
+
+func waitRejected(err error) bool {
+	return !errors.Is(err, errInfra) && strings.Contains(err.Error(), "wait refused: ")
+}
+
+func waitRejections(lastErr string) int {
+	var n int
+	if _, err := fmt.Sscanf(lastErr, waitRejectMark+"%d):", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+func runRefRejections(lastErr string) int {
+	var n int
+	if _, err := fmt.Sscanf(lastErr, runRefRejectMark+"%d):", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+func deciderRejections(lastErr string) int {
+	return max(evidenceRejections(lastErr), waitRejections(lastErr), runRefRejections(lastErr))
+}
+
+func runRefRejected(err error) bool {
+	return errors.Is(err, errRunRefRejected) && !errors.Is(err, errInfra)
 }
 
 // reviewFailMark prefixes LastError after a failed review run, carrying the
@@ -793,6 +903,46 @@ func (g *Governor) rerunRuns(ctx context.Context, b *Bead, pr *PRState, ids []in
 	return true
 }
 
+// pacInfraRE: what Pipelines-as-Code writes into a check the cluster ended
+// before the change was tested: a timeout, a cancelled or evicted run.
+var pacInfraRE = regexp.MustCompile(`PipelineRunTimeout|TaskRunCancelled|PipelineRunCancelled|TaskRunTimeout|\bEvicted\b|ExceededNodeResources`)
+
+// pacInfraOnly returns the pipeline names of the failed checks when every one
+// is a Pipelines-as-Code check the cluster ended (cancelled, timed out, or a
+// timeout or eviction in its output); nil when any failure may be the
+// change's own.
+func pacInfraOnly(failed []CheckRun, prefix string) []string {
+	var names []string
+	for _, c := range failed {
+		n, ok := strings.CutPrefix(c.Name, prefix)
+		if !ok || n == "" {
+			return nil
+		}
+		out := c.Output.Title + "\n" + c.Output.Summary + "\n" + c.Output.Text
+		if c.Conclusion != "cancelled" && !(c.Conclusion == "timed_out" || pacInfraRE.MatchString(out)) {
+			return nil
+		}
+		if !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// retestPaC posts "/retest <pipeline>" for each name on the PR and marks the
+// head as re-run, so a second failure there is not re-run again.
+func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []string) bool {
+	for _, n := range names {
+		if err := g.forge.Comment(ctx, "", b.Repo, pr.Number, "/retest "+n); err != nil {
+			log.Printf("%s: /retest %s on #%d: %v", b.ID, n, pr.Number, err)
+			return false
+		}
+	}
+	b.CIHandledSHA = rerunMark(pr.Head.SHA)
+	log.Printf("%s: PR #%d: Pipelines-as-Code %s ended by the cluster: posted /retest", b.ID, pr.Number, strings.Join(names, ", "))
+	return true
+}
+
 func (g *Governor) refusedCheckRuns(ctx context.Context, repo, sha string, names []string) (failed []CheckRun, pending bool, err error) {
 	runs, err := g.forge.CheckRuns(ctx, repo, sha)
 	if err != nil {
@@ -802,15 +952,36 @@ func (g *Governor) refusedCheckRuns(ctx context.Context, repo, sha string, names
 	for _, n := range names {
 		want[n] = true
 	}
-	for _, c := range latestRuns(runs) {
+	// GitHub named these checks as failing, so believe it: every run of the
+	// name counts, not only the newest. A newer skipped or successful run of
+	// the same name (another workflow's job, a re-run) does not clear the
+	// refusal: installer#638 and #625 had a newer skipped "Unit Tests (no
+	// display)" beside the failed one, escape-hatch#487 a newer successful
+	// "e2e-proof-gate" beside a cancelled one, and each retried the merge
+	// every tick instead of getting a fix round or a re-run.
+	seen := map[string]bool{}
+	for _, c := range runs {
 		if !want[c.Name] {
 			continue
 		}
 		switch {
 		case c.Status != "completed":
 			pending = true
-		case c.Conclusion == "failure" || c.Conclusion == "timed_out" || c.Conclusion == "cancelled":
+		case (c.Conclusion == "failure" || c.Conclusion == "timed_out" || c.Conclusion == "cancelled") && !seen[c.Name]:
+			seen[c.Name] = true
 			failed = append(failed, c)
+		}
+	}
+	// a real failure wins over a cancellation of the same name
+	for i, c := range failed {
+		if c.Conclusion != "cancelled" {
+			continue
+		}
+		for _, r := range runs {
+			if r.Name == c.Name && r.Status == "completed" && (r.Conclusion == "failure" || r.Conclusion == "timed_out") {
+				failed[i] = r
+				break
+			}
 		}
 	}
 	return failed, pending, nil
@@ -825,6 +996,35 @@ func (g *Governor) matchingFailedChecks(ctx context.Context, repo, sha string, n
 		out = append(out, CheckRun{Name: n, Status: "completed", Conclusion: "failure"})
 	}
 	return out
+}
+
+// branchUpdatedMark starts last_error after hive-lite merged a PR's base into
+// its head: the next CI failure gets a fix round, not a second update.
+const branchUpdatedMark = "branch updated onto its base: "
+
+// updateStale merges the base into a PR whose CI failed while it is behind
+// its base, once per fix round: main has often fixed the failure since
+// (gtk-office-suite#1337 and #1966, tunaOS#5128, tuna-desktop#365 and #1722
+// were escalated on 2026-12-20, and updating the branch fixed them). The
+// failing checks are already known not to be red on the base. It reports
+// whether it updated the branch; then CI runs again on the new head.
+func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) bool {
+	if strings.HasPrefix(b.LastError, branchUpdatedMark) || pr.Base.Ref == "" ||
+		pr.Head.Repo == nil || !strings.EqualFold(pr.Head.Repo.FullName, b.Repo) {
+		return false
+	}
+	n, err := g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
+	if err != nil || n == 0 {
+		return false
+	}
+	if err := g.forge.UpdateBranch(ctx, b.Repo, pr.Number, pr.Head.SHA); err != nil {
+		log.Printf("%s: PR #%d is %d behind %s; update-branch: %v", b.ID, pr.Number, n, pr.Base.Ref, err)
+		return false
+	}
+	b.LastError = fmt.Sprintf("%s%d commits of %s merged into %s after CI failed", branchUpdatedMark, n, pr.Base.Ref, short(pr.Head.SHA))
+	b.BackoffUntil = time.Now().Add(time.Minute).Unix() // GitHub makes the new head
+	log.Printf("%s: PR #%d: CI failed %d commits behind %s: updated the branch", b.ID, pr.Number, n, pr.Base.Ref)
+	return true
 }
 
 // rerunMark records "the failed jobs of a cancelled CI run were re-run on this
@@ -924,6 +1124,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
 	b.Decisions++
+	rejectedBefore := b.LastError
+	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" {
+		b.Decisions-- // verifying a worker's "already done" claim uses no ruling unless it sends work back
+	}
 	if evidenceRejections(b.LastError) > 0 {
 		b.LastError = "" // a ruling went through: the rejections in a row end
 	}
@@ -1007,7 +1211,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				// the decider is no bypass: the head goes to its review
 				// quorum, and back to the decider once the quorum approves
 				b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
-				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d reviewers of distinct model families approve this head and the decider rules MERGE again.", n)
+				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d independent reviews approve this head and the decider rules MERGE again.", n)
 				unpark()
 				log.Printf("%s: decider MERGE of a guarded PR: to its review quorum first", b.ID)
 				return nil
@@ -1121,8 +1325,17 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	case "RUN":
 		// a RUN gathers facts for the next ruling: it uses none (gtk-office-suite#3041)
 		b.Decisions--
-		b.RunsUsed++
+		b.RunsUsed, b.RunsTotal = b.RunsUsed+1, b.RunsTotal+1
 		if err := g.startRun(ctx, b, d); err != nil {
+			if errors.Is(err, errRerunRefused) {
+				// GitHub's refusal to re-run is evidence for the next ruling,
+				// not a started RUN.
+				b.RunsUsed--
+				b.RunsTotal--
+				if evidenceRejections(rejectedBefore) > 0 {
+					b.LastError = rejectedBefore
+				}
+			}
 			return err
 		}
 		statusBody = body
@@ -1208,6 +1421,9 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	if b.Escalated {
 		return
 	}
+	// one line per new escalation: escalations per hour are counted from
+	// the log ("needs an operator" / "needs the owner")
+	log.Printf("%s: %s: %s", b.ID, escalationLog(who), trunc(firstLine(why), 200))
 	label := g.cfg.Labels.NeedsHuman
 	if who == whoOperator {
 		label = g.cfg.Labels.Operator
@@ -1269,6 +1485,13 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	}
 }
 
+func escalationLog(who string) string {
+	if who == whoOperator {
+		return "needs an operator"
+	}
+	return "needs the owner"
+}
+
 // answeredWhy starts the decider's reason when a person replied to an escalation.
 const answeredWhy = "the maintainer answered on the issue after it was escalated"
 
@@ -1307,7 +1530,13 @@ func (g *Governor) status(ctx context.Context, runID string, b *Bead, detail, ne
 			}
 		}
 	}
-	fmt.Fprintf(&s, " · updated %s\n\n%s\n\n**Next:** %s", time.Now().UTC().Format("2006-01-02 15:04 UTC"), strings.TrimSpace(detail), next)
+	fmt.Fprintf(&s, " · updated %s\n\n%s", time.Now().UTC().Format("2006-01-02 15:04 UTC"), strings.TrimSpace(detail))
+	// triage's done-when lived in this comment before the pipeline took
+	// the item: keep it in view
+	if v, dw := g.store.TriageNote(b.ID); v == "ACTIONABLE" && dw != "" && !strings.Contains(detail, dw) {
+		fmt.Fprintf(&s, "\n\n**Done when** (triage): %s", dw)
+	}
+	fmt.Fprintf(&s, "\n\n**Next:** %s", next)
 	if u := g.cfg.Contribute.PublicURL; u != "" {
 		fmt.Fprintf(&s, "\n\n<sub>[every ruling and run on this item](%s)</sub>", itemURL(u, b))
 	}
@@ -1566,16 +1795,36 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 		} else if err != nil && c.role == "decider" && evidenceRejected(err) {
 			// Evidence that does not check out costs no ruling: the decider
 			// is asked again with the checker's message (rejectedNote), and
-			// only maxEvidenceRejections in a row reach a person. Each had
+			// only maxDeciderRejections in a row reach a person. Each had
 			// spent a ruling (spindle#112, tuna-remote#14, compass#558).
-			n := evidenceRejections(b.LastError) + 1
+			n := deciderRejections(b.LastError) + 1
 			b.LastError = fmt.Sprintf("%s%d): %s", evidenceRejectMark, n, err.Error())
 			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
-			if n >= maxEvidenceRejections {
+			if n >= maxDeciderRejections {
 				b.DecideWhy = ""
 				g.escalate(ctx, b, b.LastError)
 			}
 			log.Printf("%s: decider's evidence rejected (%d in a row): %v", b.ID, n, err)
+		} else if err != nil && c.role == "decider" && waitRejected(err) {
+			// A refused WAIT_UNTIL is fed back to the decider without using a ruling.
+			n := deciderRejections(b.LastError) + 1
+			b.LastError = fmt.Sprintf("%s%d): %s", waitRejectMark, n, err.Error())
+			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
+			if n >= maxDeciderRejections {
+				b.DecideWhy = ""
+				g.escalate(ctx, b, b.LastError)
+			}
+			log.Printf("%s: decider's wait rejected (%d in a row): %v", b.ID, n, err)
+		} else if err != nil && c.role == "decider" && runRefRejected(err) {
+			// A rejected ref costs no ruling, but repeated refusals reach an operator.
+			n := deciderRejections(b.LastError) + 1
+			b.LastError = fmt.Sprintf("%s%d): %s", runRefRejectMark, n, err.Error())
+			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
+			if n >= maxDeciderRejections {
+				b.DecideWhy = ""
+				g.escalate(ctx, b, b.LastError)
+			}
+			log.Printf("%s: decider's RUN ref rejected (%d in a row): %v", b.ID, n, err)
 		} else if err != nil && c.role == "decider" {
 			// A failed ruling counts (the cap bounds what a stuck item costs);
 			// an outage does not.
@@ -1692,8 +1941,36 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				_ = g.store.Save(b)
 				continue
 			}
-			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
+			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
+			if err != nil {
 				continue
+			}
+			if ci.HeadState == "failure" {
+				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
+				if len(names) > 0 {
+					if g.handleRefusedCheckNames(ctx, b, p, names) {
+						_ = g.store.Save(b)
+						continue
+					}
+					b.Stage, b.LastError, b.BackoffUntil = StPROpen, refusedCIMark(p.Head.SHA, names), 0
+					_ = g.store.Save(b)
+				}
+				continue
+			}
+			if ci.State != "success" || ci.HeadState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
+				continue
+			}
+			if hasLabel(p.Labels, "needs-e2e") || hasLabel(p.Labels, "e2e-proof-required") {
+				passed := false
+				for _, check := range ci.Checks {
+					if check.Name == "e2e-proof-gate" && check.Status == "completed" && check.Conclusion == "success" {
+						passed = true
+						break
+					}
+				}
+				if !passed {
+					continue
+				}
 			}
 			if queued(b, p.Head.SHA) {
 				continue // in the merge queue at this head: GitHub merges it
@@ -1765,13 +2042,29 @@ func refusedRequiredChecks(err error) []string {
 	return names
 }
 
+func failedCheckNames(checks []CheckRun) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, c := range checks {
+		if c.Status != "completed" || c.Conclusion == "success" || c.Conclusion == "skipped" || c.Conclusion == "neutral" || seen[c.Name] {
+			continue
+		}
+		seen[c.Name] = true
+		names = append(names, c.Name)
+	}
+	return names
+}
+
 // handleMergeRefusal checks whether a refused merge was caused by a required
 // check failing outside CIState's view (e.g. an unlisted ruleset check or a
 // check dropped by notOnBase). Cancelled-only checks get one re-run per head
 // (and go to the decider on a second cancellation); real failures go to a CI
 // fix round instead of retrying the merge.
 func (g *Governor) handleMergeRefusal(ctx context.Context, b *Bead, p *PRState, err error) bool {
-	names := refusedRequiredChecks(err)
+	return g.handleRefusedCheckNames(ctx, b, p, refusedRequiredChecks(err))
+}
+
+func (g *Governor) handleRefusedCheckNames(ctx context.Context, b *Bead, p *PRState, names []string) bool {
 	if len(names) == 0 {
 		return false
 	}
@@ -1813,6 +2106,11 @@ func (g *Governor) handleMergeRefusal(ctx context.Context, b *Bead, p *PRState, 
 			}
 		}
 		return false
+	}
+	if b.Retries > 0 && alreadyDone(b) && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+		b.BackoffUntil = 0
+		g.park(ctx, b, nil, p, alreadyDoneWhy+"the worker reports this PR's head already fixes the failing CI and made no change: "+b.LastError)
+		return true
 	}
 	if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 		b.BackoffUntil = 0
@@ -1975,7 +2273,10 @@ const stallAfter = 6 * time.Hour
 // reopenGrace: how old a close must be before a reopened issue restarts.
 const reopenGrace = 10 * time.Minute
 
-const maxWait = 30 * 24 * time.Hour
+const (
+	maxWait   = 30 * 24 * time.Hour
+	waitGrace = 12 * time.Hour
+)
 
 func checkWaitUntil(d *Decision, now time.Time) (time.Time, string) {
 	u := strings.TrimSpace(d.Until)
@@ -1989,7 +2290,11 @@ func checkWaitUntil(d *Decision, now time.Time) (time.Time, string) {
 	if !t.After(now) {
 		return time.Time{}, fmt.Sprintf("until %s is not in the future", t.UTC().Format(time.RFC3339))
 	}
-	if t.After(now.Add(maxWait)) {
+	deadline := d.waitDeadline
+	if deadline.IsZero() {
+		deadline = now.Add(maxWait + waitGrace)
+	}
+	if t.After(deadline) {
 		return time.Time{}, fmt.Sprintf("until %s is more than 30 days ahead", t.UTC().Format(time.RFC3339))
 	}
 	if strings.TrimSpace(d.Then) == "" {
@@ -2018,3 +2323,12 @@ func rank(cands []candidate, since map[string]int64) {
 		return since[a.bead.ID] < since[b.bead.ID]
 	})
 }
+
+// A worker that made no change because the head already satisfies the task
+// says so (already_done). That is a claim to verify, not a stuck worker.
+const (
+	alreadyDoneMark = "the agent reports the change is already present"
+	alreadyDoneWhy  = "WORKER CLAIM TO VERIFY (not evidence): verify it in the code at the PR head or the default branch, then CLOSE_ISSUE (no PR) or MERGE (green CI and review at the head), or DIRECT if the claim is wrong. "
+)
+
+func alreadyDone(b *Bead) bool { return strings.Contains(b.LastError, alreadyDoneMark) }

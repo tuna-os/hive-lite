@@ -258,6 +258,14 @@ func (m *Manager) abandonFreshSharedPoolLeaseLocked(name, leaseID string, fresh 
 // re-acquired before returning, so the caller's deferred Unlock stays
 // balanced).
 func (m *Manager) launchInTmuxLeasedLocked(ctx context.Context, agent *AgentProcess, name, leaseID string, fresh bool) error {
+	if err := m.hostSessionLimitErrorLocked(agent); err != nil {
+		if leaseID != "" && fresh {
+			m.mu.Unlock()
+			m.releaseSharedPoolLease(name, leaseID)
+			m.mu.Lock()
+		}
+		return err
+	}
 	if leaseID != "" {
 		agent.poolLeaseID = leaseID
 	}
