@@ -255,6 +255,15 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		spec.CPUs = l.s.cfg.Sandbox.CPUs
 		if l.home != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: l.home, Target: sandboxHome})
+			// podman puts a tmpfs on a read-only container's /tmp, and what a
+			// build writes there counts against memory_mb: 11 of 12 GB when
+			// claude was OOM-killed (2026-12-21). Keep it on disk, in the
+			// run's HOME, which is deleted with the run.
+			tmp := filepath.Join(l.home, ".tmp")
+			if err := os.MkdirAll(tmp, 0o700); err != nil {
+				return sandbox.Result{}, err
+			}
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: tmp, Target: "/tmp"})
 		}
 		// A worktree's .git names its metadata in the repo's mirror by host
 		// path; without the mirror git fails in the run ("not a git
