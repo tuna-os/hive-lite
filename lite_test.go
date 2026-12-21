@@ -4908,6 +4908,14 @@ func TestDeployConfigsCopilotFallback(t *testing.T) {
 			if copilot.Env["COPILOT_MODEL"] != "gpt-6-luna" {
 				t.Errorf("COPILOT_MODEL = %q, want gpt-6-luna", copilot.Env["COPILOT_MODEL"])
 			}
+			// The family must be explicit: agentFamily does not read env, and
+			// the review quorum skips an agent whose family it cannot tell.
+			if copilot.Family != "openai" {
+				t.Errorf("copilot family = %q, want openai", copilot.Family)
+			}
+			if got := agentFamily(copilot); got != "openai" {
+				t.Errorf("agentFamily(copilot-luna) = %q, want openai", got)
+			}
 			wantHomeFiles := []string{
 				"~/.config/hive-lite/copilot-token:.copilot-token",
 				"~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh",

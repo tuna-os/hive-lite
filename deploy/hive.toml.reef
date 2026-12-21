@@ -85,6 +85,7 @@ price_out_mtok = 25.0
 
 [agents.copilot-luna]
 backend    = "process"
+family     = "openai"
 cmd        = ["sh", "-c", "exec sh \"$HIVE_LITE_HOME/copilot-agent.sh\""]
 env        = { COPILOT_MODEL = "gpt-6-luna" }
 home_files = ["~/.config/hive-lite/copilot-token:.copilot-token",
