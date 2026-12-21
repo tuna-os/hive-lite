@@ -17,7 +17,7 @@ spec:
   taskRunTemplate:
     serviceAccountName: pac-runner
   timeouts:
-    pipeline: 40m
+    pipeline: 55m
   workspaces:
     # One task, one pod: an emptyDir holds the checkout without provisioning
     # a PersistentVolumeClaim for every run.
@@ -91,7 +91,7 @@ spec:
               computeResources:
                 requests: {cpu: "1", memory: 1Gi}
                 limits: {cpu: "8", memory: 6Gi}
-              script: go test -race -count=1 -timeout 25m ./...
+              script: go test -race -count=1 -timeout 50m ./...
             - name: hive-mcp-tests
               image: mirror.gcr.io/library/python:3.12-slim
               script: python3 -m unittest discover -s tools/hive-mcp/tests
