@@ -88,19 +88,20 @@ type FollowUp struct {
 
 // Decision is the decider's ruling.
 type Decision struct {
-	Decision    string     `json:"decision"`
-	Direction   string     `json:"direction"`
-	CloseReason string     `json:"close_reason"`
-	KeepOpen    bool       `json:"keep_issue_open"` // the open PR must not close the issue
-	Who         string     `json:"who,omitempty"`   // ESCALATE: "owner" or "operator"
-	Until       string     `json:"until,omitempty"` // WAIT_UNTIL: RFC 3339 date to check back
-	Then        string     `json:"then,omitempty"`  // WAIT_UNTIL: what to check when the date arrives
-	FollowUps   []FollowUp `json:"follow_ups,omitempty"`
-	Rationale   string     `json:"rationale"`
-	Evidence    []Evidence `json:"evidence"`
-	Run         *RunSpec   `json:"run,omitempty"` // RUN: the CI run to start or wait for
-	Agent       string     `json:"-"`
-	RunID       string     `json:"-"`
+	Decision     string     `json:"decision"`
+	Direction    string     `json:"direction"`
+	CloseReason  string     `json:"close_reason"`
+	KeepOpen     bool       `json:"keep_issue_open"` // the open PR must not close the issue
+	Who          string     `json:"who,omitempty"`   // ESCALATE: "owner" or "operator"
+	Until        string     `json:"until,omitempty"` // WAIT_UNTIL: RFC 3339 date to check back
+	Then         string     `json:"then,omitempty"`  // WAIT_UNTIL: what to check when the date arrives
+	FollowUps    []FollowUp `json:"follow_ups,omitempty"`
+	Rationale    string     `json:"rationale"`
+	Evidence     []Evidence `json:"evidence"`
+	Run          *RunSpec   `json:"run,omitempty"` // RUN: the CI run to start or wait for
+	Agent        string     `json:"-"`
+	RunID        string     `json:"-"`
+	waitDeadline time.Time  `json:"-"`
 }
 
 type workerAnswer struct {
@@ -299,7 +300,8 @@ Rule exactly one way:
   on something else: another issue or PR, a release or image, an upstream fix, or a maintainer's
   DEFER or "wait for X". Waiting is never a reason to ESCALATE, and a maintainer's answer to wait
   is final: do not ask again. Give "until" (an RFC 3339
-  timestamp in the future, at most 30 days ahead) and "then" (what to check when that date
+  timestamp in the future, no later than 30 days plus a 12-hour rounding grace from Current time
+  (UTC), as shown by the explicit latest accepted timestamp below) and "then" (what to check when that date
   arrives — often a RUN to take the measurement). It rests without using a ruling and comes back
   to you on that date with your note.
 - ESCALATE: only when no ruling can move it, and say who: "who": "owner" | "operator".
@@ -1137,6 +1139,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			}
 		}
 		if res.Err == nil && d.Decision == "WAIT_UNTIL" {
+			d.waitDeadline = in.Now.Add(maxWait + waitGrace)
 			if _, why := checkWaitUntil(&d, time.Now()); why != "" {
 				res.Err = errors.New("wait refused: " + why)
 				infra = false
@@ -1269,8 +1272,8 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	writeCommentsN(&s, in.Comments, lim.comments, lim.comment)
 	section("comments")
 	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, lim.why))
-	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
-		in.Now.UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
+	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nLatest accepted until (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
+		in.Now.UTC().Format(time.RFC3339), in.Now.Add(maxWait+waitGrace).UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
 	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed))
 	section("why")
 	if in.Direction != "" {
