@@ -87,11 +87,12 @@ spec:
               script: cd crux && go vet ./...
             - name: test-race
               image: mirror.gcr.io/library/golang:1.26
-              # 2026-12-21: the suite takes 25+ min under -race on the shared nodes (every run timed out at 25m).
+              # The suite turns fsync off for its throwaway SQLite and git stores
+              # (main_test.go); with it on, a busy node's disk made it 25+ min.
               computeResources:
                 requests: {cpu: "1", memory: 1Gi}
                 limits: {cpu: "8", memory: 6Gi}
-              script: go test -race -count=1 -timeout 55m ./...
+              script: go test -race -count=1 -timeout 25m ./...
             - name: hive-mcp-tests
               image: mirror.gcr.io/library/python:3.12-slim
               script: python3 -m unittest discover -s tools/hive-mcp/tests
