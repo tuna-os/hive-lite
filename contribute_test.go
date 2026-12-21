@@ -75,7 +75,7 @@ func dial(t *testing.T, url, token string) (*websocket.Conn, wsMsg) {
 func next(t *testing.T, c *websocket.Conn) wsMsg {
 	t.Helper()
 	for {
-		_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 		var m wsMsg
 		if err := c.ReadJSON(&m); err != nil {
 			t.Fatalf("read: %v", err)
