@@ -85,7 +85,7 @@ type Config struct {
 		GuardedPaths []string `toml:"guarded_paths"`
 		// GuardedReviews: a PR that changes a guarded path, or that the
 		// workflow safety check flags, merges without a person once this many
-		// reviewers of distinct model families approve its exact head, CI is
+		// independent reviews (a model may repeat) approve its exact head, CI is
 		// green and the decider rules MERGE (quorum.go). Default 2; below 0
 		// turns the quorum off, and such PRs wait for a person again.
 		GuardedReviews int `toml:"guarded_reviews"`
