@@ -76,6 +76,7 @@ type fakeGH struct {
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
 	behind                                     int                        // commits the base has that a PR head lacks (compare)
 	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
+	updated                                    map[string]bool            // heads that are update-branch merge commits
 	removeLabelFailures                        int                        // DELETE label requests that should fail
 }
 
@@ -444,6 +445,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		out(append([]Review{}, pr.reviews...))
+	case len(seg) == 2 && seg[0] == "commits" && r.Method == "GET":
+		parents, msg := []map[string]string{{"sha": "a"}}, "fix: address ci feedback"
+		if f.updated[seg[1]] {
+			parents, msg = append(parents, map[string]string{"sha": "b"}), "Merge branch 'main' into hive-lite/8"
+		}
+		out(map[string]any{"sha": seg[1], "parents": parents, "commit": map[string]any{"message": msg}})
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
 		if runs, ok := f.checkRuns[seg[1]]; ok {
 			out(map[string]any{"total_count": len(runs), "check_runs": runs})

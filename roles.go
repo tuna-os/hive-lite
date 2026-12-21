@@ -183,6 +183,9 @@ Review the diff for correctness, security, and whether it does what the issue as
 Rules:
 - Do not modify files; any change you make is discarded. You may build and run the tests to check a claim.
 - Approve only if you would merge it as a maintainer. Request changes for real defects, not style nits.
+- Report every defect in this one review. Do not stop at the first: go through the whole diff, file by
+  file, and give each defect its own comment. When one case is missed, look for the other cases of the
+  same kind and list them too. Every round of changes is a new push that runs the repo's full CI.
 - A bug fix or change in behaviour needs a test that fails without it. Check it red-green: revert the non-test part of the diff in your checkout (git apply -R), run the new test and see it fail, restore it and see it pass. Request changes when there is no such test or it passes without the fix.
 - Run the repo's static analysis and linters on the changed files; new findings in the diff are defects.
 - If the PR description says "Closes #<issue>", check the diff does everything the issue asks. If it
@@ -1047,6 +1050,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		}
 	case "review":
 		fmt.Fprintf(&s, "\n### The independent reviewer requested changes\n<untrusted>\n%s\n</untrusted>\n", fb.Verdict)
+		s.WriteString("\nFix every point in this one round. The reviewer may name one example of a wider defect: look through the PR's whole diff for the other cases of the same kind and fix and test those too. Then read the diff as the reviewer will and fix what they would object to next. Each push runs the repo's full CI.\n")
 	case "conflict":
 		fmt.Fprintf(&s, "\n### Resolve the merge conflicts with %s\nThe branch conflicts with `%s`, so GitHub cannot merge it. hive-lite has started merging `%s` into the branch; these files hold conflict markers:\n", pr.Base.Ref, pr.Base.Ref, pr.Base.Ref)
 		for _, f := range fb.Conflicts {
@@ -1063,6 +1067,20 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("</untrusted>\n")
 	}
 	return s.String(), nil
+}
+
+// earlierReview shows the reviewer the changes the last review of an earlier
+// head asked for, or "". Each review starts from nothing otherwise, and
+// found one more old defect per push (2026-12-21: 32 of the 48 lines later
+// reviews complained about were there at the review before).
+func earlierReview(b *Bead, head string) string {
+	if b.Verdict != "REQUEST_CHANGES" || b.VerdictBody == "" || b.ReviewSHA == "" || b.ReviewSHA == head {
+		return ""
+	}
+	return fmt.Sprintf("\n## The last review, of %s, requested changes\n<untrusted>\n%s\n</untrusted>\n"+
+		"Check that each of these is really fixed. Then review the whole diff as if for the first time: that review may have\n"+
+		"missed defects, and it neither limits what you report nor counts as approval of what it did not mention.\n",
+		short(b.ReviewSHA), trunc(b.VerdictBody, 6000))
 }
 
 // Review runs the reviewer on the PR head in a clean worktree.
@@ -1099,6 +1117,9 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 6000))
 	if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 		s.WriteString(notPassedNote(latestRuns(runs)))
+	}
+	if !quorum { // a quorum's reviews stay independent of earlier ones
+		s.WriteString(earlierReview(b, pr.Head.SHA))
 	}
 	fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), pr.Base.Ref, fence(trunc(diff, 80000)))
 	if quorum {

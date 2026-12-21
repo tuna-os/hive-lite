@@ -1003,6 +1003,11 @@ const branchUpdatedMark = "branch updated onto its base: "
 // were escalated on 2026-12-20, and updating the branch fixed them). The
 // failing checks are already known not to be red on the base. It reports
 // whether it updated the branch; then CI runs again on the new head.
+// The head itself says whether it was updated already: last_error does not,
+// as a usage limit, a restart or a no-change round overwrites it, and on
+// 2026-12-21 that let 9 of 42 updates go onto a head that was itself an
+// update (tuna-desktop#2181 got four in a row). None of the 9 fixed CI, and
+// each one hid the worker's "no change" from the decider.
 func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) bool {
 	if strings.HasPrefix(b.LastError, branchUpdatedMark) || pr.Base.Ref == "" ||
 		pr.Head.Repo == nil || !strings.EqualFold(pr.Head.Repo.FullName, b.Repo) {
@@ -1010,6 +1015,9 @@ func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) bool {
 	}
 	n, err := g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 	if err != nil || n == 0 {
+		return false
+	}
+	if done, err := g.forge.UpdatedOnto(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err != nil || done {
 		return false
 	}
 	if err := g.forge.UpdateBranch(ctx, b.Repo, pr.Number, pr.Head.SHA); err != nil {
