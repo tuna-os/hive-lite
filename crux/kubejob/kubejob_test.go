@@ -538,11 +538,15 @@ func TestManifestShape(t *testing.T) {
 		WorkspaceClaimMount: "/data",
 		NodeSelector:        map[string]string{"accelerator": "spyre"},
 		Tolerations:         []Toleration{{Key: "spyre", Operator: "Exists", Effect: "NoSchedule"}},
-		Resources:           Resources{Limits: map[string]string{"ibm.com/spyre_pf": "2"}},
-		ServiceAccount:      "hive",
-		SchedulerName:       "spyre-scheduler",
-		EnvFromSecrets:      []string{"artifact-registry"},
-		ExtraVolumes:        []VolumeMount{{Claim: "compile-cache", MountPath: "/cache", ReadOnly: true}},
+		Resources: Resources{
+			Requests: map[string]string{"cpu": "2", "memory": "8192Mi"},
+			Limits:   map[string]string{"cpu": "2", "memory": "8192Mi", "ibm.com/spyre_pf": "2"},
+		},
+		PriorityClassName: "hive-lite",
+		ServiceAccount:    "hive",
+		SchedulerName:     "spyre-scheduler",
+		EnvFromSecrets:    []string{"artifact-registry"},
+		ExtraVolumes:      []VolumeMount{{Claim: "compile-cache", MountPath: "/cache", ReadOnly: true}},
 	})
 	if _, err := l.Run(context.Background(), specFor("/data/agents/sandbox/deps-123")); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -559,7 +563,9 @@ func TestManifestShape(t *testing.T) {
 		// The fake decodes the manifest into a map before we re-marshal it
 		// here, so keys come back alphabetical regardless of struct order.
 		`"tolerations":[{"effect":"NoSchedule","key":"spyre","operator":"Exists"}]`,
-		`"limits":{"ibm.com/spyre_pf":"2"}`,
+		`"requests":{"cpu":"2","memory":"8192Mi"}`,
+		`"limits":{"cpu":"2","ibm.com/spyre_pf":"2","memory":"8192Mi"}`,
+		`"priorityClassName":"hive-lite"`,
 		`"serviceAccountName":"hive"`,
 		`"automountServiceAccountToken":false`,
 		`"allowPrivilegeEscalation":false`,
