@@ -816,7 +816,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if fb != nil && pr != nil {
 				prTitle, prBody, res.Err = wt.TakePRText(ctx)
 				if res.Err == nil && prBody != "" && metadataFixable(fb.Why) {
-					keepOpen := ans.Partial || keepsOpen(ans.Summary, b.Issue)
+					keepOpen := ans.Partial || keepsOpen(ans.Summary, b.Issue) || prRefsIssueOnly(pr.Body, b.Issue)
 					prBody = preservePRIssueLink(prBody, pr.Body, b.Issue, keepOpen)
 					prBody = sanitizePRBody(prBody, b.Issue, keepOpen, hiveLitePRFooter(pr.Body))
 				}
@@ -896,7 +896,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		}
 		if fb != nil && pr != nil && metadataFixable(fb.Why) && (prTitle != "" || prBody != "") {
 			if prBody != "" {
-				keepOpen := ans.Partial || keepsOpen(ans.Summary, b.Issue)
+				keepOpen := ans.Partial || keepsOpen(ans.Summary, b.Issue) || prRefsIssueOnly(pr.Body, b.Issue)
 				prBody = preservePRIssueLink(prBody, pr.Body, b.Issue, keepOpen)
 				prBody = sanitizePRBody(prBody, b.Issue, keepOpen, hiveLitePRFooter(pr.Body))
 			}
@@ -915,7 +915,15 @@ func metadataFixable(why string) bool {
 	return why == "review" || why == "decision" || why == "human"
 }
 
+func prRefsIssueOnly(body string, issue int) bool {
+	refs := regexp.MustCompile(`(?i)\brefs\s+#` + strconv.Itoa(issue) + `\b`)
+	return refs.MatchString(body) && !closingRE(issue).MatchString(body)
+}
+
 func preservePRIssueLink(body, oldBody string, issue int, keepOpen bool) string {
+	if prRefsIssueOnly(oldBody, issue) {
+		keepOpen = true
+	}
 	refs := regexp.MustCompile(`(?i)\brefs\s+#` + strconv.Itoa(issue) + `\b`)
 	currentlyRefs := refs.MatchString(oldBody)
 	currentlyCloses := closingRE(issue).MatchString(oldBody)

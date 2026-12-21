@@ -795,6 +795,22 @@ func TestFixRoundUpdatesPRMetadataWithoutCodeChange(t *testing.T) {
 	}
 }
 
+func TestFixRoundPreservesPRRefsLink(t *testing.T) {
+	r := newRig(t, "auto-merge", "RC_FIRST=1", "RC_COUNT="+filepath.Join(t.TempDir(), "review-count"),
+		"WORKER_PR_TEXT=1", "WORKER_PR_BODY=Closes #7 and more")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	pr.Body = "Refs #7 (part of it)"
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t)
+	r.tick(t)
+
+	if !strings.Contains(pr.Body, "Refs #7") || closingRE(7).MatchString(pr.Body) {
+		t.Fatalf("fix-round body changed the issue's refs link: %q", pr.Body)
+	}
+}
+
 func TestFixRoundSanitizesPRMetadataAndAddsFooter(t *testing.T) {
 	r := newRig(t, "auto-merge", "RC_FIRST=1", "RC_COUNT="+filepath.Join(t.TempDir(), "review-count"),
 		"WORKER_PR_TEXT=1", "WORKER_PR_BODY=Closes #300 and Fixes tuna-os/ohio#301")
@@ -811,6 +827,13 @@ func TestFixRoundSanitizesPRMetadataAndAddsFooter(t *testing.T) {
 	}
 	if !strings.Contains(pr.Body, "\n\n---\n🐝 hive-lite") {
 		t.Fatalf("fix-round body lost the hive-lite footer: %q", pr.Body)
+	}
+}
+
+func TestPreservePRIssueLinkKeepsExistingRefs(t *testing.T) {
+	body := preservePRIssueLink("Closes #7\n\nnew text", "Refs #7 (part of it)", 7, false)
+	if !strings.Contains(body, "Refs #7") || closingRE(7).MatchString(body) {
+		t.Fatalf("body changed the issue's refs link: %q", body)
 	}
 }
 
