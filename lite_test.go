@@ -6452,6 +6452,200 @@ func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
 	}
 }
 
+func TestTrimCleanupDropsPostJobLines(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	in := ts + "build\n" + ts + "::error::emerge failed\n" + ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n"
+	got := trimCleanup(in)
+	if got != ts+"build\n"+ts+"::error::emerge failed" {
+		t.Fatalf("got %q", got)
+	}
+	if trimCleanup("a\nb") != "a\nb" {
+		t.Fatal("log without cleanup must be unchanged")
+	}
+}
+
+func TestTrimCleanupKeepsEarlierMentions(t *testing.T) {
+	in := "test output: Post job cleanup is mentioned here\n::error::real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nz"
+	if got := trimCleanup(in); got != "test output: Post job cleanup is mentioned here\n::error::real failure" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestTrimCleanupKeepsEarlierExactMatch(t *testing.T) {
+	in := "build output\nPost job cleanup.\n##[error]real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\ncleanup"
+	if got := trimCleanup(in); got != "build output\nPost job cleanup.\n##[error]real failure" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// The runner may fold a cleanup section in a log group, or head it with the
+// post step's name.
+func TestTrimCleanupHeaderForms(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	cause := ts + "build\n" + ts + "##[error]Process completed with exit code 1."
+	for _, h := range []string{
+		"Post job cleanup.",
+		"##[group]Post job cleanup.",
+		"Post Run actions/checkout@v4",
+		"##[group]Post Run actions/checkout@v4",
+		"##[group]Post Run ./.github/actions/setup",
+	} {
+		if got := trimCleanup(cause + "\n" + ts + h + "\n" + ts + "[command]/usr/bin/git version\n"); got != cause {
+			t.Errorf("header %q: got %q", h, got)
+		}
+	}
+	for _, l := range []string{
+		"Post Run summary: 3 failed",
+		"Post Run hooks failed in a/b",
+		"see Post Run actions/checkout@v4",
+		"##[group]Run actions/checkout@v4",
+	} {
+		in := ts + "build\n" + ts + l + "\n" + ts + "cause"
+		if got := trimCleanup(in); got != in {
+			t.Errorf("output line %q was taken for a header: got %q", l, got)
+		}
+	}
+}
+
+// Each action with a post step (checkout, buildx, cache) prints its own
+// "Post job cleanup." header: all of them go, not only the last.
+func TestJobLogDropsEveryPostStep(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	var log strings.Builder
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&log, "%scompiling unit %d\n", ts, i)
+	}
+	log.WriteString(ts + " * ERROR: cosmic-base/cosmic-files failed (compile phase):\n")
+	log.WriteString(ts + "cannot find -lxkbcommon\n")
+	log.WriteString(ts + "##[error]Process completed with exit code 1.\n")
+	log.WriteString(ts + "Post job cleanup.\n")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&log, "%sbuildx cleanup: removing builder state and temporary files, part %d\n", ts, i)
+	}
+	log.WriteString(ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n")
+
+	f := jobLogForgeWithLog(t, `[]`, log.String(), true)
+	for _, budget := range []int{2500, 4000} { // RunReport's and failLogs'
+		got := f.JobLog(context.Background(), "o/r", 7, budget)
+		if !strings.Contains(got, "cannot find -lxkbcommon") || !strings.HasSuffix(got, "##[error]Process completed with exit code 1.") {
+			t.Errorf("budget %d: the cause is missing:\n%s", budget, got)
+		}
+		for _, noise := range []string{"Post job cleanup.", "buildx cleanup", "/usr/bin/git version", "orphan processes"} {
+			if strings.Contains(got, noise) {
+				t.Errorf("budget %d: cleanup line %q kept", budget, noise)
+			}
+		}
+	}
+}
+
+func jobLogForge(t *testing.T, annotations string, logOK bool) *Forge {
+	return jobLogForgeWithLog(t, annotations, "build\nemerge failed\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nnoise\n", logOK)
+}
+
+func jobLogForgeWithLog(t *testing.T, annotations, jobLog string, logOK bool) *Forge {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs/7/annotations"):
+			if r.URL.Query().Get("per_page") != "100" {
+				t.Errorf("annotations page size: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(annotations))
+		case strings.HasSuffix(r.URL.Path, "/actions/jobs/7/logs"):
+			if !logOK {
+				http.Error(w, "gone", 404)
+				return
+			}
+			_, _ = w.Write([]byte(jobLog))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("FAKE_TOKEN", "t")
+	cfg := &Config{}
+	cfg.Forge.BaseURL, cfg.Forge.TokenEnv = srv.URL, "FAKE_TOKEN"
+	gh, err := newGH(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Forge{gh: gh, cfg: cfg}
+}
+
+const testAnns = `[{"annotation_level":"notice","message":"fyi"},
+{"annotation_level":"failure","title":"Build","message":"emerge cosmic-files failed","path":".github","start_line":1},
+{"annotation_level":"warning","message":"slow","path":"a.go","start_line":9}]`
+
+func TestJobLogAnnotationsAndTrimmedLog(t *testing.T) {
+	f := jobLogForge(t, testAnns, true)
+	got := f.JobLog(context.Background(), "o/r", 7, 1000)
+	want := "Annotations:\n[failure] Build emerge cosmic-files failed\n[warning] slow (a.go:9)\n\nLog:\nbuild\nemerge failed"
+	if got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	c := CheckRun{ID: 7, App: &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{0, "github-actions"}}
+	if got := f.CheckLog(context.Background(), "o/r", c); got != want {
+		t.Fatalf("CheckLog got %q", got)
+	}
+}
+
+func TestJobLogAnnotationsWhenLogFails(t *testing.T) {
+	f := jobLogForge(t, testAnns, false)
+	got := f.JobLog(context.Background(), "o/r", 7, 1000)
+	if got != "Annotations:\n[failure] Build emerge cosmic-files failed\n[warning] slow (a.go:9)\n" {
+		t.Fatalf("got %q", got)
+	}
+	if got := jobLogForge(t, `[]`, false).JobLog(context.Background(), "o/r", 7, 1000); got != "" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestJobLogBoundsHighVolumeAnnotations(t *testing.T) {
+	var anns strings.Builder
+	anns.WriteByte('[')
+	for i := 0; i < 100; i++ {
+		if i > 0 {
+			anns.WriteByte(',')
+		}
+		fmt.Fprintf(&anns, `{"annotation_level":"failure","title":"failure %d","message":"%s"}`,
+			i, strings.Repeat("x", 1000))
+	}
+	anns.WriteByte(']')
+
+	f := jobLogForge(t, anns.String(), true)
+	const budget = 2500
+	got := f.JobLog(context.Background(), "o/r", 7, budget)
+	if len(got) > budget {
+		t.Fatalf("JobLog exceeded %d-byte budget: %d bytes", budget, len(got))
+	}
+	if !strings.Contains(got, "[failure] failure 0") || !strings.Contains(got, "Log:\nbuild\nemerge failed") {
+		t.Fatalf("expected useful annotations and log within budget:\n%s", got)
+	}
+}
+
+func TestFailLogsPreserveAnnotationsWithinBudget(t *testing.T) {
+	var log strings.Builder
+	log.WriteString("emerge cosmic-files failed\n")
+	for i := 0; i < 5000; i++ {
+		log.WriteString("noise\n")
+	}
+	f := jobLogForgeWithLog(t, testAnns, log.String(), true)
+	r := &Roles{forge: f}
+	app := &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{0, "github-actions"}
+	got := r.failLogs(context.Background(), "o/r", []CheckRun{
+		{ID: 7, Name: "cosmic-files", Status: "completed", Conclusion: "failure", App: app},
+	})
+	if !strings.Contains(got, "[failure] Build emerge cosmic-files failed") {
+		t.Fatalf("failed check annotations were truncated:\n%s", got)
+	}
+}
+
 func TestFailureExcerptKeepsEarlyError(t *testing.T) {
 	var sb strings.Builder
 	for i := 0; i < 50; i++ {

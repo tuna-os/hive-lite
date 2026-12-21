@@ -1963,9 +1963,8 @@ func isNotFound(err error) bool {
 	return errors.As(err, &h) && h.Status == 404
 }
 
-// failLogs is an excerpt of each failed check's log for the decider, so a
-// failure the worker could not fix is ruled on from its error, not escalated
-// for a person to read the log (14 of 44 operator items on 2026-12-20).
+// failLogs is an excerpt of each gating failed check's annotations and log for
+// the decider, so a failure the worker could not fix is ruled on from its error.
 func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) string {
 	const maxChecks, budget = 3, 4000
 	var s strings.Builder
@@ -1973,8 +1972,8 @@ func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) st
 		if i == maxChecks {
 			break
 		}
-		if lg := r.forge.CheckLog(ctx, repo, c); lg != "" {
-			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", trunc(c.Name, 200), c.Conclusion, fence(tail(lg, budget)))
+		if lg := r.forge.CheckLogTail(ctx, repo, c, budget); lg != "" {
+			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", trunc(c.Name, 200), c.Conclusion, fence(lg))
 		}
 	}
 	return s.String()
