@@ -1877,8 +1877,36 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				_ = g.store.Save(b)
 				continue
 			}
-			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
+			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
+			if err != nil {
 				continue
+			}
+			if ci.HeadState == "failure" {
+				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
+				if len(names) > 0 {
+					if g.handleRefusedCheckNames(ctx, b, p, names) {
+						_ = g.store.Save(b)
+						continue
+					}
+					b.Stage, b.LastError, b.BackoffUntil = StPROpen, refusedCIMark(p.Head.SHA, names), 0
+					_ = g.store.Save(b)
+				}
+				continue
+			}
+			if ci.State != "success" || ci.HeadState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
+				continue
+			}
+			if hasLabel(p.Labels, "needs-e2e") || hasLabel(p.Labels, "e2e-proof-required") {
+				passed := false
+				for _, check := range ci.Checks {
+					if check.Name == "e2e-proof-gate" && check.Status == "completed" && check.Conclusion == "success" {
+						passed = true
+						break
+					}
+				}
+				if !passed {
+					continue
+				}
 			}
 			if queued(b, p.Head.SHA) {
 				continue // in the merge queue at this head: GitHub merges it
@@ -1947,13 +1975,29 @@ func refusedRequiredChecks(err error) []string {
 	return names
 }
 
+func failedCheckNames(checks []CheckRun) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, c := range checks {
+		if c.Status != "completed" || c.Conclusion == "success" || c.Conclusion == "skipped" || c.Conclusion == "neutral" || seen[c.Name] {
+			continue
+		}
+		seen[c.Name] = true
+		names = append(names, c.Name)
+	}
+	return names
+}
+
 // handleMergeRefusal checks whether a refused merge was caused by a required
 // check failing outside CIState's view (e.g. an unlisted ruleset check or a
 // check dropped by notOnBase). Cancelled-only checks get one re-run per head
 // (and go to the decider on a second cancellation); real failures go to a CI
 // fix round instead of retrying the merge.
 func (g *Governor) handleMergeRefusal(ctx context.Context, b *Bead, p *PRState, err error) bool {
-	names := refusedRequiredChecks(err)
+	return g.handleRefusedCheckNames(ctx, b, p, refusedRequiredChecks(err))
+}
+
+func (g *Governor) handleRefusedCheckNames(ctx context.Context, b *Bead, p *PRState, names []string) bool {
 	if len(names) == 0 {
 		return false
 	}
