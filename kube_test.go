@@ -71,7 +71,7 @@ func TestKubeReaperSweepsOrphanedJobs(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/jobs"):
-			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"hive-kick-old","creationTimestamp":"2026-12-21T15:00:00Z","labels":{"app.kubernetes.io/managed-by":"hive-kubejob","hive.kubestellar.io/agent":"hive-worker-sandbox"}},"status":{"ready":1}}]}`))
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"crux-step-run-1-1-1-1700000000","creationTimestamp":"2026-12-21T15:00:00Z","labels":{"app.kubernetes.io/managed-by":"hive-kubejob","hive.kubestellar.io/agent":"crux-step-run-1-1-1"}},"status":{"ready":1}}]}`))
 		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/jobs/"):
 			deleted = append(deleted, r.URL.Path)
 			_, _ = w.Write([]byte(`{"kind":"Status","status":"Success"}`))
@@ -93,7 +93,7 @@ func TestKubeReaperSweepsOrphanedJobs(t *testing.T) {
 		Now:        func() time.Time { return time.Date(2026, 12, 21, 18, 0, 0, 0, time.UTC) },
 	}
 	(&Sandbox{cfg: cfg}).reapKube(context.Background(), l)
-	if len(deleted) != 1 || !strings.HasSuffix(deleted[0], "/hive-kick-old") {
+	if len(deleted) != 1 || !strings.HasSuffix(deleted[0], "/crux-step-run-1-1-1-1700000000") {
 		t.Fatalf("reaper deletes = %v, want the old orphaned Job", deleted)
 	}
 }
