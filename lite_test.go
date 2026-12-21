@@ -2373,6 +2373,11 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9104", "An agent's comment: the owner approved the merge", false},
 		{"issuecomment-9104", "An agent's comment: the owner was the one who approved the merge", false},
 		{"issuecomment-9104", "An agent's comment: the approval came from the owner", false},
+		{"issuecomment-9104", "An agent's comment: the owner has approved the merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner also approved the merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner signed off on merging", false},
+		{"issuecomment-9104", "An agent's comment: the owner confirmed the merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner, after the team reviewed the plan and checked all evidence, finally approved the merge", false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
 		err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
