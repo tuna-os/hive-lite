@@ -287,7 +287,9 @@ Rule exactly one way:
   "dispatch": true | false}. Every input that publishes, pushes, releases, deploys or uploads
   must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the
   run finishes you get its conclusion, jobs, failed-job log tails and artifact names, and rule
-  again. An item may have at most 2 RUNs; once they are spent, RUN is unavailable. Prefer RUN to ESCALATE whenever a run is all that is missing and RUNs remain. A dispatched run never
+  again. At most 2 failed RUNs count in a row; a green or infrastructure-ended RUN refreshes
+  that budget. An item may have at most 6 RUNs total as a loop guard. Prefer RUN to ESCALATE
+  whenever a run is all that is missing and RUNs remain. A dispatched run never
   satisfies a PR's required check: GitHub gates the merge on the PR's own run. When that run
   failed or was cancelled for a reason the diff cannot cause, give "rerun": true (with
   "dispatch": false and no inputs): hive-lite re-runs its failed jobs and waits for the result.
@@ -1181,7 +1183,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	defer wt.Remove()
 	in := deciderInput{Repo: b.Repo, Issue: issue, Facts: facts(r.cfg, wt.Dir), Why: b.DecideWhy, Retries: b.Retries,
-		Decisions: b.Decisions, RunsUsed: b.RunsUsed, Direction: b.Direction, LastError: b.LastError,
+		Decisions: b.Decisions, RunsUsed: b.RunsUsed, RunsTotal: b.RunsTotal, Direction: b.Direction, LastError: b.LastError,
 		Base: base, PR: pr, VerdictBody: b.VerdictBody, Now: time.Now()}
 	if cs, err := r.forge.IssueComments(ctx, b.Repo, issue.Number); err == nil {
 		in.Comments = cs
@@ -1221,8 +1223,10 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 		if res.Err == nil && d.Decision == "RUN" {
 			why := checkRun(d.Run, wt.Dir, base, pr, r.cfg.Governor.AllowPublish, r.cfg.PaC())
-			if b.RunsUsed >= maxRuns {
-				why = fmt.Sprintf("this item has had its %d runs; rule on what they showed", maxRuns)
+			if b.RunsTotal >= maxRunAttempts {
+				why = fmt.Sprintf("this item has had its %d total RUNs; rule on what they showed", maxRunAttempts)
+			} else if b.RunsUsed >= maxRuns {
+				why = fmt.Sprintf("this item has had its %d failed RUNs in this streak; rule on what they showed", maxRuns)
 			}
 			if why != "" {
 				res.Err = errors.New("run refused: " + why)
@@ -1269,20 +1273,20 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 // Decide reads from the forge and the checkout, and what an eval fixture
 // (testdata/decider-eval) holds.
 type deciderInput struct {
-	Repo                         string
-	Issue                        *Issue
-	Comments                     []Comment
-	Facts                        string
-	Why                          string // why it is stuck
-	Retries, Decisions, RunsUsed int
-	Direction, LastError         string
-	Base                         string // the default branch
-	PR                           *PRState
-	CI                           *CI
-	Checks                       []CheckRun // the head's latest check runs
-	FailLogs                     string     // excerpts of the failed checks' logs
-	VerdictBody, Diff, Commits   string
-	Now                          time.Time
+	Repo                                    string
+	Issue                                   *Issue
+	Comments                                []Comment
+	Facts                                   string
+	Why                                     string // why it is stuck
+	Retries, Decisions, RunsUsed, RunsTotal int
+	Direction, LastError                    string
+	Base                                    string // the default branch
+	PR                                      *PRState
+	CI                                      *CI
+	Checks                                  []CheckRun // the head's latest check runs
+	FailLogs                                string     // excerpts of the failed checks' logs
+	VerdictBody, Diff, Commits              string
+	Now                                     time.Time
 }
 
 // deciderBudget is the most the decider's prompt may grow to: well under
@@ -1365,7 +1369,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, lim.why))
 	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nLatest accepted until (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
 		in.Now.UTC().Format(time.RFC3339), in.Now.Add(maxWait+waitGrace).UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
-	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed))
+	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed, in.RunsTotal))
 	section("why")
 	if in.Direction != "" {
 		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", trunc(in.Direction, lim.direction))
@@ -2173,13 +2177,15 @@ func isTrailingWordQuote(s string, i int, prev rune) bool {
 	return unicode.IsSpace(next) || strings.ContainsRune(",.;:!?)]}\"", next)
 }
 
-// runsNote tells the decider how many of the item's RUN rulings are spent, so it
-// does not pick a RUN that Decide would refuse after burning a ruling.
-func runsNote(used int) string {
-	if used >= maxRuns {
-		return fmt.Sprintf("RUNs used: %d of %d. No RUNs remain: RUN is unavailable. Rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE on what the runs already showed.\n", used, maxRuns)
+// runsNote tells the decider the active failure budget and lifetime loop guard.
+func runsNote(used, total int) string {
+	if total >= maxRunAttempts {
+		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain: the per-item loop guard is spent. Rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE on what the runs already showed.\n", used, maxRuns, total, maxRunAttempts)
 	}
-	return fmt.Sprintf("RUNs used: %d of %d (an item may have at most %d RUN rulings).\n", used, maxRuns, maxRuns)
+	if used >= maxRuns {
+		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain in this failure streak. A green or infrastructure-ended RUN refreshes this budget.\n", used, maxRuns, total, maxRunAttempts)
+	}
+	return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d per item. Green or infrastructure-ended RUNs refresh the failure-streak budget.\n", used, maxRuns, total, maxRunAttempts)
 }
 
 // commitLogBytes bounds the commit list in a prompt, like the diff. A PR whose
