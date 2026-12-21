@@ -47,6 +47,12 @@ spec:
           workspaces:
             - {name: source}
             - {name: cache}
+          # Keep SQLite-heavy race-test temporary files off slow local storage.
+          volumes:
+            - name: test-tmp
+              emptyDir:
+                medium: Memory
+                sizeLimit: 512Mi
           stepTemplate:
             workingDir: $(workspaces.source.path)
             # A pod reserves the SUM of its steps' requests although the steps
@@ -91,6 +97,10 @@ spec:
               computeResources:
                 requests: {cpu: 500m, memory: 256Mi}
                 limits: {cpu: "8", memory: 6Gi}
+              env:
+                - {name: TMPDIR, value: /tmp/hive-lite-test}
+              volumeMounts:
+                - {name: test-tmp, mountPath: /tmp/hive-lite-test}
               script: go test -race -count=1 -timeout 25m ./...
             - name: hive-mcp-tests
               image: mirror.gcr.io/library/python:3.12-slim
