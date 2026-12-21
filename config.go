@@ -85,7 +85,7 @@ type Config struct {
 		GuardedPaths []string `toml:"guarded_paths"`
 		// GuardedReviews: a PR that changes a guarded path, or that the
 		// workflow safety check flags, merges without a person once this many
-		// reviewers of distinct model families approve its exact head, CI is
+		// independent reviews (a model may repeat) approve its exact head, CI is
 		// green and the decider rules MERGE (quorum.go). Default 2; below 0
 		// turns the quorum off, and such PRs wait for a person again.
 		GuardedReviews int `toml:"guarded_reviews"`
@@ -192,6 +192,7 @@ type Config struct {
 			CacheClaim     string `toml:"cache_claim"`     // PVC holding cache_dir, mounted at cache_dir
 			Node           string `toml:"node"`            // nodeSelector kubernetes.io/hostname (the claims are node-local)
 			ServiceAccount string `toml:"service_account"` // for the session pods (none: the namespace default)
+			PriorityClass  string `toml:"priority_class"`  // for the session pods; must exist (none: the cluster default)
 		} `toml:"kube"`
 	} `toml:"sandbox"`
 
@@ -231,6 +232,8 @@ type Agent struct {
 	// run's private HOME: the login of a CLI that holds its own credentials
 	// and cannot go through the proxy (agy). The agent can read them.
 	HomeFiles []string `toml:"home_files"`
+	// MaxParallel caps concurrent runs for this agent; zero means unlimited.
+	MaxParallel int `toml:"max_parallel"`
 	// Fallback agents run only when every other agent of the role is
 	// cooling down or not set up (a free tier, say).
 	Fallback bool `toml:"fallback"`
@@ -540,6 +543,11 @@ func (c *Config) validate() error {
 	}
 	if len(c.Roles.Worker) == 0 {
 		return fmt.Errorf("roles.worker is empty")
+	}
+	for n, a := range c.Agents {
+		if a.MaxParallel < 0 {
+			return fmt.Errorf("agents.%s.max_parallel %d: must be >= 0 (0 means unlimited)", n, a.MaxParallel)
+		}
 	}
 	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner) {
 		a := c.Agents[n]

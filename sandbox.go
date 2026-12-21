@@ -162,7 +162,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	case err != nil && step.Status == "":
 		res.Err = err
 	case res.Idle:
-		res.Err = fmt.Errorf("watchdog: no model traffic for %ds", s.cfg.Governor.IdleTimeoutSec)
+		res.Err = fmt.Errorf("watchdog: no model traffic for %ds (in-flight requests: %d)", s.cfg.Governor.IdleTimeoutSec, l.idleKillInFlight.Load())
 	case step.Status == api.StepSucceeded || step.Status == api.StepSchemaMismatch:
 	default:
 		res.Err = fmt.Errorf("%s: %s", step.Status, step.Reason)
@@ -219,11 +219,12 @@ func (s *Sandbox) own(path string) error {
 // idle watchdog: polled every 5s, it kills a run whose model traffic (seen
 // by the proxy) has been silent for idle_timeout_sec.
 type watchLauncher struct {
-	s        *Sandbox
-	g        *grant
-	home     string
-	cache    string // shared build cache, mounted at the same path
-	idleKill atomic.Bool
+	s                *Sandbox
+	g                *grant
+	home             string
+	cache            string // shared build cache, mounted at the same path
+	idleKill         atomic.Bool
+	idleKillInFlight atomic.Int64
 }
 
 func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
@@ -239,6 +240,7 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 					return
 				case <-t.C:
 					if l.g.idle() > idle {
+						l.idleKillInFlight.Store(l.g.inFlight.Load())
 						l.idleKill.Store(true)
 						cancel()
 						return
@@ -295,14 +297,23 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 		WorkspaceClaimMount: c.DataDir,
 		ServiceAccount:      k.ServiceAccount,
 		TTLSeconds:          600,
+		PriorityClassName:   k.PriorityClass,
 		PodLabels:           map[string]string{"app.kubernetes.io/part-of": "hive-lite", "app.kubernetes.io/component": "session"},
 		Resources:           kubejob.Resources{Requests: map[string]string{"cpu": "500m", "memory": "1Gi"}, Limits: map[string]string{}},
 	}
+	// cpus and memory_mb are ceilings a build may reach, not what a session
+	// holds: reserving them let one 12Gi session fill a 16Gi quota.
 	if c.Sandbox.CPUs > 0 {
 		o.Resources.Limits["cpu"] = strconv.FormatFloat(c.Sandbox.CPUs, 'f', -1, 64)
+		if c.Sandbox.CPUs < 0.5 {
+			o.Resources.Requests["cpu"] = o.Resources.Limits["cpu"]
+		}
 	}
 	if c.Sandbox.MemoryMB > 0 {
 		o.Resources.Limits["memory"] = fmt.Sprintf("%dMi", c.Sandbox.MemoryMB)
+		if c.Sandbox.MemoryMB < 1024 {
+			o.Resources.Requests["memory"] = o.Resources.Limits["memory"]
+		}
 	}
 	if k.Node != "" {
 		o.NodeSelector = map[string]string{"kubernetes.io/hostname": k.Node}
@@ -419,6 +430,10 @@ func facts(cfg *Config, dir string) string {
 // can spin for a day: 52 of them held ~27 of 32 cores on 2026-12-19
 // (tuna-os/hive#378). Both spokes reaping is harmless.
 func (s *Sandbox) Reap(ctx context.Context) {
+	if s.cfg.Sandbox.Engine == "kube" {
+		s.reapKube(ctx, &kubejob.Launcher{})
+		return
+	}
 	if s.cfg.Sandbox.Engine != "podman" {
 		return
 	}
@@ -441,6 +456,18 @@ func (s *Sandbox) Reap(ctx context.Context) {
 		if err := exec.CommandContext(ctx, "podman", "rm", "-f", "-t", "5", c.Names[0]).Run(); err == nil {
 			log.Printf("sandbox: removed %s, left running since %s", c.Names[0], time.Unix(c.Created, 0).UTC().Format(time.RFC3339))
 		}
+	}
+}
+
+func (s *Sandbox) reapKube(ctx context.Context, launcher *kubejob.Launcher) {
+	swept, err := launcher.SweepOrphans(ctx, kubejob.SweepOptions{
+		MaxAge: 2*s.cfg.runTimeout() + 10*time.Minute,
+	})
+	if err != nil {
+		log.Printf("sandbox: Kubernetes Job reaper failed: %v", err)
+	}
+	for _, job := range swept {
+		log.Printf("sandbox: removed Kubernetes Job %s, left running for %s (%s)", job.Name, job.Age.Round(time.Second), job.Reason)
 	}
 }
 

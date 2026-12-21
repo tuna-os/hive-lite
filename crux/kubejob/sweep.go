@@ -16,14 +16,16 @@ const (
 	SweepReasonOrphaned            = "not tied to a live kick and older than the kick timeout"
 )
 
-// Launch-name shapes of the Jobs the agent sandbox creates: a kick is
-// hive-<agent>-sandbox, a publish preflight hive-<agent>-verify. Contained
-// runs (crux/runs) share the managed-by label but are named crux-run-<id>
-// and belong to the runs service, so the sweep leaves them alone.
+// Launch-name shapes of the Jobs the agent sandbox creates. Agent sandbox
+// kicks and publish preflights use hive-<agent>-sandbox/-verify; agentstep
+// sessions use crux-step-<run>-<step>-<attempt>. Contained runs (crux/runs)
+// share the managed-by label but are named crux-run-<id>, so the sweep
+// leaves them alone.
 const (
 	sandboxJobAgentPrefix  = "hive-"
 	sandboxJobKickSuffix   = "-sandbox"
 	sandboxJobVerifySuffix = "-verify"
+	agentStepJobPrefix     = "crux-step-"
 )
 
 // SweepOptions bounds an orphan sweep.
@@ -149,9 +151,12 @@ func (l *Launcher) SweepOrphans(ctx context.Context, opts SweepOptions) ([]Swept
 	return swept, firstErr
 }
 
-// isAgentSandboxJob reports whether an agent label names an agent-sandbox
-// kick or publish-preflight Job, as opposed to a contained run.
+// isAgentSandboxJob reports whether an agent label names a sandbox session
+// Job, as opposed to a contained run.
 func isAgentSandboxJob(agent string) bool {
+	if strings.HasPrefix(agent, agentStepJobPrefix) {
+		return true
+	}
 	if !strings.HasPrefix(agent, sandboxJobAgentPrefix) {
 		return false
 	}

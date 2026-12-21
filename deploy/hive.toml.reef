@@ -66,6 +66,8 @@ reviewer = ["claude", "copilot-luna"]
 # (same model as the hive-decider session). A person gets it only after
 # max_decisions rulings, or when the decider itself escalates.
 decider  = ["opus"]
+# To opt into the jcode pilot below, replace worker with:
+# worker = ["claude", "copilot-luna", "jcode-claude", "jcode-gemini"]
 
 [agents.claude]
 backend  = "claude"
@@ -88,6 +90,27 @@ env        = { COPILOT_MODEL = "gpt-6-luna" }
 home_files = ["~/.config/hive-lite/copilot-token:.copilot-token",
               "~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh"]
 fallback   = true
+
+# Optional jcode pilot lane, only for Claude and Gemini accounts. Leave
+# commented out to keep the production pi lane unchanged. To enable, replace
+# worker in [roles] with the example above. Sign in on the host with
+# `jcode login --provider claude` / `jcode login --provider gemini`, then set
+# each home_files source to that account's file in ~/.jcode. The runner's
+# jcode-run adapter passes the process prompt to headless `jcode run`.
+#
+# [agents.jcode-claude]
+# backend = "process"
+# cmd = ["jcode-run", "--provider", "claude"]
+# family = "claude"
+# max_parallel = 1
+# home_files = ["/path/to/claude/.jcode/auth.json:.jcode/auth.json"]
+#
+# [agents.jcode-gemini]
+# backend = "process"
+# cmd = ["jcode-run", "--provider", "gemini"]
+# family = "gemini"
+# max_parallel = 1
+# home_files = ["/path/to/gemini/.jcode/gemini_oauth.json:.jcode/gemini_oauth.json"]
 
 [providers.anthropic]
 upstream = "https://api.anthropic.com"
