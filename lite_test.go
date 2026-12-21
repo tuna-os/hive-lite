@@ -3547,6 +3547,94 @@ func TestStalledPRGoesToTheDecider(t *testing.T) {
 	}
 }
 
+func TestStallSweepWaitsForCoolingBackoff(t *testing.T) {
+	tests := []struct {
+		name      string
+		stage     string
+		lastErr   string
+		role      string
+		direction bool
+	}{
+		{
+			name:      "fixing",
+			stage:     StFixing,
+			lastErr:   errLimit.Error() + ": every worker agent is cooling down",
+			role:      "worker",
+			direction: true,
+		},
+		{
+			name:    "pr-open quorum",
+			stage:   StPROpen,
+			lastErr: errLimit.Error() + ": review quorum: 1 of 2 approvals from distinct model families; waiting for a free reviewer of another family",
+			role:    "reviewer",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			issue := &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+			r.fk.issues[7] = issue
+			r.tick(t)
+			r.fk.syncHeads(t, r.remote, "success")
+			pr := r.fk.onlyPR()
+			if pr == nil {
+				t.Fatal("no PR")
+			}
+
+			b := r.bead(t, 7)
+			b.Stage, b.LastError, b.BackoffUntil = tt.stage, tt.lastErr, time.Now().Add(time.Hour).Unix()
+			b.Decisions = r.a.cfg.Governor.MaxDecisions
+			b.DirectionPending = tt.direction
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*time.Hour).Unix(), b.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			c, ok := r.a.gov.step(context.Background(), b, issue, &pr.PRState, "")
+			if ok || b.Stage != tt.stage || b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions {
+				t.Fatalf("cooling wait was swept: candidate=%+v ok=%v bead=%+v", c, ok, b)
+			}
+
+			b.BackoffUntil = 0
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			c, ok = r.a.gov.step(context.Background(), b, issue, &pr.PRState, "")
+			if !ok || c.role != tt.role || b.Stage != tt.stage || b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions {
+				t.Fatalf("did not resume normally after cooldown: candidate=%+v ok=%v bead=%+v", c, ok, b)
+			}
+		})
+	}
+
+	t.Run("no backoff", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		issue := &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[7] = issue
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "success")
+		pr := r.fk.onlyPR()
+		if pr == nil {
+			t.Fatal("no PR")
+		}
+		b := r.bead(t, 7)
+		b.Stage, b.LastError, b.BackoffUntil = StPROpen, "stuck", 0
+		b.Decisions = r.a.cfg.Governor.MaxDecisions
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*time.Hour).Unix(), b.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		c, ok := r.a.gov.step(context.Background(), b, issue, &pr.PRState, "")
+		if ok || b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions || !strings.Contains(b.LastError, "stalled in "+StPROpen) {
+			t.Fatalf("genuinely stalled PR was not swept: candidate=%+v ok=%v bead=%+v", c, ok, b)
+		}
+	})
+}
+
 // The plumber reads clogs from the logs once per kind, not per item, and
 // leaves usage limits out (agent selection handles those).
 func TestPlumberDigestGroupsClogs(t *testing.T) {

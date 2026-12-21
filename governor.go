@@ -389,7 +389,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// The stall sweep: whatever keeps an item in a PR stage this long,
 		// it gets a ruling (or a person). Parking changes the stage, so the
 		// clock restarts and the sweep cannot loop.
-		if d := g.store.InStageFor(b.ID); d > stallAfter {
+		// A usage-limit wait must reach its normal retry path before being called stuck.
+		coolingWait := b.LastError == errLimit.Error() || strings.HasPrefix(b.LastError, errLimit.Error()+":")
+		if d := g.store.InStageFor(b.ID); d > stallAfter && !coolingWait {
 			why := fmt.Sprintf("stalled in %s for %s with no progress", b.Stage, d.Round(time.Minute))
 			if b.LastError != "" {
 				why += "; last error: " + b.LastError
