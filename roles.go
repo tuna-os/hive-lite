@@ -851,10 +851,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				if ans.AlreadyDone {
 					res.Err = fmt.Errorf("%w; %s", res.Err, alreadyDoneMark)
 				} else if malformedNoChangeSummary(ans.Summary) {
-					res.Err = fmt.Errorf("%w; %s", res.Err, malformedNoChangeMark)
-					if malformedNoChange(b.LastError) {
-						res.Err = fmt.Errorf("%w; %s", res.Err, malformedNoChangeRetryMark)
-					}
+					res.Err = fmt.Errorf("%w; %w", res.Err, errMalformedNoChange)
 				}
 			}
 		}
@@ -892,6 +889,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 func metadataFixable(why string) bool {
 	return why == "review" || why == "decision" || why == "human"
 }
+
+// errMalformedNoChange: a clean tree with a summary that describes a change
+// instead of saying why there is none. The governor tracks the one corrective
+// retry in Bead.MalformedNoChange, never in text an agent can write.
+var errMalformedNoChange = errors.New("malformed no-change report")
 
 func malformedNoChangeSummary(summary string) bool {
 	summary = strings.TrimSpace(summary)
@@ -1014,7 +1016,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	var s strings.Builder
 	fmt.Fprintf(&s, wfRules(r.cfg, workerRules), b.Repo)
 	s.WriteString(r.envNote())
-	if malformedNoChange(b.LastError) {
+	if b.MalformedNoChange == 1 {
 		s.WriteString("\n## Required correction\nYour previous response was a malformed no-change report: it read like a PR description rather than why you made no edit. This is the one bounded retry. Make the requested edit and report what changed, or give a structured reason that the work is already done or blocked/cannot be done. Do not return another PR description without changing the workspace.\n")
 	}
 	if f := facts(r.cfg, dir); f != "" {
