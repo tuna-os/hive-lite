@@ -529,6 +529,11 @@ func TestMarkCLILaunchedLockedStampsEveryLaunchField(t *testing.T) {
 	m.mu.Lock()
 	gen := agent.launchGen
 	m.markCLILaunchedLocked(agent, first)
+	agent.SessionRSSMB = 1024
+	agent.SessionPeakRSSMB = 2048
+	agent.SessionPeakCPUPercent = 75
+	agent.sessionCPUTicks = 1234
+	agent.lastSessionCPUSampleAt = first.Add(time.Minute)
 	m.markCLILaunchedLocked(agent, second)
 	m.mu.Unlock()
 
@@ -540,6 +545,11 @@ func TestMarkCLILaunchedLockedStampsEveryLaunchField(t *testing.T) {
 	}
 	if !agent.lastCLILaunchAt.Equal(second) {
 		t.Fatalf("lastCLILaunchAt = %v, want %v", agent.lastCLILaunchAt, second)
+	}
+	if agent.SessionRSSMB != 0 || agent.SessionPeakRSSMB != 0 || agent.SessionPeakCPUPercent != 0 ||
+		agent.sessionCPUTicks != 0 || !agent.lastSessionCPUSampleAt.IsZero() {
+		t.Fatalf("per-session footprint did not reset on relaunch: rss=%d peakRSS=%d peakCPU=%.1f ticks=%d sampledAt=%v",
+			agent.SessionRSSMB, agent.SessionPeakRSSMB, agent.SessionPeakCPUPercent, agent.sessionCPUTicks, agent.lastSessionCPUSampleAt)
 	}
 }
 

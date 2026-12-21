@@ -153,6 +153,52 @@ func TestSampleAndRecycleSessionsRecordsPeakFootprint(t *testing.T) {
 	}
 }
 
+func TestCheckAndRestartCrashedAgentsSamplesFootprintWhenRecyclingDisabled(t *testing.T) {
+	root := t.TempDir()
+	writeFakeProcWithCPU(t, root, 100, 1, 1024, 100)
+	writeFakeProcWithCPU(t, root, 200, 100, 100*1024, 200)
+	oldRoot := procRoot
+	procRoot = root
+	t.Cleanup(func() { procRoot = oldRoot })
+
+	m := testManager(0)
+	off := false
+	started := time.Now().Add(-time.Hour)
+	agent := &AgentProcess{
+		Name:                   "scanner",
+		Config:                 config.AgentConfig{SessionRecycle: &config.SessionRecycleConfig{Enabled: &off}},
+		State:                  StateRunning,
+		StartedAt:              &started,
+		sessionCPUTicks:        100,
+		lastSessionCPUSampleAt: time.Now().Add(-10 * time.Second),
+		tmuxSession:            "hive-scanner",
+	}
+	m.agents["scanner"] = agent
+
+	oldExists := tmuxSessionExists
+	tmuxSessionExists = func(*Manager, *AgentProcess) bool { return true }
+	t.Cleanup(func() { tmuxSessionExists = oldExists })
+	termSeams(m).captureVisiblePane = func(*AgentProcess) string { return recycleIdlePane }
+
+	oldPID, oldRestart := sessionRecyclePanePID, sessionRecycleRestart
+	t.Cleanup(func() { sessionRecyclePanePID, sessionRecycleRestart = oldPID, oldRestart })
+	sessionRecyclePanePID = func(*Manager, *AgentProcess) int { return 100 }
+	sessionRecycleRestart = func(*Manager, context.Context, string, string, string) (bool, error) {
+		t.Fatal("disabled session recycling restarted an agent")
+		return false, nil
+	}
+
+	if restarted := m.CheckAndRestartCrashedAgents(t.Context()); len(restarted) != 0 {
+		t.Fatalf("CheckAndRestartCrashedAgents restarted %v, want none", restarted)
+	}
+	if agent.SessionPeakRSSMB != 101 {
+		t.Errorf("peak RSS = %d MiB, want 101", agent.SessionPeakRSSMB)
+	}
+	if agent.SessionPeakCPUPercent < 19 || agent.SessionPeakCPUPercent > 21 {
+		t.Errorf("peak CPU = %.1f%%, want about 20%%", agent.SessionPeakCPUPercent)
+	}
+}
+
 const (
 	recycleIdlePane = "  Copilot CLI\n\n❯ \n  / commands · ? help\n"
 	recycleBusyPane = "  Copilot CLI\n\n◉ Working on it…  esc interrupt\n"

@@ -87,8 +87,15 @@ func TestPiHeapLimitIsOptIn(t *testing.T) {
 		"pi-agent": {Backend: "pi"},
 		"other":    {Backend: "claude"},
 	}, discardLogger(), ProjectContext{})
-	if got := m.buildEnvPrefix(m.agents["pi-agent"]); !strings.Contains(got, "NODE_OPTIONS='--max-old-space-size=768'") {
+	t.Setenv("NODE_OPTIONS", "--use-openssl-ca --require=/opt/proxy/bootstrap.js")
+	if got := m.buildEnvPrefix(m.agents["pi-agent"]); !strings.Contains(got, "--max-old-space-size=768") {
 		t.Fatalf("configured pi environment = %q, want V8 heap cap", got)
+	}
+	if got := m.buildEnvPrefix(m.agents["pi-agent"]); !strings.Contains(got, "NODE_OPTIONS='--use-openssl-ca --require=/opt/proxy/bootstrap.js --max-old-space-size=768'") {
+		t.Errorf("configured pi environment = %q, want existing Node options preserved with V8 heap cap", got)
+	}
+	if got := strings.Count(m.buildEnvPrefix(m.agents["pi-agent"]), "NODE_OPTIONS="); got != 1 {
+		t.Errorf("pi environment contains %d NODE_OPTIONS assignments, want one", got)
 	}
 	if got := m.buildEnvPrefix(m.agents["other"]); strings.Contains(got, "NODE_OPTIONS") {
 		t.Fatalf("pi heap limit leaked to non-pi backend: %q", got)
