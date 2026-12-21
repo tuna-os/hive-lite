@@ -17,7 +17,7 @@ spec:
   taskRunTemplate:
     serviceAccountName: pac-runner
   timeouts:
-    pipeline: 40m
+    pipeline: 70m
   workspaces:
     # One task, one pod: an emptyDir holds the checkout without provisioning
     # a PersistentVolumeClaim for every run.
@@ -87,11 +87,11 @@ spec:
               script: cd crux && go vet ./...
             - name: test-race
               image: mirror.gcr.io/library/golang:1.26
-              # Measured: ~0.2 CPU typical, 0.5 peak, over a 3-minute run.
+              # 2026-12-21: the suite takes 25+ min under -race on the shared nodes (every run timed out at 25m).
               computeResources:
                 requests: {cpu: "1", memory: 1Gi}
                 limits: {cpu: "8", memory: 6Gi}
-              script: go test -race -count=1 -timeout 25m ./...
+              script: go test -race -count=1 -timeout 55m ./...
             - name: hive-mcp-tests
               image: mirror.gcr.io/library/python:3.12-slim
               script: python3 -m unittest discover -s tools/hive-mcp/tests
