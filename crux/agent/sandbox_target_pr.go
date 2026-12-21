@@ -328,7 +328,7 @@ func sandboxTargetPromptSection(repo string, n int, branch, sha, source string) 
 	}
 	b.WriteString(".\n")
 	b.WriteString("This sandbox holds no GitHub credential, so `gh pr checkout` and `git push` fail here, and you do not need them. Commit your fix on top of this branch with git commit -s. When the run ends, hive pushes your new commits to the PR.\n")
-	b.WriteString("Do not rebase, amend or reset the commits already on the branch: hive pushes only commits that build on the checked-out head, and refuses the push if anyone else pushed in the meantime. Do not open a new PR. If this kick is a fix round and the feedback is only about the PR title or description, write the updated text to .hive/pr-title.txt and/or .hive/pr-body.md; hive applies these control files to the PR and does not push them as source changes.\n")
+	b.WriteString("Do not rebase, amend or reset the commits already on the branch: hive pushes only commits that build on the checked-out head, and refuses the push if anyone else pushed in the meantime. Do not open a new PR. For an existing PR, do not write .hive/pr-title.txt or .hive/pr-body.md; hive consumes those control files only when opening a new PR.\n")
 	b.WriteString("---\n\n")
 	return b.String()
 }

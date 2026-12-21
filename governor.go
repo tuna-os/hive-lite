@@ -1121,6 +1121,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			statusBody = body
 			unpark()
 			b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
+			b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
 			if ci.State != "success" {
 				b.Stage = StPROpen // the merge gate merges it once CI is green
 				return nil
@@ -1830,7 +1831,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if g.store.Paused("merge") {
 				continue // a person paused merges: approved PRs wait here
 			}
-			if p.Draft {
+			if p.Draft && deciderRuledMerge(b) {
 				if err := g.prepareDraftPRForMerge(ctx, b, p); err != nil {
 					log.Printf("%s: prepare draft PR #%d for merge: %v", b.ID, p.Number, err)
 					b.LastError = "prepare draft PR for merge: " + err.Error()
@@ -1838,6 +1839,9 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					_ = g.store.Save(b)
 					continue
 				}
+			}
+			if p.Draft {
+				continue // only an explicit decider MERGE may override draft state
 			}
 			if queued(b, p.Head.SHA) {
 				continue // in the merge queue at this head: GitHub merges it
@@ -1880,10 +1884,17 @@ func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, p *PRSta
 	if !p.Draft {
 		return nil
 	}
+	if p.Number <= 0 || b.PR != p.Number {
+		return fmt.Errorf("draft PR #%d is not linked to bead %s (bead PR #%d)", p.Number, b.ID, b.PR)
+	}
 	if err := g.refreshDraftPRText(ctx, b, p); err != nil {
 		return err
 	}
 	return g.forge.MarkReadyForReview(ctx, "", b.Repo, p)
+}
+
+func deciderRuledMerge(b *Bead) bool {
+	return strings.HasPrefix(b.VerdictBody, "✅ approved by hive-lite's decider on the maintainer's behalf: ")
 }
 
 func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState) error {

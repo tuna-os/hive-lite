@@ -208,6 +208,16 @@ func TestSandboxTargetPRPushesToTheExistingBranch(t *testing.T) {
 	}
 }
 
+func TestSandboxTargetPRPromptDoesNotPromiseMetadataUpdate(t *testing.T) {
+	prompt := sandboxTargetPromptSection("o/r", targetPRNumber, targetBranch, targetHeadSHA, sandboxTargetSourceFixFirst)
+	if strings.Contains(prompt, "hive applies these control files to the PR") {
+		t.Fatalf("existing-PR prompt promises unsupported metadata updates: %q", prompt)
+	}
+	if !strings.Contains(prompt, "consumes those control files only when opening a new PR") {
+		t.Fatalf("existing-PR prompt does not explain the metadata control-file limitation: %q", prompt)
+	}
+}
+
 func TestSandboxTargetPRRefusals(t *testing.T) {
 	fork := ownTargetPR()
 	fork.Fork, fork.HeadRepo = true, "forker/r"

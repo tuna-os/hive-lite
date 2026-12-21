@@ -798,7 +798,7 @@ func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	}
 }
 
-func TestMergeGatePreparesDraftPRForMerge(t *testing.T) {
+func TestMergeGateLeavesDraftPROnHoldWithoutDeciderRuling(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
 	pr.Draft = true
@@ -811,8 +811,49 @@ func TestMergeGatePreparesDraftPRForMerge(t *testing.T) {
 
 	r.tick(t)
 
+	if !pr.Draft || pr.Merged || pr.Title != "stale experiment" || pr.Body != "Do not merge" {
+		t.Fatalf("merge gate changed a draft PR without a decider ruling: draft=%v merged=%v title=%q body=%q", pr.Draft, pr.Merged, pr.Title, pr.Body)
+	}
+	if strings.Contains(strings.Join(r.fk.writes, ","), "POST /graphql") {
+		t.Fatalf("merge gate marked a draft PR ready without a decider ruling: %v", r.fk.writes)
+	}
+}
+
+func TestMergeGatePreparesDraftPRForDeciderRuledMerge(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	pr.Draft = true
+	pr.Title, pr.Body = "stale experiment", "Do not merge"
+	b := r.bead(t, 7)
+	b.Stage = StMergeReady
+	b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: merge"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+
+	r.tick(t)
+
 	if pr.Draft || !pr.Merged || pr.Title == "stale experiment" || !strings.Contains(pr.Body, "Appended a line.") {
-		t.Fatalf("merge gate did not prepare draft PR: draft=%v merged=%v title=%q body=%q", pr.Draft, pr.Merged, pr.Title, pr.Body)
+		t.Fatalf("merge gate did not prepare decider-ruled draft PR: draft=%v merged=%v title=%q body=%q", pr.Draft, pr.Merged, pr.Title, pr.Body)
+	}
+}
+
+func TestPrepareDraftPRForMergeRequiresBeadPRLink(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	pr.Draft = true
+	pr.Title, pr.Body = "stale experiment", "Do not merge"
+	b := r.bead(t, 7)
+	b.PR++
+
+	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), b, &pr.PRState); err == nil {
+		t.Fatal("prepared a draft PR that is not linked to this bead")
+	}
+	if !pr.Draft || pr.Title != "stale experiment" || pr.Body != "Do not merge" {
+		t.Fatalf("unlinked PR was changed: draft=%v title=%q body=%q", pr.Draft, pr.Title, pr.Body)
+	}
+	if strings.Contains(strings.Join(r.fk.writes, ","), "POST /graphql") {
+		t.Fatalf("unlinked PR was marked ready: %v", r.fk.writes)
 	}
 }
 
