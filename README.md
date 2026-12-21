@@ -192,6 +192,11 @@ disable the jcode agents and restore the prior pi lane configuration.
 - The worker writes the failing test before the fix (red, then green), names it in the PR, and runs the repo's static analysis on what it changes.
 - The reviewer proves red-green by reverting the non-test part of the diff and running the new test. It requests changes when no test fails without the fix.
 
+**Few pushes.** Every push to a PR runs its repo's full CI, so a round is made to count:
+- A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
+- A fix round for a review fixes every point and the other cases of the same kind in the PR.
+- A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update.
+
 **Pause.** `hive-lite pause merge|close|all [why]` stops that class of write until `hive-lite resume`. While merges are paused, approved PRs wait. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal for a person. The pause is kept in SQLite, so only a person lifts it; a restart does not. The status view shows it.
 
 **Backpressure.** Three rules keep a full repo from backing up the pipeline:

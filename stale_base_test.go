@@ -54,4 +54,41 @@ func TestStaleBranchUpdatedBeforeCIFixRound(t *testing.T) {
 			t.Fatalf("a refused update-branch blocked the fix round: %+v", b)
 		}
 	})
+	// last_error loses the update's mark to a usage limit, a restart or a
+	// no-change round; the head still shows it (tuna-desktop#2181, updated
+	// four times in a row on 2026-12-21).
+	t.Run("mark lost", func(t *testing.T) {
+		for _, lost := range []string{errLimit.Error() + ": every worker agent is cooling down", "interrupted by a restart: x"} {
+			r := newRig(t, "auto-merge")
+			r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			r.fk.behind = 3
+			r.fk.syncHeads(t, r.remote, "build-red")
+			b := r.bead(t, 8)
+			b.LastError = lost
+			_ = r.a.store.Save(b)
+			r.fk.updated = map[string]bool{r.fk.onlyPR().Head.SHA: true}
+			r.tick(t)
+			if b := r.bead(t, 8); updates(r) != 0 || b.Retries != 1 {
+				t.Fatalf("after %q: an updated head was updated again or got no fix round: writes %v bead %+v", lost, r.fk.writes, b)
+			}
+		}
+	})
+	t.Run("no change goes to the decider", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.a.cfg.Roles.Decider = []string{"fake"}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.behind = 3
+		r.fk.syncHeads(t, r.remote, "build-red")
+		b := r.bead(t, 8)
+		b.LastError, b.Retries = errNoChange.Error()+"; the agent said: the check is flaky", 1
+		b.HeadSHA = r.fk.onlyPR().Head.SHA
+		_ = r.a.store.Save(b)
+		r.fk.updated = map[string]bool{b.HeadSHA: true}
+		r.tick(t)
+		if b := r.bead(t, 8); updates(r) != 0 || b.Decisions != 1 {
+			t.Fatalf("a no-change round on an updated head did not reach the decider: writes %v bead %+v", r.fk.writes, b)
+		}
+	})
 }

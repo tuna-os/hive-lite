@@ -240,6 +240,21 @@ func (f *Forge) UpdateBranch(ctx context.Context, repo string, pr int, sha strin
 	return f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, pr), repo, map[string]string{"expected_head_sha": sha}, nil)
 }
 
+// UpdatedOnto says whether sha is the merge commit GitHub's update-branch
+// made of base: nothing has been pushed since the branch was updated.
+func (f *Forge) UpdatedOnto(ctx context.Context, repo, base, sha string) (bool, error) {
+	var c struct {
+		Parents []struct {
+			SHA string `json:"sha"`
+		} `json:"parents"`
+		Commit struct {
+			Message string `json:"message"`
+		} `json:"commit"`
+	}
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s", repo, sha), nil, &c)
+	return len(c.Parents) == 2 && strings.HasPrefix(c.Commit.Message, "Merge branch '"+base+"' into "), err
+}
+
 func (f *Forge) GetIssue(ctx context.Context, repo string, n int) (*Issue, error) {
 	var is Issue
 	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues/%d", repo, n), nil, &is)
