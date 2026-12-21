@@ -1512,6 +1512,37 @@ func TestDeciderMergesApprovedPRWithoutCI(t *testing.T) {
 	}
 }
 
+func TestDeciderMergingGuardedPRResetsConflictRounds(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatal("worker did not open a PR")
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	b := r.bead(t, 7)
+	b.ConflictRounds = 2
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < r.a.cfg.quorumN(); i++ {
+		if err := r.a.store.AddApproval(b.ID, pr.Head.SHA, fmt.Sprintf("reviewer-%d", i), fmt.Sprintf("family-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "Approved.", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if !pr.Merged || b.Stage != StMerged {
+		t.Fatalf("guarded PR was not merged: %+v", b)
+	}
+	if b.ConflictRounds != 0 {
+		t.Fatalf("conflict rounds after merge = %d, want 0", b.ConflictRounds)
+	}
+}
+
 // The decider refuses nothing by fiat: a merge ruling on red CI is refused.
 func TestDeciderCannotMergeRedCI(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
@@ -5205,6 +5236,10 @@ func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
 			if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
 				if !strings.Contains(b.LastError+b.DecideWhy, fmt.Sprintf("%d conflict rounds", max)) {
 					t.Fatalf("park reason lacks the round count: %+v", b)
+				}
+				parkedHead := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+				if !strings.Contains(b.LastError+b.DecideWhy, "last head "+short(parkedHead)) {
+					t.Fatalf("park reason lacks the last head SHA %s: %+v", short(parkedHead), b)
 				}
 				if b.ConflictRounds != max {
 					t.Fatalf("conflict rounds = %d, want %d", b.ConflictRounds, max)

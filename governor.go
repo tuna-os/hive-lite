@@ -1029,12 +1029,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA)
 			} else if errors.Is(err, errConflict) {
-				b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
+				b.Stage = StPROpen
+				g.markConflict(b, pr.Head.SHA)
 			} else if err != nil {
 				b.Stage = StPROpen
 				return fmt.Errorf("merge: %w", err)
 			} else {
 				b.Stage = StMerged
+				b.ConflictRounds = 0
 				log.Printf("%s: decider merged guarded PR #%d on its review quorum", b.ID, pr.Number)
 			}
 			return nil
