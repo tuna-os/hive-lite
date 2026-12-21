@@ -157,6 +157,8 @@ type Options struct {
 	// Empty leaves the cluster default. The copy transport refuses to run
 	// with it empty when hive's own pod has a runtime class (copy.go).
 	RuntimeClassName string
+	// PriorityClassName selects the pod's cluster PriorityClass.
+	PriorityClassName string
 	// PodLabels and PodAnnotations are operator-configured Job metadata.
 	PodLabels      map[string]string
 	PodAnnotations map[string]string
@@ -670,6 +672,9 @@ func (l *Launcher) jobManifest(ns, name, subPath string, spec sandbox.LaunchSpec
 	}
 	if l.Options.ServiceAccount != "" {
 		podSpec["serviceAccountName"] = l.Options.ServiceAccount
+	}
+	if name := strings.TrimSpace(l.Options.PriorityClassName); name != "" {
+		podSpec["priorityClassName"] = name
 	}
 	if l.Options.SchedulerName != "" {
 		podSpec["schedulerName"] = l.Options.SchedulerName
