@@ -546,7 +546,9 @@ every agent (triage, review, planning), not only PR authors.
   Python, headless LibreOffice and xvfb-run. Fedora rather than Debian because
   gtk-office-suite needs GTK 4.20+ and libadwaita 1.8+. It has no podman and
   no KVM; the worker prompt says so and asks for the part it can do, with CI
-  confirming the rest.
+  confirming the rest. The `Publish images` workflow builds the GHCR daemon
+  and runner images; see [`deploy/IMAGES.md`](deploy/IMAGES.md) for digest
+  handling.
 - **Build cache** (`[sandbox] cache_dir`): one host directory shared by every
   run, holding rustup toolchains, cargo crates and a target dir per repo, so a
   toolchain pin installs once and later builds are incremental. crux mounts it
@@ -566,7 +568,7 @@ container.
 ```
 GOWORK=off go test -race ./...                                  # fake forge, local git remote
 LITE_REAL_CLAUDE=1 CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudeThroughProxy
-LITE_REAL_PODMAN_IMAGE=localhost/hive-lite-runner:poc CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudePodman
+LITE_REAL_PODMAN_IMAGE=ghcr.io/tuna-os/hive-lite-runner:testing CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudePodman
 ```
 
 The suite asserts the exact list of forge writes on the happy path (one PR,

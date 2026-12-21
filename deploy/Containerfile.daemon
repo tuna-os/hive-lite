@@ -1,0 +1,17 @@
+FROM golang:1.26-alpine AS build
+
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY crux/go.mod crux/go.sum ./crux/
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /hive-lite .
+
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates git tzdata \
+    && adduser -D -u 10001 hive
+COPY --from=build /hive-lite /usr/local/bin/hive-lite
+USER 10001:10001
+WORKDIR /data
+ENTRYPOINT ["/usr/local/bin/hive-lite"]
+CMD ["run"]
