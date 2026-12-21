@@ -89,7 +89,7 @@ spec:
               image: mirror.gcr.io/library/golang:1.26
               # Measured: ~0.2 CPU typical, 0.5 peak, over a 3-minute run.
               computeResources:
-                requests: {cpu: "1", memory: 1Gi}
+                requests: {cpu: 500m, memory: 256Mi}
                 limits: {cpu: "8", memory: 6Gi}
               script: go test -race -count=1 -timeout 25m ./...
             - name: hive-mcp-tests
