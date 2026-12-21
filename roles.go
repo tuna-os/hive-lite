@@ -1438,14 +1438,7 @@ var (
 		regexp.MustCompile(`(?i)\b(?:needs?|need|awaiting|for)\s+(?:the\s+)?(?:maintainer|owner)s?(?:['’]s)?\s+(?:approval|decision|call|input)\b`),
 		regexp.MustCompile(`(?i)\bon\s+(?:the\s+)?(?:maintainer|owner)s?['’]s?\s+behalf\b`),
 	}
-	botMaintainerActorRE       = regexp.MustCompile(`(?i)\b(?:the[ \t]+)?(?:maintainers?|owners?)(?:['’]s)?\b`)
-	botMaintainerAttributionRE = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\b(?:the[ \t]+)?(?:maintainers?|owners?)\b[^.!?;\n]{0,160}\b(?:approv\w*|decid\w*|direct\w*|said|says|state\w*|tell|told|ask\w*|repl\w*|confirm\w*|wrote|writes|posted|commented|noted|reported|recorded|sign(?:ed)?[ \t]+off|choos?e|chose|want\w*|okay\w*|agree\w*|rule\w*|gave|give|is[ \t]+ok|was[ \t]+ok|are[ \t]+ok)\b`),
-		regexp.MustCompile(`(?i)\b(?:the[ \t]+)?(?:maintainers?|owners?)\b[^.!?;\n]{0,100}\b(?:made|makes|took|takes)[ \t]+(?:the[ \t]+)?(?:decision|call|ruling|direction)\b`),
-		regexp.MustCompile(`(?i)\b(?:approv\w*|decision|direction|call|ruling|said|state\w*|told|repl\w*|confirm\w*|sign(?:ed)?[ \t]+off|chose|rule\w*)\b[^.!?;\n]{0,100}\bby[ \t]+(?:the[ \t]+)?(?:maintainers?|owners?)\b`),
-		regexp.MustCompile(`(?i)\b(?:approv\w*|decision|direction|call|own[ \t]+word|ruling|sign-off)\b[^.!?;\n]{0,80}\b(?:came[ \t]+from|from)[ \t]+(?:the[ \t]+)?(?:maintainers?|owners?)\b`),
-		regexp.MustCompile(`(?i)\b(?:maintainers?|owners?)(?:['’]s)[ \t]+(?:approval|decision|direction|call|own[ \t]+word|ruling|sign-off)\b`),
-	}
+	botMaintainerMentionRE = regexp.MustCompile(`(?i)\b(?:maintainers?|owners?)\b`)
 )
 
 // creditsBot reports whether a claim about a bot account's comment says the
@@ -1458,27 +1451,15 @@ func creditsBot(claim, login string) bool {
 // direction, or authorship to a maintainer instead of merely mentioning one.
 func botMaintainerClaim(claim string) string {
 	claim = stripQuotes(claim)
-	var allowed [][]int
 	for _, re := range botMaintainerOKRE {
-		allowed = append(allowed, re.FindAllStringIndex(claim, -1)...)
+		claim = re.ReplaceAllString(claim, " ")
 	}
-	for _, re := range botMaintainerAttributionRE {
-		for _, attribution := range re.FindAllStringIndex(claim, -1) {
-			for _, actor := range botMaintainerActorRE.FindAllStringIndex(claim[attribution[0]:attribution[1]], -1) {
-				actor[0] += attribution[0]
-				actor[1] += attribution[0]
-				isRecipient := false
-				for _, recipient := range allowed {
-					if recipient[0] <= actor[0] && actor[1] <= recipient[1] {
-						isRecipient = true
-						break
-					}
-				}
-				if !isRecipient {
-					return strings.TrimSpace(claim[actor[0]:attribution[1]])
-				}
-			}
+	if actor := botMaintainerMentionRE.FindStringIndex(claim); actor != nil {
+		end := len(claim)
+		if clauseEnd := strings.IndexAny(claim[actor[0]:], ".!?;\n"); clauseEnd >= 0 {
+			end = actor[0] + clauseEnd
 		}
+		return strings.TrimSpace(claim[actor[0]:end])
 	}
 	return ""
 }
