@@ -698,6 +698,11 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue, others []I
 }
 
 func (in *Intake) checkVerdict(ctx context.Context, b *Bead, wt *Worktree, v *triageVerdict) error {
+	if v.Verdict != "CLOSE" {
+		// a category says why a bad issue is bad: models fill it on good
+		// ones too (tuna-desktop#1751: "ACTIONABLE (a) done", 2026-12-20)
+		v.Category, v.CloseReason, v.Missing = "", "", ""
+	}
 	switch v.Verdict {
 	case "ACTIONABLE":
 		if strings.TrimSpace(v.DoneWhen) == "" {

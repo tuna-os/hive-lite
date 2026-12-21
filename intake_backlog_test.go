@@ -28,11 +28,14 @@ func triageRuns(t *testing.T, log string) int {
 // done-when in the status comment, and not judged again.
 func TestBacklogTriagesLabelledUnjudgedIssue(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
-	r := backlogRig(t, `{"verdict":"ACTIONABLE","done_when":"go test ./parser covers the empty file","rationale":"vague but good: sharpened"}`, "PROMPT_LOG="+log)
+	r := backlogRig(t, `{"verdict":"ACTIONABLE","category":"done","done_when":"go test ./parser covers the empty file","rationale":"vague but good: sharpened"}`, "PROMPT_LOG="+log)
 	r.fk.issues[5] = &Issue{Number: 5, Title: "parser is flaky", User: User{"boss"}, Labels: []Label{{"stage/010-actionable"}}, UpdatedAt: "2026-01-01T00:00:00Z"}
 	r.intake(t)
 	if v, _, _ := r.a.store.Triage(beadID("o/r", 5)); v != "ACTIONABLE" {
 		t.Fatalf("verdict %q, want ACTIONABLE", v)
+	}
+	if m := r.a.store.TriageByRepo()["o/r"]; m["ACTIONABLE/done"] != 0 {
+		t.Fatalf("a good issue kept a bad one's category: %v", m)
 	}
 	p, _ := os.ReadFile(log)
 	for _, want := range []string{"judge it afresh", "(e) \"low_value\"", "(g) a physical or attended action", "Filed by: boss"} {
