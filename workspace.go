@@ -213,7 +213,7 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 		return nil, err
 	}
 	files = strings.Fields(names)
-	if len(files) == 0 {
+	if len(files) == 0 && w.mergeParent == "" {
 		return nil, errNoChange
 	}
 	check := files
