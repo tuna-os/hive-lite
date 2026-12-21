@@ -297,19 +297,23 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 		WorkspaceClaimMount: c.DataDir,
 		ServiceAccount:      k.ServiceAccount,
 		TTLSeconds:          600,
-		PriorityClassName:   "hive-lite",
+		PriorityClassName:   k.PriorityClass,
 		PodLabels:           map[string]string{"app.kubernetes.io/part-of": "hive-lite", "app.kubernetes.io/component": "session"},
-		Resources:           kubejob.Resources{Requests: map[string]string{}, Limits: map[string]string{}},
+		Resources:           kubejob.Resources{Requests: map[string]string{"cpu": "500m", "memory": "1Gi"}, Limits: map[string]string{}},
 	}
+	// cpus and memory_mb are ceilings a build may reach, not what a session
+	// holds: reserving them let one 12Gi session fill a 16Gi quota.
 	if c.Sandbox.CPUs > 0 {
-		cpus := strconv.FormatFloat(c.Sandbox.CPUs, 'f', -1, 64)
-		o.Resources.Requests["cpu"] = cpus
-		o.Resources.Limits["cpu"] = cpus
+		o.Resources.Limits["cpu"] = strconv.FormatFloat(c.Sandbox.CPUs, 'f', -1, 64)
+		if c.Sandbox.CPUs < 0.5 {
+			o.Resources.Requests["cpu"] = o.Resources.Limits["cpu"]
+		}
 	}
 	if c.Sandbox.MemoryMB > 0 {
-		memory := fmt.Sprintf("%dMi", c.Sandbox.MemoryMB)
-		o.Resources.Requests["memory"] = memory
-		o.Resources.Limits["memory"] = memory
+		o.Resources.Limits["memory"] = fmt.Sprintf("%dMi", c.Sandbox.MemoryMB)
+		if c.Sandbox.MemoryMB < 1024 {
+			o.Resources.Requests["memory"] = o.Resources.Limits["memory"]
+		}
 	}
 	if k.Node != "" {
 		o.NodeSelector = map[string]string{"kubernetes.io/hostname": k.Node}
