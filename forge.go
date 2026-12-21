@@ -116,6 +116,18 @@ const BranchPrefix = "hive-lite/"
 
 func branchFor(issue int) string { return fmt.Sprintf("%s%d", BranchPrefix, issue) }
 
+func issueOfBranch(ref string) (int, bool) {
+	suffix, ok := strings.CutPrefix(ref, BranchPrefix)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(suffix)
+	if err != nil || n <= 0 || branchFor(n) != ref {
+		return 0, false
+	}
+	return n, true
+}
+
 type PRState struct {
 	PR
 	Draft  bool `json:"draft"`
@@ -177,11 +189,10 @@ func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map
 	for i := range prs {
 		p := &prs[i]
 		all[p.Number] = p
-		if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) || !strings.HasPrefix(p.Head.Ref, BranchPrefix) {
+		if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) {
 			continue
 		}
-		var n int
-		if _, err := fmt.Sscanf(strings.TrimPrefix(p.Head.Ref, BranchPrefix), "%d", &n); err == nil && n > 0 {
+		if n, ok := issueOfBranch(p.Head.Ref); ok {
 			out[n] = p
 		}
 	}

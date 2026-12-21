@@ -43,6 +43,7 @@ type fakeGH struct {
 	mu                                         sync.Mutex
 	issues                                     map[int]*Issue
 	prs                                        map[int]*fakePR
+	listPRs                                    []PRState
 	comments                                   map[int][]Comment
 	checks                                     map[string]string         // sha -> "success" | "failure" | "pending"
 	checkRuns                                  map[string][]CheckRun     // sha -> explicitly supplied check runs
@@ -341,6 +342,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case p == "/pulls" && r.Method == "GET":
 		if f.listPRsErr {
 			http.Error(w, `{"message":"boom"}`, 500)
+			return
+		}
+		if f.listPRs != nil {
+			out(f.listPRs)
 			return
 		}
 		l := []PRState{}
