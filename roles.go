@@ -232,9 +232,11 @@ What the control plane and the worker can and cannot do (rule within this):
   gh. For fix-round feedback only about PR text, it may write .hive/pr-title.txt and/or
   .hive/pr-body.md; hive-lite applies those control files. It must not touch .github/workflows/.
   Never direct it to use the forge.
-- Before carrying out a MERGE, hive-lite refreshes a draft PR's title and body from its branch
-  and marks it ready for review. A draft state or stale description alone is not a reason to
-  escalate or direct a worker to edit the PR through the forge.
+- Before carrying out a MERGE, hive-lite replaces only a clearly stale draft title or body (an
+  experiment/draft title linked to a different issue, or a body beginning "Do not merge") with
+  the current issue title or description, then marks the PR ready for review. It preserves all
+  other PR text. A draft state or stale description alone is not a reason to escalate or direct a
+  worker to edit the PR through the forge.
 - hive-lite writes the PR description itself and starts it with "Closes #<issue>". If the open
   PR is only part of the issue and the issue must stay open after the merge, set
   "keep_issue_open": true (with MERGE or DIRECT): hive-lite then rewrites the description's

@@ -1122,7 +1122,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			unpark()
 			b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
 			b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
-			if err := g.prepareDraftPRForMerge(ctx, b, pr, d.KeepOpen); err != nil {
+			if err := g.prepareDraftPRForMerge(ctx, b, is, pr, d.KeepOpen); err != nil {
 				return fmt.Errorf("prepare draft PR for merge: %w", err)
 			}
 			if ci.State != "success" {
@@ -1161,7 +1161,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
 		statusBody = body
 		unpark()
-		if err := g.prepareDraftPRForMerge(ctx, b, pr, d.KeepOpen); err != nil {
+		if err := g.prepareDraftPRForMerge(ctx, b, is, pr, d.KeepOpen); err != nil {
 			return fmt.Errorf("prepare draft PR for merge: %w", err)
 		}
 		if ci.State == "pending" {
@@ -1827,11 +1827,11 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
 			}
-			if g.store.Paused("merge") {
-				continue // a person paused merges: approved PRs wait here
-			}
 			if queued(b, p.Head.SHA) {
 				continue // in the merge queue at this head: GitHub merges it
+			}
+			if g.store.Paused("merge") {
+				continue // a person paused merges: approved PRs wait here
 			}
 			if err := g.forge.Merge(ctx, repo, b.PR, p.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
@@ -1867,39 +1867,42 @@ func (g *Governor) mergeGate(ctx context.Context) {
 	}
 }
 
-func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, p *PRState, keepOpen bool) error {
+func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, issue *Issue, p *PRState, keepOpen bool) error {
 	if !p.Draft {
 		return nil
 	}
 	if p.Number <= 0 || b.PR != p.Number {
 		return fmt.Errorf("draft PR #%d is not linked to bead %s (bead PR #%d)", p.Number, b.ID, b.PR)
 	}
-	if err := g.refreshDraftPRText(ctx, b, p, keepOpen); err != nil {
-		log.Printf("%s: refresh draft PR #%d metadata: %v", b.ID, p.Number, err)
+	if err := g.refreshDraftPRText(ctx, b, issue, p, keepOpen); err != nil {
+		return fmt.Errorf("refresh draft PR #%d metadata: %w", p.Number, err)
 	}
 	return g.forge.MarkReadyForReview(ctx, "", b.Repo, p)
 }
 
-func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState, keepOpen bool) error {
-	ref, err := g.roles.git.PRRef(ctx, b.Repo, p)
-	if err != nil {
-		return err
-	}
-	name := strings.NewReplacer("/", "_", "#", "-").Replace(b.ID) + "-pr-metadata"
-	wt, err := g.roles.git.Checkout(ctx, b.Repo, ref, name)
-	if err != nil {
-		return err
-	}
-	defer wt.Remove()
-	title, body, err := wt.PRText(ctx, p.Base.Ref)
-	if err != nil {
-		return err
-	}
-	body = cleanPRCommitBody(body)
-	if title == "" && body == "" {
+func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, issue *Issue, p *PRState, keepOpen bool) error {
+	staleTitle := staleDraftPRTitle(p.Title, b.Issue)
+	staleBody := strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.Body)), "do not merge")
+	if !staleTitle && !staleBody {
 		return nil
 	}
-	if body != "" {
+	if issue == nil {
+		return errors.New("issue metadata is unavailable")
+	}
+	title, body := p.Title, p.Body
+	if staleTitle {
+		if strings.TrimSpace(issue.Title) == "" {
+			return errors.New("issue title is empty")
+		}
+		title = strings.TrimSpace(issue.Title)
+	}
+	if staleBody {
+		if strings.TrimSpace(issue.Body) == "" {
+			return errors.New("issue description is empty")
+		}
+		body = strings.TrimSpace(issue.Body)
+	}
+	if staleBody && body != "" {
 		refsRE := regexp.MustCompile(`(?i)\brefs\s+#` + strconv.Itoa(b.Issue) + `\b`)
 		switch {
 		case keepOpen || refsRE.MatchString(p.Body):
@@ -1926,16 +1929,18 @@ func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState, 
 	return g.forge.UpdatePRText(ctx, "", b.Repo, p, title, body)
 }
 
-func cleanPRCommitBody(body string) string {
-	var lines []string
-	for _, line := range strings.Split(body, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "Refs: #") || strings.HasPrefix(trimmed, "Hive-Lite-Agent: ") {
-			continue
-		}
-		lines = append(lines, line)
+func staleDraftPRTitle(title string, issue int) bool {
+	lower := strings.ToLower(title)
+	if !strings.Contains(lower, "experiment") && !strings.Contains(lower, "draft") {
+		return false
 	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
+	for _, match := range regexp.MustCompile(`#([0-9]+)`).FindAllStringSubmatch(title, -1) {
+		number, err := strconv.Atoi(match[1])
+		if err == nil && number != issue {
+			return true
+		}
+	}
+	return false
 }
 
 var requiredCheckRefusalRE = regexp.MustCompile(`(?i)required status check "([^"]+)" is failing`)

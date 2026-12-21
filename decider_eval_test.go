@@ -156,6 +156,7 @@ func TestDeciderEvalFixtures(t *testing.T) {
 		t.Fatalf("%d eval cases, want at least 12", len(cs))
 	}
 	var owner, operator, wait, followUps int
+	var packageMetadataRound, ohioDraftMerge bool
 	for _, c := range cs {
 		if c.Name == "" || c.Repo == "" || c.Issue.Title == "" || c.Why == "" || len(c.Expect.Decisions) == 0 {
 			t.Errorf("%s: incomplete case", c.Name)
@@ -187,7 +188,7 @@ func TestDeciderEvalFixtures(t *testing.T) {
 			"readable through the GitHub\n  API",
 			"runs in a VM",
 			`"who": "owner" | "operator"`,
-			"hive-lite refreshes a draft PR's title and body from its branch",
+			"replaces only a clearly stale draft title or body",
 			"Title: " + c.Issue.Title,
 			"## Why it is stuck",
 		} {
@@ -198,6 +199,29 @@ func TestDeciderEvalFixtures(t *testing.T) {
 		if c.PR != nil && c.PR.Draft && !strings.Contains(p, "\nDraft: true\n") {
 			t.Errorf("%s: the prompt omits the draft PR state", c.Name)
 		}
+		if c.Name == "ohio-152" {
+			ohioDraftMerge = true
+			if !slices.Contains(c.Expect.Decisions, "MERGE") {
+				t.Error("ohio-152: expected a merge ruling for the current approved proof change")
+			}
+			if strings.Contains(c.Why, "hive-lite owns this PR") || strings.Contains(c.Why, "marks it ready") {
+				t.Error("ohio-152: why states the intended control-plane outcome instead of the observed facts")
+			}
+			if c.PR == nil {
+				t.Error("ohio-152: fixture omits the stale draft PR")
+			} else {
+				for _, fact := range []string{c.Issue.Body, c.PR.Title, c.PR.Body} {
+					if !strings.Contains(p, fact) {
+						t.Errorf("ohio-152: prompt omits fact %q", fact)
+					}
+				}
+			}
+		} else if c.Name == "tunaos-packages-1259" {
+			packageMetadataRound = true
+			if !slices.Contains(c.Expect.Decisions, "DIRECT") || !strings.Contains(c.LastError, "made no change") {
+				t.Error("tunaos-packages-1259: expected a DIRECT fix for the metadata-only no-change round")
+			}
+		}
 		// the board's deliberations are agents' words, never the owner's
 		for _, cm := range c.Comments {
 			if strings.HasPrefix(cm.Body, "Deliberated on ") && !strings.Contains(p, cm.User.Login+" (an agent posting from this account") {
@@ -207,6 +231,9 @@ func TestDeciderEvalFixtures(t *testing.T) {
 	}
 	if owner < 2 || operator < 2 || wait < 2 || followUps < 2 {
 		t.Errorf("the set lacks a pattern: %d owner, %d operator, %d wait, %d follow-up cases", owner, operator, wait, followUps)
+	}
+	if !packageMetadataRound || !ohioDraftMerge {
+		t.Errorf("the set lacks metadata regressions: tunaos-packages=%v ohio=%v", packageMetadataRound, ohioDraftMerge)
 	}
 	good := evalCase{}
 	good.Expect.Decisions, good.Expect.Who = []string{"ESCALATE"}, whoOwner

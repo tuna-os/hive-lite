@@ -770,6 +770,8 @@ func TestFixRoundUpdatesPRMetadataWithoutCodeChange(t *testing.T) {
 func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
+	r.fk.issues[7].Title = "Add the Ohio proof change"
+	r.fk.issues[7].Body = "The branch now contains the requested proof change."
 	dir := filepath.Join(t.TempDir(), "pr")
 	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", pr.Head.Ref, r.remote, dir)
 	sh(t, dir, "git", "config", "user.name", "hive")
@@ -789,10 +791,10 @@ func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	if pr.Draft || !pr.Merged {
 		t.Fatalf("draft PR was not marked ready and merged: draft=%v merged=%v", pr.Draft, pr.Merged)
 	}
-	if pr.Title != "docs: append a line" || !strings.Contains(pr.Body, "Appended a line.") ||
-		!strings.Contains(pr.Body, "Closes #7") || strings.Contains(pr.Body, "fix: address description feedback") ||
+	if pr.Title != "Add the Ohio proof change" || !strings.Contains(pr.Body, "The branch now contains the requested proof change.") ||
+		!strings.Contains(pr.Body, "Closes #7") ||
 		strings.Contains(pr.Body, "Do not merge") {
-		t.Fatalf("stale PR metadata was not refreshed from the original branch change: title=%q body=%q", pr.Title, pr.Body)
+		t.Fatalf("stale PR metadata was not refreshed from the issue: title=%q body=%q", pr.Title, pr.Body)
 	}
 	ready, merge := -1, -1
 	for i, write := range r.fk.writes {
@@ -811,6 +813,7 @@ func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 func TestDraftMergeKeepsCurrentPRMetadata(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
+	pr.Title, pr.Body = "Current proof results", "The current diff documents the verified proof."
 	title, body := pr.Title, pr.Body
 	pr.Draft = true
 
@@ -824,7 +827,7 @@ func TestDraftMergeKeepsCurrentPRMetadata(t *testing.T) {
 	}
 	for _, write := range r.fk.writes {
 		if write == "PATCH /pulls/101" {
-			t.Fatalf("unchanged PR metadata was patched: %v", r.fk.writes)
+			t.Fatalf("current PR metadata was overwritten: %v", r.fk.writes)
 		}
 	}
 }
@@ -916,7 +919,7 @@ func TestPrepareDraftPRForMergeRequiresBeadPRLink(t *testing.T) {
 	b := r.bead(t, 7)
 	b.PR++
 
-	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), b, &pr.PRState, false); err == nil {
+	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), b, nil, &pr.PRState, false); err == nil {
 		t.Fatal("prepared a draft PR that is not linked to this bead")
 	}
 	if !pr.Draft || pr.Title != "stale experiment" || pr.Body != "Do not merge" {
@@ -924,6 +927,25 @@ func TestPrepareDraftPRForMergeRequiresBeadPRLink(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(r.fk.writes, ","), "POST /graphql") {
 		t.Fatalf("unlinked PR was marked ready: %v", r.fk.writes)
+	}
+}
+
+func TestPrepareDraftPRForMergeDoesNotReadyWhenStaleMetadataCannotRefresh(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	pr.Draft = true
+	pr.Body = "Do not merge"
+
+	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), r.bead(t, 7), nil, &pr.PRState, false); err == nil {
+		t.Fatal("marked a draft ready without a current issue description")
+	}
+	if !pr.Draft || pr.Merged {
+		t.Fatalf("changed draft state after metadata refresh failed: draft=%v merged=%v", pr.Draft, pr.Merged)
+	}
+	for _, write := range r.fk.writes {
+		if write == "POST /graphql" || write == "PUT /pulls/101/merge" {
+			t.Fatalf("draft was readied or merged after metadata refresh failed: %v", r.fk.writes)
+		}
 	}
 }
 

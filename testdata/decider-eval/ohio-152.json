@@ -8,7 +8,7 @@
     "title": "Add the Ohio proof change",
     "body": "The branch now contains the requested proof change."
   },
-  "why": "The reviewer approved the current proof diff and CI is successful. PR #309 was reused from an earlier experiment and still has the title 'ci(ohio): experiment … (draft, #302)' and body 'Do not merge'. hive-lite owns this PR and refreshes the metadata and marks it ready before carrying out a MERGE ruling.",
+  "why": "The reviewer approved the current proof diff and CI is successful. PR #309 was reused from an earlier experiment and still has the title 'ci(ohio): experiment … (draft, #302)' and body 'Do not merge'.",
   "pr": {
     "number": 309,
     "title": "ci(ohio): experiment (draft, #302)",
