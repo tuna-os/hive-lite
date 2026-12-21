@@ -198,10 +198,26 @@ type claudeResult struct {
 	} `json:"permission_denials"`
 }
 
-func (claudeBackend) Parse(spec Spec, res sandbox.Result, _ func(string) ([]byte, error)) Outcome {
-	raw := extractJSON(res.Stdout)
+// findClaudeResult returns the result object in claude's output. A pod log
+// mixes stderr in, and a warning there can hold JSON of its own
+// ("[claude-code:unrecognized_model] {...}"), so the last line that is a
+// result wins over the first object in the text.
+func findClaudeResult(stdout string) (claudeResult, bool) {
+	lines := strings.Split(stdout, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		var r claudeResult
+		if line := strings.TrimSpace(lines[i]); strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &r) == nil && r.Type == "result" {
+			return r, true
+		}
+	}
 	var r claudeResult
-	if raw == nil || json.Unmarshal(raw, &r) != nil || r.Type != "result" {
+	raw := extractJSON(stdout)
+	return r, raw != nil && json.Unmarshal(raw, &r) == nil && r.Type == "result"
+}
+
+func (claudeBackend) Parse(spec Spec, res sandbox.Result, _ func(string) ([]byte, error)) Outcome {
+	r, ok := findClaudeResult(res.Stdout)
+	if !ok {
 		return Outcome{Status: api.StepBackendError, Reason: fmt.Sprintf("claude exited %d without a result object", res.ExitCode)}
 	}
 	out := Outcome{Turns: r.NumTurns}
