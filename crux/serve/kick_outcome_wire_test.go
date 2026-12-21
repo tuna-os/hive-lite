@@ -60,3 +60,16 @@ func TestToWireKickOutcome(t *testing.T) {
 		})
 	}
 }
+
+func TestToWireSessionFootprint(t *testing.T) {
+	p := crux.Process{
+		SessionPeakRSSMB:      1536,
+		SessionPeakCPUPercent: 72.5,
+	}
+
+	got := toWire(&p)
+	if got.SessionPeakRSSMB != 1536 || got.SessionPeakCPUPercent != 72.5 {
+		t.Fatalf("toWire session footprint = %d MiB, %.1f%% CPU; want 1536 MiB, 72.5%% CPU",
+			got.SessionPeakRSSMB, got.SessionPeakCPUPercent)
+	}
+}

@@ -407,11 +407,16 @@ type AgentProcess struct {
 	lastInferKickVisible    string    // stall watchdog: visible pane text just after kick delivery
 	stallNudgeSent          bool      // stall watchdog: at most one nudge per kick
 	lastSessionStallRestart time.Time // session-liveness: last restart for a hung Copilot session
-	// SessionRSSMB is the last sampled CLI process-tree RSS (MiB); SessionRecycles
-	// counts #14842 policy recycles; lastSessionRecycle enforces the backoff after one.
-	SessionRSSMB       int
-	SessionRecycles    int
-	lastSessionRecycle time.Time
+	// SessionRSSMB is the latest CLI process-tree RSS (MiB); the peak fields
+	// are high-water marks for the current CLI session. SessionRecycles counts
+	// #14842 policy recycles; lastSessionRecycle enforces the backoff.
+	SessionRSSMB           int
+	SessionPeakRSSMB       int
+	SessionPeakCPUPercent  float64
+	SessionRecycles        int
+	sessionCPUTicks        uint64
+	lastSessionCPUSampleAt time.Time
+	lastSessionRecycle     time.Time
 	// busyNoActivityRestartAt is when busyNoActivityStall last restarted this
 	// agent, and busyNoActivityRestarts how many times it has in the current
 	// episode. Both survive the restart's busy-visibility reset and clear on
@@ -875,8 +880,10 @@ type Manager struct {
 
 	// terminal is the nil-safe pane/tmux boundary. Nil means use the real tmux
 	// implementation, preserving zero-value Manager behavior in tests.
-	terminal             TerminalSession
-	promptDismissTimeout time.Duration
+	terminal              TerminalSession
+	promptDismissTimeout  time.Duration
+	piMaxOldSpaceSizeMiB  int
+	maxConcurrentSessions int
 
 	// Per-kick durable log archiving (#4296, #4295) — see kick_logs.go.
 	// kickLogDir/kickLogRetention/kickLogMaxBytes are resolved once in
@@ -958,6 +965,8 @@ func NewManagerWithOptions(agents map[string]config.AgentConfig, logger *slog.Lo
 	}
 
 	kickLogDir, kickLogRetention, kickLogMaxBytes := kickLogSettingsFromEnv()
+	piMaxOldSpaceSizeMiB := positiveIntEnv("HIVE_PI_MAX_OLD_SPACE_SIZE_MIB", logger)
+	maxConcurrentSessions := positiveIntEnv("HIVE_MAX_CONCURRENT_SESSIONS", logger)
 
 	m := &Manager{
 		agents:                        make(map[string]*AgentProcess),
@@ -977,6 +986,8 @@ func NewManagerWithOptions(agents map[string]config.AgentConfig, logger *slog.Lo
 		kickLogRetention:              kickLogRetention,
 		kickLogMaxBytes:               kickLogMaxBytes,
 		kickLogSource:                 kickLogSourceFromEnv(),
+		piMaxOldSpaceSizeMiB:          piMaxOldSpaceSizeMiB,
+		maxConcurrentSessions:         maxConcurrentSessions,
 	}
 
 	for name, cfg := range agents {
@@ -1061,6 +1072,7 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("agent %s launch already in progress", name)
 	}
+	wasOperatorStopped := agent.OperatorStopped
 	agent.OperatorStopped = false
 
 	if err := m.applyAgentSpec(agent); err != nil {
@@ -1103,6 +1115,13 @@ func (m *Manager) Start(ctx context.Context, name string) error {
 		m.logger.Info("audit: sandbox agent ready", "name", name)
 		m.mu.Unlock()
 		return nil
+	}
+
+	if err := m.hostSessionLimitErrorLocked(agent); err != nil {
+		agent.OperatorStopped = wasOperatorStopped
+		agent.startupLaunchQueued = false
+		m.mu.Unlock()
+		return err
 	}
 
 	// Serialize concurrent Start(sameName). Once we release m.mu for the
@@ -1455,6 +1474,7 @@ func (m *Manager) Stop(name string) error {
 	}
 	leaseID := agent.poolLeaseID
 	if agent.State == StateRunning {
+		m.logSessionFootprint(agent, "stop", time.Now())
 		if agent.cancel != nil {
 			agent.cancel()
 		}

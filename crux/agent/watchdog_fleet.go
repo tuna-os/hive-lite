@@ -468,7 +468,36 @@ func (m *Manager) WatchdogSource() watchdog.Source {
 // check, and the relaunch timestamp the watchdog dates its boot grace from
 // (#17320). Caller holds m.mu.
 func (m *Manager) markCLILaunchedLocked(agent *AgentProcess, now time.Time) {
+	if agent.StartedAt != nil {
+		m.logSessionFootprint(agent, "relaunch", now)
+	}
 	agent.StartedAt = &now
 	agent.launchGen++
 	agent.lastCLILaunchAt = now
+	agent.SessionRSSMB = 0
+	agent.SessionPeakRSSMB = 0
+	agent.SessionPeakCPUPercent = 0
+	agent.sessionCPUTicks = 0
+	agent.lastSessionCPUSampleAt = time.Time{}
+}
+
+func (m *Manager) logSessionFootprint(agent *AgentProcess, reason string, now time.Time) {
+	if m.logger == nil {
+		return
+	}
+	var age time.Duration
+	if agent.StartedAt != nil {
+		age = now.Sub(*agent.StartedAt)
+		if age < 0 {
+			age = 0
+		}
+	}
+	m.logger.Info("agent session footprint",
+		"agent", agent.Name,
+		"backend", agent.effectiveBackend(),
+		"peak_rss_mb", agent.SessionPeakRSSMB,
+		"peak_cpu_pct", agent.SessionPeakCPUPercent,
+		"session_age", age.Round(time.Second),
+		"reason", reason,
+	)
 }
