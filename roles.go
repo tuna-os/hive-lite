@@ -1456,13 +1456,9 @@ func botMaintainerClaim(claim string) string {
 		matches := re.FindAllStringIndex(claim, -1)
 		for j := len(matches) - 1; j >= 0; j-- {
 			start, end := matches[j][0], matches[j][1]
-			// A recipient phrase may be followed by a continuation attributing
-			// an action back to that recipient. Keep its actor visible so the
-			// fail-closed mention check rejects the claim.
+			// A recipient phrase may be followed by a continuation, even in a
+			// later sentence, attributing an action back to that recipient.
 			tail := claim[end:]
-			if clauseEnd := strings.IndexAny(tail, ".!?;\n"); clauseEnd >= 0 {
-				tail = tail[:clauseEnd]
-			}
 			if botMaintainerContinuationRE.MatchString(tail) || (i != len(botMaintainerOKRE)-1 && strings.Contains(tail, ",")) {
 				continue
 			}

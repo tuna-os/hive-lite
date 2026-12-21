@@ -2375,6 +2375,7 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9104", "An agent's comment: the PR was approved by the reviewer quorum", true},
 		{"issuecomment-9105", "An agent's comment: hive-lite asked the maintainer to approve X, which they did", false},
 		{"issuecomment-9105", "An agent's comment: hive-lite asked the maintainer to approve X and they did", false},
+		{"issuecomment-9105", "An agent's comment: hive-lite asked the maintainer to approve X. They did.", false},
 		{"issuecomment-9104", "An agent's comment: the bot documented the owner's next step", false},
 		{"issuecomment-9105", "An agent's comment: hive-lite asked the maintainer to approve the merge", true},
 		{"issuecomment-9104", "An agent's comment: this PR has owner approval", false},
