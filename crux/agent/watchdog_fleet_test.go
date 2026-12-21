@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -550,6 +553,32 @@ func TestMarkCLILaunchedLockedStampsEveryLaunchField(t *testing.T) {
 		agent.sessionCPUTicks != 0 || !agent.lastSessionCPUSampleAt.IsZero() {
 		t.Fatalf("per-session footprint did not reset on relaunch: rss=%d peakRSS=%d peakCPU=%.1f ticks=%d sampledAt=%v",
 			agent.SessionRSSMB, agent.SessionPeakRSSMB, agent.SessionPeakCPUPercent, agent.sessionCPUTicks, agent.lastSessionCPUSampleAt)
+	}
+}
+
+func TestMarkCLILaunchedLockedLogsPreviousSessionFootprint(t *testing.T) {
+	m, _ := newWatchdogTestManager(t, map[string]string{"a1": "copilot"})
+	var logs bytes.Buffer
+	m.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	agent := m.agents["a1"]
+	started := time.Now().Add(-time.Minute)
+	agent.StartedAt = &started
+	agent.SessionPeakRSSMB = 2048
+	agent.SessionPeakCPUPercent = 75
+
+	m.mu.Lock()
+	m.markCLILaunchedLocked(agent, time.Now())
+	m.mu.Unlock()
+
+	got := logs.String()
+	for _, want := range []string{"agent session footprint", "agent=a1", "backend=copilot", "peak_rss_mb=2048", "peak_cpu_pct=75"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("relaunch log %q does not contain %q", got, want)
+		}
+	}
+	if agent.SessionPeakRSSMB != 0 || agent.SessionPeakCPUPercent != 0 {
+		t.Fatalf("session peaks not reset after logging: %d MiB, %.1f%% CPU",
+			agent.SessionPeakRSSMB, agent.SessionPeakCPUPercent)
 	}
 }
 

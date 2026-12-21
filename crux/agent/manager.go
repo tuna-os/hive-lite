@@ -1474,6 +1474,7 @@ func (m *Manager) Stop(name string) error {
 	}
 	leaseID := agent.poolLeaseID
 	if agent.State == StateRunning {
+		m.logSessionFootprint(agent, "stop", time.Now())
 		if agent.cancel != nil {
 			agent.cancel()
 		}
