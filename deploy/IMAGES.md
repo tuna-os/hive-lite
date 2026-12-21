@@ -16,10 +16,12 @@ two `image@sha256:...` values from that run's summary:
 
 Use the runner reference in `[sandbox].image` in both `hive.toml` configs and
 the daemon reference in the Kubernetes Deployment template. Keep the
-`testing` tags for rollout validation; do not deploy mutable tags. The
-in-repository configs temporarily use the runner's `:testing` tag until the
-first publish produces real digests. The Kubernetes Deployment template is
-maintained in the separate dotfiles repository and must be updated there.
+`testing` tags for rollout validation; do not deploy mutable tags. Until a
+successful publish produces real digests, the in-repository configs retain
+their working `localhost/hive-lite-runner:poc` reference. After publishing,
+replace it with the runner's digest-pinned reference from that run's summary.
+The Kubernetes Deployment template is maintained in the separate dotfiles
+repository and must be updated there.
 Ensure the GHCR packages are public or configure registry credentials for both
 the rootless Podman host and the Kubernetes namespace before pulling them.
 
