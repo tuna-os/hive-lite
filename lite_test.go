@@ -4312,13 +4312,13 @@ func TestFixPushClearsNoChange(t *testing.T) {
 // the stall sweep, and returns to the decider with its note after the date.
 func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
-	until := time.Now().UTC().Add(14 * 24 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
-	note := "Run bench.yml to compare 14-day before/after metrics."
-	wait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":%q,"rationale":"Wait 14 days for the comparison window.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, until, note)
+	until := time.Now().UTC().Add(maxWait + 10*time.Minute).Truncate(time.Second).Format(time.RFC3339)
+	note := "Run bench.yml to compare before/after metrics."
+	wait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":%q,"rationale":"Wait through the comparison window.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, until, note)
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+wait))
 	r.a.cfg.Governor.Maintainer = "maintainer"
 	r.a.cfg.Governor.QueueProject = "Queue"
-	r.fk.issues[7] = &Issue{Number: 7, Title: "14-day comparison", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "comparison window", Body: "x", Labels: []Label{{"hive/actionable"}}}
 
 	r.tick(t) // worker: no change
 	b := r.bead(t, 7)
@@ -4397,6 +4397,37 @@ func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 	}
 }
 
+func TestWaitUntilUsesPromptTimeAndGrace(t *testing.T) {
+	promptNow := time.Date(2026, 12, 21, 11, 56, 33, 0, time.UTC)
+	d := &Decision{
+		Decision:     "WAIT_UNTIL",
+		Until:        time.Date(2027, 1, 20, 12, 0, 0, 0, time.UTC).Format(time.RFC3339),
+		Then:         "check metrics",
+		waitDeadline: promptNow.Add(maxWait + waitGrace),
+	}
+
+	if _, why := checkWaitUntil(d, promptNow.Add(20*time.Minute)); why != "" {
+		t.Fatalf("valid prompt-edge wait was refused after the agent run: %s", why)
+	}
+	d.Until = promptNow.Add(maxWait + 6*time.Hour).Format(time.RFC3339)
+	if _, why := checkWaitUntil(d, promptNow.Add(20*time.Minute)); why != "" {
+		t.Fatalf("wait within the documented grace was refused after the agent run: %s", why)
+	}
+
+	r := newRig(t, "auto-merge")
+	prompt := deciderPrompt(r.a.cfg, deciderInput{Repo: "o/r", Issue: &Issue{Number: 1}, Now: promptNow})
+	latest := promptNow.Add(maxWait + 12*time.Hour).Format(time.RFC3339)
+	if !strings.Contains(prompt, "Latest accepted until (UTC): "+latest) {
+		t.Fatalf("decider prompt did not state the latest accepted until %s:\n%s", latest, prompt)
+	}
+
+	far := promptNow.Add(31 * 24 * time.Hour).Format(time.RFC3339)
+	d.Until = far
+	if _, why := checkWaitUntil(d, promptNow.Add(20*time.Minute)); !strings.Contains(why, "more than 30 days ahead") {
+		t.Fatalf("wait beyond the prompt deadline was accepted: %s", why)
+	}
+}
+
 func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
 	now := time.Now().UTC()
 	for _, tc := range []struct {
@@ -4408,7 +4439,8 @@ func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
 		{"valid 14d", now.Add(14 * 24 * time.Hour).Format(time.RFC3339), "check metrics", true},
 		{"valid 30d", now.Add(30 * 24 * time.Hour).Format(time.RFC3339), "check metrics", true},
 		{"over 30d", now.Add(31 * 24 * time.Hour).Format(time.RFC3339), "check metrics", false},
-		{"just over 30d", now.Add(30*24*time.Hour + time.Minute).Format(time.RFC3339), "check metrics", false},
+		{"within rounding grace", now.Add(30*24*time.Hour + time.Minute).Format(time.RFC3339), "check metrics", true},
+		{"beyond rounding grace", now.Add(30*24*time.Hour + 13*time.Hour).Format(time.RFC3339), "check metrics", false},
 		{"in the past", now.Add(-time.Hour).Format(time.RFC3339), "check metrics", false},
 		{"not rfc3339", "2027-01-15", "check metrics", false},
 		{"empty until", "", "check metrics", false},
@@ -4431,7 +4463,7 @@ func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
 	r.tick(t) // decider: refused WAIT_UNTIL > 30 days
 
 	b := r.bead(t, 7)
-	if b.Stage == StWaiting || b.WaitUntil != 0 || !strings.Contains(b.LastError, "wait refused:") || !strings.Contains(b.LastError, "30 days") || b.Decisions != 1 {
+	if b.Stage == StWaiting || b.WaitUntil != 0 || !strings.Contains(b.LastError, "wait refused:") || !strings.Contains(b.LastError, "30 days") || b.Decisions != 0 {
 		t.Fatalf("date >30 days out was not refused cleanly: %+v", b)
 	}
 
@@ -4444,7 +4476,7 @@ func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
 	if !strings.Contains(string(p), "WAIT_UNTIL that hive-lite refused") {
 		t.Fatalf("decider prompt did not explain refused WAIT_UNTIL:\n%s", string(p))
 	}
-	if b := r.bead(t, 7); b.Stage != StWaiting || b.Decisions != 1 {
+	if b := r.bead(t, 7); b.Stage != StWaiting || b.Decisions != 0 {
 		t.Fatalf("valid WAIT_UNTIL after refusal did not park without spending another ruling: %+v", b)
 	}
 }

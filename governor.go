@@ -762,8 +762,9 @@ func conflictMark(sha string) string { return "merge conflict @" + sha }
 // evidenceRejectMark prefixes LastError after the decider's evidence was
 // rejected, carrying the count in a row: "decider: evidence rejected (2): ...".
 const (
-	evidenceRejectMark    = "decider: evidence rejected ("
-	maxEvidenceRejections = 3
+	evidenceRejectMark   = "decider: evidence rejected ("
+	waitRejectMark       = "decider: wait rejected ("
+	maxDeciderRejections = 3
 )
 
 func evidenceRejections(lastErr string) int {
@@ -785,6 +786,22 @@ func evidenceRejected(err error) bool {
 	}
 	m := err.Error()
 	return strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+}
+
+func waitRejected(err error) bool {
+	return !errors.Is(err, errInfra) && strings.Contains(err.Error(), "wait refused: ")
+}
+
+func waitRejections(lastErr string) int {
+	var n int
+	if _, err := fmt.Sscanf(lastErr, waitRejectMark+"%d):", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+func deciderRejections(lastErr string) int {
+	return max(evidenceRejections(lastErr), waitRejections(lastErr))
 }
 
 // reviewFailMark prefixes LastError after a failed review run, carrying the
@@ -1688,16 +1705,26 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 		} else if err != nil && c.role == "decider" && evidenceRejected(err) {
 			// Evidence that does not check out costs no ruling: the decider
 			// is asked again with the checker's message (rejectedNote), and
-			// only maxEvidenceRejections in a row reach a person. Each had
+			// only maxDeciderRejections in a row reach a person. Each had
 			// spent a ruling (spindle#112, tuna-remote#14, compass#558).
 			n := evidenceRejections(b.LastError) + 1
 			b.LastError = fmt.Sprintf("%s%d): %s", evidenceRejectMark, n, err.Error())
 			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
-			if n >= maxEvidenceRejections {
+			if n >= maxDeciderRejections {
 				b.DecideWhy = ""
 				g.escalate(ctx, b, b.LastError)
 			}
 			log.Printf("%s: decider's evidence rejected (%d in a row): %v", b.ID, n, err)
+		} else if err != nil && c.role == "decider" && waitRejected(err) {
+			// A refused WAIT_UNTIL is fed back to the decider without using a ruling.
+			n := deciderRejections(b.LastError) + 1
+			b.LastError = fmt.Sprintf("%s%d): %s", waitRejectMark, n, err.Error())
+			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
+			if n >= maxDeciderRejections {
+				b.DecideWhy = ""
+				g.escalate(ctx, b, b.LastError)
+			}
+			log.Printf("%s: decider's wait rejected (%d in a row): %v", b.ID, n, err)
 		} else if err != nil && c.role == "decider" {
 			// A failed ruling counts (the cap bounds what a stuck item costs);
 			// an outage does not.
@@ -2099,7 +2126,10 @@ const stallAfter = 6 * time.Hour
 // reopenGrace: how old a close must be before a reopened issue restarts.
 const reopenGrace = 10 * time.Minute
 
-const maxWait = 30 * 24 * time.Hour
+const (
+	maxWait   = 30 * 24 * time.Hour
+	waitGrace = 12 * time.Hour
+)
 
 func checkWaitUntil(d *Decision, now time.Time) (time.Time, string) {
 	u := strings.TrimSpace(d.Until)
@@ -2113,7 +2143,11 @@ func checkWaitUntil(d *Decision, now time.Time) (time.Time, string) {
 	if !t.After(now) {
 		return time.Time{}, fmt.Sprintf("until %s is not in the future", t.UTC().Format(time.RFC3339))
 	}
-	if t.After(now.Add(maxWait)) {
+	deadline := d.waitDeadline
+	if deadline.IsZero() {
+		deadline = now.Add(maxWait + waitGrace)
+	}
+	if t.After(deadline) {
 		return time.Time{}, fmt.Sprintf("until %s is more than 30 days ahead", t.UTC().Format(time.RFC3339))
 	}
 	if strings.TrimSpace(d.Then) == "" {
