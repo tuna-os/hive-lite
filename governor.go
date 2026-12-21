@@ -188,15 +188,24 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	// A PR whose item waits on a person (escalated: needs-human or
 	// needs-operator) holds no PR slot: one stuck item must not stop new
 	// work (James, 2026-12-20; 5 of 7 slots waited on him).
-	parked := 0
+	// A PR whose item sleeps on a WAIT_UNTIL ruling holds no slot either:
+	// tunaOS (cap 3) merged nothing on 2026-12-21 while two of its slots
+	// waited days for a base fix.
+	parked, sleeping := 0, 0
+	now := time.Now().Unix()
 	for issue := range prs {
-		if b, err := g.store.Bead(beadID(repo, issue)); err == nil && b != nil && b.Stage == StNeedsHuman && b.Escalated {
+		b, err := g.store.Bead(beadID(repo, issue))
+		switch {
+		case err != nil || b == nil:
+		case b.Stage == StNeedsHuman && b.Escalated:
 			parked++
+		case b.Stage == StWaiting && b.WaitUntil > now:
+			sleeping++
 		}
 	}
 	load := "idle"
 	switch {
-	case len(prs)-parked >= g.cfg.openPRCap(repo):
+	case len(prs)-parked-sleeping >= g.cfg.openPRCap(repo):
 		load = "drain"
 	case len(prs) > 0:
 		load = "busy"
@@ -277,6 +286,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	show := load
 	if parked > 0 {
 		show += fmt.Sprintf(" · %d PRs wait on a person (no slot held)", parked)
+	}
+	if sleeping > 0 {
+		show += fmt.Sprintf(" · %d PRs wait on a ruling's date (no slot held)", sleeping)
 	}
 	if waiting > 0 {
 		show += fmt.Sprintf(" · %d waiting for a queue slot", waiting)

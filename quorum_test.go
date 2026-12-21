@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // James, 2026-12-20: "These guarded merges should totally be hive-mergeable
@@ -208,6 +209,34 @@ func TestEscalatedPRHoldsNoSlot(t *testing.T) {
 	r.a.gov.mu.Unlock()
 	if strings.HasPrefix(load, "drain") || !strings.Contains(load, "wait on a person") {
 		t.Fatalf("load: %q", load)
+	}
+}
+
+// A PR whose item sleeps on a WAIT_UNTIL ruling holds no slot: tunaOS (cap
+// 3) merged nothing on 2026-12-21 while two slots waited days for a base fix.
+func TestWaitingPRHoldsNoSlot(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.MaxOpenPRs = 1
+	pr := openedPR(t, r)
+	b := r.bead(t, 7)
+	b.Stage, b.WaitUntil = StWaiting, time.Now().Add(72*time.Hour).Unix()
+	r.a.store.Save(b)
+	r.fk.issues[8] = &Issue{Number: 8, Title: "Another line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.mu.Lock()
+	n := len(r.fk.prs)
+	r.fk.mu.Unlock()
+	if n != 2 || pr.Merged {
+		t.Fatalf("the waiting PR held the only slot: %d PRs, bead 8 %+v", n, r.bead(t, 8))
+	}
+	r.a.gov.mu.Lock()
+	load := r.a.gov.load["o/r"]
+	r.a.gov.mu.Unlock()
+	if strings.HasPrefix(load, "drain") || !strings.Contains(load, "wait on a ruling's date") {
+		t.Fatalf("load: %q", load)
+	}
+	if w := r.bead(t, 7); w.Stage != StWaiting {
+		t.Fatalf("the waiting item moved: %+v", w)
 	}
 }
 
