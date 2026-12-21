@@ -648,7 +648,7 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 			r.store.SetCooling(a.Name, until)
 			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))
 			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
-		} else if res.Status == api.StepBackendError {
+		} else if res.Status == api.StepBackendError || res.Status == api.StepTimeout {
 			r.noteBroken(a.Name, true)
 		}
 	} else {
@@ -903,6 +903,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		fmt.Fprintf(&s, "\n## Maintainer's ruling (binding; made by hive-lite's decider on the maintainer's behalf)\n%s\n", b.Direction)
 	}
 	if fb == nil {
+		if strings.Contains(b.LastError, api.StepTimeout+":") {
+			s.WriteString("\nThe previous attempt hit the run timeout. Take a smaller slice of the issue, make a focused change, and mark the result partial if more work remains. Do not retry the same oversized approach.\n")
+		}
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
@@ -1866,10 +1869,9 @@ func checkFollowUps(cfg *Config, d *Decision) string {
 	return ""
 }
 
-// brokenAfter backend failures in a row rest an agent for brokenRest, as a
-// usage limit does. An agent that fails every run (muse, whose model-catalog
-// fetch 404s) would otherwise stay "ready", be tried first, and keep the
-// fallback agents from ever running while the others cool down.
+// brokenAfter backend failures or timeouts in a row rest an agent for
+// brokenRest, as a usage limit does. An agent that fails every run would
+// otherwise stay "ready", be tried first, and keep fallback agents waiting.
 const (
 	brokenAfter = 3
 	brokenRest  = 30 * time.Minute
@@ -1890,7 +1892,7 @@ func (r *Roles) noteBroken(name string, failed bool) {
 		r.cool[name] = time.Now().Add(brokenRest)
 		r.store.SetCooling(name, r.cool[name])
 		r.broken[name] = 0
-		log.Printf("agent %s: %d backend failures in a row, resting until %s", name, brokenAfter, r.cool[name].UTC().Format(time.RFC3339))
+		log.Printf("agent %s: %d failed runs in a row, resting until %s", name, brokenAfter, r.cool[name].UTC().Format(time.RFC3339))
 	}
 }
 
