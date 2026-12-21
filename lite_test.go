@@ -1358,7 +1358,7 @@ func TestUsageLimitWaitsWithoutUsingTries(t *testing.T) {
 	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	b := r.bead(t, 4)
-	if b.Retries != 0 || b.Stage != StActionable || b.BackoffUntil < time.Now().Add(29*time.Minute).Unix() {
+	if b.Retries != 0 || b.Stage != StActionable || b.BackoffUntil < time.Now().Add(50*time.Second).Unix() {
 		t.Fatalf("after a usage limit: %+v", b)
 	}
 	if _, ok := r.a.roles.Cooling()["fake"]; !ok {

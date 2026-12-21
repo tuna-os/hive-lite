@@ -381,12 +381,13 @@ type Roles struct {
 	git   *Git
 	sb    *Sandbox
 
-	coolMu sync.Mutex
-	cool   map[string]time.Time
-	used   map[string]time.Time // when each agent last started a run
-	probed map[string]time.Time // when each cooled agent was last probed
-	broken map[string]int       // backend failures in a row, per agent
-	pushed map[string]push      // each bead's last push by hive-lite
+	coolMu     sync.Mutex
+	cool       map[string]time.Time
+	used       map[string]time.Time     // when each agent last started a run
+	probed     map[string]time.Time     // when each cooled agent was last probed
+	broken     map[string]int           // backend failures in a row, per agent
+	limitPause map[string]time.Duration // the last pause after a limit that named no reset
+	pushed     map[string]push          // each bead's last push by hive-lite
 
 	slotMu sync.Mutex
 	slots  map[string]chan struct{}
@@ -739,13 +740,7 @@ func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir
 	if res.Err != nil {
 		run.Exit, run.Detail = 1, res.Err.Error()+" | "+tail(res.Out, 1200)
 		if out := tail(res.Out, 4000) + " " + res.Err.Error(); quotaRE.MatchString(out) {
-			until := limitReset(out, time.Now())
-			if until.IsZero() {
-				until = time.Now().Add(30 * time.Minute)
-			}
-			r.coolMu.Lock()
-			r.cool[a.Name] = until
-			r.coolMu.Unlock()
+			until := r.limitHit(a.Name, limitReset(out, time.Now()), time.Now())
 			r.store.SetCooling(a.Name, until)
 			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))
 			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
@@ -754,6 +749,7 @@ func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir
 		}
 	} else {
 		r.noteBroken(a.Name, false)
+		r.limitOver(a.Name)
 	}
 	_ = r.store.FinishRun(run)
 	return res, run.ID
@@ -2088,10 +2084,48 @@ func checkFollowUps(cfg *Config, d *Decision) string {
 // brokenAfter backend failures or timeouts in a row rest an agent for
 // brokenRest, as a usage limit does. An agent that fails every run would
 // otherwise stay "ready", be tried first, and keep fallback agents waiting.
+// The rest is short: the cause is often the host (session pods refused on
+// 2026-12-21), and 30 minutes kept both Opus accounts idle after it was fixed.
 const (
 	brokenAfter = 3
-	brokenRest  = 30 * time.Minute
+	brokenRest  = 5 * time.Minute
 )
+
+// A limit that names no reset is usually a burst limit ("429 ... try again
+// later") that clears within a minute or two, so the first pause is short and
+// doubles only while the agent keeps hitting it.
+const (
+	limitPauseMin = time.Minute
+	limitPauseMax = 30 * time.Minute
+)
+
+// limitHit cools an agent that hit a usage limit and returns until when: the
+// reset the backend named, or a growing pause without one. Runs that fail
+// together (one burst) count once.
+func (r *Roles) limitHit(name string, reset, now time.Time) time.Time {
+	r.coolMu.Lock()
+	defer r.coolMu.Unlock()
+	if reset.IsZero() {
+		if t := r.cool[name]; now.Before(t) {
+			return t
+		}
+		if r.limitPause == nil {
+			r.limitPause = map[string]time.Duration{}
+		}
+		p := min(max(2*r.limitPause[name], limitPauseMin), limitPauseMax)
+		r.limitPause[name] = p
+		reset = now.Add(p)
+	}
+	r.cool[name] = reset
+	return reset
+}
+
+// limitOver forgets the pauses so far: a run got through.
+func (r *Roles) limitOver(name string) {
+	r.coolMu.Lock()
+	defer r.coolMu.Unlock()
+	delete(r.limitPause, name)
+}
 
 func (r *Roles) noteBroken(name string, failed bool) {
 	r.coolMu.Lock()
