@@ -587,6 +587,11 @@ func (f *Forge) CloseIssue(ctx context.Context, runID, repo string, n int, reaso
 		map[string]string{"state": "closed", "state_reason": reason}, nil)
 }
 
+func (f *Forge) UpdateIssue(ctx context.Context, runID, repo string, n int, title, body string) error {
+	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/issues/%d", repo, n), repo,
+		map[string]string{"title": title, "body": body}, nil)
+}
+
 func (f *Forge) ClosePR(ctx context.Context, runID, repo string, n int) error {
 	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, n), repo, map[string]string{"state": "closed"}, nil)
 }
