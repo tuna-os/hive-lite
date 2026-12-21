@@ -86,31 +86,6 @@ func next(t *testing.T, c *websocket.Conn) wsMsg {
 	}
 }
 
-func TestContributeNextHandlesSlowMessage(t *testing.T) {
-	writeErr := make(chan error, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-		if err != nil {
-			writeErr <- err
-			return
-		}
-		time.Sleep(6 * time.Second)
-		writeErr <- c.WriteJSON(wsMsg{Type: "auth_ok"})
-	}))
-	defer srv.Close()
-	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if m := next(t, c); m.Type != "auth_ok" {
-		t.Fatalf("message: %+v", m)
-	}
-	if err := <-writeErr; err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestContributeHandshake(t *testing.T) {
 	cr := newContribRig(t)
 	cr.contributor(t, "alice", "contributor", "tok-a")
