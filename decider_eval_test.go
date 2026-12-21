@@ -45,6 +45,7 @@ type evalCase struct {
 		Number  int        `json:"number"`
 		Title   string     `json:"title"`
 		Body    string     `json:"body"`
+		Draft   bool       `json:"draft"`
 		HeadRef string     `json:"head_ref"`
 		BaseRef string     `json:"base_ref"`
 		CIState string     `json:"ci_state"`
@@ -94,7 +95,7 @@ func (c evalCase) prompt() string {
 		Decisions: c.DecisionsMade, RunsUsed: c.RunsUsed, LastError: c.LastError, Base: "main", Now: time.Now()}
 	if p := c.PR; p != nil {
 		pr := &PRState{State: "open"}
-		pr.Number, pr.Title, pr.Body, pr.Head.Ref, pr.Base.Ref = p.Number, p.Title, p.Body, p.HeadRef, p.BaseRef
+		pr.Number, pr.Title, pr.Body, pr.Draft, pr.Head.Ref, pr.Base.Ref = p.Number, p.Title, p.Body, p.Draft, p.HeadRef, p.BaseRef
 		ci := CI{State: p.CIState, Checks: p.Checks}
 		for _, ch := range p.Checks {
 			if ch.Conclusion == "failure" {
@@ -186,12 +187,16 @@ func TestDeciderEvalFixtures(t *testing.T) {
 			"readable through the GitHub\n  API",
 			"runs in a VM",
 			`"who": "owner" | "operator"`,
+			"hive-lite refreshes a draft PR's title and body from its branch",
 			"Title: " + c.Issue.Title,
 			"## Why it is stuck",
 		} {
 			if !strings.Contains(p, want) {
 				t.Errorf("%s: the prompt lacks %q", c.Name, want)
 			}
+		}
+		if c.PR != nil && c.PR.Draft && !strings.Contains(p, "\nDraft: true\n") {
+			t.Errorf("%s: the prompt omits the draft PR state", c.Name)
 		}
 		// the board's deliberations are agents' words, never the owner's
 		for _, cm := range c.Comments {

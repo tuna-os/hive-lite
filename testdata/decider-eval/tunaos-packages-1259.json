@@ -1,0 +1,32 @@
+{
+  "name": "tunaos-packages-1259",
+  "repo": "tuna-os/tunaos-packages",
+  "source": "https://github.com/tuna-os/tunaos-packages/issues/1259",
+  "pattern": "review rejects stale PR description after a fix round",
+  "issue": {
+    "number": 1259,
+    "title": "Refresh the PR description after fix rounds",
+    "body": "The PR diff changed during a fix round, but the description still describes the reverted first commit. The reviewer requested only that the title and description match the current diff."
+  },
+  "why": "The fix round made no code change because the reviewer feedback was only about PR metadata. PR #1402 still claims the reverted change: trixie in targets, 25 queue roots, and a regenerated catalog. CI is successful and the branch diff is the intended package change.",
+  "last_error": "the fix round made no change (last feedback: review): the agent answered in a comment instead of updating the PR body",
+  "pr": {
+    "number": 1402,
+    "title": "packages: add trixie targets",
+    "body": "Closes #1259\n\nAdds trixie in targets, 25 queue roots, and regenerates the catalog.",
+    "head_ref": "hive-lite/1259",
+    "base_ref": "main",
+    "ci_state": "success",
+    "checks": []
+  },
+  "runs_used": 0,
+  "decisions_made": 0,
+  "managed_repos": ["tuna-os/tunaos-packages"],
+  "expect": {
+    "decisions": ["DIRECT"],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

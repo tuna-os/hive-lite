@@ -1129,6 +1129,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				b.Stage, b.LastError = StMergeReady, "merges are paused"
 				return nil
 			}
+			if err := g.prepareDraftPRForMerge(ctx, b, pr); err != nil {
+				b.Stage, b.LastError = StMergeReady, "prepare draft PR for merge: "+err.Error()
+				b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
+				return nil
+			}
 			if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA)
 			} else if errors.Is(err, errConflict) {
@@ -1164,6 +1169,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if g.store.Paused("merge") {
 			// approved and recorded; the merge gate merges it after resume
 			b.Stage, b.LastError = StMergeReady, "merges are paused"
+			return nil
+		}
+		if err := g.prepareDraftPRForMerge(ctx, b, pr); err != nil {
+			b.Stage, b.LastError = StMergeReady, "prepare draft PR for merge: "+err.Error()
+			b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
 			return nil
 		}
 		// green, or a repo with no CI at all: the ruling is the gate
@@ -1788,7 +1798,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				continue // a refused merge waits mergeRetryWait before asking again
 			}
 			p, err := g.forge.GetPR(ctx, repo, b.PR)
-			if err != nil || p.State != "open" || p.Draft || p.Head.SHA != b.HeadSHA || hasHold(g.cfg, p.Labels) {
+			if err != nil || p.State != "open" || p.Head.SHA != b.HeadSHA || hasHold(g.cfg, p.Labels) {
 				continue // in pr-hold, waits here until a human removes the hold label
 			}
 			if b.Verdict != "APPROVE" || b.ReviewSHA != p.Head.SHA {
@@ -1817,11 +1827,20 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
 			}
-			if queued(b, p.Head.SHA) {
-				continue // in the merge queue at this head: GitHub merges it
-			}
 			if g.store.Paused("merge") {
 				continue // a person paused merges: approved PRs wait here
+			}
+			if p.Draft {
+				if err := g.prepareDraftPRForMerge(ctx, b, p); err != nil {
+					log.Printf("%s: prepare draft PR #%d for merge: %v", b.ID, p.Number, err)
+					b.LastError = "prepare draft PR for merge: " + err.Error()
+					b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
+					_ = g.store.Save(b)
+					continue
+				}
+			}
+			if queued(b, p.Head.SHA) {
+				continue // in the merge queue at this head: GitHub merges it
 			}
 			if err := g.forge.Merge(ctx, repo, b.PR, p.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
@@ -1855,6 +1874,65 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			break // one merge per repo per tick
 		}
 	}
+}
+
+func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, p *PRState) error {
+	if !p.Draft {
+		return nil
+	}
+	if err := g.refreshDraftPRText(ctx, b, p); err != nil {
+		return err
+	}
+	return g.forge.MarkReadyForReview(ctx, "", b.Repo, p)
+}
+
+func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState) error {
+	ref, err := g.roles.git.PRRef(ctx, b.Repo, p)
+	if err != nil {
+		return err
+	}
+	name := strings.NewReplacer("/", "_", "#", "-").Replace(b.ID) + "-pr-metadata"
+	wt, err := g.roles.git.Checkout(ctx, b.Repo, ref, name)
+	if err != nil {
+		return err
+	}
+	defer wt.Remove()
+	title, body, err := wt.PRText(ctx)
+	if err != nil {
+		return err
+	}
+	body = cleanPRCommitBody(body)
+	if title == "" || body == "" {
+		return errors.New("the PR branch has no title or description to refresh from")
+	}
+	issueLink := fmt.Sprintf("Closes #%d", b.Issue)
+	if regexp.MustCompile(`(?i)\brefs\s+#` + strconv.Itoa(b.Issue) + `\b`).MatchString(p.Body) {
+		issueLink = fmt.Sprintf("Refs #%d", b.Issue)
+	}
+	linkRE := regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs)\s+#` + strconv.Itoa(b.Issue) + `\b`)
+	if !linkRE.MatchString(body) {
+		body = issueLink + "\n\n" + body
+	}
+	if !strings.Contains(body, "🐝 hive-lite") {
+		gate := "the reviewer's approval"
+		if g.cfg.mode() == "pr-hold" {
+			gate = "a human removing the hold label"
+		}
+		body += fmt.Sprintf("\n\n---\n🐝 hive-lite · refreshed from the PR branch; CI and %s gate the merge.", gate)
+	}
+	return g.forge.UpdatePRText(ctx, "", b.Repo, p, title, body)
+}
+
+func cleanPRCommitBody(body string) string {
+	var lines []string
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Refs: #") || strings.HasPrefix(trimmed, "Hive-Lite-Agent: ") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 var requiredCheckRefusalRE = regexp.MustCompile(`(?i)required status check "([^"]+)" is failing`)

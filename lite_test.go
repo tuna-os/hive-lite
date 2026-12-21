@@ -497,6 +497,16 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			out(map[string]any{"data": map[string]any{"organization": map[string]any{"id": "org", "projectsV2": map[string]any{"nodes": nodes}}}})
 			return
 		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "markPullRequestReadyForReview") {
+			v := in["variables"].(map[string]any)
+			for _, pr := range f.prs {
+				if pr.NodeID == v["id"].(string) {
+					pr.Draft = false
+				}
+			}
+			out(map[string]any{"data": map[string]any{"markPullRequestReadyForReview": map[string]any{"pullRequest": map[string]any{"isDraft": false}}}})
+			return
+		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "createProjectV2") {
 			f.mu.Unlock()
 			time.Sleep(20 * time.Millisecond) // a slow create: concurrent callers overlap
@@ -569,6 +579,16 @@ case "$p" in
    echo '{"summary":"Kept both sides."}' ;;
 *) [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
    [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
+   case "$p" in
+      *"already holds the earlier attempt"*)
+         if [ -n "$WORKER_PR_TEXT" ]; then
+            mkdir -p .hive
+            printf '%s\n' 'docs: document proof results' > .hive/pr-title.txt
+            printf '%s\n' 'The PR now contains the proof change.' > .hive/pr-body.md
+            echo '{"summary":"Updated the PR description to match the proof change."}'
+            exit 0
+         fi ;;
+   esac
    [ -n "$WORKER_ALREADY_DONE" ] && { echo '{"summary":"The change is already on main.","already_done":true}'; exit 0; }
    case "$p" in *"Maintainer's ruling"*) [ -n "$WORKER_NOCHANGE_ALWAYS" ] && { echo '{"summary":"already merged in #41"}'; exit 0; } ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
    echo "line $(date +%N)" >> README.md
@@ -618,7 +638,8 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
 		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
 		"DECISION_JSON": os.Getenv("DECISION_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
-		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON")}}}
+		"WORKER_PR_TEXT": os.Getenv("WORKER_PR_TEXT"),
+		"TRIAGE_JSON":    os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
 	cfg.defaults()
@@ -716,6 +737,82 @@ func TestAutoMergeHappyPathAndNoSpam(t *testing.T) {
 	runs, _ := r.a.store.Runs(10)
 	if len(runs) != 2 || runs[0].Role != "reviewer" || runs[1].Role != "worker" {
 		t.Fatalf("runs: %+v", runs)
+	}
+}
+
+func TestFixRoundUpdatesPRMetadataWithoutCodeChange(t *testing.T) {
+	r := newRig(t, "auto-merge", "RC_FIRST=1", "RC_COUNT="+filepath.Join(t.TempDir(), "review-count"), "WORKER_PR_TEXT=1")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatal("worker did not open a PR")
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	head := pr.Head.SHA
+	r.tick(t) // reviewer requests changes
+	r.tick(t) // worker updates only the PR metadata
+
+	if pr.Title != "docs: document proof results" || !strings.Contains(pr.Body, "proof change") || !strings.Contains(pr.Body, "Closes #7") {
+		t.Fatalf("PR metadata was not refreshed: title=%q body=%q", pr.Title, pr.Body)
+	}
+	if pr.Head.SHA != head || strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) != head {
+		t.Fatalf("metadata-only fix changed the code head: before %s after %s", head, pr.Head.SHA)
+	}
+	if b := r.bead(t, 7); b.Retries != 1 || b.Stage != StPROpen || b.LastError != "" {
+		t.Fatalf("metadata-only fix did not count as a successful round: %+v", b)
+	}
+	if !strings.Contains(strings.Join(r.fk.writes, ","), "PATCH /pulls/101") {
+		t.Fatalf("no PR metadata PATCH: %v", r.fk.writes)
+	}
+}
+
+func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	pr.Draft = true
+	pr.Title, pr.Body = "ci(ohio): experiment (#302)", "Do not merge"
+
+	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState,
+		&Decision{Decision: "MERGE", Rationale: "The proof change is approved.", Agent: "judge"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if pr.Draft || !pr.Merged {
+		t.Fatalf("draft PR was not marked ready and merged: draft=%v merged=%v", pr.Draft, pr.Merged)
+	}
+	if pr.Title == "ci(ohio): experiment (#302)" || !strings.Contains(pr.Body, "Appended a line.") || strings.Contains(pr.Body, "Do not merge") {
+		t.Fatalf("stale PR metadata was not refreshed from its head: title=%q body=%q", pr.Title, pr.Body)
+	}
+	ready, merge := -1, -1
+	for i, write := range r.fk.writes {
+		if write == "POST /graphql" {
+			ready = i
+		}
+		if write == "PUT /pulls/101/merge" {
+			merge = i
+		}
+	}
+	if ready < 0 || merge <= ready {
+		t.Fatalf("PR was not marked ready before merge: %v", r.fk.writes)
+	}
+}
+
+func TestMergeGatePreparesDraftPRForMerge(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	pr.Draft = true
+	pr.Title, pr.Body = "stale experiment", "Do not merge"
+	b := r.bead(t, 7)
+	b.Stage = StMergeReady
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+
+	r.tick(t)
+
+	if pr.Draft || !pr.Merged || pr.Title == "stale experiment" || !strings.Contains(pr.Body, "Appended a line.") {
+		t.Fatalf("merge gate did not prepare draft PR: draft=%v merged=%v title=%q body=%q", pr.Draft, pr.Merged, pr.Title, pr.Body)
 	}
 }
 

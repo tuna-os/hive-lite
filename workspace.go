@@ -26,6 +26,13 @@ type Git struct {
 
 var errNoChange = errors.New("the agent made no change")
 
+const (
+	prTitlePath   = ".hive/pr-title.txt"
+	prBodyPath    = ".hive/pr-body.md"
+	prTitleMaxLen = 200
+	prBodyMaxLen  = 60000
+)
+
 func (g *Git) run(ctx context.Context, dir string, args ...string) (string, error) {
 	pre := []string{"-c", "safe.directory=*", "-c", "user.name=" + g.cfg.Commit.Name, "-c", "user.email=" + g.cfg.Commit.Email}
 	if args[0] == "fetch" || args[0] == "push" || args[0] == "clone" {
@@ -151,6 +158,126 @@ func (w *Worktree) Reset(ctx context.Context) {
 	if w.mergeParent != "" { // the next agent starts from the same half-done merge
 		_, _ = w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
 	}
+}
+
+// TakePRText reads the optional PR title/body channel and restores those
+// control files to the checkout's base so they never become source changes.
+func (w *Worktree) TakePRText(ctx context.Context) (string, string, error) {
+	title, err := readPRTextFile(w.Dir, prTitlePath, prTitleMaxLen, true)
+	if err != nil {
+		return "", "", err
+	}
+	body, err := readPRTextFile(w.Dir, prBodyPath, prBodyMaxLen, false)
+	if err != nil {
+		return "", "", err
+	}
+	for _, path := range []string{prTitlePath, prBodyPath} {
+		tracked, err := w.g.run(ctx, w.Dir, "ls-tree", "-r", w.Base, "--", path)
+		if err != nil {
+			return "", "", err
+		}
+		if strings.TrimSpace(tracked) == "" {
+			if err := os.Remove(filepath.Join(w.Dir, path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", "", err
+			}
+			continue
+		}
+		if strings.HasPrefix(strings.TrimSpace(tracked), "120000 ") {
+			return "", "", fmt.Errorf("%s is a symlink in the PR base", path)
+		}
+		content, err := w.g.run(ctx, w.Dir, "show", w.Base+":"+path)
+		if err != nil {
+			return "", "", err
+		}
+		dest := filepath.Join(w.Dir, path)
+		if err := ensurePRTextDir(w.Dir); err != nil {
+			return "", "", err
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return "", "", err
+		}
+		if err := os.WriteFile(dest, []byte(content), 0o644); err != nil {
+			return "", "", err
+		}
+	}
+	return title, body, nil
+}
+
+// PRText reads explicit metadata from a PR checkout, falling back field by
+// field to its latest commit subject and body.
+func (w *Worktree) PRText(ctx context.Context) (string, string, error) {
+	title, err := readPRTextFile(w.Dir, prTitlePath, prTitleMaxLen, true)
+	if err != nil {
+		return "", "", err
+	}
+	body, err := readPRTextFile(w.Dir, prBodyPath, prBodyMaxLen, false)
+	if err != nil {
+		return "", "", err
+	}
+	if title == "" || body == "" {
+		out, err := w.g.run(ctx, w.Dir, "log", "-1", "--format=%s%n%n%b", "HEAD")
+		if err != nil {
+			return "", "", err
+		}
+		subject, rest, _ := strings.Cut(strings.TrimSpace(out), "\n")
+		if title == "" {
+			title = truncatePRText(strings.TrimSpace(subject), prTitleMaxLen)
+		}
+		if body == "" {
+			body = truncatePRText(strings.TrimSpace(rest), prBodyMaxLen)
+		}
+	}
+	return title, body, nil
+}
+
+func readPRTextFile(dir, path string, max int, firstLine bool) (string, error) {
+	if err := ensurePRTextDir(dir); err != nil {
+		return "", err
+	}
+	fullPath := filepath.Join(dir, path)
+	info, err := os.Lstat(fullPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		return "", err
+	}
+	text := strings.TrimSpace(string(data))
+	if firstLine {
+		text, _, _ = strings.Cut(text, "\n")
+		text = strings.TrimSpace(text)
+	}
+	return truncatePRText(text, max), nil
+}
+
+func ensurePRTextDir(dir string) error {
+	path := filepath.Join(dir, ".hive")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New(".hive is not a regular directory")
+	}
+	return nil
+}
+
+func truncatePRText(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) > max {
+		runes = runes[:max]
+	}
+	return string(runes)
 }
 
 // MergeIn starts merging branch (the PR's base) into the worktree without

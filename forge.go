@@ -605,6 +605,66 @@ func (f *Forge) KeepIssueOpen(ctx context.Context, runID, repo string, pr, issue
 	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, pr), repo, map[string]string{"body": body}, nil)
 }
 
+// UpdatePRText applies changed, non-empty title/body values to an open PR.
+func (f *Forge) UpdatePRText(ctx context.Context, runID, repo string, p *PRState, title, body string) error {
+	patch := map[string]string{}
+	if title != "" && title != p.Title {
+		patch["title"] = title
+	}
+	if body != "" && body != p.Body {
+		patch["body"] = body
+	}
+	if len(patch) == 0 {
+		return nil
+	}
+	if err := f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, p.Number), repo, patch, nil); err != nil {
+		return err
+	}
+	if title != "" {
+		p.Title = title
+	}
+	if body != "" {
+		p.Body = body
+	}
+	return nil
+}
+
+// MarkReadyForReview converts an owned draft PR to ready using GitHub's
+// GraphQL mutation.
+func (f *Forge) MarkReadyForReview(ctx context.Context, runID, repo string, p *PRState) error {
+	if !p.Draft {
+		return nil
+	}
+	if p.NodeID == "" {
+		return errors.New("draft PR has no node id")
+	}
+	var out struct {
+		Data struct {
+			MarkReady struct {
+				PullRequest *struct {
+					IsDraft bool `json:"isDraft"`
+				} `json:"pullRequest"`
+			} `json:"markPullRequestReadyForReview"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	query := `mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }`
+	if err := f.write(ctx, runID, "POST", "/graphql", repo,
+		map[string]any{"query": query, "variables": map[string]string{"id": p.NodeID}}, &out); err != nil {
+		return err
+	}
+	if len(out.Errors) > 0 {
+		return fmt.Errorf("marking PR ready: %s", out.Errors[0].Message)
+	}
+	if out.Data.MarkReady.PullRequest == nil || out.Data.MarkReady.PullRequest.IsDraft {
+		return errors.New("GitHub did not mark the draft PR ready for review")
+	}
+	p.Draft = false
+	return nil
+}
+
 // closingRE matches GitHub's closing keywords for issue n.
 func closingRE(n int) *regexp.Regexp {
 	return regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#` + strconv.Itoa(n) + `\b`)

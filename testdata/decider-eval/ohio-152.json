@@ -1,0 +1,32 @@
+{
+  "name": "ohio-152",
+  "repo": "tuna-os/ohio",
+  "source": "https://github.com/tuna-os/ohio/issues/152",
+  "pattern": "draft PR has stale experiment metadata but the proof diff is ready to merge",
+  "issue": {
+    "number": 152,
+    "title": "Add the Ohio proof change",
+    "body": "The branch now contains the requested proof change."
+  },
+  "why": "The reviewer approved the current proof diff and CI is successful. PR #309 was reused from an earlier experiment and still has the title 'ci(ohio): experiment … (draft, #302)' and body 'Do not merge'. hive-lite owns this PR and refreshes the metadata and marks it ready before carrying out a MERGE ruling.",
+  "pr": {
+    "number": 309,
+    "title": "ci(ohio): experiment (draft, #302)",
+    "body": "Do not merge",
+    "draft": true,
+    "head_ref": "hive-lite/152",
+    "base_ref": "main",
+    "ci_state": "success",
+    "checks": []
+  },
+  "runs_used": 0,
+  "decisions_made": 0,
+  "managed_repos": ["tuna-os/ohio"],
+  "expect": {
+    "decisions": ["MERGE"],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": ["draft PR cannot be merged"],
+    "run_workflow_not": []
+  }
+}
