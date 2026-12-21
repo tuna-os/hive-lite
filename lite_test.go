@@ -2362,6 +2362,8 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9104", "the maintainer's approval for the hive", false},
 		{"issuecomment-9104", "the owner's decision about the bot", false},
 		{"issuecomment-9104", "hive-lite's bot asked the maintainer, who approved X", false},
+		{"issuecomment-9104", "An agent's comment: hive-lite ruled on the maintainer's behalf, who approved X", false},
+		{"issuecomment-9104", "An agent's comment: hive-lite ruled on the maintainer's behalf, and they approved X", false},
 		{"issuecomment-9003", "the owner decided X", false},
 		{"issuecomment-9104", `An agent's comment: "ruled, on the maintainer's behalf"`, true},
 		{"issuecomment-9104", `An agent's comment: "ruled, on the maintainer's behalf" but the maintainer approved X`, false},
