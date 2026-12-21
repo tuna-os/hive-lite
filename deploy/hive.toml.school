@@ -56,8 +56,8 @@ budget_usd_daily = 25.0
 post_reviews     = "final"
 
 [roles]
-worker   = ["claude"]
-reviewer = ["claude"]
+worker   = ["claude", "copilot-luna"]
+reviewer = ["claude", "copilot-luna"]
 # Rules on the maintainer's behalf wherever work would park for a human
 # (same model as the hive-decider session). A person gets it only after
 # max_decisions rulings, or when the decider itself escalates.
@@ -76,6 +76,14 @@ model    = "claude-opus-5-5"
 provider = "anthropic"
 price_in_mtok  = 5.0
 price_out_mtok = 25.0
+
+[agents.copilot-luna]
+backend    = "process"
+cmd        = ["sh", "-c", "exec sh \"$HIVE_LITE_HOME/copilot-agent.sh\""]
+env        = { COPILOT_MODEL = "gpt-6-luna" }
+home_files = ["~/.config/hive-lite/copilot-token:.copilot-token",
+              "~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh"]
+fallback   = true
 
 [providers.anthropic]
 upstream = "https://api.anthropic.com"

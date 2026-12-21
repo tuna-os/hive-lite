@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -4013,6 +4014,84 @@ func TestDeployConfigsCapSessionCPUs(t *testing.T) {
 		if c.Sandbox.CPUs != 2 {
 			t.Errorf("%s: sandbox cpus = %v, want 2", f, c.Sandbox.CPUs)
 		}
+	}
+}
+
+func TestDeployConfigsCopilotFallback(t *testing.T) {
+	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
+		t.Run(f, func(t *testing.T) {
+			var c Config
+			if _, err := toml.DecodeFile(f, &c); err != nil {
+				t.Fatal(err)
+			}
+
+			copilot := c.Agents["copilot-luna"]
+			if copilot == nil {
+				t.Fatal("missing agents.copilot-luna")
+			}
+			if copilot.Backend != "process" || strings.Join(copilot.Cmd, " ") != `sh -c exec sh "$HIVE_LITE_HOME/copilot-agent.sh"` {
+				t.Errorf("copilot backend/cmd = %q/%q", copilot.Backend, copilot.Cmd)
+			}
+			if copilot.Env["COPILOT_MODEL"] != "gpt-6-luna" {
+				t.Errorf("COPILOT_MODEL = %q, want gpt-6-luna", copilot.Env["COPILOT_MODEL"])
+			}
+			wantHomeFiles := []string{
+				"~/.config/hive-lite/copilot-token:.copilot-token",
+				"~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh",
+			}
+			if strings.Join(copilot.HomeFiles, "\n") != strings.Join(wantHomeFiles, "\n") || !copilot.Fallback {
+				t.Errorf("copilot home_files/fallback = %q/%v", copilot.HomeFiles, copilot.Fallback)
+			}
+
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			for _, hf := range copilot.HomeFiles {
+				src, dst, _ := strings.Cut(hf, ":")
+				if dst == ".copilot-token" {
+					continue
+				}
+				path := expandHome(src)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("script"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ro := &Roles{cfg: &c, cool: map[string]time.Time{}}
+			for _, role := range []string{"worker", "reviewer"} {
+				names := c.Roles.Worker
+				if role == "reviewer" {
+					names = c.Roles.Reviewer
+				}
+				if !slices.Contains(names, "copilot-luna") {
+					t.Errorf("%s role does not include copilot-luna: %v", role, names)
+				}
+				for _, name := range names {
+					if name != "copilot-luna" {
+						ro.cool[name] = time.Now().Add(time.Hour)
+					}
+				}
+				if got := ro.order(role, names); len(got) != 0 {
+					t.Errorf("%s order with missing Copilot token = %v, want none", role, got)
+				}
+
+				token := expandHome("~/.config/hive-lite/copilot-token")
+				if err := os.MkdirAll(filepath.Dir(token), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(token, []byte("token"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if got := ro.order(role, names); !slices.Equal(got, []string{"copilot-luna"}) {
+					t.Errorf("%s order with main agents cooling and Copilot token present = %v, want [copilot-luna]", role, got)
+				}
+				if err := os.Remove(token); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
