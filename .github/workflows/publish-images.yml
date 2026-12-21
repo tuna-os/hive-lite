@@ -1,20 +1,42 @@
 name: Publish images
 
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: publish-images
+  cancel-in-progress: false
 
 jobs:
+  build:
+    name: Build daemon and runner
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Buildx
+        run: docker buildx create --driver docker-container --name hive-lite --use
+      - name: Build daemon
+        run: docker buildx build --file deploy/Containerfile.daemon --output=type=cacheonly .
+      - name: Build runner
+        run: docker buildx build --file deploy/Containerfile.runner --output=type=cacheonly .
   publish:
     name: Publish daemon and runner
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

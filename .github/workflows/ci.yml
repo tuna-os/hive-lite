@@ -41,3 +41,5 @@ jobs:
         run: python3 -m unittest discover -s tools/hive-mcp/tests
       - name: speed script tests (Python, stdlib only)
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: deploy image tests (Python, stdlib only)
+        run: python3 -m unittest deploy.test_images

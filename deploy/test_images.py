@@ -31,6 +31,41 @@ class PublishedImagesTest(unittest.TestCase):
             r"(?m)^    if: github\.ref == 'refs/heads/main'$",
         )
 
+    def test_publish_permissions_are_scoped_and_serialized(self):
+        workflow = (ROOT / ".github/workflows/publish-images.yml").read_text()
+
+        self.assertRegex(workflow, r"(?m)^permissions:\n  contents: read$")
+        self.assertRegex(
+            workflow,
+            r"(?m)^  publish:\n(?:(?!^  [a-z]).*\n)*?    permissions:\n"
+            r"      contents: read\n      packages: write$",
+        )
+        self.assertRegex(
+            workflow,
+            r"(?m)^concurrency:\n  group: publish-images\n"
+            r"  cancel-in-progress: false$",
+        )
+
+    def test_pull_requests_build_both_images_without_publishing(self):
+        workflow = (ROOT / ".github/workflows/publish-images.yml").read_text()
+
+        self.assertRegex(workflow, r"(?m)^  pull_request:$")
+        for containerfile in (
+            "deploy/Containerfile.daemon",
+            "deploy/Containerfile.runner",
+        ):
+            with self.subTest(containerfile=containerfile):
+                self.assertIn(containerfile, workflow)
+        build_job = workflow.split("  publish:", 1)[0]
+        self.assertIn("docker buildx build", build_job)
+        self.assertIn("--output=type=cacheonly", build_job)
+        self.assertNotIn("--push", build_job)
+
+    def test_ci_runs_image_configuration_tests(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+
+        self.assertIn("python3 -m unittest deploy.test_images", workflow)
+
     def test_deploy_configs_use_local_or_digest_pinned_runner_image(self):
         for name in ("hive.toml.school", "hive.toml.reef"):
             config = tomllib.loads((ROOT / "deploy" / name).read_text())
