@@ -96,8 +96,8 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, p
 	if spec.Ref == "" {
 		spec.Ref = base
 	}
-	if spec.Ref != base && (pr == nil || spec.Ref != pr.Head.Ref) {
-		return fmt.Sprintf("ref %q is neither the default branch %q nor the PR's head branch", spec.Ref, base)
+	if why := runRefRefusal(spec.Ref, base, pr); why != "" {
+		return why
 	}
 	if spec.Rerun && (spec.Dispatch || len(spec.Inputs) > 0) {
 		return "a rerun takes no dispatch and no inputs"
@@ -149,6 +149,19 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, p
 		if publishStepRE.MatchString(all) {
 			return fmt.Sprintf("%s publishes and has no input to turn that off (a publishing run needs a person)", spec.Workflow)
 		}
+	}
+	return ""
+}
+
+func runRefRefusal(ref, base string, pr *PRState) string {
+	if ref == base {
+		return ""
+	}
+	if pr == nil {
+		return fmt.Sprintf("no open PR is available; only the default branch %q is allowed", base)
+	}
+	if ref != pr.Head.Ref {
+		return fmt.Sprintf("ref %q is neither the default branch %q nor the PR's head branch", ref, base)
 	}
 	return ""
 }
