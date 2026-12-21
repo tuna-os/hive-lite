@@ -75,7 +75,7 @@ func dial(t *testing.T, url, token string) (*websocket.Conn, wsMsg) {
 func next(t *testing.T, c *websocket.Conn) wsMsg {
 	t.Helper()
 	for {
-		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
 		var m wsMsg
 		if err := c.ReadJSON(&m); err != nil {
 			t.Fatalf("read: %v", err)
@@ -83,6 +83,31 @@ func next(t *testing.T, c *websocket.Conn) wsMsg {
 		if m.Type != "ping" {
 			return m
 		}
+	}
+}
+
+func TestContributeNextHandlesSlowMessage(t *testing.T) {
+	writeErr := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			writeErr <- err
+			return
+		}
+		time.Sleep(6 * time.Second)
+		writeErr <- c.WriteJSON(wsMsg{Type: "auth_ok"})
+	}))
+	defer srv.Close()
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if m := next(t, c); m.Type != "auth_ok" {
+		t.Fatalf("message: %+v", m)
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatal(err)
 	}
 }
 
