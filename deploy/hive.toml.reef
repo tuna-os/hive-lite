@@ -66,6 +66,8 @@ reviewer = ["claude"]
 # (same model as the hive-decider session). A person gets it only after
 # max_decisions rulings, or when the decider itself escalates.
 decider  = ["opus"]
+# To opt into the jcode pilot below, replace worker with:
+# worker = ["claude", "jcode-claude", "jcode-gemini"]
 
 [agents.claude]
 backend  = "claude"
@@ -80,6 +82,27 @@ model    = "claude-opus-5-5"
 provider = "anthropic"
 price_in_mtok  = 5.0
 price_out_mtok = 25.0
+
+# Optional jcode pilot lane, only for Claude and Gemini accounts. Leave
+# commented out to keep the production pi lane unchanged. To enable, replace
+# worker in [roles] with the example above. Set home_files to each account's
+# jcode login file(s) on the host; each run receives only a private HOME copy.
+# Replace each sample file mapping with the actual login file and its path
+# under HOME expected by the installed jcode version.
+#
+# [agents.jcode-claude]
+# backend = "process"
+# cmd = ["jcode", "run", "--headless"]
+# family = "claude"
+# max_parallel = 1
+# home_files = ["/path/to/claude-jcode-login:.config/jcode/login"]
+#
+# [agents.jcode-gemini]
+# backend = "process"
+# cmd = ["jcode", "run", "--headless"]
+# family = "gemini"
+# max_parallel = 1
+# home_files = ["/path/to/gemini-jcode-login:.config/jcode/login"]
 
 [providers.anthropic]
 upstream = "https://api.anthropic.com"

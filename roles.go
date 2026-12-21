@@ -383,6 +383,9 @@ type Roles struct {
 	broken map[string]int       // backend failures in a row, per agent
 	pushed map[string]push      // each bead's last push by hive-lite
 
+	slotMu sync.Mutex
+	slots  map[string]chan struct{}
+
 	wf wfGate // workflow safety check results, per head SHA
 }
 
@@ -553,6 +556,29 @@ func (r *Roles) cooling(name string) bool {
 	return time.Now().Before(r.cool[name])
 }
 
+func (r *Roles) acquireAgentSlot(ctx context.Context, a *Agent) (func(), error) {
+	if a.MaxParallel <= 0 {
+		return func() {}, nil
+	}
+	r.slotMu.Lock()
+	if r.slots == nil {
+		r.slots = make(map[string]chan struct{})
+	}
+	slot := r.slots[a.Name]
+	if slot == nil {
+		slot = make(chan struct{}, a.MaxParallel)
+		r.slots[a.Name] = slot
+	}
+	r.slotMu.Unlock()
+
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (r *Roles) Cooling() map[string]time.Time {
 	r.coolMu.Lock()
 	defer r.coolMu.Unlock()
@@ -601,7 +627,14 @@ func (r *Roles) probeCooled(ctx context.Context) {
 			log.Printf("agent %s: probe: %v", n, err)
 			continue
 		}
+		release, err := r.acquireAgentSlot(ctx, r.cfg.Agents[n])
+		if err != nil {
+			os.RemoveAll(dir)
+			log.Printf("agent %s: probe: %v", n, err)
+			continue
+		}
 		res := r.sb.Run(ctx, newRunID(), "", r.cfg.Agents[n], dir, probePrompt, probeSchema, 0)
+		release()
 		os.RemoveAll(dir)
 		if res.Err != nil {
 			log.Printf("agent %s: probe failed, still cooling: %v", n, res.Err)
@@ -617,6 +650,11 @@ func (r *Roles) probeCooled(ctx context.Context) {
 
 // step runs one agent and records it in runs.
 func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
+	release, err := r.acquireAgentSlot(ctx, a)
+	if err != nil {
+		return StepResult{Err: err}, ""
+	}
+	defer release()
 	retries := 0 // the worker's product is the worktree; a rerun for JSON alone wastes a run
 	if role != "worker" {
 		retries = 1

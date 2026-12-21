@@ -169,10 +169,20 @@ first, so work spreads across every source instead of draining the first.
 - **Not set up:** an agent whose provider key is not set in the daemon, or whose `home_files` are missing, is skipped and shown as "not set up".
 - **Fallbacks:** a `fallback = true` agent (a free tier) runs only when no other agent of the role can.
 - **The status page** lists every agent with its state and when it was last used.
+- **Per-agent concurrency:** `agents.<name>.max_parallel` limits simultaneous runs of an agent; it defaults to unlimited (`0`). The limit applies across roles and probes.
 
 Two kinds of agent:
 - **Proxied** (`backend = "claude" | "codex"`): the key stays in the daemon and the run gets a per-run token through the proxy.
 - **Process** (`backend = "process"`, `cmd`): for a CLI that holds its own login (Antigravity's `agy`, opencode). `home_files` copies that login into the run's private HOME, so the agent can read it: it is the subscription's own token, not a forge credential. `$HIVE_LITE_HOME` names that HOME inside the sandbox. The runner image ships `agy`, `opencode` and `muse` at pinned, checksummed versions, plus `pi-kiro-api` (patched to take `KIRO_BASE_URL`). Kiro and muse take API keys, so they run proxied: the agent gets `$HIVE_LITE_BASE_URL` and a per-run token in `$HIVE_LITE_HOME/hive-lite-token`, and the key stays in the daemon.
+
+**Opt-in jcode pilot (reef).** `deploy/hive.toml.reef` contains a commented
+Claude/Gemini-only `jcode run --headless` example. To enable it, uncomment the
+two agent definitions and replace `roles.worker` with the example list; supply each
+account's jcode login file through `home_files` (the copied file is placed in
+that run's private HOME). Set `max_parallel` per account to the desired cap;
+zero or omission means unlimited. No production role changes while the example
+stays commented out. To roll back, remove or disable the jcode agents and
+restore the prior pi lane configuration.
 
 **Tests first.** hive-lite is opinionated about tests:
 - The worker writes the failing test before the fix (red, then green), names it in the PR, and runs the repo's static analysis on what it changes.
