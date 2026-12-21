@@ -44,6 +44,7 @@ type fakeGH struct {
 	prs                                        map[int]*fakePR
 	comments                                   map[int][]Comment
 	checks                                     map[string]string         // sha -> "success" | "failure" | "pending"
+	checkRuns                                  map[string][]CheckRun     // sha -> explicitly supplied check runs
 	statuses                                   map[string][]commitStatus // sha -> commit statuses
 	required                                   []string                  // checks the default branch requires (a ruleset)
 	rulesErr                                   bool                      // reading the rules fails
@@ -73,6 +74,7 @@ type fakeGH struct {
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
 	behind                                     int                        // commits the base has that a PR head lacks (compare)
 	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
+	removeLabelFailures                        int                        // DELETE label requests that should fail
 }
 
 func newFake() *fakeGH {
@@ -256,6 +258,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(ls)
 	case len(seg) >= 4 && seg[0] == "issues" && seg[2] == "labels" && r.Method == "DELETE":
+		if f.removeLabelFailures > 0 {
+			f.removeLabelFailures--
+			http.Error(w, `{"message":"temporary label removal failure"}`, http.StatusInternalServerError)
+			return
+		}
 		ls := f.labels(num(1))
 		name, _ := url.PathUnescape(strings.Join(seg[3:], "/")) // the server decodes %2F in a label name
 		var keep []Label
@@ -272,9 +279,22 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			http.Error(w, `{"message":"Not Found"}`, 404)
 			return
 		}
-		out(is)
+		copy := *is
+		copy.State = "open"
+		if _, closed := f.closed[num(1)]; closed {
+			copy.State = "closed"
+		}
+		out(&copy)
 	case len(seg) == 2 && seg[0] == "issues" && r.Method == "PATCH":
-		f.closed[num(1)] = in["state_reason"].(string)
+		if state, ok := in["state"].(string); ok && state == "closed" {
+			f.closed[num(1)] = in["state_reason"].(string)
+		}
+		if body, ok := in["body"].(string); ok {
+			f.issues[num(1)].Body = body
+		}
+		if title, ok := in["title"].(string); ok {
+			f.issues[num(1)].Title = title
+		}
 		out(map[string]any{})
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "PATCH":
 		if f.patchPRErr {
@@ -419,6 +439,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(append([]Review{}, pr.reviews...))
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
+		if runs, ok := f.checkRuns[seg[1]]; ok {
+			out(map[string]any{"total_count": len(runs), "check_runs": runs})
+			return
+		}
 		runs := []CheckRun{}
 		if f.checks[seg[1]] == "failure-on-page-2" { // a big matrix: the red check is past the first 100
 			if r.URL.Query().Get("page") == "2" {
@@ -842,6 +866,222 @@ func TestCIRedOnBaseGoesToDecider(t *testing.T) {
 	}
 	if !strings.Contains(string(pl), "build fail on the head and also fail on v4") {
 		t.Fatalf("reason does not name the check and base:\n%s", pl)
+	}
+}
+
+func TestMainWideFailureGroupedOnce(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	t.Run("same required failure creates one issue and waits for it to close", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		setMainBreakageChecks(t, r, "same failure", "same failure", "same failure")
+
+		r.tick(t)
+		var mainIssue *Issue
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				mainIssue = is
+			}
+		}
+		if mainIssue == nil || !hasLabel(mainIssue.Labels, r.a.cfg.Labels.Actionable) {
+			t.Fatalf("no actionable main-breakage issue: %+v", mainIssue)
+		}
+		if strings.Count(mainIssue.Body, "#7") != 1 || strings.Count(mainIssue.Body, "#8") != 1 {
+			t.Fatalf("main-breakage issue does not name both items:\n%s", mainIssue.Body)
+		}
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			if b.Stage != StWaiting || !strings.Contains(b.WaitThen, "main-breakage-issue:"+strconv.Itoa(mainIssue.Number)) {
+				t.Fatalf("item #%d is not waiting on issue #%d: %+v", n, mainIssue.Number, b)
+			}
+			if b.Escalated || hasLabel(r.fk.issues[n].Labels, r.a.cfg.Labels.NeedsHuman) || hasLabel(r.fk.issues[n].Labels, r.a.cfg.Labels.Operator) {
+				t.Fatalf("item #%d was separately escalated: %+v", n, b)
+			}
+		}
+		count := 0
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("got %d main-breakage issues, want one", count)
+		}
+
+		r.fk.closed[mainIssue.Number] = "completed"
+		r.fk.checkRuns["main"][0].Conclusion = "success"
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			b.WaitUntil = time.Now().Add(-time.Minute).Unix()
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.tick(t)
+		for _, n := range []int{7, 8} {
+			if b := r.bead(t, n); b.Stage == StWaiting {
+				t.Fatalf("item #%d remained waiting after issue #%d closed: %+v", n, mainIssue.Number, b)
+			}
+		}
+	})
+
+	t.Run("different signatures still escalate separately", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge",
+			`DECISION_JSON={"decision":"ESCALATE","rationale":"Needs an operator.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`))
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		setMainBreakageChecks(t, r, "main failure", "failure one", "failure two")
+		r.tick(t)
+
+		for _, n := range []int{7, 8} {
+			for i := 0; i < 3 && !r.bead(t, n).Escalated; i++ {
+				r.tick(t)
+			}
+			if b := r.bead(t, n); !b.Escalated || b.Stage != StNeedsHuman {
+				t.Fatalf("item #%d did not escalate normally: %+v", n, b)
+			}
+		}
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				t.Fatalf("different signatures shared issue #%d", is.Number)
+			}
+		}
+	})
+
+	t.Run("green main keeps normal escalation path", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge",
+			`DECISION_JSON={"decision":"ESCALATE","rationale":"Needs an operator.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`))
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		setMainBreakageChecks(t, r, "", "same failure", "same failure")
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			b.Retries = r.a.cfg.Governor.MaxRetries
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.tick(t)
+
+		for _, n := range []int{7, 8} {
+			for i := 0; i < 3 && !r.bead(t, n).Escalated; i++ {
+				r.tick(t)
+			}
+			if b := r.bead(t, n); !b.Escalated || b.Stage != StNeedsHuman {
+				t.Fatalf("item #%d did not escalate normally: %+v", n, b)
+			}
+		}
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				t.Fatalf("green main created a breakage issue #%d", is.Number)
+			}
+		}
+	})
+
+	t.Run("same required commit status failure groups once", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "")
+		const description = "dependency repository is unavailable"
+		r.fk.statuses = map[string][]commitStatus{"main": {
+			{Context: "Lint", State: "failure", Description: description},
+		}}
+		for _, n := range []int{7, 8} {
+			var pr *fakePR
+			for _, candidate := range r.fk.prs {
+				if candidate.Head.Ref == branchFor(n) {
+					pr = candidate
+					break
+				}
+			}
+			if pr == nil {
+				t.Fatalf("no PR for issue #%d", n)
+			}
+			state := "failure"
+			if n == 8 {
+				state = "error"
+			}
+			r.fk.statuses[pr.Head.SHA] = []commitStatus{
+				{Context: "Lint", State: state, Description: description},
+			}
+		}
+
+		r.tick(t)
+		var mainIssue *Issue
+		count := 0
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				mainIssue = is
+				count++
+			}
+		}
+		if count != 1 || mainIssue == nil || !hasLabel(mainIssue.Labels, r.a.cfg.Labels.Actionable) {
+			t.Fatalf("got %d actionable main-breakage issues, issue=%+v", count, mainIssue)
+		}
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			if b.Stage != StWaiting || b.WaitThen != mainBreakageWaitMark+strconv.Itoa(mainIssue.Number) {
+				t.Fatalf("item #%d is not waiting on issue #%d: %+v", n, mainIssue.Number, b)
+			}
+		}
+	})
+
+	t.Run("rules read failure does not stop reconciliation", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.rulesErr = true
+
+		if _, err := r.a.gov.reconcile(context.Background(), "o/r"); err != nil {
+			t.Fatalf("reconcile stopped on optional rules read failure: %v", err)
+		}
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			if b.Stage != StPROpen || b.Escalated {
+				t.Fatalf("item #%d did not continue normally: %+v", n, b)
+			}
+		}
+	})
+}
+
+func setMainBreakageChecks(t *testing.T, r *rig, main string, failures ...string) {
+	t.Helper()
+	r.fk.syncHeads(t, r.remote, "")
+	r.fk.checkRuns = map[string][]CheckRun{}
+	mainRun := CheckRun{Name: "Lint", Status: "completed", Conclusion: "success"}
+	if main != "" {
+		mainRun.Conclusion = "failure"
+		mainRun.Output.Text = main
+	}
+	r.fk.checkRuns["main"] = []CheckRun{mainRun}
+	for i, n := range []int{7, 8} {
+		var pr *fakePR
+		for _, candidate := range r.fk.prs {
+			if candidate.Head.Ref == branchFor(n) {
+				pr = candidate
+				break
+			}
+		}
+		if pr == nil || i >= len(failures) {
+			t.Fatalf("no PR for issue #%d", n)
+		}
+		run := CheckRun{Name: "Lint", Status: "completed", Conclusion: "failure"}
+		run.Output.Text = failures[i]
+		r.fk.checkRuns[pr.Head.SHA] = []CheckRun{run}
 	}
 }
 

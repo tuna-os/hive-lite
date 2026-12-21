@@ -185,6 +185,11 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	if g.cfg.mode() != "advisory" {
 		g.carryOnLeft(ctx, repo, prs, all)
 	}
+	mainBreakages, err := g.groupMainBreakages(ctx, repo, issues, prs)
+	if err != nil {
+		log.Printf("%s: main-wide failure grouping: %v", repo, err)
+		mainBreakages = nil
+	}
 	// A PR whose item waits on a person (escalated: needs-human or
 	// needs-operator) holds no PR slot: one stuck item must not stop new
 	// work (James, 2026-12-20; 5 of 7 slots waited on him).
@@ -200,6 +205,8 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		case b.Stage == StNeedsHuman && b.Escalated:
 			parked++
 		case b.Stage == StWaiting && b.WaitUntil > now:
+			sleeping++
+		case mainBreakages[issue] > 0:
 			sleeping++
 		}
 	}
@@ -275,6 +282,13 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		pr := prs[is.Number]
+		if issue, ok := mainBreakages[is.Number]; ok {
+			g.parkForMainBreakage(ctx, b, is, issue)
+			if err := g.store.Save(b); err != nil {
+				return out, err
+			}
+			continue
+		}
 		if c, ok := g.step(ctx, b, is, pr, load); ok {
 			out = append(out, c)
 		}
@@ -331,19 +345,39 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	needsHuman := g.cfg.parkedFor(is.Labels)
 	if b.Stage == StWaiting {
-		if needsHuman || time.Now().Unix() < b.WaitUntil {
-			return candidate{}, false
+		if issue, ok := mainBreakageWaitIssue(b.WaitThen); ok {
+			if needsHuman || time.Now().Unix() < b.WaitUntil {
+				return candidate{}, false
+			}
+			dependency, err := g.forge.GetIssue(ctx, b.Repo, issue)
+			if err != nil {
+				log.Printf("%s: check main-wide breakage issue #%d: %v", b.ID, issue, err)
+				b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
+				return candidate{}, false
+			}
+			if dependency.State != "closed" {
+				b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
+				return candidate{}, false
+			}
+			b.WaitUntil, b.WaitThen = 0, ""
+			b.Stage = StPROpen
+			b.LastError = fmt.Sprintf("main-wide breakage issue #%d closed; checking this item again", issue)
+			log.Printf("%s: main-wide breakage issue #%d closed: resuming", b.ID, issue)
+		} else {
+			if needsHuman || time.Now().Unix() < b.WaitUntil {
+				return candidate{}, false
+			}
+			why := fmt.Sprintf("the wait until %s ended; check what you noted:\n%s",
+				time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), b.WaitThen)
+			b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
+			log.Printf("%s: wait ended: back to the decider", b.ID)
+			if b.Decisions >= gc.MaxDecisions || !g.deciderOn() {
+				g.escalate(ctx, b, why)
+				return candidate{}, false
+			}
+			b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
+			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 		}
-		why := fmt.Sprintf("the wait until %s ended; check what you noted:\n%s",
-			time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), b.WaitThen)
-		b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
-		log.Printf("%s: wait ended: back to the decider", b.ID)
-		if b.Decisions >= gc.MaxDecisions || !g.deciderOn() {
-			g.escalate(ctx, b, why)
-			return candidate{}, false
-		}
-		b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
-		return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
 		// Parked for the owner or an operator: frozen until they act. Their comment is
