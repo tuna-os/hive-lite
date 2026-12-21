@@ -106,7 +106,18 @@ The manager samples each session's process-tree RSS and CPU percentage
 (percent of one core) from `/proc`. Current-session peaks are visible in
 `crux ps` and `crux ps --json` (also `GET /v1/agents`); the manager logs the
 finished session's peaks and age before relaunch and on stop, so the numbers
-remain collectable after the live snapshot resets.
+remain collectable after the live snapshot resets. This sampling covers
+`crux/agent` sessions only, not `crux/agentstep` steps.
+
+### Resuming a codex exec session
+
+The `codex` backend in `crux/agentstep` (`codex exec --json`) reports the
+session it ran in as `Outcome.SessionID`. Setting `Spec.ResumeID` to that id
+runs `codex exec resume <id>` with the same flags and the prompt on stdin;
+left empty, a new session starts as before. Codex keeps its sessions under
+`$CODEX_HOME`, so that directory must outlive the first run for a resume to
+find it. The other backends refuse a resume id. This is a Go-level option of
+the adapter: step requests (`api.StepRequest`) do not carry a resume id yet.
 
 ## Serve the runtime
 
