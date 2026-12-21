@@ -42,9 +42,11 @@ class PublishedImagesTest(unittest.TestCase):
         )
         self.assertRegex(
             workflow,
-            r"(?m)^concurrency:\n  group: publish-images\n"
-            r"  cancel-in-progress: false$",
+            r"(?m)^  publish:\n(?:(?!^  [a-z]).*\n)*?    concurrency:\n"
+            r"      group: publish-images\n"
+            r"      cancel-in-progress: false$",
         )
+        self.assertNotRegex(workflow, r"(?m)^concurrency:")
 
     def test_pull_requests_build_both_images_without_publishing(self):
         workflow = (ROOT / ".github/workflows/publish-images.yml").read_text()

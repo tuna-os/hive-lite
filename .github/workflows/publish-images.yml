@@ -9,10 +9,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: publish-images
-  cancel-in-progress: false
-
 jobs:
   build:
     name: Build daemon and runner
@@ -34,6 +30,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    concurrency:
+      group: publish-images
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
