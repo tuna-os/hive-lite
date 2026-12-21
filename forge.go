@@ -517,14 +517,60 @@ func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string
 	if err != nil && out.Len() == 0 {
 		return ""
 	}
-	l := failureExcerpt(trimCleanup(raw), n)
-	if out.Len() == 0 {
-		return l
+	return boundedJobLog(out.String(), trimCleanup(raw), n)
+}
+
+func boundedJobLog(annotations, log string, budget int) string {
+	if budget <= 0 {
+		return ""
 	}
-	if l == "" {
-		return "Annotations:\n" + out.String()
+	if annotations == "" {
+		return failureExcerpt(log, budget)
 	}
-	return "Annotations:\n" + out.String() + "\nLog:\n" + l
+
+	const annotationsHeader = "Annotations:\n"
+	const logHeader = "\nLog:\n"
+	fullLog := failureExcerpt(log, budget)
+	full := annotationsHeader + annotations
+	if fullLog != "" {
+		full += logHeader + fullLog
+	}
+	if len(full) <= budget {
+		return full
+	}
+	if fullLog == "" {
+		return full[:budget]
+	}
+
+	annotationBudget := (budget - len(annotationsHeader) - len(logHeader)) / 2
+	if annotationBudget <= 0 {
+		return full[:budget]
+	}
+	annotations = boundedAnnotationText(annotations, annotationBudget)
+	logBudget := budget - len(annotationsHeader) - len(annotations) - len(logHeader)
+	if logBudget <= 0 {
+		return (annotationsHeader + annotations)[:budget]
+	}
+	log = failureExcerpt(log, logBudget)
+	return annotationsHeader + annotations + logHeader + log
+}
+
+func boundedAnnotationText(annotations string, budget int) string {
+	if len(annotations) <= budget {
+		return annotations
+	}
+	const marker = "[annotations truncated]\n"
+	if budget <= len(marker) {
+		return annotations[:budget]
+	}
+	prefix := annotations[:budget-len(marker)]
+	if i := strings.LastIndexByte(prefix, '\n'); i >= 0 {
+		prefix = prefix[:i+1]
+	}
+	if prefix == "" {
+		prefix = annotations[:budget-len(marker)]
+	}
+	return prefix + marker
 }
 
 // isPostJobLine reports the runner's plain "Post job cleanup." header line,

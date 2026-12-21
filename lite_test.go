@@ -5349,6 +5349,29 @@ func TestJobLogAnnotationsWhenLogFails(t *testing.T) {
 	}
 }
 
+func TestJobLogBoundsHighVolumeAnnotations(t *testing.T) {
+	var anns strings.Builder
+	anns.WriteByte('[')
+	for i := 0; i < 100; i++ {
+		if i > 0 {
+			anns.WriteByte(',')
+		}
+		fmt.Fprintf(&anns, `{"annotation_level":"failure","title":"failure %d","message":"%s"}`,
+			i, strings.Repeat("x", 1000))
+	}
+	anns.WriteByte(']')
+
+	f := jobLogForge(t, anns.String(), true)
+	const budget = 2500
+	got := f.JobLog(context.Background(), "o/r", 7, budget)
+	if len(got) > budget {
+		t.Fatalf("JobLog exceeded %d-byte budget: %d bytes", budget, len(got))
+	}
+	if !strings.Contains(got, "[failure] failure 0") || !strings.Contains(got, "Log:\nbuild\nemerge failed") {
+		t.Fatalf("expected useful annotations and log within budget:\n%s", got)
+	}
+}
+
 func TestFailLogsPreserveAnnotationsWithinBudget(t *testing.T) {
 	var log strings.Builder
 	log.WriteString("emerge cosmic-files failed\n")
