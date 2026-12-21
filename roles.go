@@ -1796,6 +1796,10 @@ func rejectedNote(lastErr string) string {
 	if i := strings.Index(lastErr, "wait refused: "); i >= 0 {
 		return "\nYour last ruling was a WAIT_UNTIL that hive-lite refused: " + lastErr[i+len("wait refused: "):] + ".\n"
 	}
+	if i := strings.Index(lastErr, "re-run of "); i >= 0 && strings.Contains(lastErr, " was refused by GitHub: ") {
+		return "\nYour last ruling was a RUN that re-runs a workflow, and GitHub refused it (that run cannot be re-run): " + trunc(lastErr[i:], 600) +
+			". Asking for the same re-run again will be refused again: rule DIRECT (a new commit on the head starts new runs), a dispatch of the workflow, or ESCALATE.\n"
+	}
 	if i := strings.Index(lastErr, "evidence does not check out: "); i >= 0 {
 		hint := ""
 		if strings.Contains(lastErr, "the claim says a maintainer wrote it") {

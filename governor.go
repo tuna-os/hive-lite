@@ -763,10 +763,13 @@ func evidenceRejections(lastErr string) int {
 }
 
 // evidenceRejected: the ruling failed only because its evidence did not
-// check out (not an outage, not a bad ruling of another kind).
+// check out, or GitHub refused the re-run it asked for (not an outage, not a bad ruling of another kind).
 func evidenceRejected(err error) bool {
 	if errors.Is(err, errInfra) {
 		return false
+	}
+	if errors.Is(err, errRerunRefused) {
+		return true
 	}
 	m := err.Error()
 	return strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
@@ -1008,6 +1011,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
 	b.Decisions++
+	rejectedBefore := b.LastError
 	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" {
 		b.Decisions-- // verifying a worker's "already done" claim uses no ruling unless it sends work back
 	}
@@ -1205,6 +1209,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.Decisions--
 		b.RunsUsed++
 		if err := g.startRun(ctx, b, d); err != nil {
+			if errors.Is(err, errRerunRefused) {
+				// GitHub refused: no run was used, and the refusals in a
+				// row keep counting toward the bound.
+				b.RunsUsed--
+				if evidenceRejections(rejectedBefore) > 0 {
+					b.LastError = rejectedBefore
+				}
+			}
 			return err
 		}
 		statusBody = body

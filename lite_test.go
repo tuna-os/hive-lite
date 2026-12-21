@@ -39,40 +39,40 @@ type fakePR struct {
 }
 
 type fakeGH struct {
-	mu                               sync.Mutex
-	issues                           map[int]*Issue
-	prs                              map[int]*fakePR
-	comments                         map[int][]Comment
-	checks                           map[string]string         // sha -> "success" | "failure" | "pending"
-	statuses                         map[string][]commitStatus // sha -> commit statuses
-	required                         []string                  // checks the default branch requires (a ruleset)
-	rulesErr                         bool                      // reading the rules fails
-	force422, listPRsErr, patchPRErr bool                      // the PR list / PATCH answers 500
-	next                             int
-	writes                           []string         // every non-GET, in order
-	closed                           map[int]string   // closed issues -> state_reason
-	mq                               bool             // repo requires a merge queue
-	ruleset                          string           // merges are refused with this ruleset message
-	merges                           int              // merge attempts
-	conflict                         bool             // merges are refused: the PR conflicts with its base
-	archived                         bool             // creating an issue gets 403: the repo is archived
-	issuesOff                        bool             // creating an issue gets 410: the repo has issues turned off
-	baseMoved                        int              // the next merges are refused: "Base branch was modified"
-	headMoved                        int              // the next merges are refused: 409 "Head branch was modified"
-	queued                           []string         // node ids enqueued
-	timeline                         map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
-	runs                             []WorkflowRun    // Actions runs, newest first
-	boards                           []string         // org project boards (ids)
-	fullName                         string           // the repo's name on GitHub, if renamed
-	prAuthor                         map[int]string   // PR number -> author login (default the App)
-	minted                           []map[string]any // scoped installation tokens asked for
-	repos                            map[string]*fakeGH
-	jobs                             map[int64][]map[string]any // a run's jobs, when a test sets them
-	mergeRefuse                      string                     // if set, merges are refused over this required check
-	commentID                        int64                      // the last comment id handed out
-	edits                            int                        // comment edits (PATCH /issues/comments/{id})
-	behind                           int                        // commits the base has that a PR head lacks (compare)
-	updateRefuse                     bool                       // update-branch answers 422: the merge conflicts
+	mu                                         sync.Mutex
+	issues                                     map[int]*Issue
+	prs                                        map[int]*fakePR
+	comments                                   map[int][]Comment
+	checks                                     map[string]string         // sha -> "success" | "failure" | "pending"
+	statuses                                   map[string][]commitStatus // sha -> commit statuses
+	required                                   []string                  // checks the default branch requires (a ruleset)
+	rulesErr                                   bool                      // reading the rules fails
+	force422, listPRsErr, patchPRErr, rerun403 bool                      // force422/listPRsErr/patchPRErr make the PR list / PATCH answer errors; rerun403 makes rerun-failed-jobs answer 403 "cannot be retried"
+	next                                       int
+	writes                                     []string         // every non-GET, in order
+	closed                                     map[int]string   // closed issues -> state_reason
+	mq                                         bool             // repo requires a merge queue
+	ruleset                                    string           // merges are refused with this ruleset message
+	merges                                     int              // merge attempts
+	conflict                                   bool             // merges are refused: the PR conflicts with its base
+	archived                                   bool             // creating an issue gets 403: the repo is archived
+	issuesOff                                  bool             // creating an issue gets 410: the repo has issues turned off
+	baseMoved                                  int              // the next merges are refused: "Base branch was modified"
+	headMoved                                  int              // the next merges are refused: 409 "Head branch was modified"
+	queued                                     []string         // node ids enqueued
+	timeline                                   map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
+	runs                                       []WorkflowRun    // Actions runs, newest first
+	boards                                     []string         // org project boards (ids)
+	fullName                                   string           // the repo's name on GitHub, if renamed
+	prAuthor                                   map[int]string   // PR number -> author login (default the App)
+	minted                                     []map[string]any // scoped installation tokens asked for
+	repos                                      map[string]*fakeGH
+	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
+	mergeRefuse                                string                     // if set, merges are refused over this required check
+	commentID                                  int64                      // the last comment id handed out
+	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
+	behind                                     int                        // commits the base has that a PR head lacks (compare)
+	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
 }
 
 func newFake() *fakeGH {
@@ -161,6 +161,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "jobs" && seg[3] == "logs":
 		_, _ = w.Write([]byte("step 3: assertion failed: wanted green"))
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "rerun-failed-jobs":
+		if f.rerun403 {
+			w.Header().Set("X-RateLimit-Remaining", "4000") // a refusal, not a rate limit
+			http.Error(w, `{"message":"This workflow run cannot be retried"}`, 403)
+			return
+		}
 		id, _ := strconv.ParseInt(seg[2], 10, 64)
 		for i := range f.runs {
 			if f.runs[i].ID == id {
@@ -3805,6 +3810,51 @@ func TestRunRerunsThePRsOwnRun(t *testing.T) {
 	}
 }
 
+// tuna-os/hive-lite#107: GitHub answered 403 "cannot be retried" to a RUN
+// rerun. That is a fact for the next ruling, not a failed ruling: it costs no
+// decision, and the next prompt says it.
+func TestRefusedRerunCostsNoRulingAndIsToldToTheDecider(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","dispatch":false,"rerun":true},"rationale":"Re-run it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+run))
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".github", "workflows", "check.yml"), []byte("on: [push, pull_request]\njobs: {}\n"), 0o644)
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "wf")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	old := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "push", RunAttempt: 1, CreatedAt: old}}
+	r.fk.rerun403 = true
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // worker: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider: RUN rerun, refused
+	b := r.bead(t, 7)
+	if b.RunsUsed != 0 || b.Decisions != 0 || b.Escalated || b.Plumb != "" || b.DecideWhy == "" || !strings.Contains(b.LastError, "re-run of check.yml was refused by GitHub") {
+		t.Fatalf("a refused re-run was counted or lost: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	p, _ := os.ReadFile(log)
+	if !strings.Contains(string(p), "that run cannot be re-run") || !strings.Contains(string(p), "Asking for the same re-run again will be refused again") {
+		t.Fatalf("the decider was not told its re-run was refused: %.2000s", p)
+	}
+	// the decider keeps ruling the same re-run: the refusals in a row are
+	// counted, no run is used, and the third reaches a person.
+	b = r.bead(t, 7)
+	if b.Escalated || !strings.HasPrefix(b.LastError, "decider: evidence rejected (2)") || b.RunsUsed != 0 || b.Decisions != 0 {
+		t.Fatalf("second refusal not counted in a row: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if !b.Escalated || b.RunsUsed != 0 || b.Decisions != 0 {
+		t.Fatalf("third refusal did not escalate: %+v", b)
+	}
+}
+
 // Four decider runs on tunaOS timed out at 30 minutes on 2026-12-18 (two on
 // tunaOS#4517, which spent its rulings that way and was parked for a person
 // for nothing): the decider was building. It is told its time limit and to
@@ -5880,6 +5930,18 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	}
 	if strings.Contains(sec, "find the failing step in .github/workflows") {
 		t.Fatal("still points at .github/workflows")
+	}
+}
+
+func TestRejectedNoteForRefusedRerun(t *testing.T) {
+	err := fmt.Errorf("%w: re-run of %s was refused by GitHub: %s", errRerunRefused, "check.yml", `{"message":"This workflow run cannot be retried"}`)
+	last := fmt.Sprintf("%s%d): %s", evidenceRejectMark, 1, err.Error())
+	note := rejectedNote(last)
+	if !strings.Contains(note, "Asking for the same re-run again will be refused again") {
+		t.Errorf("note lacks the refused-re-run text: %q", note)
+	}
+	if strings.Contains(note, "Your last ruling was a RUN that hive-lite refused") {
+		t.Errorf("older run-refused branch matched first: %q", note)
 	}
 }
 
