@@ -192,6 +192,7 @@ type Config struct {
 			CacheClaim     string `toml:"cache_claim"`     // PVC holding cache_dir, mounted at cache_dir
 			Node           string `toml:"node"`            // nodeSelector kubernetes.io/hostname (the claims are node-local)
 			ServiceAccount string `toml:"service_account"` // for the session pods (none: the namespace default)
+			PriorityClass  string `toml:"priority_class"`  // for the session pods; must exist (none: the cluster default)
 		} `toml:"kube"`
 	} `toml:"sandbox"`
 

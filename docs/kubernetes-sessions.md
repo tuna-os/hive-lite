@@ -16,11 +16,13 @@ memory_mb = 4096
 claim = "hive-lite-state"
 node = "worker-1" # optional; use when the PVC is node-local
 service_account = "hive-lite-session" # optional
+priority_class = "hive-lite-session" # optional; must exist in the cluster
 ```
 
-The configured CPU and memory values become both resource requests and
-limits (`2` CPU and `4096Mi` in this example). Jobs use the `hive-lite`
-PriorityClass, keep finished results for 10 minutes, and mount the workspace
+The configured CPU and memory values become resource limits (`2` CPU and
+`4096Mi` in this example); each session requests `500m` and `1Gi`, so size
+the namespace quota for both. Jobs use the `priority_class` if one is set
+(a missing class makes the cluster refuse every session), keep finished results for 10 minutes, and mount the workspace
 PVC at the same path used by the controller. The pod template explicitly sets
 `automountServiceAccountToken: false`; the session does not receive a
 Kubernetes API token. The optional `service_account` selects the workload
@@ -101,7 +103,7 @@ spec:
   template:
     spec:
       restartPolicy: Never
-      priorityClassName: hive-lite
+      priorityClassName: hive-lite-session
       serviceAccountName: hive-lite-session
       automountServiceAccountToken: false
       containers:
@@ -109,8 +111,8 @@ spec:
           image: hive-lite-runner:latest
           resources:
             requests:
-              cpu: "2"
-              memory: 4096Mi
+              cpu: 500m
+              memory: 1Gi
             limits:
               cpu: "2"
               memory: 4096Mi
@@ -124,6 +126,6 @@ spec:
             claimName: hive-lite-state
 ```
 
-Create the `hive-lite` PriorityClass separately with the desired cluster
+Create the PriorityClass separately with the desired cluster
 priority before enabling the kube engine. The configured PVC must be
 attachable from any selected Job node (or constrain Jobs to its node).
