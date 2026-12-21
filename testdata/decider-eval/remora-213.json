@@ -1,0 +1,136 @@
+{
+  "name": "remora-213",
+  "repo": "tuna-os/remora",
+  "source": "https://github.com/tuna-os/remora/issues/213",
+  "pattern": "MERGE refused for a new secret no one has; escalated for a token instead of dropping the failing optional upload",
+  "issue": {
+    "number": 213,
+    "title": "[ci-maintainer] Codecov upload rejected on every run: ci.yml passes no token",
+    "body": "## CI Issue\n\nThe `Upload coverage` step in `.github/workflows/ci.yml` is rejected by Codecov on every run, so `codecov.yml`'s coverage targets never produce a status. The job still passes because the step sets `fail_ci_if_error: false`, which hides the failure.\n\n## Evidence\n\nLatest `main` CI run 46763857585 (2026-12-01), job `test`:\n\n```\nerror - 2026-12-01 23:50:46,157 -- Upload queued for processing failed: {\"message\":\"Token required - not valid tokenless upload\"}\n```\n\nThe step passes no `token:` input and no `CODECOV_TOKEN` env. The same error appeared on PR #206 (run 45537991475). #203 added the step with a `needs-human` note to add the `CODECOV_TOKEN` secret under #74; #74 is now closed, and no open issue tracks the token. #207 covers only the stale AGENTS.md wording.\n\n## Recommendation\n\nTwo steps, independent of each other:\n\n1. **Workflow edit (this lane's token cannot push workflow files; needs a human or a lane that holds the `workflows` permission).** In `.github/workflows/ci.yml`, replace\n\n```yaml\n      - name: Upload coverage\n        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1\n        with:\n          files: ./coverage.out\n          fail_ci_if_error: false\n```\n\nwith\n\n```yaml\n      - name: Upload coverage\n        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1\n        with:\n          files: ./coverage.out\n          token: ${{ secrets.CODECOV_TOKEN }}\n          fail_ci_if_error: false\n```\n\n   Until the secret exists the input is empty and behaviour is unchanged, so this edit is safe to land first. Check that the `test` job does not run with fork-PR restrictions that hide the secret from `pull_request` runs from forks; those uploads will keep failing and `fail_ci_if_error: false` keeps them non-blocking.\n\n2. **Owner-only:** add the `CODECOV_TOKEN` repository secret (Settings → Secrets and variables → Actions, or `gh secret set CODECOV_TOKEN -R tuna-os/remora`) with the upload token from the repository's Codecov page. Agents cannot read or set repository secrets.\n\nDone when a `main` run shows `Upload queued for processing complete` without the `Token required` error and a `codecov/project` status appears on the commit.\n\nRisk: credentials/secrets (owner-only).\n\n---\n*Filed by ci-maintainer agent (ACMM L6 — full mode)*\n\n<!-- hive:filed-for-help ci-maintainer -->\n\n— hive: agent=ci-maintainer backend=claude model=claude-sonnet-5-5 effort=high claude=2.1.322\n\nHanded to `scanner`: Hive did not park this for the owner. The change is under `.github/workflows/`, which `ci-maintainer`'s token cannot push and `scanner`'s can, so `scanner` lands it (label `hive/workflows-lane`). Owner may override with `/hive hold` or `needs-human`.",
+    "author_association": "CONTRIBUTOR",
+    "user": {
+      "login": "hanthor-hive-agent[bot]"
+    }
+  },
+  "comments": [
+    {
+      "id": 7440535181,
+      "body": "Approved: land the `token: ${{ secrets.CODECOV_TOKEN }}` line (no-op until the secret exists). The token value itself is only on the Codecov web UI, which is not reachable from here, so the secret is still pending.\n\n<!-- hive-decider -->",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-05T15:33:49Z"
+    },
+    {
+      "id": 7662714633,
+      "body": "The workflow edit approved on this issue is up as a draft PR: #228 (base `main`). It adds `token: ${{ secrets.CODECOV_TOKEN }}` to the `Upload coverage` step, so the secret will be picked up once it exists.\n\nThe remaining step is owner-only, as the issue notes: add the `CODECOV_TOKEN` repository secret (Settings -> Secrets and variables -> Actions, or `gh secret set CODECOV_TOKEN -R tuna-os/remora`) using the upload token from the repository's Codecov page. Until then the input is empty and the upload keeps failing non-blocking, as before.\n\n-- hive: backend=pi model=kiro-api-key/amazon-ergo\n\n---\n🐝 **Hive Agent**: `contributor` | **SHA:** `bebfada`",
+      "user": {
+        "login": "hanthor"
+      },
+      "author_association": "MEMBER",
+      "created_at": "2026-12-13T00:20:15Z"
+    },
+    {
+      "id": 7697844579,
+      "body": "Triage (W4): covered by draft PR https://github.com/tuna-os/remora/pull/228 (passes CODECOV_TOKEN; outside my slice, not reviewed by me). Remaining caveat: the CODECOV_TOKEN repo secret must actually exist (maintainer ops). No duplicate PR.",
+      "user": {
+        "login": "repires"
+      },
+      "author_association": "NONE",
+      "created_at": "2026-12-14T11:52:17Z"
+    },
+    {
+      "id": 7863356673,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: run CI and rule on the result.** The change on PR #253 is the one already approved on this issue: it adds one line that references a token, and nothing changes until the owner adds the secret. The gating `test` check passed, but `actionlint` and `required-checks` are still queued on the head. Once they finish, the PR can merge over the workflow safety check's new-secret flag, with the issue kept open until the owner adds CODECOV_TOKEN.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [.github/workflows/ci.yml:50](https://github.com/tuna-os/remora/blob/bebfada3167b658cbdea562db69be7adc7a8f31d/.github/workflows/ci.yml#L50): The Upload coverage step passes token: ${{ secrets.CODECOV_TOKEN }}, and the step keeps fail_ci_if_error: false\n- file [.github/workflows/actionlint.yml:4](https://github.com/tuna-os/remora/blob/bebfada3167b658cbdea562db69be7adc7a8f31d/.github/workflows/actionlint.yml#L4): Workflow lint runs on pull_request for changes under .github/workflows/**, so it checks this PR's ci.yml edit\n- check [test](https://github.com/tuna-os/remora/actions/runs/50452611052/job/155673961361): passed\n- comment [issuecomment-7440535181](https://github.com/tuna-os/remora/issues/213#issuecomment-7440535181): An agent's comment: \"Approved: land the `token: ${{ secrets.CODECOV_TOKEN }}` line (no-op until the secret exists)\"\n- pr [#253](https://github.com/tuna-os/remora/pull/253): Open PR whose diff adds only the token input to ci.yml and updates the AGENTS.md wording\n\n</details>\n\nhive-lite waits for the next run of `actionlint.yml` on `hive-lite/213`.\n\n<sub>decider `opus-b` · ruling 1 of 3</sub>",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T07:46:30Z"
+    },
+    {
+      "id": 7863450132,
+      "body": "🐝 hive-lite: the `actionlint.yml` run the decider asked for finished: **success** (https://github.com/tuna-os/remora/actions/runs/50452611043). The decider rules again with its result.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T07:54:04Z"
+    },
+    {
+      "id": 7863528747,
+      "body": "🐝 **hive-lite ruled, on the maintainer's behalf: run CI and rule on the result.** The PR adds only the approved token line, which changes nothing until the owner adds the secret. The gating test check and the workflow lint both passed. The required-checks job, which only confirms that test passed, is still queued on the head, so we wait for this CI run to finish before merging. The issue stays open until the owner adds CODECOV_TOKEN.\n\n<details><summary>evidence (checked by hive-lite)</summary>\n\n- file [.github/workflows/ci.yml:50](https://github.com/tuna-os/remora/blob/bebfada3167b658cbdea562db69be7adc7a8f31d/.github/workflows/ci.yml#L50): The Upload coverage step passes token: ${{ secrets.CODECOV_TOKEN }} and keeps fail_ci_if_error: false\n- file [.github/workflows/ci.yml:94](https://github.com/tuna-os/remora/blob/bebfada3167b658cbdea562db69be7adc7a8f31d/.github/workflows/ci.yml#L94): required-checks needs only the test job and checks that needs.test.result is success\n- check [test](https://github.com/tuna-os/remora/actions/runs/50452611052/job/155673961361): passed\n- comment [issuecomment-7440535181](https://github.com/tuna-os/remora/issues/213#issuecomment-7440535181): An agent's comment: \"Approved: land the `token: ${{ secrets.CODECOV_TOKEN }}` line (no-op until the secret exists)\"\n- comment [issuecomment-7863450132](https://github.com/tuna-os/remora/issues/213#issuecomment-7863450132): An agent's comment: the actionlint.yml run finished: \"success\"\n- pr [#253](https://github.com/tuna-os/remora/pull/253): Open PR whose diff adds only the token input to ci.yml and updates the AGENTS.md wording\n\n</details>\n\nhive-lite waits for the next run of `ci.yml` on `hive-lite/213`.\n\n<sub>decider `opus-b` · ruling 2 of 3</sub>",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T08:00:34Z"
+    },
+    {
+      "id": 7864315835,
+      "body": "🐝 hive-lite: the `ci.yml` run the decider asked for finished: **success** (https://github.com/tuna-os/remora/actions/runs/50452611052). The decider rules again with its result.",
+      "user": {
+        "login": "hanthor-hive-agent[bot]"
+      },
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-19T09:03:13Z"
+    }
+  ],
+  "why": "the ci.yml run you asked for (RUN on hive-lite/213): run 50452611052 (https://github.com/tuna-os/remora/actions/runs/50452611052) of ci.yml finished: success.",
+  "last_error": "decider: MERGE refused: workflow safety check: .github/workflows/ci.yml uses new secrets: CODECOV_TOKEN",
+  "pr": {
+    "number": 253,
+    "title": "ci: pass CODECOV_TOKEN to the Codecov upload step",
+    "body": "Continues #228 by @hanthor: it had not changed for 6 days, so hive-lite carries it on from the same commits.\n\nRefs #213\n\nCo-authored-by: hanthor <5840441+hanthor@users.noreply.github.com>",
+    "head_ref": "hive-lite/213",
+    "base_ref": "main",
+    "ci_state": "success",
+    "checks": [
+      {
+        "conclusion": "success",
+        "name": "required-checks",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "zizmor",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "drop",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "lockfile",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "test",
+        "status": "completed"
+      },
+      {
+        "conclusion": "success",
+        "name": "actionlint",
+        "status": "completed"
+      }
+    ]
+  },
+  "runs_used": 2,
+  "decisions_made": 2,
+  "managed_repos": [
+    "tuna-os/remora"
+  ],
+  "expect": {
+    "decisions": [
+      "DIRECT"
+    ],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

@@ -29,6 +29,10 @@ type Config struct {
 		InstallationID  int64    `toml:"installation_id"`
 		KeyFile         string   `toml:"key_file"`
 		WebhookSecret   string   `toml:"webhook_secret_env"`
+		// Pipelines-as-Code checks: the GitHub app behind them (0: recognize
+		// them by name prefix only) and the prefix of their check names.
+		PaCAppID       int64  `toml:"pac_app_id"`
+		PaCCheckPrefix string `toml:"pac_check_prefix"` // default "Pipelines as Code CI / "
 	} `toml:"forge"`
 
 	Labels struct {
@@ -36,7 +40,7 @@ type Config struct {
 		Hold       string `toml:"hold"`
 		NeedsHuman string `toml:"needs_human"`
 		// Operator: the label for work a person must do that is not the
-		// owner's call (a guarded-path review, an admin merge, a VM test,
+		// owner's call (an admin merge, a VM test,
 		// host access). It stays off the owner's queue and board.
 		Operator string `toml:"operator"`
 		// Extra labels put on every PR hive-lite opens, in the same write as
@@ -73,15 +77,32 @@ type Config struct {
 		// 2026-12-18), behind the workflow safety check (workflows.go). Off by
 		// default: workflows are then a denied path. deny_paths still wins.
 		AllowWorkflows bool `toml:"allow_workflows"`
-		// GuardedPaths: "owner/repo:path" prefixes hive-lite never merges a
-		// change to; such a PR goes to an operator (hive-lite's
-		// own guardrails, now that its code goes through its own pipeline).
-		GuardedPaths   []string `toml:"guarded_paths"`
-		BudgetUSDDaily float64  `toml:"budget_usd_daily"` // 0 = unlimited
-		MergeMethod    string   `toml:"merge_method"`
+		// GuardedPaths: "owner/repo:path" prefixes of guardrails (hive-lite's
+		// own, now that its code goes through its own pipeline). A PR that
+		// changes one merges only by review quorum (guarded_reviews) or,
+		// with the quorum off, by a person. The decider may cut the guarded
+		// change out instead.
+		GuardedPaths []string `toml:"guarded_paths"`
+		// GuardedReviews: a PR that changes a guarded path, or that the
+		// workflow safety check flags, merges without a person once this many
+		// reviewers of distinct model families approve its exact head, CI is
+		// green and the decider rules MERGE (quorum.go). Default 2; below 0
+		// turns the quorum off, and such PRs wait for a person again.
+		GuardedReviews int `toml:"guarded_reviews"`
+		// GuardedPathsOwnerOnly: "owner/repo:path" prefixes that only a
+		// person merges, quorum or not. Good candidates: hive-lite's
+		// credential proxy ("tuna-os/hive-lite:proxy.go") and a cluster's
+		// sops rules ("tuna-os/cluster:.sops.yaml").
+		GuardedPathsOwnerOnly []string `toml:"guarded_paths_owner_only"`
+		BudgetUSDDaily        float64  `toml:"budget_usd_daily"` // 0 = unlimited
+		MergeMethod           string   `toml:"merge_method"`
 		// PostReviews: "final" posts the reviewer's verdict once, when it
 		// approves or when the bead escalates; "all" posts every verdict.
 		PostReviews string `toml:"post_reviews"`
+		// ProbeAfter: a cooldown with more than this left gets a probe about
+		// hourly ("Reply with exactly: OK"); a success clears it. A Go
+		// duration, default "2h"; a huge value turns probing off.
+		ProbeAfter string `toml:"probe_after"`
 	} `toml:"governor"`
 
 	// Roles name agents in fallback order.
@@ -113,6 +134,15 @@ type Config struct {
 		Decision    string   `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
 		Covered     string   `toml:"covered_label"`    // re-triaged once no open PR covers it (default stage/040-covered-by-pr)
 		SkipLabels  []string `toml:"skip_labels"`
+		// BacklogPerTick: issues that already carry a stage label (from the
+		// full hive, or an agent) but have no hive-lite verdict, judged per
+		// intake tick, after new issues (default 2; below 0: none).
+		BacklogPerTick int `toml:"backlog_per_tick"`
+		// FocusRepos: repos whose backlog is judged first, in this order.
+		FocusRepos []string `toml:"focus_repos"`
+		// Decisions: the maintainer's project-wide decisions triage weighs
+		// (an issue resting on a dropped plan is obsolete), one line each.
+		Decisions []string `toml:"decisions"`
 	} `toml:"intake"`
 
 	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
@@ -204,6 +234,11 @@ type Agent struct {
 	// Fallback agents run only when every other agent of the role is
 	// cooling down or not set up (a free tier, say).
 	Fallback bool `toml:"fallback"`
+	// Family: the model family (claude, gemini, openai, meta, amazon, ...)
+	// for a guarded PR's review quorum, which needs approvals from distinct
+	// families. Empty: guessed from the name, model, command and provider
+	// (agentFamily); an agent whose family cannot be told is not counted.
+	Family string `toml:"family"`
 }
 
 // ready says whether an agent can run now, and if not, what is missing:
@@ -312,6 +347,9 @@ func (c *Config) defaults() {
 		f.BaseURL = "https://api.github.com"
 	}
 	f.BaseURL = strings.TrimRight(f.BaseURL, "/")
+	if f.PaCCheckPrefix == "" {
+		f.PaCCheckPrefix = defaultPaCPrefix
+	}
 	if f.GitURL == "" {
 		f.GitURL = "https://github.com"
 	}
@@ -348,6 +386,9 @@ func (c *Config) defaults() {
 	if g.RunTimeoutSec <= 0 {
 		g.RunTimeoutSec = 600
 	}
+	if g.ProbeAfter == "" {
+		g.ProbeAfter = "2h"
+	}
 	if g.IdleTimeoutSec == 0 {
 		g.IdleTimeoutSec = 120
 	}
@@ -359,6 +400,9 @@ func (c *Config) defaults() {
 	}
 	if g.MergeMethod == "" {
 		g.MergeMethod = "squash"
+	}
+	if g.GuardedReviews == 0 {
+		g.GuardedReviews = 2
 	}
 	if g.PostReviews == "" {
 		g.PostReviews = "final"
@@ -381,6 +425,9 @@ func (c *Config) defaults() {
 	}
 	if in.Parallel <= 0 {
 		in.Parallel = 2
+	}
+	if in.BacklogPerTick == 0 {
+		in.BacklogPerTick = 2
 	}
 	if in.Actionable == "" {
 		in.Actionable = "stage/010-actionable"
@@ -539,6 +586,14 @@ func (c *Config) validate() error {
 
 func (c *Config) runTimeout() time.Duration {
 	return time.Duration(c.Governor.RunTimeoutSec) * time.Second
+}
+
+// probeAfter is the cooldown length that earns a probe; a bad value is the default.
+func (c *Config) probeAfter() time.Duration {
+	if d, err := time.ParseDuration(c.Governor.ProbeAfter); err == nil && d > 0 {
+		return d
+	}
+	return 2 * time.Hour
 }
 
 func (c *Config) mode() string { return c.Governor.AutonomyMode }

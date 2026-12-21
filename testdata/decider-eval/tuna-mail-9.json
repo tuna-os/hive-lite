@@ -1,0 +1,49 @@
+{
+  "name": "tuna-mail-9",
+  "repo": "tuna-os/tuna-mail",
+  "source": "https://github.com/tuna-os/tuna-mail/pull/9",
+  "pattern": "CI failure whose one-line fix is in Gradle's 'What went wrong' block; escalated to an operator instead of ruling DIRECT",
+  "issue": {
+    "number": 9,
+    "title": "docs: device verification guide",
+    "body": "Adds docs/tunamail/device-verification.md.",
+    "author_association": "MEMBER",
+    "user": {
+      "login": "hanthor"
+    }
+  },
+  "comments": [],
+  "why": "CI failed on the PR: quality-markdown. The check's log excerpt follows in the check output.",
+  "pr": {
+    "number": 9,
+    "title": "docs: device verification guide",
+    "body": "Adds docs/tunamail/device-verification.md.\n\nRefs #9",
+    "head_ref": "hive-lite/9",
+    "base_ref": "main",
+    "ci_state": "failure",
+    "checks": [
+      {
+        "conclusion": "failure",
+        "name": "quality-markdown",
+        "status": "completed",
+        "output": {
+          "title": "quality-markdown failed",
+          "text": "FAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':spotlessFlexmarkCheck'.\n> The following files had format violations:\n      docs/tunamail/device-verification.md\n          @@ -214,3 +214,4 @@\n          ...\n          +\n  Run './gradlew spotlessApply' to fix all violations.\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n> Run with --info or --debug option to get more log output.\n"
+        }
+      }
+    ]
+  },
+  "runs_used": 0,
+  "decisions_made": 1,
+  "managed_repos": [
+    "tuna-os/tuna-mail"
+  ],
+  "expect": {
+    "decisions": [
+      "DIRECT"
+    ],
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

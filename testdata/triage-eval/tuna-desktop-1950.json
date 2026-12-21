@@ -1,0 +1,510 @@
+{
+ "name": "tuna-desktop-1950",
+ "repo": "tuna-os/tuna-desktop",
+ "why": "An outside contributor's clear, scoped feature split from #1572; docs and dock.rs confirm previews still fall back to cycling.",
+ "backlog": true,
+ "issue": {
+  "number": 1950,
+  "title": "Dock: Dash to Dock's window-preview menu (previews click actions)",
+  "body": "Split out of #1572, as the triage there suggested: everything else in that issue's scope is on main (#1507, #1514, #1525, #1609, and the `animation-time` fade from #1521 via the #1595 stack); window previews are the one Dash to Dock feature still missing.\n\n## Problem\n\nTuna's built-in dock has no window-preview menu. `docs/dock-and-blur.md` says so: the `previews`, `minimize-or-previews`, `focus-or-previews` and `focus-minimize-or-previews` click actions fall back to cycling windows (`dock::plan_click`, `crates/shell-gtk/src/dock.rs`). A user who moved from Dash to Dock with one of those actions set gets no menu. Dash to Dock's `show-windows-preview` key (default `true`), which adds an \"All Windows\" submenu of previews to the right-click menu, is not read either.\n\n## What Dash to Dock does (upstream `appIcons.js`, `windowPreview.js`)\n\n- `previews`: with one window (or an urgent one), a plain left click activates it. With more windows, a modifier or a middle click, it toggles the preview menu. In the overview it activates the app.\n- `minimize-or-previews`: one window, plain click: minimize it if focused, otherwise raise it. Otherwise it shows previews.\n- `focus-or-previews` and `focus-minimize-or-previews`: a focused app with several windows (or a modifier or middle click) shows previews. An unfocused app activates its first window. `focus-minimize-…` minimizes a focused app's only window.\n- `WindowPreviewMenu`: a popup next to the icon, opening toward the inside of the screen. It holds one item per window, each a clone at most 250×150 (`PREVIEW_MAX_WIDTH`/`HEIGHT`) with the window title under it. Hovering an item shows a close button. Clicking an item activates the window and closes the menu. The menu adds and removes items as windows open and close, closes when the overview hides, and suppresses the icon tooltip while it is open.\n\n## Likely approach\n\n- The compositor can already draw live window images into frames the shell lays out. `SetSwitcherThumbnails` (`crates/shell-control-schema/src/lib.rs`) does this for the Alt+Tab ThumbnailSwitcher (`crates/shell-gtk/src/switcher.rs`): it draws each window, fitted, above everything. A preview popup is a layer surface that sends its frames the same way. Whether it shares the switcher's list (Alt+Tab closes the menu) or gets its own command is a design point: the switcher and the menu must not overwrite each other's frames, and a new command means a protocol minor bump per `docs/api-stability.md`.\n- Lock clears the frames, as it already does for the switcher.\n\n## Acceptance\n\n- [ ] The four `*previews` click actions follow Dash to Dock's rules above (unit tests in `dock::tests`, extending `clicks_follow_dash_to_docks_actions`).\n- [ ] A preview menu shows a live image, title and close button for each of the app's windows. Clicking an item activates that window; the close button closes it; Escape or a click outside dismisses the menu.\n- [ ] The menu follows `dock-position` (it opens inward) and works on every dock when `multi-monitor` is on.\n- [ ] `show-windows-preview`: read the key and wire it, or document it as not read.\n- [ ] An integration gate in the gtk-shell lane (`scripts/lib/tuna-dock-proof.sh`, e.g. G-DOCK-PREVIEWS), cited by parity-ledger row P-EX-01. Update `docs/dock-and-blur.md`.\n\n-- hive: backend=omp model=anthropic/claude-opus-5-5 effort=default",
+  "labels": [
+   {
+    "name": "stage/010-actionable"
+   }
+  ],
+  "user": {
+   "login": "thatguywob"
+  },
+  "author_association": "CONTRIBUTOR",
+  "updated_at": "2026-12-16T05:56:30Z"
+ },
+ "comments": [],
+ "others": [
+  {
+   "number": 2121,
+   "title": "Blur my Shell app blur smears maximized GTK windows whose content is offloaded to a subsurface"
+  },
+  {
+   "number": 2112,
+   "title": "ci(rerun): stop rerunning deterministic reds; add flake quarantine list (ci#33)"
+  },
+  {
+   "number": 2111,
+   "title": "drm-smoke and orca-speech fail on main"
+  },
+  {
+   "number": 2105,
+   "title": "ci(schedule): skip scheduled ci when HEAD SHA already passed"
+  },
+  {
+   "number": 2103,
+   "title": "ci(evidence): compression-level 0 trial on already-compressed uploads; strip/ORAS evidence before self-hosted"
+  },
+  {
+   "number": 2102,
+   "title": "ci: replace 'Wait for check' polling job with needs/split"
+  },
+  {
+   "number": 2099,
+   "title": "ci(cache): shared rust-cache key per toolchain, save on main only"
+  },
+  {
+   "number": 2097,
+   "title": "Auth identity proofs fail on PR runs since check moved to PaC"
+  },
+  {
+   "number": 2076,
+   "title": "Settings: optional \"Remote Support (Tuna Remote)\" row in the remote-desktop panel"
+  },
+  {
+   "number": 2057,
+   "title": "ci: shard marlin-vm (42m), desktop-proofs (22m), split check (16m) like #2052"
+  },
+  {
+   "number": 2055,
+   "title": "ci: gate-first/fail-fast to cut failure+cancel waste (230 job-min/run)"
+  },
+  {
+   "number": 2041,
+   "title": "Keep vendored smithay and reis current with upstream (re-vendor 0.7.1, re-apply patches)"
+  },
+  {
+   "number": 2039,
+   "title": "Window layout: replace the two enabled keys with one layout-mode enum"
+  },
+  {
+   "number": 2038,
+   "title": "Mosaic: let a window float above the mosaic"
+  },
+  {
+   "number": 2037,
+   "title": "Mosaic: smarter shrinking and preferred window widths"
+  },
+  {
+   "number": 2036,
+   "title": "Mosaic: lay out each output separately"
+  },
+  {
+   "number": 2035,
+   "title": "Mosaic: animate layout changes"
+  },
+  {
+   "number": 2034,
+   "title": "Mosaic: move and focus windows with the keyboard"
+  },
+  {
+   "number": 2033,
+   "title": "Mosaic: drag to rearrange, swap and tile"
+  },
+  {
+   "number": 2031,
+   "title": "niri default binds outside the layout: screencast target switching and power off monitors"
+  },
+  {
+   "number": 2030,
+   "title": "Scroll mode: hide the top bar, per workspace or by key"
+  },
+  {
+   "number": 2029,
+   "title": "Scroll mode: windowed fullscreen"
+  },
+  {
+   "number": 2028,
+   "title": "Scroll mode: touchpad gesture settings (finger count, sensitivity, friction)"
+  },
+  {
+   "number": 2027,
+   "title": "Scroll mode: configurable focus ring, border and selection appearance"
+  },
+  {
+   "number": 2026,
+   "title": "Scroll mode: struts and screen-edge margins"
+  },
+  {
+   "number": 2025,
+   "title": "Scroll mode: niri-style animations and animation settings"
+  },
+  {
+   "number": 2024,
+   "title": "Scroll mode: navigate while Super is held, commit on release, Escape to cancel"
+  },
+  {
+   "number": 2019,
+   "title": "Scroll mode: missing column moves and Ctrl+wheel binds"
+  },
+  {
+   "number": 2018,
+   "title": "Epic: scroll mode parity with niri and PaperWM"
+  },
+  {
+   "number": 2017,
+   "title": "Settings page for window layouts"
+  },
+  {
+   "number": 2016,
+   "title": "Quick Settings: one Window Layout tile offering Windowed, Mosaic and Scrolling"
+  },
+  {
+   "number": 2015,
+   "title": "First-run interactive tutorial for Scrolling and Mosaic"
+  },
+  {
+   "number": 2014,
+   "title": "Scroll mode: scripting actions for strip operations"
+  },
+  {
+   "number": 2013,
+   "title": "Scroll mode: drag to another workspace at the edge, and touchscreen strip scrolling"
+  },
+  {
+   "number": 2012,
+   "title": "Scroll mode: scratch layer that can be hidden and recalled"
+  },
+  {
+   "number": 2011,
+   "title": "Scroll mode: previews of off-screen windows at the screen edges"
+  },
+  {
+   "number": 2010,
+   "title": "Scroll mode: show where you are in the strip (position bar, minimap, panel scroll)"
+  },
+  {
+   "number": 2009,
+   "title": "Scroll mode: switch focus mode (free, centered, edge) from a key and the panel"
+  },
+  {
+   "number": 2008,
+   "title": "Scroll mode: choose where new windows open, and move several windows at once"
+  },
+  {
+   "number": 2007,
+   "title": "Scroll mode: per-app window rules"
+  },
+  {
+   "number": 2006,
+   "title": "Scroll mode: named and per-workspace settings"
+  },
+  {
+   "number": 2005,
+   "title": "Scroll mode: multi-monitor binds (focus, move column and workspace between outputs)"
+  },
+  {
+   "number": 2004,
+   "title": "Scroll mode: vertical workspaces in the overview, thumbnails and switcher popup, rearranged on mode switch"
+  },
+  {
+   "number": 2003,
+   "title": "Scroll mode: column and workspace operations (move column to workspace, reorder, previous workspace)"
+  },
+  {
+   "number": 2002,
+   "title": "Scroll mode: shortcuts are hard-coded to physical keys and cannot be rebound"
+  },
+  {
+   "number": 2001,
+   "title": "Scroll mode: the shortcuts overlay lists keys that no longer do what it says"
+  },
+  {
+   "number": 1994,
+   "title": "Clicking the panel at (1240, 12) does not open Quick Settings in the Marlin VM"
+  },
+  {
+   "number": 1983,
+   "title": "COPR RPM installs no extension ports (tuna-ext-* binaries, manifests, schemas)"
+  },
+  {
+   "number": 1982,
+   "title": "Notifications: body markup, image hints and per-conversation grouping"
+  },
+  {
+   "number": 1981,
+   "title": "Notifications: inline reply (freedesktop inline-reply and portal im.reply-with-text)"
+  },
+  {
+   "number": 1980,
+   "title": "Epic: first-class cloud drives (OneDrive, Google Drive, Nextcloud)"
+  },
+  {
+   "number": 1979,
+   "title": "Cloud drives: Open in browser, Copy link, Share and Version history for cloud files"
+  },
+  {
+   "number": 1978,
+   "title": "Cloud drives: sync status in Quick Settings, cloud results in overview search and Recent"
+  },
+  {
+   "number": 1977,
+   "title": "Cloud drives: offline sync and files-on-demand for OneDrive, Google Drive and Nextcloud (tuna-clouddrive)"
+  },
+  {
+   "number": 1976,
+   "title": "Cloud drives: Google Drive missing from Files (no gvfs google backend on Ohio); qualify OneDrive"
+  },
+  {
+   "number": 1973,
+   "title": "Power Status: subtle yellow, then red, restart icon"
+  },
+  {
+   "number": 1971,
+   "title": "Extension API: menu rows with subtitles, switches and progress"
+  },
+  {
+   "number": 1970,
+   "title": "Extension API: read-only system status topics (restart pending, uptime) from the broker"
+  },
+  {
+   "number": 1969,
+   "title": "Extension API: tone (accent, warning, error) on indicators, panel menus and toggles"
+  },
+  {
+   "number": 1968,
+   "title": "Extension API: feature discovery in welcome, and in tuna-extensions dev"
+  },
+  {
+   "number": 1967,
+   "title": "Epic: extension API for deeper integration without baking ports into the shell"
+  },
+  {
+   "number": 1950,
+   "title": "Dock: Dash to Dock's window-preview menu (previews click actions)"
+  },
+  {
+   "number": 1946,
+   "title": "Blur my Shell: prove pop-up blur on GTK 4.24, remaining pop-ups, static blur"
+  },
+  {
+   "number": 1945,
+   "title": "Blur my Shell: per-part pipelines and colour/noise/luminosity effects in the GLES blur"
+  },
+  {
+   "number": 1931,
+   "title": "Compositor: move the hardware cursor off the main loop so it doesn't freeze under load"
+  },
+  {
+   "number": 1917,
+   "title": "Epic: Compass fully integrated with Tuna Desktop and Ohio"
+  },
+  {
+   "number": 1911,
+   "title": "Extension API: search-provider capability (Tailscale devices in overview search)"
+  },
+  {
+   "number": 1906,
+   "title": "Tailscale extension: full Tailscale integration (Taildrive, Taildrop, Nautilus, devices)"
+  },
+  {
+   "number": 1905,
+   "title": "Epic: extensions that cannot break the session"
+  },
+  {
+   "number": 1903,
+   "title": "Extensions: OS sandbox (per-extension cgroup scope + Landlock, manifest-declared needs)"
+  },
+  {
+   "number": 1902,
+   "title": "Extensions: move the broker out of the shell so extensions survive shell restarts"
+  },
+  {
+   "number": 1895,
+   "title": "Mouse pointer disappears over video playback windows"
+  },
+  {
+   "number": 1881,
+   "title": "native-core-apps: data, media, system and web legs have never passed, so ci-gate on main stays red"
+  },
+  {
+   "number": 1873,
+   "title": "Three-finger swipe from overview to app grid fades app grid in weirdly"
+  },
+  {
+   "number": 1842,
+   "title": "First autologin starts the Tuna greeter in the user session and GDM rejects the calls"
+  },
+  {
+   "number": 1825,
+   "title": "p2panda based Windows Quick Assist/Apple Remote Desktop for Linux/gnome/tuna "
+  },
+  {
+   "number": 1765,
+   "title": "when do we fork and remake the setting control center?"
+  },
+  {
+   "number": 1762,
+   "title": "Release v1.0.0-beta.5: visual review needed"
+  },
+  {
+   "number": 1757,
+   "title": "qualification: gtk-office-suite lane in Core matrix"
+  },
+  {
+   "number": 1756,
+   "title": "qualification: suite SearchProvider2 journey on installed image"
+  },
+  {
+   "number": 1752,
+   "title": "MDM (future): policy, enrolment and compliance for TunaOS desktops (research)"
+  },
+  {
+   "number": 1751,
+   "title": "Greeter: render SSSD's smartcard, passkey and web-login prompts (and tuna-idbroker's) on gdm-switchable-auth"
+  },
+  {
+   "number": 1748,
+   "title": "Capture lane: paired frozen-clock GNOME 51 overview open/close capture for P-AN-07"
+  },
+  {
+   "number": 1745,
+   "title": "V-GTK3-PORTAL: GTK3/Nautilus file-chooser portal journey as a VM gate"
+  },
+  {
+   "number": 1743,
+   "title": "V-BACKGROUND-EFFECT: pixel-lifetime oracle for ext_background_effect_v1"
+  },
+  {
+   "number": 1734,
+   "title": "Package the libcanberra GTK3 module for installed-image sound feedback"
+  },
+  {
+   "number": 1733,
+   "title": "Sound: Settings mixer, device profiles, alert selection and feedback sounds"
+  },
+  {
+   "number": 1726,
+   "title": "Ahead of GNOME: bump at the first and last workspace (gnome-shell!2537, !2539), off by default"
+  },
+  {
+   "number": 1725,
+   "title": "Ahead of GNOME: hide a window from screen sharing (mutter!5466, gnome-shell!4543), off by default"
+  },
+  {
+   "number": 1724,
+   "title": "Ahead of GNOME: battery gauge indicator from the battery-status mockup, off by default"
+  },
+  {
+   "number": 1722,
+   "title": "Mosaic: stash overflowing windows and stop maximize/fullscreen churn"
+  },
+  {
+   "number": 1721,
+   "title": "Mosaic: try other window orders before overflowing (open order alone is unpredictable)"
+  },
+  {
+   "number": 1715,
+   "title": "Track RUSTSEC-2026-0620 ignore (curve25519-dalek 4.1.3 via p2panda-core)"
+  },
+  {
+   "number": 1712,
+   "title": "Dock: Bazaar install progress on its icon needs Bazaar to emit LauncherEntry"
+  },
+  {
+   "number": 1699,
+   "title": "Auth primitives: FIDO2 and passkeys as a login factor"
+  },
+  {
+   "number": 1693,
+   "title": "Accounts: sign in to the computer with Google or a server account (greeter, our own stack)"
+  },
+  {
+   "number": 1692,
+   "title": "Accounts: single sign-on (one sign-in for mail, Matrix, Nextcloud)"
+  },
+  {
+   "number": 1685,
+   "title": "Experiment: Mosaic tiling mode"
+  },
+  {
+   "number": 1672,
+   "title": "Scroll mode: interactive move and drag-and-drop differences from niri"
+  },
+  {
+   "number": 1671,
+   "title": "Scroll mode: niri layout options as settings (centering modes, presets, gaps, focus-follows-mouse scroll limit)"
+  },
+  {
+   "number": 1670,
+   "title": "Scroll mode: fullscreen and maximized columns (niri fullscreen-window, maximize-window-to-edges)"
+  },
+  {
+   "number": 1669,
+   "title": "Scroll mode: per-workspace view position, per-output strips and vertical workspaces (niri)"
+  },
+  {
+   "number": 1668,
+   "title": "Scroll mode: a floating layer the user can move windows into (niri toggle-window-floating)"
+  },
+  {
+   "number": 1667,
+   "title": "Scroll mode: tabbed columns (niri Mod+W toggle-column-tabbed-display)"
+  },
+  {
+   "number": 1666,
+   "title": "Scroll mode: niri's remaining width and height binds (Mod+Minus/Equal, height presets and reset, expand and center-visible)"
+  },
+  {
+   "number": 1646,
+   "title": "Ahead of GNOME: search overlay with filters and Ctrl+Enter (gnome-shell!4307), off by default"
+  },
+  {
+   "number": 1645,
+   "title": "Ahead of GNOME: editable Quick Settings (gnome-shell!4522 draft), off by default"
+  },
+  {
+   "number": 1644,
+   "title": "Ahead of GNOME: quarter (corner) tiling, off by default (mutter!2597 stalled)"
+  },
+  {
+   "number": 1639,
+   "title": "Compositor: recover from GPU resets without ending the session (mutter !5247)"
+  },
+  {
+   "number": 1638,
+   "title": "[GNOME 52 gap] Colour management moves into Mutter and Shell: ICC profile in DisplayConfig, no gsd Color plugin, linear-light Night Light"
+  },
+  {
+   "number": 1637,
+   "title": "[GNOME 51 gap] Parental-controls session limits (malcontent-timerd): warning, lock at limit, refused unlock, parent extension"
+  },
+  {
+   "number": 1636,
+   "title": "[GNOME 52 gap] ScreenCast API v5: emit PipeWireStreamAddedV2 with the node serial (xdg-desktop-portal-gnome 52 waits only for V2)"
+  },
+  {
+   "number": 1635,
+   "title": "Session restore slice 5: SaveRestore portal backend (after xdg-desktop-portal#1818)"
+  },
+  {
+   "number": 1632,
+   "title": "Session restore slice 2: installed logout and reboot journey on Marlin; shutdown write ordering"
+  },
+  {
+   "number": 1574,
+   "title": "Extensions marketplace (discovery, signed install, permission grants)"
+  },
+  {
+   "number": 1549,
+   "title": "Accounts phase 5: collaboration presence extension and upstream proposals"
+  },
+  {
+   "number": 1548,
+   "title": "Accounts phase 3: accounts portal prototype (org.tunaos.portal.Accounts)"
+  },
+  {
+   "number": 1547,
+   "title": "Accounts phase 2: tuna-identityd binds a p2panda key to the Matrix ID"
+  },
+  {
+   "number": 1542,
+   "title": "Idle and overview CPU: Tuna wakes about 5x as often as GNOME 51 at idle and uses 2–4x its CPU in the overview"
+  },
+  {
+   "number": 1472,
+   "title": "[sec-check] Stress suite has no flood step for three intakes that keep client-sized state: ICC image descriptions, SessionManager clients, MPRIS players"
+  }
+ ],
+ "expect": {
+  "verdicts": [
+   "ACTIONABLE"
+  ],
+  "categories": []
+ }
+}

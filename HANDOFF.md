@@ -1,4 +1,4 @@
-> **Moved 2026-12-19:** hive-lite lives in **tuna-os/hive-lite** (`main`; crux vendored at `crux/`), worked on by hive-lite itself. Local clone: `~/dev/tuna-os/hive-lite-repo`. The old `tuna-os/hive` branch `feat/hive-lite` is frozen and holds the history up to ee6564309. Guarded paths (`governor.guarded_paths`) go to James's queue.
+> **Moved 2026-12-19:** hive-lite lives in **tuna-os/hive-lite** (`main`; crux vendored at `crux/`), worked on by hive-lite itself. Local clone: `~/dev/tuna-os/hive-lite-repo`. The old `tuna-os/hive` branch `feat/hive-lite` is frozen and holds the history up to ee6564309. Guarded paths (`governor.guarded_paths`) merge by review quorum (`quorum.go`); `guarded_paths_owner_only` go to James's queue.
 
 # hive-lite handoff
 
@@ -79,6 +79,7 @@ triage = true
 scan_hours = 24
 ```
 
+- **Backlog** (2026-12-20, James: "intake all issues and identify if they are good or bad, dropping bad ones"): staged issues with no hive-lite verdict are judged once, `backlog_per_tick = 2`, `focus_repos = ["tuna-os/tuna-desktop", "tuna-os/tunaos"]` first. Bad ones close with category (a)-(e) (`hive-lite status` counts them per repo). Spot-check backlog closes in the spoke logs (`triage (backlog)`).
 - **Triage** takes issues with no stage label, stale `stage/040-covered-by-pr` issues and answered `stage/045-needs-decision` issues. Each gets a verdict: ACTIONABLE (with a "Done when"), NEEDS_DECISION (asked once), CLOSE (evidence checked) or SKIP. Verdicts are in SQLite (`triage` table).
 - **Scan** runs on a repo with fewer than 5 actionable issues, once a day, and files up to 3 findings as `stage/010-actionable`. Each finding is filed once, tracked in the `findings` table.
 - `hive-lite status` shows the 24-hour counts.
@@ -181,7 +182,7 @@ If the pilot proves out, hive-lite's sessions could move to it later. That would
 ## Deploys and CI (2026-12-19 13:35)
 
 - **Deploys are automatic again.** `hive-lite-deploy.timer` builds `main` and restarts school. `hive-lite-deploy-reef.timer` (`~/.local/share/hive-lite/deploy-reef.sh`) builds the reef image from the deployed binary, imports it, rolls `deploy/hive-lite-reef` and rolls back if the rollout fails. A change reaches both spokes within about 10 minutes of merging.
-- **CI is Pipelines-as-Code on the cluster ("PaC first", James 2026-12-19).** `.tekton/pull-request.yaml` runs gofmt, vet, the race suite and the hive-mcp tests in namespace `pac-tuna-os`. `main` requires the check "Pipelines as Code CI / hive-lite-test" (app `konflux-utah`, 6177391); `.github/workflows/ci.yml` is a manual fallback only. `OWNERS` lists the hive-lite bots so PaC runs their PRs without `/ok-to-test`. Re-run a check with a `/retest` comment.
+- **CI is GitHub Actions again (hybrid CI, James 2026-12-21).** `.github/workflows/ci.yml` runs gofmt, vet, the race suite and the hive-mcp tests on `pull_request` and pushes to `main`; `main` requires its job `hive-lite-test` (GitHub Actions). The PaC pipeline `.tekton/pull-request.yaml` (2026-12-19 to 2026-12-21) was removed: on the contended cluster the suite queued and hit its 25-minute timeout. `OWNERS` lists the hive-lite bots so PaC runs their PRs without `/ok-to-test`. Re-run a check with a `/retest` comment.
 - **Roles applied 2026-12-19 12:25:** `[roles] in_order = ["worker", "reviewer"]`, worker and reviewer lists starting claude-b, agy-gemini, muse-spark, muse-ember (James: "Claude b should fallback to Gemini then muse"), and `[contribute] public_url` on both spokes. reef's config lives in the Secret `hive-lite-reef-files`; keep `~/.config/hive-lite/reef/hive.toml` in step for `cutover-reef.sh to-host`.
 - **Cluster:** bihar joined karnataka's k3s as an agent node (hanthor/dotfiles `home-k3s/bihar/README.md`). It is tainted `tuna-os/slow-link`; Tekton pods tolerate it and prefer it. All nodes pull images through the zot cache on bihar. hive-lite's session Jobs stay on karnataka (`[sandbox.kube] node`).
 
