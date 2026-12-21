@@ -2108,6 +2108,104 @@ func TestWorktreeSurvivesMirrorRefresh(t *testing.T) {
 	}
 }
 
+func TestConflictRoundAcceptsOursWhenTreeMatchesBranch(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	ctx := context.Background()
+
+	branchDir := filepath.Join(t.TempDir(), "branch")
+	sh(t, filepath.Dir(branchDir), "git", "clone", "-q", r.remote, branchDir)
+	if err := os.WriteFile(filepath.Join(branchDir, "README.md"), []byte("branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, branchDir, "git", "add", "README.md")
+	sh(t, branchDir, "git", "-c", "user.name=b", "-c", "user.email=b@b", "commit", "-qm", "branch change")
+	sh(t, branchDir, "git", "push", "-q", "origin", "HEAD:refs/heads/feature")
+
+	baseDir := filepath.Join(t.TempDir(), "base")
+	sh(t, filepath.Dir(baseDir), "git", "clone", "-q", r.remote, baseDir)
+	if err := os.WriteFile(filepath.Join(baseDir, "README.md"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, baseDir, "git", "add", "README.md")
+	sh(t, baseDir, "git", "-c", "user.name=b", "-c", "user.email=b@b", "commit", "-qm", "base change")
+	sh(t, baseDir, "git", "push", "-q", "origin", "main")
+	mainTip := strings.TrimSpace(sh(t, baseDir, "git", "rev-parse", "HEAD"))
+
+	aborted, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "aborted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aborted.Remove()
+	if _, err := aborted.MergeIn(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.roles.git.run(ctx, aborted.Dir, "merge", "--abort"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aborted.Accept(ctx, nil); err == nil {
+		t.Fatal("Accept after aborting the merge succeeded")
+	}
+	if got := aborted.Head(ctx); got != aborted.Base {
+		t.Fatalf("HEAD moved after aborted merge: %q, want %q", got, aborted.Base)
+	}
+
+	plain, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Remove()
+	if _, err := plain.Accept(ctx, nil); !errors.Is(err, errNoChange) {
+		t.Fatalf("outside merge, empty change error = %v, want %v", err, errNoChange)
+	}
+
+	wt, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wt.Remove()
+	conflicts, err := wt.MergeIn(ctx, "main")
+	if err != nil || len(conflicts) != 1 || conflicts[0] != "README.md" {
+		t.Fatalf("MergeIn = %v, %v; want README.md conflict", conflicts, err)
+	}
+
+	marked, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "markers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer marked.Remove()
+	if _, err := marked.MergeIn(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := marked.Accept(ctx, nil); err == nil || !strings.Contains(err.Error(), "conflict markers left in: README.md") {
+		t.Fatalf("Accept with unresolved markers = %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wt.Dir, "README.md"), []byte("branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.roles.git.run(ctx, wt.Dir, "add", "README.md"); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := r.a.roles.git.run(ctx, wt.Dir, "write-tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTree := strings.TrimSpace(sh(t, wt.Dir, "git", "rev-parse", wt.Base+"^{tree}"))
+	if strings.TrimSpace(tree) != baseTree {
+		t.Fatalf("resolved tree %s differs from branch tree %s", strings.TrimSpace(tree), baseTree)
+	}
+	if _, err := wt.Accept(ctx, nil); err != nil {
+		t.Fatalf("Accept branch-side resolution: %v", err)
+	}
+	if err := wt.Commit(ctx, "merge base"); err != nil {
+		t.Fatal(err)
+	}
+	gotParents := strings.Fields(sh(t, wt.Dir, "git", "log", "-1", "--format=%P", "HEAD"))
+	if len(gotParents) != 2 || gotParents[0] != wt.Base || gotParents[1] != mainTip {
+		t.Fatalf("merge parents = %v, want %s %s", gotParents, wt.Base, mainTip)
+	}
+}
+
 // A decider that is out of usage waits for it and keeps all its rulings.
 func TestDeciderWaitsOutUsageLimit(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_FAIL=boom"))
