@@ -6938,3 +6938,34 @@ func TestProbeSkipsShortCooldown(t *testing.T) {
 		t.Fatal("a short cooldown was probed")
 	}
 }
+
+// GitHub refuses a merge over a required check while a newer run of the same
+// name (another workflow's job, a re-run) is skipped or successful: the
+// refusal is believed. installer#638 retried its merge 6 times and #625 5
+// times on 2026-12-21 over a failed "Unit Tests (no display)" with a newer
+// skipped twin; escape-hatch#487 7 times over a cancelled "e2e-proof-gate"
+// with a newer successful twin.
+func TestRefusedCheckRunsBelieveGitHubOverNewerTwins(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.checkRuns = map[string][]CheckRun{
+		"a": {
+			{ID: 1, Name: "Unit Tests (no display)", Status: "completed", Conclusion: "failure"},
+			{ID: 2, Name: "Unit Tests (no display)", Status: "completed", Conclusion: "skipped"},
+		},
+		"b": {
+			{ID: 1, Name: "e2e-proof-gate", Status: "completed", Conclusion: "cancelled"},
+			{ID: 2, Name: "e2e-proof-gate", Status: "completed", Conclusion: "success"},
+		},
+		"c": {
+			{ID: 1, Name: "test", Status: "completed", Conclusion: "cancelled"},
+			{ID: 2, Name: "test", Status: "completed", Conclusion: "failure"},
+		},
+	}
+	ctx := context.Background()
+	for sha, want := range map[string]string{"a": "failure", "b": "cancelled", "c": "failure"} {
+		failed, pending, err := r.a.gov.refusedCheckRuns(ctx, "o/r", sha, []string{"Unit Tests (no display)", "e2e-proof-gate", "test"})
+		if err != nil || pending || len(failed) != 1 || failed[0].Conclusion != want {
+			t.Errorf("%s: failed %+v pending %v err %v, want one %s", sha, failed, pending, err, want)
+		}
+	}
+}

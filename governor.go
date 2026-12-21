@@ -931,15 +931,36 @@ func (g *Governor) refusedCheckRuns(ctx context.Context, repo, sha string, names
 	for _, n := range names {
 		want[n] = true
 	}
-	for _, c := range latestRuns(runs) {
+	// GitHub named these checks as failing, so believe it: every run of the
+	// name counts, not only the newest. A newer skipped or successful run of
+	// the same name (another workflow's job, a re-run) does not clear the
+	// refusal: installer#638 and #625 had a newer skipped "Unit Tests (no
+	// display)" beside the failed one, escape-hatch#487 a newer successful
+	// "e2e-proof-gate" beside a cancelled one, and each retried the merge
+	// every tick instead of getting a fix round or a re-run.
+	seen := map[string]bool{}
+	for _, c := range runs {
 		if !want[c.Name] {
 			continue
 		}
 		switch {
 		case c.Status != "completed":
 			pending = true
-		case c.Conclusion == "failure" || c.Conclusion == "timed_out" || c.Conclusion == "cancelled":
+		case (c.Conclusion == "failure" || c.Conclusion == "timed_out" || c.Conclusion == "cancelled") && !seen[c.Name]:
+			seen[c.Name] = true
 			failed = append(failed, c)
+		}
+	}
+	// a real failure wins over a cancellation of the same name
+	for i, c := range failed {
+		if c.Conclusion != "cancelled" {
+			continue
+		}
+		for _, r := range runs {
+			if r.Name == c.Name && r.Status == "completed" && (r.Conclusion == "failure" || r.Conclusion == "timed_out") {
+				failed[i] = r
+				break
+			}
 		}
 	}
 	return failed, pending, nil
