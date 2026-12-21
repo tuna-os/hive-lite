@@ -5409,6 +5409,127 @@ engine = "local"
 	}
 }
 
+func TestAgentMaxParallelConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hive.toml")
+	config := `[forge]
+repos = ["o/r"]
+token_env = "TOKEN"
+
+[roles]
+worker = ["pilot"]
+
+[agents.pilot]
+backend = "process"
+cmd = ["jcode-run", "--provider", "claude"]
+max_parallel = 2
+
+[sandbox]
+engine = "local"
+`
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if c.Agents["pilot"] == nil {
+		t.Fatal("configured pilot agent was not loaded")
+	}
+	if got := c.Agents["pilot"].MaxParallel; got != 2 {
+		t.Fatalf("agent max_parallel = %d, want 2", got)
+	}
+
+	config = strings.Replace(config, "max_parallel = 2", "max_parallel = -1", 1)
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "max_parallel") {
+		t.Fatalf("negative agents.pilot.max_parallel error = %v, want validation error", err)
+	}
+}
+
+func TestAgentMaxParallelLimitsConcurrentRuns(t *testing.T) {
+	r := &Roles{}
+	a := &Agent{Name: "pilot", MaxParallel: 1}
+	releaseFirst, err := r.acquireAgentSlot(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acquired := make(chan struct{})
+	go func() {
+		release, err := r.acquireAgentSlot(context.Background(), a)
+		if err == nil {
+			defer release()
+			close(acquired)
+		}
+	}()
+	select {
+	case <-acquired:
+		t.Fatal("second run acquired the slot while the first run held it")
+	case <-time.After(25 * time.Millisecond):
+	}
+	releaseFirst()
+	select {
+	case <-acquired:
+	case <-time.After(time.Second):
+		t.Fatal("second run did not acquire the slot after release")
+	}
+}
+
+func TestAgentMaxParallelZeroIsUnlimited(t *testing.T) {
+	r := &Roles{}
+	a := &Agent{Name: "pilot"}
+	releaseFirst, err := r.acquireAgentSlot(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseFirst()
+	releaseSecond, err := r.acquireAgentSlot(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseSecond()
+}
+
+func TestAgentMaxParallelTryAcquireSkipsBusyAgent(t *testing.T) {
+	r := &Roles{}
+	busy := &Agent{Name: "busy", MaxParallel: 1}
+	releaseBusy, ok := r.tryAcquireAgentSlot(busy)
+	if !ok {
+		t.Fatal("first run did not acquire the slot")
+	}
+	defer releaseBusy()
+
+	if _, ok := r.tryAcquireAgentSlot(busy); ok {
+		t.Fatal("second run acquired a full agent slot")
+	}
+	releaseFree, ok := r.tryAcquireAgentSlot(&Agent{Name: "free", MaxParallel: 1})
+	if !ok {
+		t.Fatal("busy agent prevented acquiring another agent's slot")
+	}
+	releaseFree()
+}
+
+func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
+	c, err := loadConfig("deploy/hive.toml.reef")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if len(c.Agents) != 2 || c.Agents["claude"] == nil || c.Agents["opus"] == nil {
+		t.Fatalf("reef agents changed: %v", c.Agents)
+	}
+	if c.Agents["claude"].MaxParallel != 0 || c.Agents["opus"].MaxParallel != 0 {
+		t.Fatalf("reef existing agent caps changed: claude=%d opus=%d", c.Agents["claude"].MaxParallel, c.Agents["opus"].MaxParallel)
+	}
+	if strings.Join(c.Roles.Worker, ",") != "claude" ||
+		strings.Join(c.Roles.Reviewer, ",") != "claude" ||
+		strings.Join(c.Roles.Decider, ",") != "opus" {
+		t.Fatalf("reef roles changed: worker=%v reviewer=%v decider=%v", c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider)
+	}
+}
+
 // At MaxRetries tries, only the reviewer's own failure count parks the item:
 // a restart, usage limit or merge-gate note in LastError must not.
 func TestReviewParkOnlyOnRepeatedReviewFailures(t *testing.T) {

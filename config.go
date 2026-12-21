@@ -231,6 +231,8 @@ type Agent struct {
 	// run's private HOME: the login of a CLI that holds its own credentials
 	// and cannot go through the proxy (agy). The agent can read them.
 	HomeFiles []string `toml:"home_files"`
+	// MaxParallel caps concurrent runs for this agent; zero means unlimited.
+	MaxParallel int `toml:"max_parallel"`
 	// Fallback agents run only when every other agent of the role is
 	// cooling down or not set up (a free tier, say).
 	Fallback bool `toml:"fallback"`
@@ -540,6 +542,11 @@ func (c *Config) validate() error {
 	}
 	if len(c.Roles.Worker) == 0 {
 		return fmt.Errorf("roles.worker is empty")
+	}
+	for n, a := range c.Agents {
+		if a.MaxParallel < 0 {
+			return fmt.Errorf("agents.%s.max_parallel %d: must be >= 0 (0 means unlimited)", n, a.MaxParallel)
+		}
 	}
 	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner) {
 		a := c.Agents[n]
