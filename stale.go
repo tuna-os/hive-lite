@@ -107,7 +107,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 			continue
 		}
 		b, err := g.store.Ensure(repo, issue, is.Title, is.HTMLURL)
-		if err != nil || g.running(b.ID) || (b.PR != 0 && all[b.PR] != nil) || (g.contrib != nil && g.store.Leased(b.ID)) {
+		if err != nil || g.running(b.ID) || (b.PR != 0 && all[b.PR] != nil) || (g.contrib != nil && g.store.Leased(b.ID)) || g.store.bundleState(b.ID) == "open" {
 			continue
 		}
 		days := int(now.Sub(p.UpdatedAt).Hours() / 24)

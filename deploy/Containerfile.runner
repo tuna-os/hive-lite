@@ -43,7 +43,7 @@ RUN dnf -y install --setopt=install_weak_deps=False \
 
 # Agent CLIs, at the versions the hives' contributor image runs.
 RUN npm install -g --no-fund --no-audit \
-        @anthropic-ai/claude-code@2.1.326 \
+        @anthropic-ai/claude-code@2.1.354 \
         @openai/codex@0.169.0 \
         @earendil-works/pi-coding-agent@1.5.0 \
         @github/copilot@1.0.129 \

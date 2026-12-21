@@ -196,12 +196,23 @@ disable the jcode agents and restore the prior pi lane configuration.
 - The worker writes the failing test before the fix (red, then green), names it in the PR, and runs the repo's static analysis on what it changes.
 - The reviewer proves red-green by reverting the non-test part of the diff and running the new test. It requests changes when no test fails without the fix.
 
+**Few pushes.** Every push to a PR runs its repo's full CI, so a round is made to count:
+- A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
+- A fix round for a review fixes every point and the other cases of the same kind in the PR.
+- A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update.
+
 **Pause.** `hive-lite pause merge|close|all [why]` stops that class of write until `hive-lite resume`. While merges are paused, approved PRs wait. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal for a person. The pause is kept in SQLite, so only a person lifts it; a restart does not. The status view shows it.
 
 **Backpressure.** Three rules keep a full repo from backing up the pipeline:
 - **Admission:** a repo takes at most `max_queued` issues that have not started (default `max_open_prs` + 2). `max_open_prs_repo = { "owner/name" = N }` gives one repo its own PR cap, and that repo then queues N + 2. Further labelled issues wait on the forge, outside the pipeline, and the status page counts them ("N waiting for a queue slot").
 - **Parked PRs resume:** a parked PR still holds one of its repo's PR slots. If it was parked only because the merge gate could not pass (red CI after the fix rounds, or no CI), hive-lite rechecks it every 10 minutes. Once its required checks pass, hive-lite removes `needs-human`, says so on the issue, and the PR goes back for review and the merge gate. A PR parked for a person's decision stays parked. The status page says when a repo drains because its slots wait on a person.
 - **Only worked repos are counted:** the chart counts only the repos in `forge.repos`. Beads of a held repo are frozen where they were, so they are listed apart instead of showing as a clog.
+
+**Bundles** (off by default). Every PR runs its repo's full CI, however small it is. `[governor] bundle_max_repo = { "owner/name" = 3 }` lets a worker dispatched on a small issue take up to two related small ones from the same repo into its PR, which then closes them all (`bundle.go`).
+- **Which issues:** plain code picks them from the repo's queued issues. Small means at most 1,500 bytes of text and three checkboxes. Related means a shared file or directory, the same title scope (`fix(kde): ...`), or a shared area label plus a distinctive title word. A feature (`enhancement`, `feat:`), an issue about security, credentials, CI or a guarded path, one an open PR names, and one that failed or was ruled on before, is worked alone.
+- **One bead drives.** The lead's bead takes the PR through CI, review and merge; the others show the same PR and nothing else moves them. The worker can leave an issue out (`not_done`): the PR then does not close it and it is queued again.
+- **Trouble splits it.** Where a single PR would be parked or go to the decider (`max_retries` fix rounds, no change, a guarded path in the diff), and when a person holds, parks or closes one of its issues, hive-lite closes the shared PR and queues each issue afresh. Those issues are never bundled again.
+- **Counting:** merged PRs per hour falls when issues share PRs. The log says `bundle merged: PR #N closes 3 of 3 issues (...)`, so count issues from that.
 
 ## Measured (karnataka, 2026-12-16)
 
