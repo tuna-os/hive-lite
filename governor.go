@@ -1122,17 +1122,15 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			unpark()
 			b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
 			b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
+			if err := g.prepareDraftPRForMerge(ctx, b, pr, d.KeepOpen); err != nil {
+				return fmt.Errorf("prepare draft PR for merge: %w", err)
+			}
 			if ci.State != "success" {
 				b.Stage = StPROpen // the merge gate merges it once CI is green
 				return nil
 			}
 			if g.store.Paused("merge") {
 				b.Stage, b.LastError = StMergeReady, "merges are paused"
-				return nil
-			}
-			if err := g.prepareDraftPRForMerge(ctx, b, pr); err != nil {
-				b.Stage, b.LastError = StMergeReady, "prepare draft PR for merge: "+err.Error()
-				b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
 				return nil
 			}
 			if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
@@ -1163,6 +1161,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
 		statusBody = body
 		unpark()
+		if err := g.prepareDraftPRForMerge(ctx, b, pr, d.KeepOpen); err != nil {
+			return fmt.Errorf("prepare draft PR for merge: %w", err)
+		}
 		if ci.State == "pending" {
 			b.Stage = StPROpen // the merge gate merges it once CI is green
 			return nil
@@ -1170,11 +1171,6 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if g.store.Paused("merge") {
 			// approved and recorded; the merge gate merges it after resume
 			b.Stage, b.LastError = StMergeReady, "merges are paused"
-			return nil
-		}
-		if err := g.prepareDraftPRForMerge(ctx, b, pr); err != nil {
-			b.Stage, b.LastError = StMergeReady, "prepare draft PR for merge: "+err.Error()
-			b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
 			return nil
 		}
 		// green, or a repo with no CI at all: the ruling is the gate
@@ -1802,6 +1798,9 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if err != nil || p.State != "open" || p.Head.SHA != b.HeadSHA || hasHold(g.cfg, p.Labels) {
 				continue // in pr-hold, waits here until a human removes the hold label
 			}
+			if p.Draft {
+				continue // only the decider ruling that applies a merge can mark it ready
+			}
 			if b.Verdict != "APPROVE" || b.ReviewSHA != p.Head.SHA {
 				continue
 			}
@@ -1830,18 +1829,6 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if g.store.Paused("merge") {
 				continue // a person paused merges: approved PRs wait here
-			}
-			if p.Draft && deciderRuledMerge(b) {
-				if err := g.prepareDraftPRForMerge(ctx, b, p); err != nil {
-					log.Printf("%s: prepare draft PR #%d for merge: %v", b.ID, p.Number, err)
-					b.LastError = "prepare draft PR for merge: " + err.Error()
-					b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
-					_ = g.store.Save(b)
-					continue
-				}
-			}
-			if p.Draft {
-				continue // only an explicit decider MERGE may override draft state
 			}
 			if queued(b, p.Head.SHA) {
 				continue // in the merge queue at this head: GitHub merges it
@@ -1880,24 +1867,20 @@ func (g *Governor) mergeGate(ctx context.Context) {
 	}
 }
 
-func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, p *PRState) error {
+func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, p *PRState, keepOpen bool) error {
 	if !p.Draft {
 		return nil
 	}
 	if p.Number <= 0 || b.PR != p.Number {
 		return fmt.Errorf("draft PR #%d is not linked to bead %s (bead PR #%d)", p.Number, b.ID, b.PR)
 	}
-	if err := g.refreshDraftPRText(ctx, b, p); err != nil {
-		return err
+	if err := g.refreshDraftPRText(ctx, b, p, keepOpen); err != nil {
+		log.Printf("%s: refresh draft PR #%d metadata: %v", b.ID, p.Number, err)
 	}
 	return g.forge.MarkReadyForReview(ctx, "", b.Repo, p)
 }
 
-func deciderRuledMerge(b *Bead) bool {
-	return strings.HasPrefix(b.VerdictBody, "✅ approved by hive-lite's decider on the maintainer's behalf: ")
-}
-
-func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState) error {
+func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState, keepOpen bool) error {
 	ref, err := g.roles.git.PRRef(ctx, b.Repo, p)
 	if err != nil {
 		return err
@@ -1908,28 +1891,37 @@ func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState) 
 		return err
 	}
 	defer wt.Remove()
-	title, body, err := wt.PRText(ctx)
+	title, body, err := wt.PRText(ctx, p.Base.Ref)
 	if err != nil {
 		return err
 	}
 	body = cleanPRCommitBody(body)
-	if title == "" || body == "" {
-		return errors.New("the PR branch has no title or description to refresh from")
+	if title == "" && body == "" {
+		return nil
 	}
-	issueLink := fmt.Sprintf("Closes #%d", b.Issue)
-	if regexp.MustCompile(`(?i)\brefs\s+#` + strconv.Itoa(b.Issue) + `\b`).MatchString(p.Body) {
-		issueLink = fmt.Sprintf("Refs #%d", b.Issue)
-	}
-	linkRE := regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs)\s+#` + strconv.Itoa(b.Issue) + `\b`)
-	if !linkRE.MatchString(body) {
-		body = issueLink + "\n\n" + body
-	}
-	if !strings.Contains(body, "🐝 hive-lite") {
-		gate := "the reviewer's approval"
-		if g.cfg.mode() == "pr-hold" {
-			gate = "a human removing the hold label"
+	if body != "" {
+		refsRE := regexp.MustCompile(`(?i)\brefs\s+#` + strconv.Itoa(b.Issue) + `\b`)
+		switch {
+		case keepOpen || refsRE.MatchString(p.Body):
+			body = closingRE(b.Issue).ReplaceAllString(body, fmt.Sprintf("Refs #%d", b.Issue))
+			if !refsRE.MatchString(body) {
+				body = fmt.Sprintf("Refs #%d\n\n%s", b.Issue, body)
+			}
+		case closingRE(b.Issue).MatchString(p.Body):
+			body = refsRE.ReplaceAllString(body, fmt.Sprintf("Closes #%d", b.Issue))
+			if !closingRE(b.Issue).MatchString(body) {
+				body = fmt.Sprintf("Closes #%d\n\n%s", b.Issue, body)
+			}
+		default:
+			if !closingRE(b.Issue).MatchString(body) && !refsRE.MatchString(body) {
+				body = fmt.Sprintf("Closes #%d\n\n%s", b.Issue, body)
+			}
 		}
-		body += fmt.Sprintf("\n\n---\n🐝 hive-lite · refreshed from the PR branch; CI and %s gate the merge.", gate)
+		if !strings.Contains(body, "🐝 hive-lite") {
+			if i := strings.Index(p.Body, "\n\n---\n🐝 hive-lite"); i >= 0 {
+				body += p.Body[i:]
+			}
+		}
 	}
 	return g.forge.UpdatePRText(ctx, "", b.Repo, p, title, body)
 }

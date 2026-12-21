@@ -204,8 +204,8 @@ func (w *Worktree) TakePRText(ctx context.Context) (string, string, error) {
 }
 
 // PRText reads explicit metadata from a PR checkout, falling back field by
-// field to its latest commit subject and body.
-func (w *Worktree) PRText(ctx context.Context) (string, string, error) {
+// field to the first commit on the PR branch.
+func (w *Worktree) PRText(ctx context.Context, baseRef string) (string, string, error) {
 	title, err := readPRTextFile(w.Dir, prTitlePath, prTitleMaxLen, true)
 	if err != nil {
 		return "", "", err
@@ -215,9 +215,20 @@ func (w *Worktree) PRText(ctx context.Context) (string, string, error) {
 		return "", "", err
 	}
 	if title == "" || body == "" {
-		out, err := w.g.run(ctx, w.Dir, "log", "-1", "--format=%s%n%n%b", "HEAD")
+		base, err := w.g.run(ctx, w.Dir, "merge-base", "refs/heads/"+baseRef, "HEAD")
 		if err != nil {
 			return "", "", err
+		}
+		commits, err := w.g.run(ctx, w.Dir, "rev-list", "--reverse", strings.TrimSpace(base)+"..HEAD")
+		if err != nil {
+			return "", "", err
+		}
+		out := ""
+		if first := strings.Fields(commits); len(first) > 0 {
+			out, err = w.g.run(ctx, w.Dir, "show", "-s", "--format=%s%n%n%b", first[0])
+			if err != nil {
+				return "", "", err
+			}
 		}
 		subject, rest, _ := strings.Cut(strings.TrimSpace(out), "\n")
 		if title == "" {

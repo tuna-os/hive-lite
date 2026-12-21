@@ -770,8 +770,16 @@ func TestFixRoundUpdatesPRMetadataWithoutCodeChange(t *testing.T) {
 func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
+	dir := filepath.Join(t.TempDir(), "pr")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", pr.Head.Ref, r.remote, dir)
+	sh(t, dir, "git", "config", "user.name", "hive")
+	sh(t, dir, "git", "config", "user.email", "hive@example.com")
+	sh(t, dir, "git", "commit", "--allow-empty", "-qm", "fix: address description feedback")
+	sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/"+pr.Head.Ref)
+	pr.Head.SHA = strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+	r.fk.syncHeads(t, r.remote, "success")
 	pr.Draft = true
-	pr.Title, pr.Body = "ci(ohio): experiment (#302)", "Do not merge"
+	pr.Title, pr.Body = "ci(ohio): experiment (#302)", "Do not merge\n\nCloses #7"
 
 	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState,
 		&Decision{Decision: "MERGE", Rationale: "The proof change is approved.", Agent: "judge"}); err != nil {
@@ -781,8 +789,10 @@ func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	if pr.Draft || !pr.Merged {
 		t.Fatalf("draft PR was not marked ready and merged: draft=%v merged=%v", pr.Draft, pr.Merged)
 	}
-	if pr.Title == "ci(ohio): experiment (#302)" || !strings.Contains(pr.Body, "Appended a line.") || strings.Contains(pr.Body, "Do not merge") {
-		t.Fatalf("stale PR metadata was not refreshed from its head: title=%q body=%q", pr.Title, pr.Body)
+	if pr.Title != "docs: append a line" || !strings.Contains(pr.Body, "Appended a line.") ||
+		!strings.Contains(pr.Body, "Closes #7") || strings.Contains(pr.Body, "fix: address description feedback") ||
+		strings.Contains(pr.Body, "Do not merge") {
+		t.Fatalf("stale PR metadata was not refreshed from the original branch change: title=%q body=%q", pr.Title, pr.Body)
 	}
 	ready, merge := -1, -1
 	for i, write := range r.fk.writes {
@@ -795,6 +805,62 @@ func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	}
 	if ready < 0 || merge <= ready {
 		t.Fatalf("PR was not marked ready before merge: %v", r.fk.writes)
+	}
+}
+
+func TestDraftMergeKeepsCurrentPRMetadata(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	title, body := pr.Title, pr.Body
+	pr.Draft = true
+
+	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState,
+		&Decision{Decision: "MERGE", Rationale: "The proof change is approved.", Agent: "judge"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if pr.Title != title || pr.Body != body {
+		t.Fatalf("valid PR metadata was overwritten: title=%q body=%q", pr.Title, pr.Body)
+	}
+	for _, write := range r.fk.writes {
+		if write == "PATCH /pulls/101" {
+			t.Fatalf("unchanged PR metadata was patched: %v", r.fk.writes)
+		}
+	}
+}
+
+func TestDraftMergePreservesKeepOpenIssueLink(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	pr.Draft = true
+	pr.Body = "outdated description\n\nCloses #7"
+
+	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState,
+		&Decision{Decision: "MERGE", Rationale: "Keep the issue open.", Agent: "judge", KeepOpen: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	if closingRE(7).MatchString(pr.Body) || !strings.Contains(pr.Body, "Refs #7") {
+		t.Fatalf("draft refresh changed the issue's keep-open state: %q", pr.Body)
+	}
+}
+
+func TestDeciderMergeMarksDraftReadyBeforePendingCI(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	pr.Draft = true
+	r.fk.checks[pr.Head.SHA] = "pending"
+
+	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState,
+		&Decision{Decision: "MERGE", Rationale: "Approved.", Agent: "judge"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if pr.Draft || pr.Merged || r.bead(t, 7).Stage != StPROpen {
+		t.Fatalf("pending CI did not leave the draft ready for the merge gate: draft=%v merged=%v bead=%+v", pr.Draft, pr.Merged, r.bead(t, 7))
+	}
+	if !strings.Contains(strings.Join(r.fk.writes, ","), "POST /graphql") {
+		t.Fatalf("draft was not marked ready before waiting for CI: %v", r.fk.writes)
 	}
 }
 
@@ -819,11 +885,10 @@ func TestMergeGateLeavesDraftPROnHoldWithoutDeciderRuling(t *testing.T) {
 	}
 }
 
-func TestMergeGatePreparesDraftPRForDeciderRuledMerge(t *testing.T) {
+func TestMergeGateLeavesDraftPRWhenItWasChangedAfterDeciderRuling(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
 	pr.Draft = true
-	pr.Title, pr.Body = "stale experiment", "Do not merge"
 	b := r.bead(t, 7)
 	b.Stage = StMergeReady
 	b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: merge"
@@ -833,8 +898,13 @@ func TestMergeGatePreparesDraftPRForDeciderRuledMerge(t *testing.T) {
 
 	r.tick(t)
 
-	if pr.Draft || !pr.Merged || pr.Title == "stale experiment" || !strings.Contains(pr.Body, "Appended a line.") {
-		t.Fatalf("merge gate did not prepare decider-ruled draft PR: draft=%v merged=%v title=%q body=%q", pr.Draft, pr.Merged, pr.Title, pr.Body)
+	if !pr.Draft || pr.Merged {
+		t.Fatalf("merge gate overrode a draft state changed after the ruling: draft=%v merged=%v", pr.Draft, pr.Merged)
+	}
+	for _, write := range r.fk.writes {
+		if write == "POST /graphql" || write == "PUT /pulls/101/merge" {
+			t.Fatalf("merge gate changed or merged the draft: %v", r.fk.writes)
+		}
 	}
 }
 
@@ -846,7 +916,7 @@ func TestPrepareDraftPRForMergeRequiresBeadPRLink(t *testing.T) {
 	b := r.bead(t, 7)
 	b.PR++
 
-	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), b, &pr.PRState); err == nil {
+	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), b, &pr.PRState, false); err == nil {
 		t.Fatal("prepared a draft PR that is not linked to this bead")
 	}
 	if !pr.Draft || pr.Title != "stale experiment" || pr.Body != "Do not merge" {
