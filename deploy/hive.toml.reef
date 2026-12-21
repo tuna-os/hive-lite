@@ -85,24 +85,24 @@ price_out_mtok = 25.0
 
 # Optional jcode pilot lane, only for Claude and Gemini accounts. Leave
 # commented out to keep the production pi lane unchanged. To enable, replace
-# worker in [roles] with the example above. Set home_files to each account's
-# jcode login file(s) on the host; each run receives only a private HOME copy.
-# Replace each sample file mapping with the actual login file and its path
-# under HOME expected by the installed jcode version.
+# worker in [roles] with the example above. Sign in on the host with
+# `jcode login --provider claude` / `jcode login --provider gemini`, then set
+# each home_files source to that account's file in ~/.jcode. The runner's
+# jcode-run adapter passes the process prompt to headless `jcode run`.
 #
 # [agents.jcode-claude]
 # backend = "process"
-# cmd = ["jcode", "run", "--headless"]
+# cmd = ["jcode-run", "--provider", "claude"]
 # family = "claude"
 # max_parallel = 1
-# home_files = ["/path/to/claude-jcode-login:.config/jcode/login"]
+# home_files = ["/path/to/claude/.jcode/auth.json:.jcode/auth.json"]
 #
 # [agents.jcode-gemini]
 # backend = "process"
-# cmd = ["jcode", "run", "--headless"]
+# cmd = ["jcode-run", "--provider", "gemini"]
 # family = "gemini"
 # max_parallel = 1
-# home_files = ["/path/to/gemini-jcode-login:.config/jcode/login"]
+# home_files = ["/path/to/gemini/.jcode/gemini_oauth.json:.jcode/gemini_oauth.json"]
 
 [providers.anthropic]
 upstream = "https://api.anthropic.com"

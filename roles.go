@@ -560,7 +560,19 @@ func (r *Roles) acquireAgentSlot(ctx context.Context, a *Agent) (func(), error) 
 	if a.MaxParallel <= 0 {
 		return func() {}, nil
 	}
+	slot := r.agentSlot(a)
+
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *Roles) agentSlot(a *Agent) chan struct{} {
 	r.slotMu.Lock()
+	defer r.slotMu.Unlock()
 	if r.slots == nil {
 		r.slots = make(map[string]chan struct{})
 	}
@@ -569,13 +581,20 @@ func (r *Roles) acquireAgentSlot(ctx context.Context, a *Agent) (func(), error) 
 		slot = make(chan struct{}, a.MaxParallel)
 		r.slots[a.Name] = slot
 	}
-	r.slotMu.Unlock()
+	return slot
+}
+
+func (r *Roles) tryAcquireAgentSlot(a *Agent) (func(), bool) {
+	if a.MaxParallel <= 0 {
+		return func() {}, true
+	}
+	slot := r.agentSlot(a)
 
 	select {
 	case slot <- struct{}{}:
-		return func() { <-slot }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+		return func() { <-slot }, true
+	default:
+		return nil, false
 	}
 }
 
@@ -627,10 +646,9 @@ func (r *Roles) probeCooled(ctx context.Context) {
 			log.Printf("agent %s: probe: %v", n, err)
 			continue
 		}
-		release, err := r.acquireAgentSlot(ctx, r.cfg.Agents[n])
-		if err != nil {
+		release, ok := r.tryAcquireAgentSlot(r.cfg.Agents[n])
+		if !ok {
 			os.RemoveAll(dir)
-			log.Printf("agent %s: probe: %v", n, err)
 			continue
 		}
 		res := r.sb.Run(ctx, newRunID(), "", r.cfg.Agents[n], dir, probePrompt, probeSchema, 0)
@@ -655,6 +673,20 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 		return StepResult{Err: err}, ""
 	}
 	defer release()
+	return r.runStep(ctx, b, role, a, dir, prompt, schema)
+}
+
+func (r *Roles) tryStep(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string, bool) {
+	release, ok := r.tryAcquireAgentSlot(a)
+	if !ok {
+		return StepResult{}, "", false
+	}
+	defer release()
+	res, runID := r.runStep(ctx, b, role, a, dir, prompt, schema)
+	return res, runID, true
+}
+
+func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
 	retries := 0 // the worker's product is the worktree; a rerun for JSON alone wastes a run
 	if role != "worker" {
 		retries = 1
@@ -748,12 +780,20 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	}
 	var errs []string
 	limited := true
+	capacityBlocked := false
 	for _, name := range r.order("worker", r.cfg.Roles.Worker) {
 		a := r.cfg.Agents[name]
 		if r.cooling(name) {
 			continue
 		}
-		res, runID := r.step(ctx, b, "worker", a, wt.Dir, prompt, workerSchema)
+		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt, workerSchema)
+		if !acquired {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			capacityBlocked = true
+			continue
+		}
 		var ans workerAnswer
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
@@ -809,6 +849,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			ans.Summary, ans.Partial = "(the agent gave no summary)", true
 		}
 		return r.publish(ctx, b, issue, pr, fb, wt, a.Name, runID, ans)
+	}
+	if len(errs) == 0 && capacityBlocked {
+		return fmt.Errorf("%w: every worker agent is at max_parallel", errLimit)
 	}
 	return limitedErr(errs, limited, "every worker agent is cooling down")
 }

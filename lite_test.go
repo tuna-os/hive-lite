@@ -5021,7 +5021,7 @@ worker = ["pilot"]
 
 [agents.pilot]
 backend = "process"
-cmd = ["jcode", "run", "--headless"]
+cmd = ["jcode-run", "--provider", "claude"]
 max_parallel = 2
 
 [sandbox]
@@ -5092,6 +5092,25 @@ func TestAgentMaxParallelZeroIsUnlimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseSecond()
+}
+
+func TestAgentMaxParallelTryAcquireSkipsBusyAgent(t *testing.T) {
+	r := &Roles{}
+	busy := &Agent{Name: "busy", MaxParallel: 1}
+	releaseBusy, ok := r.tryAcquireAgentSlot(busy)
+	if !ok {
+		t.Fatal("first run did not acquire the slot")
+	}
+	defer releaseBusy()
+
+	if _, ok := r.tryAcquireAgentSlot(busy); ok {
+		t.Fatal("second run acquired a full agent slot")
+	}
+	releaseFree, ok := r.tryAcquireAgentSlot(&Agent{Name: "free", MaxParallel: 1})
+	if !ok {
+		t.Fatal("busy agent prevented acquiring another agent's slot")
+	}
+	releaseFree()
 }
 
 func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
