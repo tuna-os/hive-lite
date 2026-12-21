@@ -1891,6 +1891,24 @@ func TestConflictRoundAcceptsOursWhenTreeMatchesBranch(t *testing.T) {
 	sh(t, baseDir, "git", "push", "-q", "origin", "main")
 	mainTip := strings.TrimSpace(sh(t, baseDir, "git", "rev-parse", "HEAD"))
 
+	aborted, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "aborted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aborted.Remove()
+	if _, err := aborted.MergeIn(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.roles.git.run(ctx, aborted.Dir, "merge", "--abort"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aborted.Accept(ctx, nil); err == nil {
+		t.Fatal("Accept after aborting the merge succeeded")
+	}
+	if got := aborted.Head(ctx); got != aborted.Base {
+		t.Fatalf("HEAD moved after aborted merge: %q, want %q", got, aborted.Base)
+	}
+
 	plain, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "plain")
 	if err != nil {
 		t.Fatal(err)

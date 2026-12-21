@@ -213,8 +213,14 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 		return nil, err
 	}
 	files = strings.Fields(names)
-	if len(files) == 0 && w.mergeParent == "" {
-		return nil, errNoChange
+	if len(files) == 0 {
+		if w.mergeParent == "" {
+			return nil, errNoChange
+		}
+		mergeHead, err := w.g.run(ctx, w.Dir, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+		if err != nil || strings.TrimSpace(mergeHead) != w.mergeParent {
+			return nil, fmt.Errorf("merge was not resolved: %w", errNoChange)
+		}
 	}
 	check := files
 	if w.mergeParent != "" {
