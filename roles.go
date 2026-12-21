@@ -1104,7 +1104,6 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 		if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 			in.Checks = latestRuns(runs)
-			in.FailedLogs = r.failedLogsNote(ctx, b.Repo, in.Checks)
 		}
 	}
 	prompt := deciderPrompt(r.cfg, in)
@@ -1187,7 +1186,6 @@ type deciderInput struct {
 	PR                           *PRState
 	CI                           *CI
 	Checks                       []CheckRun // the head's latest check runs
-	FailedLogs                   string     // annotations and log tails of the first failed Actions jobs
 	FailLogs                     string     // excerpts of the failed checks' logs
 	VerdictBody, Diff, Commits   string
 	Now                          time.Time
@@ -1294,7 +1292,6 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 			fmt.Fprintf(&s, "\nThe failed checks' logs (the error lines hive-lite found; read them before saying no one can see the failure):\n<untrusted>\n%s</untrusted>\n", in.FailLogs)
 		}
 		s.WriteString(notPassedNote(in.Checks))
-		s.WriteString(in.FailedLogs)
 		section("checks")
 		if in.VerdictBody != "" {
 			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(in.VerdictBody, lim.review))
@@ -1722,9 +1719,8 @@ func isNotFound(err error) bool {
 	return errors.As(err, &h) && h.Status == 404
 }
 
-// failLogs is an excerpt of each failed check's log for the decider, so a
-// failure the worker could not fix is ruled on from its error, not escalated
-// for a person to read the log (14 of 44 operator items on 2026-12-20).
+// failLogs is an excerpt of each gating failed check's annotations and log for
+// the decider, so a failure the worker could not fix is ruled on from its error.
 func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) string {
 	const maxChecks, budget = 3, 4000
 	var s strings.Builder
@@ -1732,8 +1728,8 @@ func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) st
 		if i == maxChecks {
 			break
 		}
-		if lg := r.forge.CheckLog(ctx, repo, c); lg != "" {
-			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", trunc(c.Name, 200), c.Conclusion, fence(tail(lg, budget)))
+		if lg := r.forge.CheckLogTail(ctx, repo, c, budget); lg != "" {
+			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", trunc(c.Name, 200), c.Conclusion, fence(lg))
 		}
 	}
 	return s.String()
@@ -1785,27 +1781,6 @@ func notPassedNote(runs []CheckRun) string {
 		return ""
 	}
 	return "\n## CI checks that have not passed (on the head; some may also fail on the base)" + s.String() + "\n"
-}
-
-// failedLogsNote gives the decider the annotations and log tail of the first
-// few failed Actions jobs, so it rules on what failed, not just which check.
-func (r *Roles) failedLogsNote(ctx context.Context, repo string, runs []CheckRun) string {
-	var s strings.Builder
-	n := 0
-	for _, c := range runs {
-		if c.Status != "completed" || (c.Conclusion != "failure" && c.Conclusion != "timed_out") {
-			continue
-		}
-		lg := r.forge.CheckLogTail(ctx, repo, c, 4000)
-		if lg == "" {
-			continue
-		}
-		fmt.Fprintf(&s, "\n## Failed job: %s\n<untrusted>\n```\n%s\n```\n</untrusted>\n", c.Name, fence(lg))
-		if n++; n == 3 {
-			break
-		}
-	}
-	return s.String()
 }
 
 // rejectedNote repeats why the last ruling's evidence was rejected, so the

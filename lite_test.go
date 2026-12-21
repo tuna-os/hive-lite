@@ -5277,7 +5277,18 @@ func TestTrimCleanupKeepsEarlierMentions(t *testing.T) {
 	}
 }
 
+func TestTrimCleanupKeepsEarlierExactMatch(t *testing.T) {
+	in := "build output\nPost job cleanup.\n::error::real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\ncleanup"
+	if got := trimCleanup(in); got != "build output\nPost job cleanup.\n::error::real failure" {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func jobLogForge(t *testing.T, annotations string, logOK bool) *Forge {
+	return jobLogForgeWithLog(t, annotations, "build\nemerge failed\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nnoise\n", logOK)
+}
+
+func jobLogForgeWithLog(t *testing.T, annotations, jobLog string, logOK bool) *Forge {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -5291,7 +5302,7 @@ func jobLogForge(t *testing.T, annotations string, logOK bool) *Forge {
 				http.Error(w, "gone", 404)
 				return
 			}
-			_, _ = w.Write([]byte("build\nemerge failed\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nnoise\n"))
+			_, _ = w.Write([]byte(jobLog))
 		default:
 			http.NotFound(w, r)
 		}
@@ -5338,18 +5349,23 @@ func TestJobLogAnnotationsWhenLogFails(t *testing.T) {
 	}
 }
 
-func TestFailedLogsNoteForDecider(t *testing.T) {
-	f := jobLogForge(t, testAnns, true)
+func TestFailLogsPreserveAnnotationsWithinBudget(t *testing.T) {
+	var log strings.Builder
+	log.WriteString("emerge cosmic-files failed\n")
+	for i := 0; i < 5000; i++ {
+		log.WriteString("noise\n")
+	}
+	f := jobLogForgeWithLog(t, testAnns, log.String(), true)
 	r := &Roles{forge: f}
 	app := &struct {
 		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
 	}{0, "github-actions"}
-	got := r.failedLogsNote(context.Background(), "o/r", []CheckRun{
+	got := r.failLogs(context.Background(), "o/r", []CheckRun{
 		{ID: 7, Name: "cosmic-files", Status: "completed", Conclusion: "failure", App: app},
-		{ID: 8, Name: "ok", Status: "completed", Conclusion: "success", App: app}})
-	if !strings.Contains(got, "## Failed job: cosmic-files") || !strings.Contains(got, "emerge cosmic-files failed") || strings.Contains(got, "ok") {
-		t.Fatalf("got %q", got)
+	})
+	if !strings.Contains(got, "[failure] Build emerge cosmic-files failed") {
+		t.Fatalf("failed check annotations were truncated:\n%s", got)
 	}
 }
 

@@ -541,10 +541,14 @@ func isPostJobLine(l string) bool {
 // at the end of a job log, so a tail of it reaches the failing step.
 func trimCleanup(log string) string {
 	lines := strings.Split(log, "\n")
+	last := -1
 	for i, l := range lines {
 		if isPostJobLine(l) {
-			return strings.TrimRight(strings.Join(lines[:i], "\n"), "\n")
+			last = i
 		}
+	}
+	if last >= 0 {
+		return strings.TrimRight(strings.Join(lines[:last], "\n"), "\n")
 	}
 	return log
 }
