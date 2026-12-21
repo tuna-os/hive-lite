@@ -3973,7 +3973,7 @@ func TestStallSweepWaitsForCoolingBackoff(t *testing.T) {
 		{
 			name:    "pr-open quorum",
 			stage:   StPROpen,
-			lastErr: errLimit.Error() + ": review quorum: 1 of 2 approvals from distinct model families; waiting for a free reviewer of another family",
+			lastErr: errLimit.Error() + ": review quorum: 1 of 2 approvals on abc1234 (have: claude); waiting for a free reviewer",
 			role:    "reviewer",
 		},
 	}

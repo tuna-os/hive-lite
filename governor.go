@@ -1163,7 +1163,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				// the decider is no bypass: the head goes to its review
 				// quorum, and back to the decider once the quorum approves
 				b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
-				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d reviewers of distinct model families approve this head and the decider rules MERGE again.", n)
+				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d independent reviews approve this head and the decider rules MERGE again.", n)
 				unpark()
 				log.Printf("%s: decider MERGE of a guarded PR: to its review quorum first", b.ID)
 				return nil

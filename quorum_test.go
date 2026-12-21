@@ -11,8 +11,8 @@ import (
 
 // James, 2026-12-20: "These guarded merges should totally be hive-mergeable
 // with enough reviews." A guarded PR merges on green CI, approvals from
-// governor.guarded_reviews reviewers of distinct model families, and a
-// decider MERGE; never on fewer families, and never on an owner-only path.
+// governor.guarded_reviews independent reviews (a model may repeat), and a
+// decider MERGE; never on fewer approvals, and never on an owner-only path.
 
 const quorumMerge = `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`
 
@@ -75,41 +75,61 @@ func TestGuardedQuorumOfTwoFamiliesMerges(t *testing.T) {
 		t.Fatalf("escalated: %+v", b)
 	}
 	p, _ := os.ReadFile(log)
-	for _, want := range []string{"guarded path of o/r", "weakened guardrails", "secrets exposure", "new permissions", "2 reviewers of distinct model families approved its head"} {
+	for _, want := range []string{"guarded path of o/r", "weakened guardrails", "secrets exposure", "new permissions", "2 independent reviews approved its head"} {
 		if !strings.Contains(string(p), want) {
 			t.Errorf("prompts lack %q", want)
 		}
 	}
 }
 
-func TestGuardedQuorumSameFamilyDoesNotMerge(t *testing.T) {
+// James, 2026-12-21: "we dont need 2 model family reviews just 2 review it
+// can be repeat models". Two approvals of one family merge it.
+func TestGuardedQuorumSameFamilyMerges(t *testing.T) {
 	r, _ := quorumRig(t, []string{"rev-a:claude", "rev-b:claude"}, quorumMerge)
 	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
 	pr := openedPR(t, r)
 	drive(t, r, pr, 6)
+	if !pr.Merged {
+		t.Fatalf("two approvals of one family did not merge it: %+v", r.bead(t, 7))
+	}
+}
+
+// One reviewer model reviewing twice is two approvals, each its own row.
+func TestGuardedQuorumRepeatModelMerges(t *testing.T) {
+	r, _ := quorumRig(t, []string{"rev-claude:claude"}, quorumMerge)
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	pr := openedPR(t, r)
+	r.tick(t) // the review quorum
 	b := r.bead(t, 7)
-	if pr.Merged || b.Verdict == "APPROVE" {
-		t.Fatalf("two approvals of one family merged it: %+v", b)
+	as, _ := r.a.store.Approvals(b.ID, pr.Head.SHA)
+	var agents []string
+	for _, a := range as {
+		agents = append(agents, a.Agent)
 	}
-	if !strings.Contains(b.LastError, "review quorum: 1 of 2") {
-		t.Fatalf("not waiting for another family: %+v", b)
+	if b.Verdict != "APPROVE" || strings.Join(agents, ",") != "rev-claude,rev-claude#2" {
+		t.Fatalf("one model did not review twice: %+v %v", b, agents)
 	}
-	if as, _ := r.a.store.Approvals(b.ID, pr.Head.SHA); len(as) != 1 {
-		t.Fatalf("the same family reviewed twice: %+v", as)
+	drive(t, r, pr, 6)
+	if !pr.Merged {
+		t.Fatalf("two runs of one model did not merge it: %+v", r.bead(t, 7))
+	}
+}
+
+func TestGuardedQuorumWithoutReviewersDoesNotMerge(t *testing.T) {
+	r, _ := quorumRig(t, nil, quorumMerge)
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	pr := openedPR(t, r)
+	drive(t, r, pr, 6)
+	b := r.bead(t, 7)
+	if pr.Merged || b.Verdict == "APPROVE" || b.Escalated {
+		t.Fatalf("no reviewer merged or escalated it: %+v", b)
+	}
+	if !strings.Contains(b.LastError, "review quorum: 0 of 2") {
+		t.Fatalf("not waiting for a reviewer: %+v", b)
 	}
 	// a decider MERGE does not bypass the quorum
 	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "judge"}); err != nil || pr.Merged {
 		t.Fatalf("MERGE without a quorum: %v (merged %v)", err, pr.Merged)
-	}
-}
-
-func TestGuardedQuorumOfOneDoesNotMerge(t *testing.T) {
-	r, _ := quorumRig(t, []string{"rev-claude:claude"}, quorumMerge)
-	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
-	pr := openedPR(t, r)
-	drive(t, r, pr, 6)
-	if b := r.bead(t, 7); pr.Merged || b.Verdict == "APPROVE" || b.Escalated {
-		t.Fatalf("one approval merged or escalated it: %+v", b)
 	}
 }
 
