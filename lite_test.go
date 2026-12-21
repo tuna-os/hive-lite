@@ -2687,7 +2687,8 @@ func TestDeciderCommentEvidence(t *testing.T) {
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.fk.comments[7] = []Comment{
 		{ID: 9004, Body: "/hive done Fix landed in #911 and the advisory is published. <!-- hive-decider -->", User: User{"owner"}, AuthorAssociation: "OWNER"},
-		{ID: 9001, Body: "/hive approve\nClose this audit as done.", User: User{"owner"}, AuthorAssociation: "OWNER"},
+		{ID: 9001, Body: `/hive approve
+Close this audit as done; ok; 5" screen.`, User: User{"owner"}, AuthorAssociation: "OWNER"},
 		{ID: 9002, Body: "I approve, close it", User: User{"drive-by"}, AuthorAssociation: "NONE"},
 		{ID: 9003, Body: "The preview half is merged.\n\n-- hive: backend=claude model=x\n\n---\n🐝 **Hive Agent**: `contributor`", User: User{"owner"}, AuthorAssociation: "OWNER"},
 		{ID: 9101, Body: "Needs a decision.", User: User{"tuna-reef-hive[bot]"}, AuthorAssociation: "CONTRIBUTOR"},
@@ -2770,6 +2771,9 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
 		if (err == nil) != tc.ok {
 			t.Errorf("%s %q: err %v, want ok=%v", tc.ref, tc.claim, err, tc.ok)
+		}
+		if strings.Contains(tc.claim, "ship the exporters") && (err == nil || !strings.Contains(err.Error(), fmt.Sprintf("claim %q", tc.claim))) {
+			t.Errorf("%s %q: rejection does not include the claim: %v", tc.ref, tc.claim, err)
 		}
 	}
 }

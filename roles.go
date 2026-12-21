@@ -1539,8 +1539,8 @@ func creditsBot(claim, login string) bool {
 // every quote against the comment's own text, so words inside one are the
 // bot's, not the claim's assertion that a maintainer said or approved them.
 func stripQuotes(claim string) string {
-	quotes, ok := claimQuotes(claim)
-	if !ok {
+	quotes, err := claimQuotes(claim)
+	if err != nil {
 		return claim
 	}
 	for _, q := range quotes {
@@ -1618,7 +1618,7 @@ func (r *Roles) checkEvidence(ctx context.Context, b *Bead, pr *PRState, wt *Wor
 			return fmt.Errorf("%w: checking evidence %s %s: %w", errInfra, e.Kind, e.Ref, err)
 		}
 		if why != "" {
-			bad = append(bad, fmt.Sprintf("%s %q: %s", e.Kind, e.Ref, why))
+			bad = append(bad, fmt.Sprintf("%s %q: %s (claim %q)", e.Kind, e.Ref, why, trunc(strings.TrimSpace(e.Claim), 200)))
 		}
 	}
 	if len(bad) > 0 {
@@ -1729,9 +1729,9 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 			// Whatever the claim says, it must say an agent wrote it.
 			return fmt.Sprintf("an agent posted this comment from %s's account (it carries an agent signature), and the claim does not say so; say it is an agent's comment, or cite the person's own", found.User.Login), nil
 		}
-		quotes, ok := claimQuotes(e.Claim)
-		if !ok {
-			return "the claim has unbalanced or nested straight quotes; quote a shorter phrase without inner quotes", nil
+		quotes, err := claimQuotes(e.Claim)
+		if err != nil {
+			return "the claim has " + err.Error(), nil
 		}
 		for _, q := range quotes {
 			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q)) {
@@ -2008,13 +2008,13 @@ func (r *Roles) noteBroken(name string, failed bool) {
 	}
 }
 
-// claimQuotes returns the quoted phrases of a claim worth checking (>= 4
-// trimmed bytes) and reports whether every quote mark is balanced.
+// claimQuotes returns the quoted phrases of a claim worth checking (>= 2
+// trimmed bytes), or explains where its quotes could not be parsed.
 //
 // Straight quotes ("...") and curly quotes (“...”) pair independently: a
 // straight quote inside curly quotes is literal content, and \" / \\ inside
 // straight quotes are unescaped so inner quotes cannot shift later pairings.
-func claimQuotes(claim string) ([]string, bool) {
+func claimQuotes(claim string) ([]string, error) {
 	const (
 		outside = iota
 		inStraight
@@ -2025,6 +2025,7 @@ func claimQuotes(claim string) ([]string, bool) {
 	var out []string
 	var buf strings.Builder
 	var prev rune
+	openAt := -1
 
 	for i := 0; i < len(claim); {
 		r, w := utf8.DecodeRuneInString(claim[i:])
@@ -2038,16 +2039,18 @@ func claimQuotes(claim string) ([]string, bool) {
 			switch r {
 			case '"':
 				if isTrailingWordQuote(claim, i, prev) || strings.ContainsRune(")]}", prev) {
-					return nil, false
+					return nil, quoteParseError(claim, i, "unexpected straight quote")
 				}
 				mode = inStraight
+				openAt = i
 				buf.Reset()
 			case '\u201c':
 				mode = inCurly
+				openAt = i
 				curlyDepth = 1
 				buf.Reset()
 			case '\u201d':
-				return nil, false
+				return nil, quoteParseError(claim, i, "unmatched closing curly quote")
 			}
 		case inStraight:
 			if r == '\\' && i+1 < len(claim) && (claim[i+1] == '"' || claim[i+1] == '\\') {
@@ -2060,21 +2063,22 @@ func claimQuotes(claim string) ([]string, bool) {
 				// A closing mark right after whitespace is an inner opener of a
 				// nested quote; pairing it would shift every later pair.
 				if prev != 0 && unicode.IsSpace(prev) {
-					return nil, false
+					return nil, quoteParseError(claim, i, "nested straight quote")
 				}
-				// A real closing mark ends the phrase: end of claim, whitespace
-				// or closing punctuation follows. Anything else (a letter, "(",
-				// another quote) means a nested quote opens here.
+				// A word or backtick immediately after a quote is the common
+				// shape of a nested opener; punctuation after a real closing
+				// quote is ordinary prose and must not affect pairing.
 				if i+w < len(claim) {
 					next, _ := utf8.DecodeRuneInString(claim[i+w:])
-					if !unicode.IsSpace(next) && !strings.ContainsRune(",.;:!?)]}", next) {
-						return nil, false
+					if unicode.IsLetter(next) || unicode.IsDigit(next) || next == '`' {
+						return nil, quoteParseError(claim, i, "nested straight quote")
 					}
 				}
-				if len(strings.TrimSpace(buf.String())) >= 4 {
+				if len(strings.TrimSpace(buf.String())) >= 2 {
 					out = append(out, buf.String())
 				}
 				mode = outside
+				openAt = -1
 			} else {
 				buf.WriteRune(r)
 			}
@@ -2086,10 +2090,11 @@ func claimQuotes(claim string) ([]string, bool) {
 			case '\u201d':
 				curlyDepth--
 				if curlyDepth == 0 {
-					if len(strings.TrimSpace(buf.String())) >= 4 {
+					if len(strings.TrimSpace(buf.String())) >= 2 {
 						out = append(out, buf.String())
 					}
 					mode = outside
+					openAt = -1
 				} else {
 					buf.WriteRune(r)
 				}
@@ -2101,9 +2106,19 @@ func claimQuotes(claim string) ([]string, bool) {
 		i += w
 	}
 	if mode != outside {
-		return nil, false
+		kind := "straight"
+		if mode == inCurly {
+			kind = "curly"
+		}
+		return nil, fmt.Errorf("unclosed %s quote from character %d", kind, utf8.RuneCountInString(claim[:openAt])+1)
 	}
-	return out, true
+	return out, nil
+}
+
+func quoteParseError(claim string, i int, reason string) error {
+	position := utf8.RuneCountInString(claim[:i]) + 1
+	_, size := utf8.DecodeRuneInString(claim[i:])
+	return fmt.Errorf("%s at character %d near %q", reason, position, claim[i:i+size])
 }
 
 // isTrailingWordQuote reports whether a straight quote outside any open span
