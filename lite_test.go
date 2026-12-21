@@ -4592,7 +4592,7 @@ func TestDeciderFeedbackDoesNotMislabelNonRefusal(t *testing.T) {
 			retryPrompt = prompt
 		}
 	}
-	if !strings.Contains(retryPrompt, "this item has had its "+strconv.Itoa(maxRuns)+" runs") ||
+	if !strings.Contains(retryPrompt, "this item has had its "+strconv.Itoa(maxRuns)+" RUNs in this failure streak") ||
 		!strings.Contains(retryPrompt, "Correct the RUN or choose a different decision.") {
 		t.Fatalf("feedback did not explain the run-limit refusal:\n%s", prompts)
 	}
