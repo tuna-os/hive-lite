@@ -161,6 +161,9 @@ func (m *Manager) buildEnvPrefix(agent *AgentProcess) string {
 		}
 		parts = append(parts, shellEnvVar(p.Key, p.Value))
 	}
+	if m.piMaxOldSpaceSizeMiB > 0 && effectiveBackend(agent) == "pi" {
+		parts = append(parts, shellEnvVar("NODE_OPTIONS", fmt.Sprintf("--max-old-space-size=%d", m.piMaxOldSpaceSizeMiB)))
+	}
 	if len(parts) == 0 {
 		return ""
 	}

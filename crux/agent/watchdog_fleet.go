@@ -471,4 +471,9 @@ func (m *Manager) markCLILaunchedLocked(agent *AgentProcess, now time.Time) {
 	agent.StartedAt = &now
 	agent.launchGen++
 	agent.lastCLILaunchAt = now
+	agent.SessionRSSMB = 0
+	agent.SessionPeakRSSMB = 0
+	agent.SessionPeakCPUPercent = 0
+	agent.sessionCPUTicks = 0
+	agent.lastSessionCPUSampleAt = time.Time{}
 }

@@ -91,6 +91,16 @@ While a foreground `crux run` is up it serves a control socket in the work
 dir, and `ps`, `logs`, `kick` and `stop` talk to it so they see the live
 runtime; `--local` builds a fresh one instead.
 
+## Host session tuning
+
+The in-process manager accepts two optional host environment settings:
+`HIVE_MAX_CONCURRENT_SESSIONS` refuses new CLI starts once that many sessions
+are running, and `HIVE_PI_MAX_OLD_SPACE_SIZE_MIB` sets
+`NODE_OPTIONS=--max-old-space-size=<MiB>` for pi sessions only. Empty or zero
+values leave the defaults unchanged. Runtime process snapshots retain each
+session's peak process-tree RSS and CPU percentage (percent of one core),
+sampled from `/proc`.
+
 ## Serve the runtime
 
 ```sh

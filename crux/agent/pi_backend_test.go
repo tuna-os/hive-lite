@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -67,6 +68,63 @@ func TestPiLaunchCommandPassesModelFlag(t *testing.T) {
 	// An empty model omits the flag rather than emitting a bare --model.
 	if got, want := backendLaunchCmd("pi", "", "pi", false, ""), "pi"; got != want {
 		t.Fatalf("pi launch with no model = %q, want %q", got, want)
+	}
+}
+
+func TestPiHeapLimitIsOptIn(t *testing.T) {
+	t.Setenv("HIVE_PI_MAX_OLD_SPACE_SIZE_MIB", "")
+	m := NewManager(map[string]config.AgentConfig{
+		"pi-agent": {Backend: "pi"},
+		"other":    {Backend: "claude"},
+	}, discardLogger(), ProjectContext{})
+	piAgent := m.agents["pi-agent"]
+	if got := m.buildEnvPrefix(piAgent); strings.Contains(got, "NODE_OPTIONS") {
+		t.Fatalf("unset heap limit changed pi environment: %q", got)
+	}
+
+	t.Setenv("HIVE_PI_MAX_OLD_SPACE_SIZE_MIB", "768")
+	m = NewManager(map[string]config.AgentConfig{
+		"pi-agent": {Backend: "pi"},
+		"other":    {Backend: "claude"},
+	}, discardLogger(), ProjectContext{})
+	if got := m.buildEnvPrefix(m.agents["pi-agent"]); !strings.Contains(got, "NODE_OPTIONS='--max-old-space-size=768'") {
+		t.Fatalf("configured pi environment = %q, want V8 heap cap", got)
+	}
+	if got := m.buildEnvPrefix(m.agents["other"]); strings.Contains(got, "NODE_OPTIONS") {
+		t.Fatalf("pi heap limit leaked to non-pi backend: %q", got)
+	}
+}
+
+func TestMaxConcurrentSessionsRejectsAdditionalStart(t *testing.T) {
+	t.Setenv("HIVE_MAX_CONCURRENT_SESSIONS", "")
+	unlimited := NewManager(nil, discardLogger(), ProjectContext{})
+	if unlimited.maxConcurrentSessions != 0 {
+		t.Fatalf("unset host session limit = %d, want disabled", unlimited.maxConcurrentSessions)
+	}
+
+	t.Setenv("HIVE_MAX_CONCURRENT_SESSIONS", "1")
+	m := NewManager(map[string]config.AgentConfig{
+		"running": {Backend: "claude"},
+		"waiting": {Backend: "pi"},
+	}, discardLogger(), ProjectContext{})
+	m.agents["running"].State = StateRunning
+	if err := m.Start(context.Background(), "waiting"); err == nil || !strings.Contains(err.Error(), "max concurrent sessions") {
+		t.Fatalf("Start error = %v, want host session limit refusal", err)
+	}
+}
+
+func TestLeasedRestartHonorsHostSessionLimit(t *testing.T) {
+	m := NewManager(map[string]config.AgentConfig{
+		"running": {Backend: "claude"},
+		"waiting": {Backend: "pi"},
+	}, discardLogger(), ProjectContext{})
+	m.maxConcurrentSessions = 1
+	m.agents["running"].State = StateRunning
+	m.mu.Lock()
+	err := m.launchInTmuxLeasedLocked(context.Background(), m.agents["waiting"], "waiting", "", false)
+	m.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "max concurrent sessions") {
+		t.Fatalf("restart launch error = %v, want host session limit refusal", err)
 	}
 }
 

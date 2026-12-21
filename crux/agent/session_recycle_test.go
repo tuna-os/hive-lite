@@ -15,12 +15,16 @@ import (
 // deliberately contains a space and a ')' so the ppid parse has to anchor
 // on the last ')' rather than the first.
 func writeFakeProc(t *testing.T, root string, pid, ppid, rssKB int) {
+	writeFakeProcWithCPU(t, root, pid, ppid, rssKB, 0)
+}
+
+func writeFakeProcWithCPU(t *testing.T, root string, pid, ppid, rssKB, cpuTicks int) {
 	t.Helper()
 	dir := filepath.Join(root, fmt.Sprint(pid))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	stat := fmt.Sprintf("%d (copilot (arm64) x) S %d %d %d 0 -1 4194560 0", pid, ppid, pid, pid)
+	stat := fmt.Sprintf("%d (copilot (arm64) x) S %d %d %d 0 -1 0 0 0 0 0 %d 0", pid, ppid, pid, pid, cpuTicks)
 	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -72,6 +76,22 @@ func TestProcTreeRSSMBSumsDescendantsOnly(t *testing.T) {
 	}
 }
 
+func TestProcTreeStatsSumsRSSAndCPUTicks(t *testing.T) {
+	root := t.TempDir()
+	writeFakeProcWithCPU(t, root, 100, 1, 2*1024, 20)
+	writeFakeProcWithCPU(t, root, 200, 100, 50*1024, 70)
+	writeFakeProcWithCPU(t, root, 300, 200, 60*1024, 110)
+	writeFakeProcWithCPU(t, root, 400, 1, 700*1024, 900)
+
+	rssMB, cpuTicks := procTreeStats(root, 100)
+	if rssMB != 112 {
+		t.Fatalf("RSS = %d MiB, want 112", rssMB)
+	}
+	if cpuTicks != 200 {
+		t.Fatalf("CPU ticks = %d, want 200", cpuTicks)
+	}
+}
+
 func TestProcPPIDAnchorsOnLastParen(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "stat")
@@ -89,6 +109,47 @@ func TestProcPPIDAnchorsOnLastParen(t *testing.T) {
 	}
 	if _, ok := procPPID(filepath.Join(dir, "nope")); ok {
 		t.Fatal("procPPID accepted a missing file")
+	}
+}
+
+func TestSampleAndRecycleSessionsRecordsPeakFootprint(t *testing.T) {
+	root := t.TempDir()
+	writeFakeProcWithCPU(t, root, 100, 1, 1024, 100)
+	writeFakeProcWithCPU(t, root, 200, 100, 100*1024, 200)
+	oldRoot := procRoot
+	procRoot = root
+	t.Cleanup(func() { procRoot = oldRoot })
+
+	m := testManager(0)
+	off := false
+	agent := &AgentProcess{
+		Name: "scanner",
+		Config: config.AgentConfig{
+			SessionRecycle: &config.SessionRecycleConfig{Enabled: &off},
+		},
+		State:                  StateRunning,
+		sessionCPUTicks:        100,
+		lastSessionCPUSampleAt: time.Now().Add(-10 * time.Second),
+		tmuxSession:            "hive-scanner",
+	}
+	m.agents["scanner"] = agent
+	oldPID, oldRestart := sessionRecyclePanePID, sessionRecycleRestart
+	t.Cleanup(func() { sessionRecyclePanePID, sessionRecycleRestart = oldPID, oldRestart })
+	sessionRecyclePanePID = func(*Manager, *AgentProcess) int { return 100 }
+	sessionRecycleRestart = func(*Manager, context.Context, string, string, string) (bool, error) {
+		t.Fatal("disabled session recycling restarted an agent")
+		return false, nil
+	}
+
+	m.sampleAndRecycleSessions(t.Context(), []sessionRecycleCandidate{{name: "scanner", pane: recycleIdlePane}})
+	if agent.SessionPeakRSSMB != 101 {
+		t.Fatalf("peak RSS = %d MiB, want 101", agent.SessionPeakRSSMB)
+	}
+	if agent.SessionPeakCPUPercent < 19 || agent.SessionPeakCPUPercent > 21 {
+		t.Fatalf("peak CPU = %.1f%%, want about 20%%", agent.SessionPeakCPUPercent)
+	}
+	if p := agent.snapshot(); p.SessionPeakRSSMB != 101 || p.SessionPeakCPUPercent != agent.SessionPeakCPUPercent {
+		t.Fatalf("snapshot footprint = %d MiB, %.1f%% CPU", p.SessionPeakRSSMB, p.SessionPeakCPUPercent)
 	}
 }
 
