@@ -489,6 +489,8 @@ var (
 	resetInRE    = regexp.MustCompile(`(?i)resets? in ((?:\d+\s*[dhms]\s*)+)`)
 	resetEpochRE = regexp.MustCompile(`(?i)limit reached\|(\d{10})`)
 	resetAtRE    = regexp.MustCompile(`(?i)resets? at (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))`)
+	// codex: "try again at Jan 14th, 2027 6:44 PM", in the host's local time.
+	tryAgainAtRE = regexp.MustCompile(`(?i)try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) (\d{1,2}:\d\d [AP]M)`)
 	monthlyRE    = regexp.MustCompile(`(?i)monthly_request_count|monthly (?:request |usage )?(?:limit|quota)`)
 )
 
@@ -518,6 +520,11 @@ func limitReset(out string, now time.Time) time.Time {
 	}
 	if m := resetAtRE.FindStringSubmatch(out); m != nil {
 		if t, err := time.Parse(time.RFC3339, m[1]); err == nil {
+			return clampReset(now, t)
+		}
+	}
+	if m := tryAgainAtRE.FindStringSubmatch(out); m != nil {
+		if t, err := time.ParseInLocation("Jan 2 2006 3:04 PM", m[1]+" "+m[2]+" "+m[3]+" "+m[4], time.Local); err == nil {
 			return clampReset(now, t)
 		}
 	}
