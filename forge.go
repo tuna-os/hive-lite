@@ -657,28 +657,24 @@ func boundedAnnotationText(annotations string, budget int) string {
 	return prefix + marker
 }
 
-// isPostJobLine reports the runner's plain "Post job cleanup." header line,
-// after its RFC3339 timestamp: the runner writes no ##[group] marker for it.
-func isPostJobLine(l string) bool {
-	l = strings.TrimSpace(strings.TrimPrefix(l, "\ufeff"))
-	if i := strings.IndexByte(l, ' '); i > 0 && strings.Contains(l[:i], "T") && strings.HasSuffix(l[:i], "Z") {
-		l = l[i+1:]
-	}
-	return l == "Post job cleanup."
-}
-
-// trimCleanup drops the post-job steps ("Post job cleanup." and what follows)
-// at the end of a job log, so a tail of it reaches the failing step.
+// trimCleanup drops the post-job steps at the end of a job log, so a tail of
+// it reaches the failing step. The runner prints a plain "Post job cleanup."
+// header for every action with a post step, so the cut is at the first header
+// after the last ##[error] line: a build that prints the same words before it
+// fails keeps its error.
 func trimCleanup(log string) string {
 	lines := strings.Split(log, "\n")
-	last := -1
+	cut := -1
 	for i, l := range lines {
-		if isPostJobLine(l) {
-			last = i
+		t := strings.TrimSpace(stripTS(l))
+		if strings.HasPrefix(t, "##[error]") {
+			cut = -1
+		} else if cut < 0 && t == "Post job cleanup." {
+			cut = i
 		}
 	}
-	if last >= 0 {
-		return strings.TrimRight(strings.Join(lines[:last], "\n"), "\n")
+	if cut >= 0 {
+		return strings.TrimRight(strings.Join(lines[:cut], "\n"), "\n")
 	}
 	return log
 }

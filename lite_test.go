@@ -6378,9 +6378,40 @@ func TestTrimCleanupKeepsEarlierMentions(t *testing.T) {
 }
 
 func TestTrimCleanupKeepsEarlierExactMatch(t *testing.T) {
-	in := "build output\nPost job cleanup.\n::error::real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\ncleanup"
-	if got := trimCleanup(in); got != "build output\nPost job cleanup.\n::error::real failure" {
+	in := "build output\nPost job cleanup.\n##[error]real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\ncleanup"
+	if got := trimCleanup(in); got != "build output\nPost job cleanup.\n##[error]real failure" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// Each action with a post step (checkout, buildx, cache) prints its own
+// "Post job cleanup." header: all of them go, not only the last.
+func TestJobLogDropsEveryPostStep(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	var log strings.Builder
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&log, "%scompiling unit %d\n", ts, i)
+	}
+	log.WriteString(ts + " * ERROR: cosmic-base/cosmic-files failed (compile phase):\n")
+	log.WriteString(ts + "cannot find -lxkbcommon\n")
+	log.WriteString(ts + "##[error]Process completed with exit code 1.\n")
+	log.WriteString(ts + "Post job cleanup.\n")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&log, "%sbuildx cleanup: removing builder state and temporary files, part %d\n", ts, i)
+	}
+	log.WriteString(ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n")
+
+	f := jobLogForgeWithLog(t, `[]`, log.String(), true)
+	for _, budget := range []int{2500, 4000} { // RunReport's and failLogs'
+		got := f.JobLog(context.Background(), "o/r", 7, budget)
+		if !strings.Contains(got, "cannot find -lxkbcommon") || !strings.HasSuffix(got, "##[error]Process completed with exit code 1.") {
+			t.Errorf("budget %d: the cause is missing:\n%s", budget, got)
+		}
+		for _, noise := range []string{"Post job cleanup.", "buildx cleanup", "/usr/bin/git version", "orphan processes"} {
+			if strings.Contains(got, noise) {
+				t.Errorf("budget %d: cleanup line %q kept", budget, noise)
+			}
+		}
 	}
 }
 
