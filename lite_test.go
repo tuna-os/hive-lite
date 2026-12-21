@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -4896,6 +4897,92 @@ func TestDeployConfigsCapSessionCPUs(t *testing.T) {
 	}
 }
 
+func TestDeployConfigsCopilotFallback(t *testing.T) {
+	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
+		t.Run(f, func(t *testing.T) {
+			var c Config
+			if _, err := toml.DecodeFile(f, &c); err != nil {
+				t.Fatal(err)
+			}
+
+			copilot := c.Agents["copilot-luna"]
+			if copilot == nil {
+				t.Fatal("missing agents.copilot-luna")
+			}
+			if copilot.Backend != "process" || strings.Join(copilot.Cmd, " ") != `sh -c exec sh "$HIVE_LITE_HOME/copilot-agent.sh"` {
+				t.Errorf("copilot backend/cmd = %q/%q", copilot.Backend, copilot.Cmd)
+			}
+			if copilot.Env["COPILOT_MODEL"] != "gpt-6-luna" {
+				t.Errorf("COPILOT_MODEL = %q, want gpt-6-luna", copilot.Env["COPILOT_MODEL"])
+			}
+			// The family must be explicit: agentFamily does not read env, and
+			// the review quorum skips an agent whose family it cannot tell.
+			if copilot.Family != "openai" {
+				t.Errorf("copilot family = %q, want openai", copilot.Family)
+			}
+			if got := agentFamily(copilot); got != "openai" {
+				t.Errorf("agentFamily(copilot-luna) = %q, want openai", got)
+			}
+			wantHomeFiles := []string{
+				"~/.config/hive-lite/copilot-token:.copilot-token",
+				"~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh",
+			}
+			if strings.Join(copilot.HomeFiles, "\n") != strings.Join(wantHomeFiles, "\n") || !copilot.Fallback {
+				t.Errorf("copilot home_files/fallback = %q/%v", copilot.HomeFiles, copilot.Fallback)
+			}
+
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			for _, hf := range copilot.HomeFiles {
+				src, dst, _ := strings.Cut(hf, ":")
+				if dst == ".copilot-token" {
+					continue
+				}
+				path := expandHome(src)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("script"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ro := &Roles{cfg: &c, cool: map[string]time.Time{}}
+			for _, role := range []string{"worker", "reviewer"} {
+				names := c.Roles.Worker
+				if role == "reviewer" {
+					names = c.Roles.Reviewer
+				}
+				if !slices.Contains(names, "copilot-luna") {
+					t.Errorf("%s role does not include copilot-luna: %v", role, names)
+				}
+				for _, name := range names {
+					if name != "copilot-luna" {
+						ro.cool[name] = time.Now().Add(time.Hour)
+					}
+				}
+				if got := ro.order(role, names); len(got) != 0 {
+					t.Errorf("%s order with missing Copilot token = %v, want none", role, got)
+				}
+
+				token := expandHome("~/.config/hive-lite/copilot-token")
+				if err := os.MkdirAll(filepath.Dir(token), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(token, []byte("token"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if got := ro.order(role, names); !slices.Equal(got, []string{"copilot-luna"}) {
+					t.Errorf("%s order with main agents cooling and Copilot token present = %v, want [copilot-luna]", role, got)
+				}
+				if err := os.Remove(token); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // James, 2026-12-19: the plumber files the symptom and its root cause as an
 // issue; another agent brings the PR through the normal pipeline, so a
 // reviewer's objection becomes a fix round instead of a discarded attempt.
@@ -5932,14 +6019,14 @@ func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if len(c.Agents) != 2 || c.Agents["claude"] == nil || c.Agents["opus"] == nil {
+	if len(c.Agents) != 3 || c.Agents["claude"] == nil || c.Agents["opus"] == nil || c.Agents["copilot-luna"] == nil {
 		t.Fatalf("reef agents changed: %v", c.Agents)
 	}
 	if c.Agents["claude"].MaxParallel != 0 || c.Agents["opus"].MaxParallel != 0 {
 		t.Fatalf("reef existing agent caps changed: claude=%d opus=%d", c.Agents["claude"].MaxParallel, c.Agents["opus"].MaxParallel)
 	}
-	if strings.Join(c.Roles.Worker, ",") != "claude" ||
-		strings.Join(c.Roles.Reviewer, ",") != "claude" ||
+	if strings.Join(c.Roles.Worker, ",") != "claude,copilot-luna" ||
+		strings.Join(c.Roles.Reviewer, ",") != "claude,copilot-luna" ||
 		strings.Join(c.Roles.Decider, ",") != "opus" {
 		t.Fatalf("reef roles changed: worker=%v reviewer=%v decider=%v", c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider)
 	}
