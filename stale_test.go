@@ -76,6 +76,20 @@ func TestLeftPRIssue(t *testing.T) {
 	}
 }
 
+func TestLeftDoesNotTreatSuffixedHiveLiteBranchAsOwned(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	p := &PRState{}
+	p.Head.Ref = "hive-lite/152-prune-experiment-testing"
+	p.Head.Repo = &struct {
+		FullName string `json:"full_name"`
+	}{"o/r"}
+	p.UpdatedAt = time.Now().Add(-72 * time.Hour)
+	p.User.Login = "contributor"
+	if !r.a.gov.left("o/r", p, time.Now()) {
+		t.Fatal("a suffixed hive-lite branch should remain eligible for carry-on")
+	}
+}
+
 // A carried-on PR is one of hive-lite's: at the repo's PR cap nothing more is
 // carried on (tunaOS reached 6 against its cap of 3 on 2026-12-19).
 func TestCarryOnRespectsPRCap(t *testing.T) {

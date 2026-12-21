@@ -14,7 +14,7 @@ code; rounded boxes are LLM agents, each run in a sandbox with no forge access.
 flowchart TD
     subgraph intake [Intake: the top of the funnel]
         SCAN(["scanner agent<br/>finds work in a repo"]) --> NEW[new issue]
-        TRIAGE(["triager agent"]) -->|ACTIONABLE| LBL[label hive-lite/actionable]
+        TRIAGE(["triager agent"]) -->|ACTIONABLE| LBL[label intake.actionable_label]
         NEW --> TRIAGE
     end
     LBL --> A["010 actionable<br/>admission: per-repo PR and queue caps"]
@@ -81,7 +81,7 @@ flowchart LR
 The stages as text:
 
 ```
-issue labelled hive-lite/actionable
+issue labelled [labels] actionable or [intake] actionable_label
   → governor claims it (SQLite)                          010 → 020
   → worker runs in a sandbox, daemon pushes + opens PR   → 030
   → forge CI runs
@@ -99,7 +99,7 @@ issue labelled hive-lite/actionable
 | Governor loop | `governor.go` | ticker + webhook kick; stage derivation, idle/busy/drain backpressure, daily budget, exponential backoff, leases |
 | Merge gate | `governor.go` (`mergeGate`) | serialized, ≤1 merge per repo per tick, checks mode, CI, verdict on the exact head sha, draft, hold |
 | State store | `store.go` | SQLite WAL: the spec's `beads` / `runs` / `audit_log`, plus internal tracking columns |
-| Sandbox launcher | `sandbox.go` | **Crux off the shelf**: `crux/agentstep` runs each step (per-CLI flags, schema-checked JSON answer with a corrective retry, output scrubbing, deadline, transcript) over `crux/sandbox.PodmanLauncher` |
+| Sandbox launcher | `sandbox.go` | **Crux off the shelf**: `crux/agentstep` runs each step over Podman by default or optional Kubernetes Jobs ([RBAC and Job template](docs/kubernetes-sessions.md)) |
 | Policy proxy | `proxy.go` | model traffic only: per-run token → real key, method/path allowlist, `audit_log`, idle-watchdog signal |
 | Roles | `roles.go` | `worker` and `reviewer`; prompts inject ≤25 bullets of `.hive/facts.md` |
 | Git broker | `workspace.go` | bare mirror per repo + fresh worktree per run; only the daemon fetches/pushes |
@@ -169,10 +169,24 @@ first, so work spreads across every source instead of draining the first.
 - **Not set up:** an agent whose provider key is not set in the daemon, or whose `home_files` are missing, is skipped and shown as "not set up".
 - **Fallbacks:** a `fallback = true` agent (a free tier) runs only when no other agent of the role can.
 - **The status page** lists every agent with its state and when it was last used.
+- **Per-agent concurrency:** `agents.<name>.max_parallel` limits simultaneous runs of an agent; it defaults to unlimited (`0`). When a worker is at its cap, hive-lite tries the next available worker; the limit also applies across roles and probes.
 
 Two kinds of agent:
 - **Proxied** (`backend = "claude" | "codex"`): the key stays in the daemon and the run gets a per-run token through the proxy.
-- **Process** (`backend = "process"`, `cmd`): for a CLI that holds its own login (Antigravity's `agy`, opencode). `home_files` copies that login into the run's private HOME, so the agent can read it: it is the subscription's own token, not a forge credential. `$HIVE_LITE_HOME` names that HOME inside the sandbox. The runner image ships `agy`, `opencode` and `muse` at pinned, checksummed versions, plus `pi-kiro-api` (patched to take `KIRO_BASE_URL`). Kiro and muse take API keys, so they run proxied: the agent gets `$HIVE_LITE_BASE_URL` and a per-run token in `$HIVE_LITE_HOME/hive-lite-token`, and the key stays in the daemon.
+- **Process** (`backend = "process"`, `cmd`): for a CLI that holds its own login (Antigravity's `agy`, opencode). `home_files` copies that login into the run's private HOME, so the agent can read it: it is the subscription's own token, not a forge credential. `$HIVE_LITE_HOME` names that HOME inside the sandbox. The runner image ships `agy`, `opencode`, `muse` and `jcode` at pinned, checksummed versions, plus `pi-kiro-api` (patched to take `KIRO_BASE_URL`). Kiro and muse take API keys, so they run proxied: the agent gets `$HIVE_LITE_BASE_URL` and a per-run token in `$HIVE_LITE_HOME/hive-lite-token`, and the key stays in the daemon.
+
+**Opt-in jcode pilot (reef).** `deploy/hive.toml.reef` contains a commented
+Claude/Gemini-only `jcode run` example. The runner image pins jcode's Linux x64
+package and checksum; `jcode-run` adapts hive-lite's prompt-on-stdin process
+backend to jcode's positional message argument and disables self-updates. To
+enable it, sign in on the host with `jcode login --provider claude` or
+`jcode login --provider gemini`, uncomment the two agent definitions, replace
+the example `home_files` source paths with the accounts' `~/.jcode/auth.json`
+and `~/.jcode/gemini_oauth.json`, and replace `roles.worker` with the example
+list. Each auth file is copied into that run's private HOME. Set `max_parallel`
+per account to the desired cap; zero or omission means unlimited. No production
+role changes while the example stays commented out. To roll back, remove or
+disable the jcode agents and restore the prior pi lane configuration.
 
 **Tests first.** hive-lite is opinionated about tests:
 - The worker writes the failing test before the fix (red, then green), names it in the PR, and runs the repo's static analysis on what it changes.
@@ -274,7 +288,7 @@ one of four verdicts:
 
 | Verdict | What hive-lite does |
 |---|---|
-| ACTIONABLE | Puts a "Done when" a reviewer can check in the issue's one status comment (an edit notifies nobody), and labels the issue `stage/010-actionable`, which the feeder picks up. A good but vague issue gets a sharpened done-when. |
+| ACTIONABLE | Puts a "Done when" a reviewer can check in the issue's one status comment (an edit notifies nobody), and labels the issue with `[intake] actionable_label` (default `stage/010-actionable`). The feeder picks up an issue that carries either that label or `[labels] actionable` (once, when it carries both). A good but vague issue gets a sharpened done-when. |
 | NEEDS_DECISION | Comments the question, its options and a recommendation, and labels the issue `stage/045-needs-decision`. Only for a step that is the owner's under the decider's (a)-(g) test, or an operator's hands. It asks only once. When someone answers, the issue is triaged again. |
 | CLOSE | Posts one close comment with the reason and evidence, then closes, but only on evidence that hive-lite checks, the same check as a decider's close. |
 | SKIP | Writes nothing on GitHub. Used for trackers, epics and discussions. |
@@ -382,7 +396,7 @@ The merge gate re-runs the deterministic gate before merging, and a decider MERG
 2. An agent (the decider's model) reads hive-lite's own source and picks the one recurring clog with the most impact whose cause is in hive-lite.
 3. It files an issue in hive-lite's repo with the symptom (counts, items, log lines), the evidence (file:line), the root-cause hypothesis and a "done when" naming the regression test. A fingerprint marker means it never files the same cause twice.
 4. The issue is labelled actionable, and the normal pipeline fixes it: a worker's PR, CI (vet, gofmt, the race suite), an independent review, fix rounds, the merge gate.
-5. A change to a guarded path (`governor.guarded_paths`: the proxy, sandbox, publish and workflow gates, the plumber, the GitHub client), or a workflow change the safety check flags, merges by **review quorum** (`quorum.go`): green CI, approvals of its exact head from `governor.guarded_reviews` (default 2) reviewers of distinct model families (an agent's `family`, else guessed from its name, model, command and provider), each told what is guarded and why and asked to check for weakened guardrails, exposed secrets and new permissions, and then a decider MERGE ruling. With only one family free it waits; it never counts a family twice. Paths in `governor.guarded_paths_owner_only` (good candidates: `tuna-os/hive-lite:proxy.go`, `tuna-os/cluster:.sops.yaml`) still go to the owner. `guarded_reviews = -1` turns the quorum off.
+5. A change to a guarded path (`governor.guarded_paths`: the proxy, sandbox, publish and workflow gates, the plumber, the GitHub client), or a workflow change the safety check flags, merges by **review quorum** (`quorum.go`): green CI, approvals of its exact head from `governor.guarded_reviews` (default 2) independent reviews (a model may repeat, since its runs differ; a family that has not reviewed the head yet is tried first), each told what is guarded and why and asked to check for weakened guardrails, exposed secrets and new permissions, and then a decider MERGE ruling. Each run is its own approval: one free reviewer can fill the quorum alone. Paths in `governor.guarded_paths_owner_only` (good candidates: `tuna-os/hive-lite:proxy.go`, `tuna-os/cluster:.sops.yaml`) still go to the owner. `guarded_reviews = -1` turns the quorum off.
    A PR whose item is escalated to a person (needs-human or needs-operator) holds no `max_open_prs` slot.
 6. `deploy/hive-lite-deploy.sh` runs every 10 minutes from a user timer. It builds whatever lands on `main`, restarts the spokes and rolls back if one doesn't stay up.
 
@@ -546,7 +560,9 @@ every agent (triage, review, planning), not only PR authors.
   Python, headless LibreOffice and xvfb-run. Fedora rather than Debian because
   gtk-office-suite needs GTK 4.20+ and libadwaita 1.8+. It has no podman and
   no KVM; the worker prompt says so and asks for the part it can do, with CI
-  confirming the rest.
+  confirming the rest. The `Publish images` workflow builds the GHCR daemon
+  and runner images; see [`deploy/IMAGES.md`](deploy/IMAGES.md) for digest
+  handling.
 - **Build cache** (`[sandbox] cache_dir`): one host directory shared by every
   run, holding rustup toolchains, cargo crates and a target dir per repo, so a
   toolchain pin installs once and later builds are incremental. crux mounts it
@@ -566,7 +582,7 @@ container.
 ```
 GOWORK=off go test -race ./...                                  # fake forge, local git remote
 LITE_REAL_CLAUDE=1 CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudeThroughProxy
-LITE_REAL_PODMAN_IMAGE=localhost/hive-lite-runner:poc CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudePodman
+LITE_REAL_PODMAN_IMAGE=ghcr.io/tuna-os/hive-lite-runner:testing CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudePodman
 ```
 
 The suite asserts the exact list of forge writes on the happy path (one PR,

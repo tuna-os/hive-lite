@@ -137,12 +137,14 @@ type HiveCallback struct {
 // design: the full snapshot carries engine-internal state that is neither
 // stable nor meaningful off-process.
 type Process struct {
-	Name    string `json:"name"`
-	ID      string `json:"id"`
-	State   string `json:"state"`
-	Backend string `json:"backend"`
-	Model   string `json:"model,omitempty"`
-	PID     int    `json:"pid,omitempty"`
+	Name                  string  `json:"name"`
+	ID                    string  `json:"id"`
+	State                 string  `json:"state"`
+	Backend               string  `json:"backend"`
+	Model                 string  `json:"model,omitempty"`
+	PID                   int     `json:"pid,omitempty"`
+	SessionPeakRSSMB      int     `json:"session_peak_rss_mb,omitempty"`
+	SessionPeakCPUPercent float64 `json:"session_peak_cpu_percent,omitempty"`
 
 	Paused        bool   `json:"paused"`
 	PausedReason  string `json:"paused_reason,omitempty"`
