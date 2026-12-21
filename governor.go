@@ -507,7 +507,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				b.MergedOpenRounds++
 				b.Decisions, b.Retries = 0, 0
 			}
-			b.RunsUsed = 0
+			b.RunsUsed, b.RunsLastSpec = 0, ""
 			b.PR, b.HeadSHA = 0, ""
 			b.Direction, b.DirectionPending = "", false
 			return g.park(ctx, b, is, nil, fmt.Sprintf("PR #%d merged and the issue is still open: is anything left to do (DIRECT), something to run or wait for, or is it done (CLOSE_ISSUE)?", merged))
@@ -1277,11 +1277,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.Decisions--
 		b.RunsUsed, b.RunsTotal = b.RunsUsed+1, b.RunsTotal+1
 		if err := g.startRun(ctx, b, d); err != nil {
-			// No run started, so the failure-streak budget and hard loop guard
-			// are unchanged.
-			b.RunsUsed--
-			b.RunsTotal--
 			if errors.Is(err, errRerunRefused) {
+				// GitHub's refusal to re-run is evidence for the next ruling,
+				// not a started RUN.
+				b.RunsUsed--
+				b.RunsTotal--
 				if evidenceRejections(rejectedBefore) > 0 {
 					b.LastError = rejectedBefore
 				}

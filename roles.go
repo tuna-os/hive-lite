@@ -287,8 +287,9 @@ Rule exactly one way:
   "dispatch": true | false}. Every input that publishes, pushes, releases, deploys or uploads
   must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the
   run finishes you get its conclusion, jobs, failed-job log tails and artifact names, and rule
-  again. At most 2 failed RUNs count in a row; a green or infrastructure-ended RUN refreshes
-  that budget. An item may have at most 6 RUNs total as a loop guard. Prefer RUN to ESCALATE
+  again. At most 2 RUNs that fail for the change's own reasons or repeat an identical spec
+  count in a row; a distinct green or infrastructure-ended RUN refreshes that budget. An item
+  may have at most 6 RUNs total as a loop guard. Prefer RUN to ESCALATE
   whenever a run is all that is missing and RUNs remain. A dispatched run never
   satisfies a PR's required check: GitHub gates the merge on the PR's own run. When that run
   failed or was cancelled for a reason the diff cannot cause, give "rerun": true (with
@@ -1226,7 +1227,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			if b.RunsTotal >= maxRunAttempts {
 				why = fmt.Sprintf("this item has had its %d total RUNs; rule on what they showed", maxRunAttempts)
 			} else if b.RunsUsed >= maxRuns {
-				why = fmt.Sprintf("this item has had its %d failed RUNs in this streak; rule on what they showed", maxRuns)
+				why = fmt.Sprintf("this item has had its %d RUNs in this failure streak; rule on what they showed", maxRuns)
 			}
 			if why != "" {
 				res.Err = errors.New("run refused: " + why)
@@ -2177,15 +2178,15 @@ func isTrailingWordQuote(s string, i int, prev rune) bool {
 	return unicode.IsSpace(next) || strings.ContainsRune(",.;:!?)]}\"", next)
 }
 
-// runsNote tells the decider the active failure budget and lifetime loop guard.
+// runsNote tells the decider the active failure/repeat budget and lifetime loop guard.
 func runsNote(used, total int) string {
 	if total >= maxRunAttempts {
 		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain: the per-item loop guard is spent. Rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE on what the runs already showed.\n", used, maxRuns, total, maxRunAttempts)
 	}
 	if used >= maxRuns {
-		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain in this failure streak. A green or infrastructure-ended RUN refreshes this budget.\n", used, maxRuns, total, maxRunAttempts)
+		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain in this failure streak. A distinct green or infrastructure-ended RUN refreshes this budget.\n", used, maxRuns, total, maxRunAttempts)
 	}
-	return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d per item. Green or infrastructure-ended RUNs refresh the failure-streak budget.\n", used, maxRuns, total, maxRunAttempts)
+	return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d per item. A distinct green or infrastructure-ended RUN refreshes the failure-streak budget; repeated identical specs count.\n", used, maxRuns, total, maxRunAttempts)
 }
 
 // commitLogBytes bounds the commit list in a prompt, like the diff. A PR whose
