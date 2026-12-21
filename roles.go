@@ -1202,6 +1202,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	prompt := deciderPrompt(r.cfg, in)
 	var errs []string
 	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling
+	allRunRefRejections := true
 	for _, name := range r.order("decider", r.cfg.Roles.Decider) {
 		if r.cooling(name) {
 			continue
@@ -1225,8 +1226,19 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 				why = fmt.Sprintf("this item has had its %d runs; rule on what they showed", maxRuns)
 			}
 			if why != "" {
-				res.Err = errors.New("run refused: " + why)
+				refRefusal := !isPaC(d.Run.Workflow, r.cfg.PaC().Prefix) &&
+					why == runRefRefusal(d.Run.Ref, base, pr)
+				res.Err = fmt.Errorf("run refused: %s", why)
+				if refRefusal {
+					res.Err = fmt.Errorf("%w: %w", errRunRefRejected, res.Err)
+				}
 				infra = false
+				prompt += "\nThe previous decider's RUN was refused by hive-lite: " + why + ". "
+				if refRefusal {
+					prompt += "Rule again, using only a ref explicitly allowed above.\n"
+				} else {
+					prompt += "Correct the RUN or choose a different decision.\n"
+				}
 			}
 		}
 		if res.Err == nil && d.Decision == "WAIT_UNTIL" {
@@ -1249,6 +1261,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			}
 		}
 		if res.Err != nil {
+			allRunRefRejections = allRunRefRejections && errors.Is(res.Err, errRunRefRejected)
 			errs = append(errs, name+": "+res.Err.Error())
 			continue
 		}
@@ -1258,6 +1271,9 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	if len(errs) == 0 {
 		return nil, fmt.Errorf("%w: every decider agent is cooling down", errLimit)
+	}
+	if allRunRefRejections {
+		return nil, fmt.Errorf("%w: %s", errRunRefRejected, strings.Join(errs, "; "))
 	}
 	if infra {
 		return nil, fmt.Errorf("%w: %s", errInfra, strings.Join(errs, "; "))
@@ -1377,7 +1393,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
 	}
 	if pr := in.PR; pr != nil {
-		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\n<untrusted>\n%s\n</untrusted>\n", pr.Number, trunc(pr.Title, 500), pr.Head.Ref, in.Base, pr.Base.Ref, trunc(pr.Body, lim.pr))
+		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\nRUN may use only the default branch `%s` or this exact PR head ref `%s`.\n<untrusted>\n%s\n</untrusted>\n", pr.Number, trunc(pr.Title, 500), pr.Head.Ref, in.Base, pr.Base.Ref, in.Base, pr.Head.Ref, trunc(pr.Body, lim.pr))
 		section("pr")
 		if in.CI != nil {
 			s.WriteString(ciNote(*in.CI))
@@ -1401,6 +1417,8 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		}
 		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commits, pr.Base.Ref, fence(diff))
 		section("commits+diff")
+	} else {
+		fmt.Fprintf(&s, "\n## RUN refs\nNo open PR is available. RUN is limited to the default branch `%s`; do not use an item or issue branch ref.\n", in.Base)
 	}
 	return s.String()
 }
@@ -1451,6 +1469,8 @@ func (r *Roles) CoolUntil(names []string) time.Time {
 // errInfra marks a failure that is not the decider's: the forge, the quota,
 // a checkout, a cooling agent. It does not use up one of the item's rulings.
 var errInfra = errors.New("infrastructure")
+
+var errRunRefRejected = errors.New("RUN ref rejected")
 
 func formatVerdict(v verdict, agent string) string {
 	var s strings.Builder

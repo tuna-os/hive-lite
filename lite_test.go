@@ -586,6 +586,9 @@ p=$(cat)
 [ -n "$PROMPT_LOG" ] && printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
 case "$p" in
 *"You decide on behalf of the maintainer"*)
+   case "$p" in
+   *"The previous decider's RUN was refused by hive-lite"*) [ -n "$DECISION_RETRY_JSON" ] && { echo "$DECISION_RETRY_JSON"; exit 0; } ;;
+   esac
    if [ -n "$DECISION_JSON" ]; then echo "$DECISION_JSON"; else echo '{"decision":"DIRECT","direction":"Append one line to README.md; that is the whole task.","rationale":"Small, reversible: ship the first slice.","evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}'; fi ;;
 *"You triage issue"*) echo "$TRIAGE_JSON" ;;
 *"You are hive-lite's plumber"*) echo "$PLUMBER_JSON" ;;
@@ -648,7 +651,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Roles.Worker = []string{"fake"}
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
 		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
-		"DECISION_JSON": os.Getenv("DECISION_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
+		"DECISION_JSON": os.Getenv("DECISION_JSON"), "DECISION_RETRY_JSON": os.Getenv("DECISION_RETRY_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
 		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON"),
 		"WORKER_TIMEOUT_MARKER": os.Getenv("WORKER_TIMEOUT_MARKER"), "WORKER_TIMEOUT_SECONDS": os.Getenv("WORKER_TIMEOUT_SECONDS")}}}
 	cfg.Sandbox.Engine = "local"
@@ -4046,6 +4049,136 @@ func TestRunThatPublishesIsRefused(t *testing.T) {
 	}
 }
 
+func TestRunRefusalWithoutOpenPRExplainsAllowedRef(t *testing.T) {
+	dir := t.TempDir()
+	wf := filepath.Join(dir, ".github", "workflows")
+	os.MkdirAll(wf, 0o755)
+	os.WriteFile(filepath.Join(wf, "nightly.yml"), []byte("on:\n  schedule:\n    - cron: '0 3 * * *'\njobs: {}\n"), 0o644)
+
+	spec := RunSpec{Workflow: "nightly.yml", Ref: "work-branch"}
+	why := checkRun(&spec, dir, "main", nil, false, pacConf{Prefix: defaultPaCPrefix})
+	if !strings.Contains(why, "no open PR") || !strings.Contains(why, `only the default branch "main" is allowed`) {
+		t.Fatalf("refusal did not explain the no-PR rule: %s", why)
+	}
+}
+
+func TestRefusedRunRefIsFedToNextDeciderWithoutSpendingRuling(t *testing.T) {
+	t.Setenv("GIT_CONFIG_VALUE_1", "all")
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"hive-lite/152-prune-experiment-testing","dispatch":false},"rationale":"Check the work branch.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
+	retry := `{"decision":"DIRECT","direction":"Append one line to README.md.","rationale":"A small change can proceed.","evidence":[{"kind":"file","ref":"README.md","claim":"the project readme"}]}`
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+run, "DECISION_RETRY_JSON="+retry))
+	second := *r.a.cfg.Agents["judge"]
+	second.Name = "judge2"
+	r.a.cfg.Agents["judge2"] = &second
+	r.a.cfg.Roles.Decider = []string{"judge", "judge2"}
+	r.a.cfg.Roles.InOrder = append(r.a.cfg.Roles.InOrder, "decider")
+
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".github", "workflows", "check.yml"), []byte("on:\n  schedule:\n    - cron: '0 3 * * *'\njobs: {}\n"), 0o644)
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "workflow")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	beforeDecisions := r.bead(t, 7).Decisions
+	r.clearBackoff(t)
+	r.tick(t)
+
+	prompts, _ := os.ReadFile(log)
+	parts := strings.Split(string(prompts), "=====\n")
+	var secondPrompt string
+	for _, p := range parts {
+		if strings.Contains(p, "The previous decider's RUN was refused by hive-lite") {
+			secondPrompt = p
+		}
+	}
+	if !strings.Contains(secondPrompt, "no open PR is available") ||
+		!strings.Contains(secondPrompt, "only the default branch \"main\" is allowed") {
+		t.Fatalf("the refusal was not fed to the next decider in the same call:\n%s", prompts)
+	}
+	if b := r.bead(t, 7); b.Decisions != beforeDecisions+1 || b.Direction != "Append one line to README.md." {
+		t.Fatalf("the rejected ref spent a ruling or the next ruling was lost: %+v", b)
+	}
+}
+
+func TestRefusedRunRefEscalatesAfterBoundedRetries(t *testing.T) {
+	t.Setenv("GIT_CONFIG_VALUE_1", "all")
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"bad-branch","dispatch":false},"rationale":"Check the work branch.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository"}]}`
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+run))
+	r.a.cfg.Governor.MaxDecisions = 3
+
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	wf := filepath.Join(dir, ".github", "workflows")
+	if err := os.MkdirAll(wf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wf, "check.yml"), []byte("on:\n  schedule:\n    - cron: '0 3 * * *'\njobs: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "workflow")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	for attempt := 1; attempt <= maxDeciderRejections; attempt++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.Decisions != 0 {
+			t.Fatalf("refusal %d spent a ruling: %+v", attempt, b)
+		}
+		if attempt < maxDeciderRejections && (b.Escalated || !strings.Contains(b.LastError, "RUN ref rejected")) {
+			t.Fatalf("refusal %d was not tracked for bounded retry: %+v", attempt, b)
+		}
+	}
+	if b := r.bead(t, 7); !b.Escalated {
+		t.Fatalf("the ref rejection did not escalate after %d attempts: %+v", maxDeciderRejections, b)
+	}
+}
+
+func TestDeciderFeedbackDoesNotMislabelNonRefusal(t *testing.T) {
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","dispatch":false},"rationale":"Check the default branch.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository"}]}`
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+run))
+	second := *r.a.cfg.Agents["judge"]
+	second.Name = "judge2"
+	r.a.cfg.Agents["judge2"] = &second
+	r.a.cfg.Roles.Decider = []string{"judge", "judge2"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	b := r.bead(t, 7)
+	b.RunsUsed = maxRuns
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+
+	prompts, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retryPrompt string
+	for _, prompt := range strings.Split(string(prompts), "=====\n") {
+		if strings.Contains(prompt, "The previous decider's RUN was refused by hive-lite") {
+			retryPrompt = prompt
+		}
+	}
+	if !strings.Contains(retryPrompt, "this item has had its "+strconv.Itoa(maxRuns)+" runs") ||
+		!strings.Contains(retryPrompt, "Correct the RUN or choose a different decision.") {
+		t.Fatalf("feedback did not explain the run-limit refusal:\n%s", prompts)
+	}
+	if strings.Contains(retryPrompt, "using only a ref explicitly allowed above") {
+		t.Fatalf("non-refusal feedback incorrectly asked for a different ref:\n%s", retryPrompt)
+	}
+}
+
 // The stall sweep: an item in a PR stage for over 6 hours with nothing
 // running goes to the decider with the reason, whatever kept it there
 // (bst-ci PR #205 sat 3 hours on a required check that never came, and
@@ -5037,6 +5170,28 @@ func TestWaitUntilUsesPromptTimeAndGrace(t *testing.T) {
 	d.Until = far
 	if _, why := checkWaitUntil(d, promptNow.Add(20*time.Minute)); !strings.Contains(why, "more than 30 days ahead") {
 		t.Fatalf("wait beyond the prompt deadline was accepted: %s", why)
+	}
+}
+
+func TestDeciderPromptStatesAllowedRunRefs(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	now := time.Date(2026, 12, 21, 11, 56, 33, 0, time.UTC)
+	baseOnly := deciderPrompt(r.a.cfg, deciderInput{
+		Repo: "o/r", Issue: &Issue{Number: 1}, Base: "testing", Now: now,
+	})
+	if !strings.Contains(baseOnly, "No open PR") ||
+		!strings.Contains(baseOnly, "RUN is limited to the default branch `testing`") {
+		t.Fatalf("prompt did not explain the no-PR RUN ref rule:\n%s", baseOnly)
+	}
+
+	pr := &PRState{}
+	pr.Number, pr.Head.Ref, pr.Base.Ref = 2, "hive-lite/152-prune-experiment-testing", "main"
+	withPR := deciderPrompt(r.a.cfg, deciderInput{
+		Repo: "o/r", Issue: &Issue{Number: 1}, Base: "testing", PR: pr, Now: now,
+	})
+	if !strings.Contains(withPR, "Head branch: hive-lite/152-prune-experiment-testing") ||
+		!strings.Contains(withPR, "RUN may use only the default branch `testing` or this exact PR head ref") {
+		t.Fatalf("prompt did not name the only allowed refs:\n%s", withPR)
 	}
 }
 
