@@ -156,9 +156,9 @@ func (m *Manager) CheckAndRestartCrashedAgents(ctx context.Context) []string {
 			// No replayed kick: the governor re-kicks once the pane is
 			// idle, and the storm breaker bounds repeat restarts.
 			hungSessions = append(hungSessions, sessionRestart{name: name, reason: reason, busyNoActivity: true})
-		} else if agent.Config.SessionRecycle.IsEnabled() {
-			// #14842: a live, non-stalled session is sampled for RSS and
-			// may be recycled if over budget and idle (session_recycle.go).
+		} else {
+			// Sample every live session for its peak footprint. The recycle
+			// policy is checked in sampleAndRecycleSessions and remains opt-in.
 			recycleCandidates = append(recycleCandidates, sessionRecycleCandidate{name: name, pane: pane})
 		}
 		// Plain claude agents launch with --dangerously-skip-permissions too,

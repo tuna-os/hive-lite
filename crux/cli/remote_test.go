@@ -60,7 +60,8 @@ func (f *fakeAPI) handler() http.Handler {
 	started := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	mux.HandleFunc("GET "+api.PathAgents, wrap(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(api.ProcessList{Processes: []api.Process{
-			{Name: "fixer", ID: "f1", State: "running", Backend: "claude", Model: "opus", StartedAt: &started, RestartCount: 2},
+			{Name: "fixer", ID: "f1", State: "running", Backend: "claude", Model: "opus", StartedAt: &started, RestartCount: 2,
+				SessionPeakRSSMB: 1024, SessionPeakCPUPercent: 41.5},
 			{Name: "scout", ID: "s1", State: "paused", Backend: "codex", Paused: true},
 		}})
 	}))
@@ -204,7 +205,8 @@ func TestRemotePSLogsKickStop(t *testing.T) {
 		t.Fatalf("ps --json: %d %s", code, h.stderr)
 	}
 	var rows []processRow
-	if err := json.Unmarshal(h.stdout.Bytes(), &rows); err != nil || len(rows) != 2 || rows[0].RestartCount != 2 {
+	if err := json.Unmarshal(h.stdout.Bytes(), &rows); err != nil || len(rows) != 2 || rows[0].RestartCount != 2 ||
+		rows[0].SessionPeakRSSMB != 1024 || rows[0].SessionPeakCPUPercent != 41.5 {
 		t.Fatalf("ps json %v: %s", err, h.stdout)
 	}
 

@@ -27,7 +27,7 @@ Rule from James: add only what an AI co-maintainer cannot do without. Don't slow
 | Logs | `~/.local/state/hive-lite/{school,reef}.log` |
 | Status page | school `127.0.0.1:3107`, reef `127.0.0.1:3109`. Or run `hive-lite status -config <hive.toml>`. |
 | Proxy | school `:3108`, reef `:3110`. It holds model keys; each sandboxed run gets only a per-run token. |
-| Runner image | `localhost/hive-lite-runner:fedora`, built from `lite/deploy/Containerfile.runner`. The previous image is tagged `:fedora-prev`. |
+| Runner image | `localhost/hive-lite-runner:poc`, built from `deploy/Containerfile.runner`. Roll back to `localhost/hive-lite-runner:fedora-prev` if needed. Replace the local reference with the published digest before deploying; see `deploy/IMAGES.md`. |
 | Feeder | `~/.local/share/hive-lite/feed.py`, run by `hive-lite-feed.timer` every 15 min (:08, :23, :38, :53). It keeps 16 items active per spoke; issues triage left for a decision (`stage/045-needs-decision`) get a reserved share (a third of free slots, at most 8 per run) and go to the decider first (James, 2026-12-18). Its local skip list is `~/.local/share/hive-lite/feed-skip.txt`. |
 | Cleaner | `~/.local/share/hive-lite/clean.sh`, run by `hive-lite-clean.timer` every 15 min. It keeps the build cache at 15 GB or less. Log: `clean.log`. |
 | Comparison log | `~/.local/share/hive-lite/hive-vs-hive-lite.md`, a watch log and gap list |

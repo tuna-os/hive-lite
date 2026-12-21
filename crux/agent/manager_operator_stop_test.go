@@ -1,7 +1,11 @@
 package agent
 
 import (
+	"bytes"
+	"log/slog"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/hivecommons/hive/crux/config"
 )
@@ -31,6 +35,32 @@ func TestStopMarksOperatorStopped(t *testing.T) {
 	}
 	if !m.agents["a"].OperatorStopped || m.GovernorMayStart("a") {
 		t.Fatal("Stop must mark the agent operator-stopped")
+	}
+}
+
+func TestStopLogsSessionFootprint(t *testing.T) {
+	m := testManager(5)
+	var logs bytes.Buffer
+	m.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	m.terminal = funcTerminal{}
+	started := time.Now().Add(-time.Minute)
+	m.agents["a"] = &AgentProcess{
+		Name:                  "a",
+		State:                 StateRunning,
+		StartedAt:             &started,
+		Config:                config.AgentConfig{Backend: "claude"},
+		SessionPeakRSSMB:      1024,
+		SessionPeakCPUPercent: 41.5,
+	}
+
+	if err := m.Stop("a"); err != nil {
+		t.Fatal(err)
+	}
+	got := logs.String()
+	for _, want := range []string{"agent session footprint", "agent=a", "backend=claude", "peak_rss_mb=1024", "peak_cpu_pct=41.5", "reason=stop"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stop log %q does not contain %q", got, want)
+		}
 	}
 }
 

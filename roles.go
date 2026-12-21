@@ -295,7 +295,10 @@ Rule exactly one way:
   "dispatch": true | false}. Every input that publishes, pushes, releases, deploys or uploads
   must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the
   run finishes you get its conclusion, jobs, failed-job log tails and artifact names, and rule
-  again. An item may have at most 2 RUNs; once they are spent, RUN is unavailable. Prefer RUN to ESCALATE whenever a run is all that is missing and RUNs remain. A dispatched run never
+  again. At most 2 RUNs that fail for the change's own reasons or repeat an identical spec
+  count in a row; a distinct green or infrastructure-ended RUN refreshes that budget. An item
+  may have at most 6 RUNs total as a loop guard. Prefer RUN to ESCALATE
+  whenever a run is all that is missing and RUNs remain. A dispatched run never
   satisfies a PR's required check: GitHub gates the merge on the PR's own run. When that run
   failed or was cancelled for a reason the diff cannot cause, give "rerun": true (with
   "dispatch": false and no inputs): hive-lite re-runs its failed jobs and waits for the result.
@@ -502,6 +505,9 @@ var (
 	resetAtRE    = regexp.MustCompile(`(?i)resets? at (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))`)
 	// codex: "try again at Jan 14th, 2027 6:44 PM", in the host's local time.
 	tryAgainAtRE = regexp.MustCompile(`(?i)try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) (\d{1,2}:\d\d [AP]M)`)
+	// Claude Code: "your weekly limit resets 3pm (UTC)" (no date): the next
+	// such time in that zone.
+	resetClockRE = regexp.MustCompile(`(?i)resets (\d{1,2})(?::(\d\d))?\s*([ap]m) \(([A-Za-z_/+-]+)\)`)
 	monthlyRE    = regexp.MustCompile(`(?i)monthly_request_count|monthly (?:request |usage )?(?:limit|quota)`)
 )
 
@@ -536,6 +542,22 @@ func limitReset(out string, now time.Time) time.Time {
 	}
 	if m := tryAgainAtRE.FindStringSubmatch(out); m != nil {
 		if t, err := time.ParseInLocation("Jan 2 2006 3:04 PM", m[1]+" "+m[2]+" "+m[3]+" "+m[4], time.Local); err == nil {
+			return clampReset(now, t)
+		}
+	}
+	if m := resetClockRE.FindStringSubmatch(out); m != nil {
+		if loc, err := time.LoadLocation(m[4]); err == nil {
+			h, _ := strconv.Atoi(m[1])
+			mi, _ := strconv.Atoi(m[2])
+			h %= 12
+			if strings.EqualFold(m[3], "pm") {
+				h += 12
+			}
+			l := now.In(loc)
+			t := time.Date(l.Year(), l.Month(), l.Day(), h, mi, 0, 0, loc)
+			if !t.After(now) {
+				t = t.AddDate(0, 0, 1)
+			}
 			return clampReset(now, t)
 		}
 	}
@@ -1317,7 +1339,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	defer wt.Remove()
 	in := deciderInput{Repo: b.Repo, Issue: issue, Facts: facts(r.cfg, wt.Dir), Why: b.DecideWhy, Retries: b.Retries,
-		Decisions: b.Decisions, RunsUsed: b.RunsUsed, Direction: b.Direction, LastError: b.LastError,
+		Decisions: b.Decisions, RunsUsed: b.RunsUsed, RunsTotal: b.RunsTotal, Direction: b.Direction, LastError: b.LastError,
 		Base: base, PR: pr, VerdictBody: b.VerdictBody, Now: time.Now()}
 	if cs, err := r.forge.IssueComments(ctx, b.Repo, issue.Number); err == nil {
 		in.Comments = cs
@@ -1338,6 +1360,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	prompt := deciderPrompt(r.cfg, in)
 	var errs []string
 	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling
+	allRunRefRejections := true
 	for _, name := range r.order("decider", r.cfg.Roles.Decider) {
 		if r.cooling(name) {
 			continue
@@ -1357,12 +1380,25 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 		if res.Err == nil && d.Decision == "RUN" {
 			why := checkRun(d.Run, wt.Dir, base, pr, r.cfg.Governor.AllowPublish, r.cfg.PaC())
-			if b.RunsUsed >= maxRuns {
-				why = fmt.Sprintf("this item has had its %d runs; rule on what they showed", maxRuns)
+			if b.RunsTotal >= maxRunAttempts {
+				why = fmt.Sprintf("this item has had its %d total RUNs; rule on what they showed", maxRunAttempts)
+			} else if b.RunsUsed >= maxRuns {
+				why = fmt.Sprintf("this item has had its %d RUNs in this failure streak; rule on what they showed", maxRuns)
 			}
 			if why != "" {
-				res.Err = errors.New("run refused: " + why)
+				refRefusal := !isPaC(d.Run.Workflow, r.cfg.PaC().Prefix) &&
+					why == runRefRefusal(d.Run.Ref, base, pr)
+				res.Err = fmt.Errorf("run refused: %s", why)
+				if refRefusal {
+					res.Err = fmt.Errorf("%w: %w", errRunRefRejected, res.Err)
+				}
 				infra = false
+				prompt += "\nThe previous decider's RUN was refused by hive-lite: " + why + ". "
+				if refRefusal {
+					prompt += "Rule again, using only a ref explicitly allowed above.\n"
+				} else {
+					prompt += "Correct the RUN or choose a different decision.\n"
+				}
 			}
 		}
 		if res.Err == nil && d.Decision == "WAIT_UNTIL" {
@@ -1385,6 +1421,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			}
 		}
 		if res.Err != nil {
+			allRunRefRejections = allRunRefRejections && errors.Is(res.Err, errRunRefRejected)
 			errs = append(errs, name+": "+res.Err.Error())
 			continue
 		}
@@ -1394,6 +1431,9 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	if len(errs) == 0 {
 		return nil, fmt.Errorf("%w: every decider agent is cooling down", errLimit)
+	}
+	if allRunRefRejections {
+		return nil, fmt.Errorf("%w: %s", errRunRefRejected, strings.Join(errs, "; "))
 	}
 	if infra {
 		return nil, fmt.Errorf("%w: %s", errInfra, strings.Join(errs, "; "))
@@ -1405,20 +1445,20 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 // Decide reads from the forge and the checkout, and what an eval fixture
 // (testdata/decider-eval) holds.
 type deciderInput struct {
-	Repo                         string
-	Issue                        *Issue
-	Comments                     []Comment
-	Facts                        string
-	Why                          string // why it is stuck
-	Retries, Decisions, RunsUsed int
-	Direction, LastError         string
-	Base                         string // the default branch
-	PR                           *PRState
-	CI                           *CI
-	Checks                       []CheckRun // the head's latest check runs
-	FailLogs                     string     // excerpts of the failed checks' logs
-	VerdictBody, Diff, Commits   string
-	Now                          time.Time
+	Repo                                    string
+	Issue                                   *Issue
+	Comments                                []Comment
+	Facts                                   string
+	Why                                     string // why it is stuck
+	Retries, Decisions, RunsUsed, RunsTotal int
+	Direction, LastError                    string
+	Base                                    string // the default branch
+	PR                                      *PRState
+	CI                                      *CI
+	Checks                                  []CheckRun // the head's latest check runs
+	FailLogs                                string     // excerpts of the failed checks' logs
+	VerdictBody, Diff, Commits              string
+	Now                                     time.Time
 }
 
 // deciderBudget is the most the decider's prompt may grow to: well under
@@ -1501,7 +1541,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, lim.why))
 	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nLatest accepted until (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
 		in.Now.UTC().Format(time.RFC3339), in.Now.Add(maxWait+waitGrace).UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
-	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed))
+	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed, in.RunsTotal))
 	section("why")
 	if in.Direction != "" {
 		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", trunc(in.Direction, lim.direction))
@@ -1513,7 +1553,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
 	}
 	if pr := in.PR; pr != nil {
-		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\nDraft: %t\n<untrusted>\n%s\n</untrusted>\n", pr.Number, trunc(pr.Title, 500), pr.Head.Ref, in.Base, pr.Base.Ref, pr.Draft, trunc(pr.Body, lim.pr))
+		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\nDraft: %t\nRUN may use only the default branch `%s` or this exact PR head ref `%s`.\n<untrusted>\n%s\n</untrusted>\n", pr.Number, trunc(pr.Title, 500), pr.Head.Ref, in.Base, pr.Base.Ref, pr.Draft, in.Base, pr.Head.Ref, trunc(pr.Body, lim.pr))
 		section("pr")
 		if in.CI != nil {
 			s.WriteString(ciNote(*in.CI))
@@ -1537,6 +1577,8 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		}
 		fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commits, pr.Base.Ref, fence(diff))
 		section("commits+diff")
+	} else {
+		fmt.Fprintf(&s, "\n## RUN refs\nNo open PR is available. RUN is limited to the default branch `%s`; do not use an item or issue branch ref.\n", in.Base)
 	}
 	return s.String()
 }
@@ -1587,6 +1629,8 @@ func (r *Roles) CoolUntil(names []string) time.Time {
 // errInfra marks a failure that is not the decider's: the forge, the quota,
 // a checkout, a cooling agent. It does not use up one of the item's rulings.
 var errInfra = errors.New("infrastructure")
+
+var errRunRefRejected = errors.New("RUN ref rejected")
 
 func formatVerdict(v verdict, agent string) string {
 	var s strings.Builder
@@ -1656,27 +1700,58 @@ var (
 	// botAuthorRE: the claim names a bot or agent as the one who wrote,
 	// asked, ruled or noted - not merely as a topic.
 	botAuthorRE = regexp.MustCompile(`(?i)\b(hive(-lite)?|(the )?(triage |decider |hive )?bot|decider|triage|agent|automation|[\w.-]+\[bot\])(['’]s)?(\s+[\w'’-]+,?){0,4}?\s+(wrote|posted|asked|ruled|ruling|directed|said|noted|stated|recorded|reported|comment|note|question)\b`)
-	// botMaintainerOKRE: ways a bot's comment may refer to the maintainer
-	// without being the maintainer's word.
-	botMaintainerOKRE = regexp.MustCompile(`(?i)\b(asked|asks|ask|requested|needs?|awaiting|for)( for)? (the )?(maintainer|owner)(['’]s)? (approval|decision|call|input)\b|\bon (the )?(maintainer|owner)s?['’]s? behalf\b|\b(asked|asks|ask|told|requested|needs?|for) (the )?(maintainer|owner)(['’]s (decision|call|input))?`)
+	// Recipient forms allow the bot to describe escalation or requests, not
+	// decisions attributed to the maintainer or owner.
+	botMaintainerOKRE = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bescalat\w*(?:\s+(?:this|it|the\s+\w+))?\s+to\s+(?:the\s+)?(?:maintainer|owner)s?\b`),
+		regexp.MustCompile(`(?i)\b(?:asked|asks|ask|requested)\s+(?:the\s+)?(?:maintainer|owner)s?\s+to\s+\w+\b`),
+		regexp.MustCompile(`(?i)\b(?:asked|asks|ask|requested)\s+for\s+(?:the\s+)?(?:maintainer|owner)s?(?:['’]s)?\s+(?:approval|decision|call|input)\b`),
+		regexp.MustCompile(`(?i)\b(?:needs?|need|awaiting|for)\s+(?:the\s+)?(?:maintainer|owner)s?(?:['’]s)?\s+(?:approval|decision|call|input)\b`),
+		regexp.MustCompile(`(?i)\bon\s+(?:the\s+)?(?:maintainer|owner)s?['’]s?\s+behalf\b`),
+	}
+	botMaintainerMentionRE      = regexp.MustCompile(`(?i)\b(?:maintainers?|owners?)\b`)
+	botMaintainerContinuationRE = regexp.MustCompile(`(?i)\b(?:who|whom|that|they|he|she)\b`)
 )
 
 // creditsBot reports whether a claim about a bot account's comment says the
-// bot or an agent wrote it, without presenting it as the maintainer's own word.
-// hive-lite's own comments are about the maintainer's decision, so the claim
-// may say "on the maintainer's behalf" or "asked the maintainer"; any other
-// mention of a maintainer, owner or approval fails, whatever the voice.
+// bot or an agent wrote it, without presenting the maintainer as the actor.
 func creditsBot(claim, login string) bool {
-	return botLoginRE.MatchString(login) && botAuthorRE.MatchString(claim) &&
-		!maintainerRE.MatchString(botMaintainerOKRE.ReplaceAllString(stripQuotes(claim), " "))
+	return botLoginRE.MatchString(login) && botAuthorRE.MatchString(claim) && botMaintainerClaim(claim) == ""
+}
+
+// botMaintainerClaim returns wording that attributes an approval, decision,
+// direction, or authorship to a maintainer instead of merely mentioning one.
+func botMaintainerClaim(claim string) string {
+	claim = stripQuotes(claim)
+	for i, re := range botMaintainerOKRE {
+		matches := re.FindAllStringIndex(claim, -1)
+		for j := len(matches) - 1; j >= 0; j-- {
+			start, end := matches[j][0], matches[j][1]
+			// A recipient phrase may be followed by a continuation, even in a
+			// later sentence, attributing an action back to that recipient.
+			tail := claim[end:]
+			if botMaintainerContinuationRE.MatchString(tail) || (i != len(botMaintainerOKRE)-1 && strings.Contains(tail, ",")) {
+				continue
+			}
+			claim = claim[:start] + " " + claim[end:]
+		}
+	}
+	if actor := botMaintainerMentionRE.FindStringIndex(claim); actor != nil {
+		end := len(claim)
+		if clauseEnd := strings.IndexAny(claim[actor[0]:], ".!?;\n"); clauseEnd >= 0 {
+			end = actor[0] + clauseEnd
+		}
+		return strings.TrimSpace(claim[actor[0]:end])
+	}
+	return ""
 }
 
 // stripQuotes drops the quoted phrases from a claim. checkEvidence verifies
 // every quote against the comment's own text, so words inside one are the
 // bot's, not the claim's assertion that a maintainer said or approved them.
 func stripQuotes(claim string) string {
-	quotes, ok := claimQuotes(claim)
-	if !ok {
+	quotes, err := claimQuotes(claim)
+	if err != nil {
 		return claim
 	}
 	for _, q := range quotes {
@@ -1754,7 +1829,7 @@ func (r *Roles) checkEvidence(ctx context.Context, b *Bead, pr *PRState, wt *Wor
 			return fmt.Errorf("%w: checking evidence %s %s: %w", errInfra, e.Kind, e.Ref, err)
 		}
 		if why != "" {
-			bad = append(bad, fmt.Sprintf("%s %q: %s", e.Kind, e.Ref, why))
+			bad = append(bad, fmt.Sprintf("%s %q: %s (claim %q)", e.Kind, e.Ref, why, trunc(strings.TrimSpace(e.Claim), 200)))
 		}
 	}
 	if len(bad) > 0 {
@@ -1855,6 +1930,11 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		if found == nil {
 			return "no such comment on this issue or its PR", nil
 		}
+		if botLoginRE.MatchString(found.User.Login) {
+			if wording := botMaintainerClaim(e.Claim); wording != "" {
+				return fmt.Sprintf("the wording %q reads as a maintainer's approval or decision, but %s is %s; cite a \"(maintainer)\" comment", wording, found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
+			}
+		}
 		if claimsMaintainer(e.Claim) && !writer(found.AuthorAssociation) && !creditsBot(e.Claim, found.User.Login) {
 			return fmt.Sprintf("the claim says a maintainer wrote it, but %s is %s", found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
 		}
@@ -1865,9 +1945,9 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 			// Whatever the claim says, it must say an agent wrote it.
 			return fmt.Sprintf("an agent posted this comment from %s's account (it carries an agent signature), and the claim does not say so; say it is an agent's comment, or cite the person's own", found.User.Login), nil
 		}
-		quotes, ok := claimQuotes(e.Claim)
-		if !ok {
-			return "the claim has unbalanced or nested straight quotes; quote a shorter phrase without inner quotes", nil
+		quotes, err := claimQuotes(e.Claim)
+		if err != nil {
+			return "the claim has " + err.Error(), nil
 		}
 		for _, q := range quotes {
 			if !strings.Contains(strings.ToLower(found.Body), strings.ToLower(q)) {
@@ -2059,6 +2139,9 @@ func rejectedNote(lastErr string) string {
 		if strings.Contains(lastErr, "the claim says a maintainer wrote it") {
 			hint = " Only comments the Discussion tags \"(maintainer)\" are a maintainer's. For a comment tagged as a bot account's or an agent's, begin the claim with \"An agent's comment:\" (never call it a user's or contributor's comment); for any other comment, describe it as a user's or contributor's comment and do not use the words maintainer, owner, approve or decide about it; or cite a \"(maintainer)\" comment instead."
 		}
+		if strings.Contains(lastErr, "reads as a maintainer's approval or decision") {
+			hint = " For a bot comment, begin with \"An agent's comment:\" and describe what the bot said about the maintainer; only a \"(maintainer)\" comment can support the maintainer's approval or decision."
+		}
 		return "\nYour last ruling was rejected because its evidence did not check out: " + lastErr[i+len("evidence does not check out: "):] + ". Cite only what exists, by its exact name." + hint + "\n"
 	}
 	if i := strings.Index(lastErr, "dispatch "); i >= 0 && strings.HasPrefix(lastErr, "decider: ") {
@@ -2144,13 +2227,13 @@ func (r *Roles) noteBroken(name string, failed bool) {
 	}
 }
 
-// claimQuotes returns the quoted phrases of a claim worth checking (>= 4
-// trimmed bytes) and reports whether every quote mark is balanced.
+// claimQuotes returns the quoted phrases of a claim worth checking (>= 2
+// trimmed bytes), or explains where its quotes could not be parsed.
 //
 // Straight quotes ("...") and curly quotes (“...”) pair independently: a
 // straight quote inside curly quotes is literal content, and \" / \\ inside
 // straight quotes are unescaped so inner quotes cannot shift later pairings.
-func claimQuotes(claim string) ([]string, bool) {
+func claimQuotes(claim string) ([]string, error) {
 	const (
 		outside = iota
 		inStraight
@@ -2161,6 +2244,7 @@ func claimQuotes(claim string) ([]string, bool) {
 	var out []string
 	var buf strings.Builder
 	var prev rune
+	openAt := -1
 
 	for i := 0; i < len(claim); {
 		r, w := utf8.DecodeRuneInString(claim[i:])
@@ -2174,16 +2258,18 @@ func claimQuotes(claim string) ([]string, bool) {
 			switch r {
 			case '"':
 				if isTrailingWordQuote(claim, i, prev) || strings.ContainsRune(")]}", prev) {
-					return nil, false
+					return nil, quoteParseError(claim, i, "unexpected straight quote")
 				}
 				mode = inStraight
+				openAt = i
 				buf.Reset()
 			case '\u201c':
 				mode = inCurly
+				openAt = i
 				curlyDepth = 1
 				buf.Reset()
 			case '\u201d':
-				return nil, false
+				return nil, quoteParseError(claim, i, "unmatched closing curly quote")
 			}
 		case inStraight:
 			if r == '\\' && i+1 < len(claim) && (claim[i+1] == '"' || claim[i+1] == '\\') {
@@ -2196,21 +2282,22 @@ func claimQuotes(claim string) ([]string, bool) {
 				// A closing mark right after whitespace is an inner opener of a
 				// nested quote; pairing it would shift every later pair.
 				if prev != 0 && unicode.IsSpace(prev) {
-					return nil, false
+					return nil, quoteParseError(claim, i, "nested straight quote")
 				}
-				// A real closing mark ends the phrase: end of claim, whitespace
-				// or closing punctuation follows. Anything else (a letter, "(",
-				// another quote) means a nested quote opens here.
+				// A word or backtick immediately after a quote is the common
+				// shape of a nested opener; punctuation after a real closing
+				// quote is ordinary prose and must not affect pairing.
 				if i+w < len(claim) {
 					next, _ := utf8.DecodeRuneInString(claim[i+w:])
-					if !unicode.IsSpace(next) && !strings.ContainsRune(",.;:!?)]}", next) {
-						return nil, false
+					if unicode.IsLetter(next) || unicode.IsDigit(next) || next == '`' {
+						return nil, quoteParseError(claim, i, "nested straight quote")
 					}
 				}
-				if len(strings.TrimSpace(buf.String())) >= 4 {
+				if len(strings.TrimSpace(buf.String())) >= 2 {
 					out = append(out, buf.String())
 				}
 				mode = outside
+				openAt = -1
 			} else {
 				buf.WriteRune(r)
 			}
@@ -2222,10 +2309,11 @@ func claimQuotes(claim string) ([]string, bool) {
 			case '\u201d':
 				curlyDepth--
 				if curlyDepth == 0 {
-					if len(strings.TrimSpace(buf.String())) >= 4 {
+					if len(strings.TrimSpace(buf.String())) >= 2 {
 						out = append(out, buf.String())
 					}
 					mode = outside
+					openAt = -1
 				} else {
 					buf.WriteRune(r)
 				}
@@ -2237,9 +2325,19 @@ func claimQuotes(claim string) ([]string, bool) {
 		i += w
 	}
 	if mode != outside {
-		return nil, false
+		kind := "straight"
+		if mode == inCurly {
+			kind = "curly"
+		}
+		return nil, fmt.Errorf("unclosed %s quote from character %d", kind, utf8.RuneCountInString(claim[:openAt])+1)
 	}
-	return out, true
+	return out, nil
+}
+
+func quoteParseError(claim string, i int, reason string) error {
+	position := utf8.RuneCountInString(claim[:i]) + 1
+	_, size := utf8.DecodeRuneInString(claim[i:])
+	return fmt.Errorf("%s at character %d near %q", reason, position, claim[i:i+size])
 }
 
 // isTrailingWordQuote reports whether a straight quote outside any open span
@@ -2255,13 +2353,15 @@ func isTrailingWordQuote(s string, i int, prev rune) bool {
 	return unicode.IsSpace(next) || strings.ContainsRune(",.;:!?)]}\"", next)
 }
 
-// runsNote tells the decider how many of the item's RUN rulings are spent, so it
-// does not pick a RUN that Decide would refuse after burning a ruling.
-func runsNote(used int) string {
-	if used >= maxRuns {
-		return fmt.Sprintf("RUNs used: %d of %d. No RUNs remain: RUN is unavailable. Rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE on what the runs already showed.\n", used, maxRuns)
+// runsNote tells the decider the active failure/repeat budget and lifetime loop guard.
+func runsNote(used, total int) string {
+	if total >= maxRunAttempts {
+		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain: the per-item loop guard is spent. Rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE on what the runs already showed.\n", used, maxRuns, total, maxRunAttempts)
 	}
-	return fmt.Sprintf("RUNs used: %d of %d (an item may have at most %d RUN rulings).\n", used, maxRuns, maxRuns)
+	if used >= maxRuns {
+		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain in this failure streak. A distinct green or infrastructure-ended RUN refreshes this budget.\n", used, maxRuns, total, maxRunAttempts)
+	}
+	return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d per item. A distinct green or infrastructure-ended RUN refreshes the failure-streak budget; repeated identical specs count.\n", used, maxRuns, total, maxRunAttempts)
 }
 
 // commitLogBytes bounds the commit list in a prompt, like the diff. A PR whose

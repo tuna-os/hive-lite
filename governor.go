@@ -480,7 +480,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// to do, so start again. The grace keeps an issue list read just
 		// before our own close from restarting it.
 		log.Printf("%s: reopened: starting again", b.ID)
-		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable}
+		totalRuns := b.RunsTotal
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns}
 	}
 	if b.Stage == StMerged && !needsHuman && b.PR != 0 {
 		// The PR merged but the issue is still open (a partial PR, or one
@@ -504,15 +505,17 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// merge, still open, rule must reach a person in the end.
 			if b.MergedOpenRounds < maxMergedOpenRounds {
 				b.MergedOpenRounds++
-				b.Decisions, b.RunsUsed, b.Retries = 0, 0, 0
+				b.Decisions, b.Retries = 0, 0
 			}
+			b.RunsUsed, b.RunsLastSpec = 0, ""
 			b.PR, b.HeadSHA = 0, ""
 			b.Direction, b.DirectionPending = "", false
 			return g.park(ctx, b, is, nil, fmt.Sprintf("PR #%d merged and the issue is still open: is anything left to do (DIRECT), something to run or wait for, or is it done (CLOSE_ISSUE)?", merged))
 		}
 		log.Printf("%s: PR #%d merged and the issue is still open: next part", b.ID, b.PR)
+		totalRuns := b.RunsTotal
 		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue,
-			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR)}
+			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR), RunsTotal: totalRuns}
 	}
 	if needsHuman || b.Stage == StNeedsHuman || b.Stage == StWaiting || b.Stage == StMerged || b.Stage == StClosed {
 		return candidate{}, false
@@ -800,6 +803,7 @@ func conflictMark(sha string) string { return "merge conflict @" + sha }
 const (
 	evidenceRejectMark   = "decider: evidence rejected ("
 	waitRejectMark       = "decider: wait rejected ("
+	runRefRejectMark     = "decider: RUN ref rejected ("
 	maxDeciderRejections = 3
 )
 
@@ -836,8 +840,20 @@ func waitRejections(lastErr string) int {
 	return n
 }
 
+func runRefRejections(lastErr string) int {
+	var n int
+	if _, err := fmt.Sscanf(lastErr, runRefRejectMark+"%d):", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
 func deciderRejections(lastErr string) int {
-	return max(evidenceRejections(lastErr), waitRejections(lastErr))
+	return max(evidenceRejections(lastErr), waitRejections(lastErr), runRefRejections(lastErr))
+}
+
+func runRefRejected(err error) bool {
+	return errors.Is(err, errRunRefRejected) && !errors.Is(err, errInfra)
 }
 
 // reviewFailMark prefixes LastError after a failed review run, carrying the
@@ -931,15 +947,36 @@ func (g *Governor) refusedCheckRuns(ctx context.Context, repo, sha string, names
 	for _, n := range names {
 		want[n] = true
 	}
-	for _, c := range latestRuns(runs) {
+	// GitHub named these checks as failing, so believe it: every run of the
+	// name counts, not only the newest. A newer skipped or successful run of
+	// the same name (another workflow's job, a re-run) does not clear the
+	// refusal: installer#638 and #625 had a newer skipped "Unit Tests (no
+	// display)" beside the failed one, escape-hatch#487 a newer successful
+	// "e2e-proof-gate" beside a cancelled one, and each retried the merge
+	// every tick instead of getting a fix round or a re-run.
+	seen := map[string]bool{}
+	for _, c := range runs {
 		if !want[c.Name] {
 			continue
 		}
 		switch {
 		case c.Status != "completed":
 			pending = true
-		case c.Conclusion == "failure" || c.Conclusion == "timed_out" || c.Conclusion == "cancelled":
+		case (c.Conclusion == "failure" || c.Conclusion == "timed_out" || c.Conclusion == "cancelled") && !seen[c.Name]:
+			seen[c.Name] = true
 			failed = append(failed, c)
+		}
+	}
+	// a real failure wins over a cancellation of the same name
+	for i, c := range failed {
+		if c.Conclusion != "cancelled" {
+			continue
+		}
+		for _, r := range runs {
+			if r.Name == c.Name && r.Status == "completed" && (r.Conclusion == "failure" || r.Conclusion == "timed_out") {
+				failed[i] = r
+				break
+			}
 		}
 	}
 	return failed, pending, nil
@@ -1163,7 +1200,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				// the decider is no bypass: the head goes to its review
 				// quorum, and back to the decider once the quorum approves
 				b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
-				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d reviewers of distinct model families approve this head and the decider rules MERGE again.", n)
+				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d independent reviews approve this head and the decider rules MERGE again.", n)
 				unpark()
 				log.Printf("%s: decider MERGE of a guarded PR: to its review quorum first", b.ID)
 				return nil
@@ -1279,12 +1316,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	case "RUN":
 		// a RUN gathers facts for the next ruling: it uses none (gtk-office-suite#3041)
 		b.Decisions--
-		b.RunsUsed++
+		b.RunsUsed, b.RunsTotal = b.RunsUsed+1, b.RunsTotal+1
 		if err := g.startRun(ctx, b, d); err != nil {
 			if errors.Is(err, errRerunRefused) {
-				// GitHub refused: no run was used, and the refusals in a
-				// row keep counting toward the bound.
+				// GitHub's refusal to re-run is evidence for the next ruling,
+				// not a started RUN.
 				b.RunsUsed--
+				b.RunsTotal--
 				if evidenceRejections(rejectedBefore) > 0 {
 					b.LastError = rejectedBefore
 				}
@@ -1768,6 +1806,16 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 				g.escalate(ctx, b, b.LastError)
 			}
 			log.Printf("%s: decider's wait rejected (%d in a row): %v", b.ID, n, err)
+		} else if err != nil && c.role == "decider" && runRefRejected(err) {
+			// A rejected ref costs no ruling, but repeated refusals reach an operator.
+			n := deciderRejections(b.LastError) + 1
+			b.LastError = fmt.Sprintf("%s%d): %s", runRefRejectMark, n, err.Error())
+			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
+			if n >= maxDeciderRejections {
+				b.DecideWhy = ""
+				g.escalate(ctx, b, b.LastError)
+			}
+			log.Printf("%s: decider's RUN ref rejected (%d in a row): %v", b.ID, n, err)
 		} else if err != nil && c.role == "decider" {
 			// A failed ruling counts (the cap bounds what a stuck item costs);
 			// an outage does not.
@@ -1887,8 +1935,36 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				_ = g.store.Save(b)
 				continue
 			}
-			if ci, err := g.forge.CIState(ctx, repo, p.Head.SHA); err != nil || ci.State != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
+			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
+			if err != nil {
 				continue
+			}
+			if ci.HeadState == "failure" {
+				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
+				if len(names) > 0 {
+					if g.handleRefusedCheckNames(ctx, b, p, names) {
+						_ = g.store.Save(b)
+						continue
+					}
+					b.Stage, b.LastError, b.BackoffUntil = StPROpen, refusedCIMark(p.Head.SHA, names), 0
+					_ = g.store.Save(b)
+				}
+				continue
+			}
+			if ci.State != "success" || ci.HeadState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
+				continue
+			}
+			if hasLabel(p.Labels, "needs-e2e") || hasLabel(p.Labels, "e2e-proof-required") {
+				passed := false
+				for _, check := range ci.Checks {
+					if check.Name == "e2e-proof-gate" && check.Status == "completed" && check.Conclusion == "success" {
+						passed = true
+						break
+					}
+				}
+				if !passed {
+					continue
+				}
 			}
 			if queued(b, p.Head.SHA) {
 				continue // in the merge queue at this head: GitHub merges it
@@ -2019,13 +2095,29 @@ func refusedRequiredChecks(err error) []string {
 	return names
 }
 
+func failedCheckNames(checks []CheckRun) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, c := range checks {
+		if c.Status != "completed" || c.Conclusion == "success" || c.Conclusion == "skipped" || c.Conclusion == "neutral" || seen[c.Name] {
+			continue
+		}
+		seen[c.Name] = true
+		names = append(names, c.Name)
+	}
+	return names
+}
+
 // handleMergeRefusal checks whether a refused merge was caused by a required
 // check failing outside CIState's view (e.g. an unlisted ruleset check or a
 // check dropped by notOnBase). Cancelled-only checks get one re-run per head
 // (and go to the decider on a second cancellation); real failures go to a CI
 // fix round instead of retrying the merge.
 func (g *Governor) handleMergeRefusal(ctx context.Context, b *Bead, p *PRState, err error) bool {
-	names := refusedRequiredChecks(err)
+	return g.handleRefusedCheckNames(ctx, b, p, refusedRequiredChecks(err))
+}
+
+func (g *Governor) handleRefusedCheckNames(ctx context.Context, b *Bead, p *PRState, names []string) bool {
 	if len(names) == 0 {
 		return false
 	}

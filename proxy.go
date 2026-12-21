@@ -36,6 +36,7 @@ type grant struct {
 	runID, repo string
 	prov        *Provider
 	last        atomic.Int64 // unix nanos of last traffic
+	inFlight    atomic.Int64
 }
 
 func newProxy(cfg *Config, store *Store) *Proxy {
@@ -59,7 +60,12 @@ func (p *Proxy) Grant(runID, repo string, prov *Provider) (tok string, g *grant,
 	}
 }
 
-func (g *grant) idle() time.Duration { return time.Since(time.Unix(0, g.last.Load())) }
+func (g *grant) idle() time.Duration {
+	if g.inFlight.Load() > 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, g.last.Load()))
+}
 
 // BaseURL is what a sandbox uses for prov.
 func (p *Proxy) BaseURL(prov *Provider) string {
@@ -162,10 +168,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			g.last.Store(time.Now().UnixNano())
 			resp.Body = activityReader{resp.Body, g}
 			return nil
 		},
 	}
+	g.inFlight.Add(1)
+	defer g.inFlight.Add(-1)
 	rp.ServeHTTP(w, r)
 }
 
