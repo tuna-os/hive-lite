@@ -1429,14 +1429,16 @@ var (
 	// botAuthorRE: the claim names a bot or agent as the one who wrote,
 	// asked, ruled or noted - not merely as a topic.
 	botAuthorRE = regexp.MustCompile(`(?i)\b(hive(-lite)?|(the )?(triage |decider |hive )?bot|decider|triage|agent|automation|[\w.-]+\[bot\])(['’]s)?(\s+[\w'’-]+,?){0,4}?\s+(wrote|posted|asked|ruled|ruling|directed|said|noted|stated|recorded|reported|comment|note|question)\b`)
-	// botMaintainerOKRE: ways a bot's comment may refer to the maintainer
-	// without being the maintainer's word.
-	botMaintainerOKRE          = regexp.MustCompile(`(?i)\b(asked|asks|ask|requested|needs?|awaiting|for)( for)? (the )?(maintainer|owner)(['’]s)? (approval|decision|call|input)\b|\bon (the )?(maintainer|owner)s?['’]s? behalf\b|\b(asked|asks|ask|told|requested|needs?|for) (the )?(maintainer|owner)(['’]s (decision|call|input))?|\b(asked|asks|ask|requested) (the )?(maintainer|owner) to (approve|decide|direct|instruct|authorize|authorise)\b|\b(asked|asks|ask|requested|needs?|awaiting) (for )?(the )?(approval|decision|call|input) (of|from|by) (the )?(maintainer|owner)\b`)
-	botMaintainerClaimRE       = regexp.MustCompile(`(?i)\b(?:the\s+)?(?:maintainer|owner)(?:s)?(?:['’]s)?\s+(?:approv\w*|decid\w*|direct\w*|instruct\w*|authori[sz]\w*|wrote|said|posted|stated|noted|reported|gave|grant\w*|provid\w*|made|approval|decision|direction|instruction|authorization)\b|\b(?:approv\w*|decid\w*|direct\w*|instruct\w*|authori[sz]\w*|wrote|said|posted|stated|noted|reported)\s+by\s+(?:the\s+)?(?:maintainer|owner)\b|\b(?:approval|decision|direction)\s+(?:(?:came|comes|was|is|has been|had been)\s+)?(?:(?:granted|given|made|provided)\s+)?(?:by|from)\s+(?:the\s+)?(?:maintainer|owner)\b|\bwho\s+(?:approv\w*|decid\w*|direct\w*|instruct\w*)\b`)
-	botMaintainerActorRE       = regexp.MustCompile(`(?i)\b(?:the[ \t]+)?(?:maintainer|owner)s?(?:['’]s)?\b`)
-	botMaintainerActionRE      = regexp.MustCompile(`(?i)\b(?:approv\w*|decid(?:e|es|ed|ing)|direct\w*|instruct\w*|authori[sz]\w*|sign(?:ed)?[ \t]+off|confirm\w*|approval|decision|direction|instruction|authorization)\b`)
-	botMaintainerActorActionRE = regexp.MustCompile(`(?i)\b(?:maintainer|owner)s?(?:['’]s)?(?:[ ,\t]+\w+){0,5}[ ,\t]+(?:approv\w*|decid(?:e|es|ed|ing)|direct\w*|instruct\w*|authori[sz]\w*|sign(?:ed)?[ \t]+off|confirm\w*|approval|decision|direction|instruction|authorization)\b`)
-	botMaintainerActionActorRE = regexp.MustCompile(`(?i)\b(?:approv\w*|decid(?:e|es|ed|ing)|direct\w*|instruct\w*|authori[sz]\w*|sign(?:ed)?[ \t]+off|confirm\w*|approval|decision|direction|instruction|authorization)\b(?:[ ,\t]+\w+){0,5}[ ,\t]+(?:the[ \t]+)?(?:maintainer|owner)s?\b`)
+	// Recipient forms allow the bot to describe escalation or requests, not
+	// decisions attributed to the maintainer or owner.
+	botMaintainerOKRE = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\bescalat\w*(?:\s+(?:this|it|the\s+\w+))?\s+to\s+(?:the\s+)?(?:maintainer|owner)s?\b`),
+		regexp.MustCompile(`(?i)\b(?:asked|asks|ask|requested)\s+(?:the\s+)?(?:maintainer|owner)s?\s+to\s+\w+\b`),
+		regexp.MustCompile(`(?i)\b(?:asked|asks|ask|requested)\s+for\s+(?:the\s+)?(?:maintainer|owner)s?(?:['’]s)?\s+(?:approval|decision|call|input)\b`),
+		regexp.MustCompile(`(?i)\b(?:needs?|need|awaiting|for)\s+(?:the\s+)?(?:maintainer|owner)s?(?:['’]s)?\s+(?:approval|decision|call|input)\b`),
+		regexp.MustCompile(`(?i)\bon\s+(?:the\s+)?(?:maintainer|owner)s?['’]s?\s+behalf\b`),
+	}
+	botMaintainerActorRE = regexp.MustCompile(`(?i)\b(?:the[ \t]+)?(?:maintainers?|owners?)(?:['’]s)?\b`)
 )
 
 // creditsBot reports whether a claim about a bot account's comment says the
@@ -1448,31 +1450,27 @@ func creditsBot(claim, login string) bool {
 // botMaintainerClaim returns wording that attributes an approval, decision,
 // direction, or authorship to a maintainer instead of merely mentioning one.
 func botMaintainerClaim(claim string) string {
-	claim = botMaintainerOKRE.ReplaceAllString(stripQuotes(claim), " ")
-	if wording := botMaintainerClaimRE.FindString(claim); wording != "" {
-		return wording
+	claim = stripQuotes(claim)
+	var allowed [][]int
+	for _, re := range botMaintainerOKRE {
+		allowed = append(allowed, re.FindAllStringIndex(claim, -1)...)
 	}
-	if wording := botMaintainerActorActionRE.FindString(claim); wording != "" {
-		return wording
-	}
-	if wording := botMaintainerActionActorRE.FindString(claim); wording != "" {
-		return wording
-	}
-	for _, clause := range strings.FieldsFunc(claim, func(r rune) bool {
-		return strings.ContainsRune(".!?;:\n", r)
-	}) {
-		actor := botMaintainerActorRE.FindStringIndex(clause)
-		action := botMaintainerActionRE.FindStringIndex(clause)
-		if actor != nil && action != nil {
-			start, end := actor[0], actor[1]
-			if action[0] < start {
-				start = action[0]
+	for _, actor := range botMaintainerActorRE.FindAllStringIndex(claim, -1) {
+		isRecipient := false
+		for _, recipient := range allowed {
+			if recipient[0] <= actor[0] && actor[1] <= recipient[1] {
+				isRecipient = true
+				break
 			}
-			if action[1] > end {
-				end = action[1]
-			}
-			return strings.TrimSpace(clause[start:end])
 		}
+		if isRecipient {
+			continue
+		}
+		end := len(claim)
+		if i := strings.IndexAny(claim[actor[0]:], ".!?;\n"); i >= 0 {
+			end = actor[0] + i
+		}
+		return strings.TrimSpace(claim[actor[0]:end])
 	}
 	return ""
 }
