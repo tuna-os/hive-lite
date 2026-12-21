@@ -2498,14 +2498,21 @@ func TestCIGatesOnRequiredChecks(t *testing.T) {
 // why its last ruling's evidence was rejected, so it cites a real check.
 func TestDeciderSeesCheckNamesAndRejection(t *testing.T) {
 	r := newRig(t, "auto-merge")
-	r.fk.required = []string{"required-checks"}
-	r.fk.checks["s"] = "success"
+	r.fk.required = []string{"hive-lite-test"}
+	r.fk.checkRuns = map[string][]CheckRun{}
+	r.fk.checkRuns["s"] = []CheckRun{{
+		Name: "Pipelines as Code CI / hive-lite-test", Status: "completed", Conclusion: "cancelled",
+	}}
 	ci, err := r.a.forge.CIState(context.Background(), "o/r", "s")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := ciNote(ci); !strings.Contains(n, "- required-checks: expected") {
-		t.Errorf("required check missing from the note:\n%s", n)
+	if ci.State != "pending" {
+		t.Fatalf("missing required check state = %q, want pending", ci.State)
+	}
+	if n := ciNote(ci); !strings.Contains(n, "hive-lite-test: expected") ||
+		strings.Contains(n, "cite a check by one of these exact names):\n- hive-lite-test") {
+		t.Errorf("missing required check must be described as expected, not citeable:\n%s", n)
 	}
 	r2 := newRig(t, "auto-merge")
 	r2.fk.checks["s"] = "success"

@@ -1742,24 +1742,48 @@ func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) st
 // maxCINames bounds the check names a prompt lists.
 const maxCINames = 40
 
-// ciNote tells the decider the CI state and the exact names of the checks
-// that gate the merge, so its check evidence names a real check (rulings
-// cited "CI" and "CI on PR head" and were rejected for it).
+// ciNote tells the decider the CI state and the exact names of reported checks
+// that gate the merge, so its check evidence names a real check (rulings cited
+// "CI" and "CI on PR head" and were rejected for it).
 func ciNote(ci CI) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "\nCI on the head: %s", ci.State)
 	for _, c := range ci.Failed {
 		fmt.Fprintf(&s, " · failed: %s", trunc(c.Name, 200))
 	}
-	if len(ci.Checks) > 0 {
+	var reported, expected []CheckRun
+	for _, c := range ci.Checks {
+		if c.Status == "expected" {
+			expected = append(expected, c)
+		} else {
+			reported = append(reported, c)
+		}
+	}
+	listed, omitted := 0, 0
+	if len(reported) > 0 {
 		s.WriteString("\nChecks that gate the merge (cite a check by one of these exact names):")
-		for i, c := range ci.Checks {
-			if i == maxCINames {
-				fmt.Fprintf(&s, "\n- … %d more", len(ci.Checks)-maxCINames)
+		for i, c := range reported {
+			if listed == maxCINames {
+				omitted += len(reported) - i
 				break
 			}
 			fmt.Fprintf(&s, "\n- %s: %s", trunc(c.Name, 200), firstNonEmpty(c.Conclusion, c.Status))
+			listed++
 		}
+	}
+	if len(expected) > 0 {
+		s.WriteString("\nRequired checks still expected/missing (not yet reported; do not cite as existing evidence):")
+		for i, c := range expected {
+			if listed == maxCINames {
+				omitted += len(expected) - i
+				break
+			}
+			fmt.Fprintf(&s, "\n- %s: %s", trunc(c.Name, 200), firstNonEmpty(c.Conclusion, c.Status))
+			listed++
+		}
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&s, "\n- … %d more", omitted)
 	}
 	s.WriteString("\n")
 	return s.String()
