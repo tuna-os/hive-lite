@@ -68,15 +68,26 @@ class PublishedImagesTest(unittest.TestCase):
 
         self.assertIn("python3 -m unittest deploy.test_images", workflow)
 
-    def test_deploy_configs_use_local_or_digest_pinned_runner_image(self):
+    def test_deploy_configs_use_digest_pinned_runner_image(self):
         for name in ("hive.toml.school", "hive.toml.reef"):
-            config = tomllib.loads((ROOT / "deploy" / name).read_text())
-            image = config["sandbox"]["image"]
-            self.assertRegex(
-                image,
-                r"^(?:localhost/hive-lite-runner:poc|"
-                r"ghcr\.io/tuna-os/hive-lite-runner@sha256:[0-9a-f]{64})$",
-            )
+            with self.subTest(config=name):
+                config = tomllib.loads((ROOT / "deploy" / name).read_text())
+                self.assertRegex(
+                    config["sandbox"]["image"],
+                    r"^ghcr\.io/tuna-os/hive-lite-runner@sha256:[0-9a-f]{64}$",
+                )
+
+    def test_docs_record_the_deployed_digests(self):
+        docs = (ROOT / "deploy/IMAGES.md").read_text()
+        handoff = (ROOT / "HANDOFF.md").read_text()
+
+        self.assertRegex(docs, r"ghcr\.io/tuna-os/hive-lite@sha256:[0-9a-f]{64}\b")
+        for name in ("hive.toml.school", "hive.toml.reef"):
+            with self.subTest(config=name):
+                config = tomllib.loads((ROOT / "deploy" / name).read_text())
+                image = config["sandbox"]["image"]
+                self.assertIn(image, docs)
+                self.assertIn(image, handoff)
 
     def test_daemon_data_directory_is_writable_by_runtime_user(self):
         containerfile = (ROOT / "deploy/Containerfile.daemon").read_text()
