@@ -203,44 +203,6 @@ func (w *Worktree) TakePRText(ctx context.Context) (string, string, error) {
 	return title, body, nil
 }
 
-// PRText reads explicit metadata from a PR checkout, falling back field by
-// field to the first commit on the PR branch.
-func (w *Worktree) PRText(ctx context.Context, baseRef string) (string, string, error) {
-	title, err := readPRTextFile(w.Dir, prTitlePath, prTitleMaxLen, true)
-	if err != nil {
-		return "", "", err
-	}
-	body, err := readPRTextFile(w.Dir, prBodyPath, prBodyMaxLen, false)
-	if err != nil {
-		return "", "", err
-	}
-	if title == "" || body == "" {
-		base, err := w.g.run(ctx, w.Dir, "merge-base", "refs/heads/"+baseRef, "HEAD")
-		if err != nil {
-			return "", "", err
-		}
-		commits, err := w.g.run(ctx, w.Dir, "rev-list", "--reverse", strings.TrimSpace(base)+"..HEAD")
-		if err != nil {
-			return "", "", err
-		}
-		out := ""
-		if first := strings.Fields(commits); len(first) > 0 {
-			out, err = w.g.run(ctx, w.Dir, "show", "-s", "--format=%s%n%n%b", first[0])
-			if err != nil {
-				return "", "", err
-			}
-		}
-		subject, rest, _ := strings.Cut(strings.TrimSpace(out), "\n")
-		if title == "" {
-			title = truncatePRText(strings.TrimSpace(subject), prTitleMaxLen)
-		}
-		if body == "" {
-			body = truncatePRText(strings.TrimSpace(rest), prBodyMaxLen)
-		}
-	}
-	return title, body, nil
-}
-
 func readPRTextFile(dir, path string, max int, firstLine bool) (string, error) {
 	if err := ensurePRTextDir(dir); err != nil {
 		return "", err

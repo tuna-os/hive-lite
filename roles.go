@@ -729,7 +729,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if fb != nil && pr != nil {
 				prTitle, prBody, res.Err = wt.TakePRText(ctx)
 				if res.Err == nil && prBody != "" && metadataFixable(fb.Why) {
-					prBody = preservePRIssueLink(prBody, pr.Body, b.Issue, ans.Partial || keepsOpen(ans.Summary, b.Issue))
+					keepOpen := ans.Partial || keepsOpen(ans.Summary, b.Issue)
+					prBody = preservePRIssueLink(prBody, pr.Body, b.Issue, keepOpen)
+					prBody = sanitizePRBody(prBody, b.Issue, keepOpen, hiveLitePRFooter(pr.Body))
 				}
 			}
 		}
@@ -806,6 +808,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			return err
 		}
 		if fb != nil && pr != nil && metadataFixable(fb.Why) && (prTitle != "" || prBody != "") {
+			if prBody != "" {
+				keepOpen := ans.Partial || keepsOpen(ans.Summary, b.Issue)
+				prBody = preservePRIssueLink(prBody, pr.Body, b.Issue, keepOpen)
+				prBody = sanitizePRBody(prBody, b.Issue, keepOpen, hiveLitePRFooter(pr.Body))
+			}
 			return r.forge.UpdatePRText(ctx, runID, b.Repo, pr, prTitle, prBody)
 		}
 		return nil
@@ -834,6 +841,69 @@ func preservePRIssueLink(body, oldBody string, issue int, keepOpen bool) string 
 	default:
 		return body
 	}
+}
+
+var externalClosingRE = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:[[:alnum:]_.-]+/[[:alnum:]_.-]+)?#([0-9]+)\b`)
+
+const defaultPRFooter = "---\n🐝 hive-lite · managed PR description."
+
+func hiveLitePRFooter(body string) string {
+	const marker = "\n\n---\n🐝 hive-lite"
+	if i := strings.LastIndex(body, marker); i >= 0 {
+		footer := strings.TrimSpace(body[i+2:])
+		if len([]rune(footer)) <= prBodyMaxLen {
+			return footer
+		}
+	}
+	return defaultPRFooter
+}
+
+func sanitizePRBody(body string, issue int, keepOpen bool, footer string) string {
+	neutralize := func(text string) string {
+		return externalClosingRE.ReplaceAllStringFunc(text, func(match string) string {
+			n, err := strconv.Atoi(externalClosingRE.FindStringSubmatch(match)[1])
+			if err == nil && n != issue {
+				return "Refs #" + strconv.Itoa(n)
+			}
+			return match
+		})
+	}
+	body = neutralize(strings.TrimSpace(body))
+	footer = neutralize(strings.TrimSpace(footer))
+	if !strings.Contains(footer, "🐝 hive-lite") {
+		footer = defaultPRFooter
+	}
+	if len([]rune(footer)) > prBodyMaxLen {
+		footer = defaultPRFooter
+	}
+	body = preservePRIssueLink(body, "", issue, keepOpen)
+	if !strings.HasSuffix(body, footer) {
+		if body != "" {
+			body += "\n\n"
+		}
+		body += footer
+	}
+
+	prefix := strings.TrimSpace(strings.TrimSuffix(body, footer))
+	bodyRunes, footerRunes := []rune(prefix), []rune(footer)
+	separator := ""
+	if len(bodyRunes) > 0 {
+		separator = "\n\n"
+	}
+	available := prBodyMaxLen - len(footerRunes) - len([]rune(separator))
+	if available < 0 {
+		return footer
+	}
+	if len(bodyRunes) > available {
+		bodyRunes = bodyRunes[:available]
+		prefix = strings.TrimRightFunc(string(bodyRunes), unicode.IsSpace)
+	} else {
+		prefix = string(bodyRunes)
+	}
+	if prefix == "" {
+		separator = ""
+	}
+	return prefix + separator + footer
 }
 
 func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) error {

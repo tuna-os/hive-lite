@@ -1894,37 +1894,23 @@ func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, issue *Issue
 		if strings.TrimSpace(issue.Title) == "" {
 			return errors.New("issue title is empty")
 		}
-		title = strings.TrimSpace(issue.Title)
+		title = truncatePRText(strings.TrimSpace(issue.Title), prTitleMaxLen)
 	}
 	if staleBody {
-		if strings.TrimSpace(issue.Body) == "" {
-			return errors.New("issue description is empty")
+		if strings.TrimSpace(issue.Title) == "" {
+			return errors.New("issue title is empty")
 		}
-		body = strings.TrimSpace(issue.Body)
-	}
-	if staleBody && body != "" {
 		refsRE := regexp.MustCompile(`(?i)\brefs\s+#` + strconv.Itoa(b.Issue) + `\b`)
-		switch {
-		case keepOpen || refsRE.MatchString(p.Body):
-			body = closingRE(b.Issue).ReplaceAllString(body, fmt.Sprintf("Refs #%d", b.Issue))
-			if !refsRE.MatchString(body) {
-				body = fmt.Sprintf("Refs #%d\n\n%s", b.Issue, body)
+		body = fmt.Sprintf("Issue: %s\n\nThe earlier draft description was replaced before merge.", strings.TrimSpace(issue.Title))
+		body = preservePRIssueLink(body, p.Body, b.Issue, keepOpen)
+		if !closingRE(b.Issue).MatchString(body) && !refsRE.MatchString(body) {
+			link := fmt.Sprintf("Closes #%d", b.Issue)
+			if keepOpen {
+				link = fmt.Sprintf("Refs #%d", b.Issue)
 			}
-		case closingRE(b.Issue).MatchString(p.Body):
-			body = refsRE.ReplaceAllString(body, fmt.Sprintf("Closes #%d", b.Issue))
-			if !closingRE(b.Issue).MatchString(body) {
-				body = fmt.Sprintf("Closes #%d\n\n%s", b.Issue, body)
-			}
-		default:
-			if !closingRE(b.Issue).MatchString(body) && !refsRE.MatchString(body) {
-				body = fmt.Sprintf("Closes #%d\n\n%s", b.Issue, body)
-			}
+			body = link + "\n\n" + body
 		}
-		if !strings.Contains(body, "🐝 hive-lite") {
-			if i := strings.Index(p.Body, "\n\n---\n🐝 hive-lite"); i >= 0 {
-				body += p.Body[i:]
-			}
-		}
+		body = sanitizePRBody(body, b.Issue, keepOpen, hiveLitePRFooter(p.Body))
 	}
 	return g.forge.UpdatePRText(ctx, "", b.Repo, p, title, body)
 }

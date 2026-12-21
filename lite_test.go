@@ -584,7 +584,7 @@ case "$p" in
          if [ -n "$WORKER_PR_TEXT" ]; then
             mkdir -p .hive
             printf '%s\n' 'docs: document proof results' > .hive/pr-title.txt
-            printf '%s\n' 'The PR now contains the proof change.' > .hive/pr-body.md
+            printf '%s\n' "${WORKER_PR_BODY:-The PR now contains the proof change.}" > .hive/pr-body.md
             echo '{"summary":"Updated the PR description to match the proof change."}'
             exit 0
          fi ;;
@@ -639,6 +639,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
 		"DECISION_JSON": os.Getenv("DECISION_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
 		"WORKER_PR_TEXT": os.Getenv("WORKER_PR_TEXT"),
+		"WORKER_PR_BODY": os.Getenv("WORKER_PR_BODY"),
 		"TRIAGE_JSON":    os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
@@ -767,11 +768,49 @@ func TestFixRoundUpdatesPRMetadataWithoutCodeChange(t *testing.T) {
 	}
 }
 
+func TestFixRoundSanitizesPRMetadataAndAddsFooter(t *testing.T) {
+	r := newRig(t, "auto-merge", "RC_FIRST=1", "RC_COUNT="+filepath.Join(t.TempDir(), "review-count"),
+		"WORKER_PR_TEXT=1", "WORKER_PR_BODY=Closes #300 and Fixes tuna-os/ohio#301")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t)
+	r.tick(t)
+
+	if closingRE(300).MatchString(pr.Body) || closingRE(301).MatchString(pr.Body) ||
+		!strings.Contains(pr.Body, "Refs #300") || !strings.Contains(pr.Body, "Refs #301") {
+		t.Fatalf("fix-round body still closes another issue: %q", pr.Body)
+	}
+	if !strings.Contains(pr.Body, "\n\n---\n🐝 hive-lite") {
+		t.Fatalf("fix-round body lost the hive-lite footer: %q", pr.Body)
+	}
+}
+
+func TestFixRoundCapsPRBodyWithFooter(t *testing.T) {
+	tooLong := strings.Repeat("x", prBodyMaxLen+100)
+	r := newRig(t, "auto-merge", "RC_FIRST=1", "RC_COUNT="+filepath.Join(t.TempDir(), "review-count"),
+		"WORKER_PR_TEXT=1", "WORKER_PR_BODY="+tooLong)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t)
+	r.tick(t)
+
+	if got := len([]rune(pr.Body)); got != prBodyMaxLen {
+		t.Fatalf("PR body has %d runes, want %d", got, prBodyMaxLen)
+	}
+	if !strings.HasSuffix(pr.Body, "🐝 hive-lite · worker `fake` · an independent reviewer runs next; CI and the reviewer's approval gate the merge.") {
+		t.Fatalf("capped PR body lost or truncated its footer: %q", pr.Body[len(pr.Body)-120:])
+	}
+}
+
 func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
 	r.fk.issues[7].Title = "Add the Ohio proof change"
-	r.fk.issues[7].Body = "The branch now contains the requested proof change."
+	r.fk.issues[7].Body = "The branch now contains the requested proof change. Fixes #300"
 	dir := filepath.Join(t.TempDir(), "pr")
 	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", pr.Head.Ref, r.remote, dir)
 	sh(t, dir, "git", "config", "user.name", "hive")
@@ -791,10 +830,13 @@ func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	if pr.Draft || !pr.Merged {
 		t.Fatalf("draft PR was not marked ready and merged: draft=%v merged=%v", pr.Draft, pr.Merged)
 	}
-	if pr.Title != "Add the Ohio proof change" || !strings.Contains(pr.Body, "The branch now contains the requested proof change.") ||
-		!strings.Contains(pr.Body, "Closes #7") ||
+	if pr.Title != "Add the Ohio proof change" || !strings.Contains(pr.Body, "Issue: Add the Ohio proof change") ||
+		!strings.Contains(pr.Body, "Closes #7") || closingRE(300).MatchString(pr.Body) ||
+		!strings.Contains(pr.Body, "earlier draft description was replaced before merge") ||
+		!strings.Contains(pr.Body, "🐝 hive-lite") ||
+		strings.Contains(pr.Body, "The branch now contains") ||
 		strings.Contains(pr.Body, "Do not merge") {
-		t.Fatalf("stale PR metadata was not refreshed from the issue: title=%q body=%q", pr.Title, pr.Body)
+		t.Fatalf("stale PR metadata was not safely refreshed: title=%q body=%q", pr.Title, pr.Body)
 	}
 	ready, merge := -1, -1
 	for i, write := range r.fk.writes {
