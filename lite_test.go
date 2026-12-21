@@ -598,6 +598,7 @@ case "$p" in
    if [ -n "$RC_FIRST" ]; then n=$(cat "$RC_COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$RC_COUNT"; [ "$n" -le "$RC_FIRST" ] && { echo '{"verdict":"REQUEST_CHANGES","summary":"again"}'; exit 0; }; fi
    if [ -n "$VERDICT_JSON" ]; then echo "$VERDICT_JSON"; else echo '{"verdict":"APPROVE","summary":"looks right"}'; fi ;;
 *"Resolve the merge conflicts"*)
+   [ -n "$CONFLICT_UNRESOLVED" ] && { echo '{"summary":"Could not resolve it."}'; exit 0; }
    sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md
    echo '{"summary":"Kept both sides."}' ;;
 *) [ -n "$WORKER_TIMEOUT_MARKER" ] && [ ! -e "$WORKER_TIMEOUT_MARKER" ] && { : > "$WORKER_TIMEOUT_MARKER"; sleep "$WORKER_TIMEOUT_SECONDS"; }
@@ -650,7 +651,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Governor.AutonomyMode = mode
 	cfg.Roles.Worker = []string{"fake"}
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
-		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
+		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"), "CONFLICT_UNRESOLVED": os.Getenv("CONFLICT_UNRESOLVED"),
 		"DECISION_JSON": os.Getenv("DECISION_JSON"), "DECISION_RETRY_JSON": os.Getenv("DECISION_RETRY_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
 		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON"),
 		"WORKER_TIMEOUT_MARKER": os.Getenv("WORKER_TIMEOUT_MARKER"), "WORKER_TIMEOUT_SECONDS": os.Getenv("WORKER_TIMEOUT_SECONDS")}}}
@@ -6421,6 +6422,39 @@ func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
 		r.tick(t) // review of the new head
 	}
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+// A worker that cannot resolve the conflict pushes nothing: the head stays
+// approved and green, so the merge gate zeroes Retries and asks for the same
+// round again. Failed rounds must count too (hive-lite#87).
+func TestFailedConflictRoundsAreBounded(t *testing.T) {
+	r := newRig(t, "auto-merge", "CONFLICT_UNRESOLVED=1")
+	pr := approvedPR(t, r)
+	max := r.a.cfg.Governor.MaxRetries
+	r.fk.conflict = true
+	head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	for i := 0; i < 2*max+4; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.Stage != StNeedsHuman || !b.Escalated {
+			continue
+		}
+		if b.ConflictRounds != max {
+			t.Fatalf("conflict rounds = %d, want %d", b.ConflictRounds, max)
+		}
+		if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != head {
+			t.Fatalf("a failed round moved the head from %s to %s", short(head), short(now))
+		}
+		for _, want := range []string{fmt.Sprintf("%d conflict rounds", max), "last head " + short(head)} {
+			if !strings.Contains(b.LastError+b.DecideWhy, want) {
+				t.Fatalf("park reason lacks %q: %+v", want, b)
+			}
+		}
+		return
+	}
+	t.Fatalf("failed conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
 func TestFailureExcerptKeepsEarlyError(t *testing.T) {

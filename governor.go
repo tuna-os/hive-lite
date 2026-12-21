@@ -1037,8 +1037,9 @@ func rerunMark(sha string) string { return "rerun@" + sha }
 
 func rerunTried(b *Bead, sha string) bool { return b.CIHandledSHA == rerunMark(sha) }
 
-// markConflict records a conflicting head. Rounds are counted when pushed
-// (ConflictRounds), a count the merge gate and decider never zero.
+// markConflict records a conflicting head. Rounds are counted (ConflictRounds)
+// when they were pushed, or when hive-lite's worker ran and failed: a count the
+// merge gate and decider never zero.
 func (g *Governor) markConflict(b *Bead, sha string) {
 	b.LastError = conflictMark(sha)
 }
@@ -1882,6 +1883,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 				b.LastError = fmt.Sprintf("%s%d): %s", reviewFailMark, prevFails+1, err.Error())
 			}
 			b.Retries++
+			if c.role == "worker" && c.fb != nil && c.fb.Why == "conflict" && !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
+				b.ConflictRounds++ // it ran and failed; publish counts the pushed ones
+			}
 			// exponential backoff: 1, 2, 4 … minutes
 			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(b.Retries-1, 6)) * time.Minute).Unix()
 			if b.Stage == StClaimed {

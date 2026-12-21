@@ -200,7 +200,7 @@ type Bead struct {
 	RunsLastSpec                     string // last RUN spec, for detecting consecutive repeats
 	WaitUntil                        int64  // unix time a WAIT_UNTIL ruling wakes
 	WaitThen                         string // what to check when wait_until arrives
-	ConflictRounds                   int    // conflict rounds pushed; never zeroed by the merge gate or the decider
+	ConflictRounds                   int    // conflict rounds pushed, or that hive-lite's worker ran and failed; never zeroed by the merge gate or the decider
 	MergedOpenRounds                 int    // merged-and-open questions that got a fresh ruling budget
 }
 
