@@ -2617,9 +2617,9 @@ func TestCIUsesLatestRunOfEachCheck(t *testing.T) {
 	}
 }
 
-// Only the checks the base branch requires gate the merge, as on GitHub. A
-// required check that has not reported is a wait, and rules that cannot be
-// read are a wait too, never green.
+// Required checks that have not reported are a wait, and rules that cannot be
+// read are a wait too. HeadState also records failures from non-required checks
+// for the stricter merge gate.
 func TestCIGatesOnRequiredChecks(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.required = []string{"Lint"}
@@ -2628,6 +2628,9 @@ func TestCIGatesOnRequiredChecks(t *testing.T) {
 		ci, err := r.a.forge.CIState(context.Background(), "o/r", "sha-"+mode)
 		if err != nil || ci.State != want {
 			t.Errorf("%s: state %q (err %v), want %s", mode, ci.State, err, want)
+		}
+		if mode == "matrix" && ci.HeadState != "failure" {
+			t.Errorf("%s: head state %q, want failure", mode, ci.HeadState)
 		}
 	}
 	// no required checks: every check counts, as before
@@ -2642,6 +2645,80 @@ func TestCIGatesOnRequiredChecks(t *testing.T) {
 	r3.fk.checks["m"] = "success"
 	if ci, _ := r3.a.forge.CIState(context.Background(), "o/r", "m"); ci.State != "pending" {
 		t.Errorf("unreadable rules must be a wait, got %s", ci.State)
+	}
+}
+
+func TestMergeGateWaitsForEveryHeadCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  *CheckRun
+	}{
+		{name: "missing"},
+		{name: "queued", run: &CheckRun{Name: "optional", Status: "queued"}},
+		{name: "in progress", run: &CheckRun{Name: "optional", Status: "in_progress"}},
+		{name: "failed", run: &CheckRun{Name: "optional", Status: "completed", Conclusion: "failure"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			r.fk.required = []string{"test"}
+			r.a.forge.req = nil
+			r.fk.checkRuns = map[string][]CheckRun{}
+			if tc.run == nil {
+				delete(r.fk.checks, pr.Head.SHA)
+			} else {
+				r.fk.checkRuns[pr.Head.SHA] = []CheckRun{
+					{Name: "test", Status: "completed", Conclusion: "success"},
+					*tc.run,
+				}
+			}
+			b := r.bead(t, 7)
+			b.Stage, b.HeadSHA, b.ReviewSHA, b.Verdict = StMergeReady, pr.Head.SHA, pr.Head.SHA, "APPROVE"
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+
+			r.a.gov.mergeGate(context.Background())
+			if pr.Merged {
+				t.Fatalf("merged with %s check on the head", tc.name)
+			}
+		})
+	}
+}
+
+func TestMergeGateRequiresE2EProofForLabelledPRs(t *testing.T) {
+	for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
+		for _, tc := range []struct {
+			name string
+			run  *CheckRun
+			want bool
+		}{
+			{name: "missing"},
+			{name: "pending", run: &CheckRun{Name: "e2e-proof-gate", Status: "in_progress"}},
+			{name: "failed", run: &CheckRun{Name: "e2e-proof-gate", Status: "completed", Conclusion: "failure"}},
+			{name: "passed", run: &CheckRun{Name: "e2e-proof-gate", Status: "completed", Conclusion: "success"}, want: true},
+		} {
+			t.Run(label+"/"+tc.name, func(t *testing.T) {
+				r := newRig(t, "auto-merge")
+				pr := approvedPR(t, r)
+				pr.Labels = append(pr.Labels, Label{Name: label})
+				r.fk.checkRuns = map[string][]CheckRun{}
+				r.fk.checkRuns[pr.Head.SHA] = []CheckRun{{Name: "test", Status: "completed", Conclusion: "success"}}
+				if tc.run != nil {
+					r.fk.checkRuns[pr.Head.SHA] = append(r.fk.checkRuns[pr.Head.SHA], *tc.run)
+				}
+				b := r.bead(t, 7)
+				b.Stage, b.HeadSHA, b.ReviewSHA, b.Verdict = StMergeReady, pr.Head.SHA, pr.Head.SHA, "APPROVE"
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+
+				r.a.gov.mergeGate(context.Background())
+				if pr.Merged != tc.want {
+					t.Fatalf("merged = %v, want %v", pr.Merged, tc.want)
+				}
+			})
+		}
 	}
 }
 
