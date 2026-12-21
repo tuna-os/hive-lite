@@ -58,6 +58,10 @@ func (g *Governor) groupMainBreakages(ctx context.Context, repo string, issues [
 	if err != nil {
 		return nil, fmt.Errorf("main-wide failure: checks on %s: %w", base, err)
 	}
+	mainStatuses, err := g.forge.CommitStatuses(ctx, repo, base)
+	if err != nil {
+		return nil, fmt.Errorf("main-wide failure: statuses on %s: %w", base, err)
+	}
 	requiredSet := make(map[string]bool, len(required))
 	for _, name := range required {
 		requiredSet[name] = true
@@ -67,6 +71,13 @@ func (g *Governor) groupMainBreakages(ctx context.Context, repo string, issues [
 		if requiredSet[c.Name] && c.Status == "completed" && c.Conclusion == "failure" {
 			if sig := g.mainBreakageSignature(ctx, repo, c); sig != "" {
 				mainSignatures[mainBreakageKey{c.Name, sig}] = true
+			}
+		}
+	}
+	for _, status := range mainStatuses {
+		if requiredSet[status.Context] && (status.State == "failure" || status.State == "error") {
+			if sig := mainBreakageTextSignature(status.Context + "\n" + status.Description); sig != "" {
+				mainSignatures[mainBreakageKey{status.Context, sig}] = true
 			}
 		}
 	}
@@ -95,12 +106,26 @@ func (g *Governor) groupMainBreakages(ctx context.Context, repo string, issues [
 		if err != nil {
 			return nil, fmt.Errorf("main-wide failure: checks on PR #%d: %w", pr.Number, err)
 		}
+		statuses, err := g.forge.CommitStatuses(ctx, repo, pr.Head.SHA)
+		if err != nil {
+			return nil, fmt.Errorf("main-wide failure: statuses on PR #%d: %w", pr.Number, err)
+		}
 		for _, c := range latestRuns(runs) {
 			if !requiredSet[c.Name] || c.Status != "completed" || c.Conclusion != "failure" {
 				continue
 			}
 			sig := g.mainBreakageSignature(ctx, repo, c)
 			key := mainBreakageKey{c.Name, sig}
+			if sig != "" && mainSignatures[key] && !slices.Contains(items[key], is.Number) {
+				items[key] = append(items[key], is.Number)
+			}
+		}
+		for _, status := range statuses {
+			if !requiredSet[status.Context] || (status.State != "failure" && status.State != "error") {
+				continue
+			}
+			sig := mainBreakageTextSignature(status.Context + "\n" + status.Description)
+			key := mainBreakageKey{status.Context, sig}
 			if sig != "" && mainSignatures[key] && !slices.Contains(items[key], is.Number) {
 				items[key] = append(items[key], is.Number)
 			}
@@ -139,6 +164,10 @@ func (g *Governor) mainBreakageSignature(ctx context.Context, repo string, c Che
 	if text == "" {
 		text = strings.TrimSpace(c.Output.Summary)
 	}
+	return mainBreakageTextSignature(text)
+}
+
+func mainBreakageTextSignature(text string) string {
 	if text == "" {
 		return ""
 	}

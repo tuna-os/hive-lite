@@ -187,7 +187,8 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	mainBreakages, err := g.groupMainBreakages(ctx, repo, issues, prs)
 	if err != nil {
-		return nil, err
+		log.Printf("%s: main-wide failure grouping: %v", repo, err)
+		mainBreakages = nil
 	}
 	// A PR whose item waits on a person (escalated: needs-human or
 	// needs-operator) holds no PR slot: one stuck item must not stop new

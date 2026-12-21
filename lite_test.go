@@ -986,6 +986,76 @@ func TestMainWideFailureGroupedOnce(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("same required commit status failure groups once", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "")
+		const description = "dependency repository is unavailable"
+		r.fk.statuses = map[string][]commitStatus{"main": {
+			{Context: "Lint", State: "failure", Description: description},
+		}}
+		for _, n := range []int{7, 8} {
+			var pr *fakePR
+			for _, candidate := range r.fk.prs {
+				if candidate.Head.Ref == branchFor(n) {
+					pr = candidate
+					break
+				}
+			}
+			if pr == nil {
+				t.Fatalf("no PR for issue #%d", n)
+			}
+			state := "failure"
+			if n == 8 {
+				state = "error"
+			}
+			r.fk.statuses[pr.Head.SHA] = []commitStatus{
+				{Context: "Lint", State: state, Description: description},
+			}
+		}
+
+		r.tick(t)
+		var mainIssue *Issue
+		count := 0
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				mainIssue = is
+				count++
+			}
+		}
+		if count != 1 || mainIssue == nil || !hasLabel(mainIssue.Labels, r.a.cfg.Labels.Actionable) {
+			t.Fatalf("got %d actionable main-breakage issues, issue=%+v", count, mainIssue)
+		}
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			if b.Stage != StWaiting || b.WaitThen != mainBreakageWaitMark+strconv.Itoa(mainIssue.Number) {
+				t.Fatalf("item #%d is not waiting on issue #%d: %+v", n, mainIssue.Number, b)
+			}
+		}
+	})
+
+	t.Run("rules read failure does not stop reconciliation", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.rulesErr = true
+
+		if _, err := r.a.gov.reconcile(context.Background(), "o/r"); err != nil {
+			t.Fatalf("reconcile stopped on optional rules read failure: %v", err)
+		}
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			if b.Stage != StPROpen || b.Escalated {
+				t.Fatalf("item #%d did not continue normally: %+v", n, b)
+			}
+		}
+	})
 }
 
 func setMainBreakageChecks(t *testing.T, r *rig, main string, failures ...string) {
