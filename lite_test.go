@@ -5179,7 +5179,7 @@ case "$p" in
   echo '{"summary":"Implemented the requested change."}'
   ;;
 *)
-  echo '{"summary":"## Inline reply from the notification\n\nRemoves stale retry logic."}'
+  printf '%s\n' '{"summary":"## Inline reply from the notification\n\nRemoves stale retry logic."}'
   ;;
 esac
 `
