@@ -346,6 +346,11 @@ func (s *Store) SetCooling(agent string, t time.Time) {
 		ON CONFLICT(agent) DO UPDATE SET until = excluded.until`, agent, t.Unix())
 }
 
+// ClearCooling forgets an agent's cooldown.
+func (s *Store) ClearCooling(agent string) {
+	_, _ = s.db.Exec(`DELETE FROM cooling WHERE agent = ?`, agent)
+}
+
 // Cooling returns the agents still resting.
 func (s *Store) Cooling() map[string]time.Time {
 	out := map[string]time.Time{}

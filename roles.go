@@ -199,8 +199,10 @@ Rules:
 // maintainer, 2026-12-19). The decider escalates to him only these; triage
 // asks him only these (intake.go).
 const ownerSteps = `  (a) a legal or personal attestation: DCO sign-off, license, CLA;
-  (b) credentials, secrets, payment or accounts: creating a secret or key, an OAuth app, his
-      personal accounts or consoles, paid services;
+  (b) credentials, secrets, payment or accounts: his personal accounts or consoles, an OAuth app,
+      a signing or release key, a secret only he holds, paid services. A NEW internal service
+      credential (a random password or token for a cluster service, generated and stored as a
+      Secret in-cluster without a person seeing it) is not his: that is "operator";
   (c) an org-admin setting outside the repository: org rulesets, runner groups, org secrets;
   (d) a public or upstream post: hivecommons, another project, a third party;
   (e) irreversible data loss, or deleting the owner's things;
@@ -303,7 +305,8 @@ Rule exactly one way:
 - ESCALATE: only when no ruling can move it, and say who: "who": "owner" | "operator".
   "owner" only when the step left is one of these, and nothing else:
 ` + ownerSteps + `  Everything else you rule yourself, or, when it needs a person's hands but not his, "operator":
-  cluster or host access, applying manifests, re-running checks, a live test in a VM or across
+  cluster or host access, applying manifests, creating an internal service's Secret in-cluster,
+  re-running checks, a live test in a VM or across
   two hosts, an existing login, a private security fix through its advisory, an admin merge.
   When the step left is one of (a)-(g), ESCALATE it to him: a draft or "proposed" answer in the
   repo still chooses for him. When the open PR does not need that step, never hold the PR for it:
@@ -374,6 +377,7 @@ type Roles struct {
 	coolMu sync.Mutex
 	cool   map[string]time.Time
 	used   map[string]time.Time // when each agent last started a run
+	probed map[string]time.Time // when each cooled agent was last probed
 	broken map[string]int       // backend failures in a row, per agent
 	pushed map[string]push      // each bead's last push by hive-lite
 
@@ -557,6 +561,56 @@ func (r *Roles) Cooling() map[string]time.Time {
 		}
 	}
 	return m
+}
+
+const probePrompt = "Reply with exactly: OK"
+
+// the backends insist on a structured answer; the probe only needs one to arrive
+var probeSchema = json.RawMessage(`{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}`)
+
+// probeCooled tries each agent whose cooldown is longer than probe_after, at
+// most once an hour, with a minimal prompt. A usage limit does not always
+// cover every request (agy-gemini, 2026-12-20): a success clears the cooldown,
+// a failure keeps it.
+func (r *Roles) probeCooled(ctx context.Context) {
+	now := time.Now()
+	var names []string
+	r.coolMu.Lock()
+	if r.probed == nil {
+		r.probed = map[string]time.Time{}
+	}
+	for n, until := range r.cool {
+		if until.Sub(now) <= r.cfg.probeAfter() || now.Sub(r.probed[n]) < time.Hour {
+			continue
+		}
+		if a := r.cfg.Agents[n]; a == nil {
+			continue
+		} else if ok, _ := r.cfg.ready(a); !ok {
+			continue
+		}
+		r.probed[n] = now
+		names = append(names, n)
+	}
+	r.coolMu.Unlock()
+	sort.Strings(names)
+	for _, n := range names {
+		dir, err := os.MkdirTemp(r.cfg.DataDir, "probe-")
+		if err != nil {
+			log.Printf("agent %s: probe: %v", n, err)
+			continue
+		}
+		res := r.sb.Run(ctx, newRunID(), "", r.cfg.Agents[n], dir, probePrompt, probeSchema, 0)
+		os.RemoveAll(dir)
+		if res.Err != nil {
+			log.Printf("agent %s: probe failed, still cooling: %v", n, res.Err)
+			continue
+		}
+		r.coolMu.Lock()
+		delete(r.cool, n)
+		r.coolMu.Unlock()
+		r.store.ClearCooling(n)
+		log.Printf("agent %s: probe succeeded, cooldown cleared", n)
+	}
 }
 
 // step runs one agent and records it in runs.
@@ -1178,6 +1232,17 @@ func deciderPrompt(cfg *Config, in deciderInput) string {
 	return out
 }
 
+// dcoWaived are repositories whose owner waived DCO (tuna-os/hive, his fork:
+// "I don't really care about DCO on my hive fork", 2026-12-20). Only their
+// decider prompt says so; elsewhere a sign-off stays the owner's step (a).
+var dcoWaived = map[string]bool{"tuna-os/hive": true}
+
+const dcoWaiver = `
+DCO is waived in this repository: the owner does not need Signed-off-by here. A missing sign-off,
+or a red DCO or native-queue-policy check, is never a step for him and blocks nothing; rule on the
+PR's other checks as usual.
+`
+
 func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *[]string) string {
 	var s strings.Builder
 	mark := 0
@@ -1186,6 +1251,9 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		mark = s.Len()
 	}
 	fmt.Fprintf(&s, wfRules(cfg, deciderRules), in.Repo)
+	if dcoWaived[in.Repo] {
+		s.WriteString(dcoWaiver)
+	}
 	section("rules")
 	if repos := cfg.allManagedRepos(); len(repos) > 0 {
 		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups may target only these)\n%s\n", strings.Join(repos, ", "))

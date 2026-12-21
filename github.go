@@ -426,9 +426,41 @@ func tail(s string, n int) string {
 
 func urlPathEscape(s string) string { return url.PathEscape(s) }
 
-var failureMarkRE = regexp.MustCompile(`FAILURE|error:|Error:|FAILED:|fatal:|Command failed|exit code`)
+var failureMarkRE = regexp.MustCompile(`FAILURE|error:|Error:|FAILED:|fatal:|Command failed|exit code|^FAILED |--- FAIL|error\[|ERR!`)
+
+// failureBlocks marks in blk the error blocks build tools print in full:
+// Gradle's "* What went wrong:" through the next "* Try:", and pytest's
+// "short test summary info" through its closing rule. At most 40 lines each.
+var logTimeRE = regexp.MustCompile(`^\d{4}-\d\d-\d\dT[\d:.]+Z ?`)
+
+// stripTS drops the timestamp Actions job logs put before every line.
+func stripTS(l string) string { return logTimeRE.ReplaceAllString(l, "") }
+
+func failureBlocks(lines []string, blk []bool) {
+	for i := 0; i < len(lines); i++ {
+		t := strings.TrimSpace(stripTS(lines[i]))
+		var end func(string) bool
+		switch {
+		case strings.HasSuffix(t, "* What went wrong:"):
+			end = func(l string) bool { return strings.HasPrefix(strings.TrimSpace(stripTS(l)), "* Try:") }
+		case strings.Contains(t, "short test summary info"):
+			end = func(l string) bool { return strings.HasPrefix(stripTS(l), "===") }
+		default:
+			continue
+		}
+		j := i
+		for ; j < len(lines) && j < i+40; j++ {
+			if j > i && end(lines[j]) {
+				break
+			}
+			blk[j] = true
+		}
+		i = j
+	}
+}
 
 // failureExcerpt picks what to show of a job log within budget bytes: the
+// tools' error blocks (Gradle "What went wrong", pytest short summary), the
 // lines matching failure markers with two lines of context each (merged,
 // deduplicated), then a shorter tail. Build tools print long cleanups after
 // the failure, so the tail alone often misses the cause.
@@ -440,31 +472,61 @@ func failureExcerpt(log string, budget int) string {
 	head := log[:len(log)-(len(tl)-len("…"))]
 	lines := strings.Split(head, "\n")
 	keep := make([]bool, len(lines))
+	blk := make([]bool, len(lines))
+	failureBlocks(lines, blk)
 	for i, l := range lines {
-		if failureMarkRE.MatchString(l) {
+		if failureMarkRE.MatchString(stripTS(l)) {
 			for j := max(0, i-2); j <= min(len(lines)-1, i+2); j++ {
 				keep[j] = true
 			}
 		}
 	}
+	room := budget - len(tl) - 8
+	// error blocks first: up to two thirds of the room; markers get the rest
+	blkRoom, used := room*2/3, 0
+	cut := false
+	for i, l := range lines {
+		if !blk[i] {
+			continue
+		}
+		n := len(trunc(l, 300)) + 1
+		if i == 0 || !blk[i-1] {
+			n += 4 // gap marker "…\n"
+		}
+		if cut || used+n > blkRoom {
+			cut = true // stop at the first line that does not fit: no holes
+			blk[i] = false
+			continue
+		}
+		used += n
+	}
+	mroom := room - used
 	var b strings.Builder
 	seen := map[string]bool{}
 	gap := false
-	room := budget - len(tl) - 8
+	mused := 0
 	for i, l := range lines {
-		if !keep[i] {
+		if !keep[i] && !blk[i] {
 			gap = true
 			continue
 		}
 		l = trunc(l, 300)
-		if seen[l] {
+		if seen[l] && !blk[i] {
 			continue
 		}
-		seen[l] = true
-		if b.Len()+len(l)+5 > room {
-			break
+		n := len(l) + 1
+		g := gap && b.Len() > 0
+		if g {
+			n += 4
 		}
-		if gap && b.Len() > 0 {
+		if !blk[i] {
+			if mused+n > mroom {
+				continue
+			}
+			mused += n
+		}
+		seen[l] = true
+		if g {
 			b.WriteString("…\n")
 		}
 		gap = false
