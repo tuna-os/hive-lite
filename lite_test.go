@@ -3123,6 +3123,8 @@ func TestLimitReset(t *testing.T) {
 		"API error 429: Subscription quota exhausted. Your usage window resets at 2026-12-21T00:00:00Z.": 72 * time.Hour,
 		// codex: a date far off (here past the clamp).
 		"You’ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Jan 14th, 2027 6:44 PM.": 8 * 24 * time.Hour,
+		// Claude Code: a clock time with no date, the next one (15:00 is 15h after midnight).
+		"You've hit your monthly spend limit · raise it at clau.de/usage-credits · your weekly limit resets 3pm (UTC)": 15 * time.Hour,
 		// Kiro: a monthly quota lasts to the month's end (here past the clamp).
 		`Kiro API error: {"__type":"ServiceQuotaExceededException","message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}`: 8 * 24 * time.Hour,
 	} {
@@ -3136,6 +3138,9 @@ func TestLimitReset(t *testing.T) {
 	soon := time.Date(2026, 12, 18, 3, 0, 0, 0, time.Local)
 	if got := limitReset("or try again at Dec 18th, 2026 3:30 PM.", soon); !got.Equal(time.Date(2026, 12, 18, 15, 30, 0, 0, time.Local)) {
 		t.Errorf("codex try again at: %v", got)
+	}
+	if got := limitReset("your weekly limit resets 3pm (UTC)", time.Date(2026, 12, 21, 20, 55, 0, 0, time.UTC)); !got.Equal(time.Date(2026, 12, 22, 15, 0, 0, 0, time.UTC)) {
+		t.Errorf("a clock time already past today: %v, want tomorrow 15:00", got)
 	}
 	late := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	if got := limitReset("reason: MONTHLY_REQUEST_COUNT", late); !got.Equal(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {

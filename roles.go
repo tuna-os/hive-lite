@@ -494,6 +494,9 @@ var (
 	resetAtRE    = regexp.MustCompile(`(?i)resets? at (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))`)
 	// codex: "try again at Jan 14th, 2027 6:44 PM", in the host's local time.
 	tryAgainAtRE = regexp.MustCompile(`(?i)try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) (\d{1,2}:\d\d [AP]M)`)
+	// Claude Code: "your weekly limit resets 3pm (UTC)" (no date): the next
+	// such time in that zone.
+	resetClockRE = regexp.MustCompile(`(?i)resets (\d{1,2})(?::(\d\d))?\s*([ap]m) \(([A-Za-z_/+-]+)\)`)
 	monthlyRE    = regexp.MustCompile(`(?i)monthly_request_count|monthly (?:request |usage )?(?:limit|quota)`)
 )
 
@@ -528,6 +531,22 @@ func limitReset(out string, now time.Time) time.Time {
 	}
 	if m := tryAgainAtRE.FindStringSubmatch(out); m != nil {
 		if t, err := time.ParseInLocation("Jan 2 2006 3:04 PM", m[1]+" "+m[2]+" "+m[3]+" "+m[4], time.Local); err == nil {
+			return clampReset(now, t)
+		}
+	}
+	if m := resetClockRE.FindStringSubmatch(out); m != nil {
+		if loc, err := time.LoadLocation(m[4]); err == nil {
+			h, _ := strconv.Atoi(m[1])
+			mi, _ := strconv.Atoi(m[2])
+			h %= 12
+			if strings.EqualFold(m[3], "pm") {
+				h += 12
+			}
+			l := now.In(loc)
+			t := time.Date(l.Year(), l.Month(), l.Day(), h, mi, 0, 0, loc)
+			if !t.After(now) {
+				t = t.AddDate(0, 0, 1)
+			}
 			return clampReset(now, t)
 		}
 	}
