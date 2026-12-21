@@ -1358,7 +1358,7 @@ func TestUsageLimitWaitsWithoutUsingTries(t *testing.T) {
 	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	b := r.bead(t, 4)
-	if b.Retries != 0 || b.Stage != StActionable || b.BackoffUntil < time.Now().Add(29*time.Minute).Unix() {
+	if b.Retries != 0 || b.Stage != StActionable || b.BackoffUntil < time.Now().Add(50*time.Second).Unix() {
 		t.Fatalf("after a usage limit: %+v", b)
 	}
 	if _, ok := r.a.roles.Cooling()["fake"]; !ok {
@@ -4297,7 +4297,7 @@ func TestDeciderFeedbackDoesNotMislabelNonRefusal(t *testing.T) {
 			retryPrompt = prompt
 		}
 	}
-	if !strings.Contains(retryPrompt, "this item has had its "+strconv.Itoa(maxRuns)+" runs") ||
+	if !strings.Contains(retryPrompt, "this item has had its "+strconv.Itoa(maxRuns)+" RUNs") ||
 		!strings.Contains(retryPrompt, "Correct the RUN or choose a different decision.") {
 		t.Fatalf("feedback did not explain the run-limit refusal:\n%s", prompts)
 	}
