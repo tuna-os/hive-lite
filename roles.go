@@ -88,19 +88,20 @@ type FollowUp struct {
 
 // Decision is the decider's ruling.
 type Decision struct {
-	Decision    string     `json:"decision"`
-	Direction   string     `json:"direction"`
-	CloseReason string     `json:"close_reason"`
-	KeepOpen    bool       `json:"keep_issue_open"` // the open PR must not close the issue
-	Who         string     `json:"who,omitempty"`   // ESCALATE: "owner" or "operator"
-	Until       string     `json:"until,omitempty"` // WAIT_UNTIL: RFC 3339 date to check back
-	Then        string     `json:"then,omitempty"`  // WAIT_UNTIL: what to check when the date arrives
-	FollowUps   []FollowUp `json:"follow_ups,omitempty"`
-	Rationale   string     `json:"rationale"`
-	Evidence    []Evidence `json:"evidence"`
-	Run         *RunSpec   `json:"run,omitempty"` // RUN: the CI run to start or wait for
-	Agent       string     `json:"-"`
-	RunID       string     `json:"-"`
+	Decision     string     `json:"decision"`
+	Direction    string     `json:"direction"`
+	CloseReason  string     `json:"close_reason"`
+	KeepOpen     bool       `json:"keep_issue_open"` // the open PR must not close the issue
+	Who          string     `json:"who,omitempty"`   // ESCALATE: "owner" or "operator"
+	Until        string     `json:"until,omitempty"` // WAIT_UNTIL: RFC 3339 date to check back
+	Then         string     `json:"then,omitempty"`  // WAIT_UNTIL: what to check when the date arrives
+	FollowUps    []FollowUp `json:"follow_ups,omitempty"`
+	Rationale    string     `json:"rationale"`
+	Evidence     []Evidence `json:"evidence"`
+	Run          *RunSpec   `json:"run,omitempty"` // RUN: the CI run to start or wait for
+	Agent        string     `json:"-"`
+	RunID        string     `json:"-"`
+	waitDeadline time.Time  `json:"-"`
 }
 
 type workerAnswer struct {
@@ -307,7 +308,8 @@ Rule exactly one way:
   on something else: another issue or PR, a release or image, an upstream fix, or a maintainer's
   DEFER or "wait for X". Waiting is never a reason to ESCALATE, and a maintainer's answer to wait
   is final: do not ask again. Give "until" (an RFC 3339
-  timestamp in the future, at most 30 days ahead) and "then" (what to check when that date
+  timestamp in the future, no later than 30 days plus a 12-hour rounding grace from Current time
+  (UTC), as shown by the explicit latest accepted timestamp below) and "then" (what to check when that date
   arrives — often a RUN to take the measurement). It rests without using a ruling and comes back
   to you on that date with your note.
 - ESCALATE: only when no ruling can move it, and say who: "who": "owner" | "operator".
@@ -388,6 +390,9 @@ type Roles struct {
 	probed map[string]time.Time // when each cooled agent was last probed
 	broken map[string]int       // backend failures in a row, per agent
 	pushed map[string]push      // each bead's last push by hive-lite
+
+	slotMu sync.Mutex
+	slots  map[string]chan struct{}
 
 	wf wfGate // workflow safety check results, per head SHA
 }
@@ -495,6 +500,8 @@ var (
 	resetInRE    = regexp.MustCompile(`(?i)resets? in ((?:\d+\s*[dhms]\s*)+)`)
 	resetEpochRE = regexp.MustCompile(`(?i)limit reached\|(\d{10})`)
 	resetAtRE    = regexp.MustCompile(`(?i)resets? at (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))`)
+	// codex: "try again at Jan 14th, 2027 6:44 PM", in the host's local time.
+	tryAgainAtRE = regexp.MustCompile(`(?i)try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) (\d{1,2}:\d\d [AP]M)`)
 	monthlyRE    = regexp.MustCompile(`(?i)monthly_request_count|monthly (?:request |usage )?(?:limit|quota)`)
 )
 
@@ -524,6 +531,11 @@ func limitReset(out string, now time.Time) time.Time {
 	}
 	if m := resetAtRE.FindStringSubmatch(out); m != nil {
 		if t, err := time.Parse(time.RFC3339, m[1]); err == nil {
+			return clampReset(now, t)
+		}
+	}
+	if m := tryAgainAtRE.FindStringSubmatch(out); m != nil {
+		if t, err := time.ParseInLocation("Jan 2 2006 3:04 PM", m[1]+" "+m[2]+" "+m[3]+" "+m[4], time.Local); err == nil {
 			return clampReset(now, t)
 		}
 	}
@@ -557,6 +569,48 @@ func (r *Roles) cooling(name string) bool {
 	r.coolMu.Lock()
 	defer r.coolMu.Unlock()
 	return time.Now().Before(r.cool[name])
+}
+
+func (r *Roles) acquireAgentSlot(ctx context.Context, a *Agent) (func(), error) {
+	if a.MaxParallel <= 0 {
+		return func() {}, nil
+	}
+	slot := r.agentSlot(a)
+
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *Roles) agentSlot(a *Agent) chan struct{} {
+	r.slotMu.Lock()
+	defer r.slotMu.Unlock()
+	if r.slots == nil {
+		r.slots = make(map[string]chan struct{})
+	}
+	slot := r.slots[a.Name]
+	if slot == nil {
+		slot = make(chan struct{}, a.MaxParallel)
+		r.slots[a.Name] = slot
+	}
+	return slot
+}
+
+func (r *Roles) tryAcquireAgentSlot(a *Agent) (func(), bool) {
+	if a.MaxParallel <= 0 {
+		return func() {}, true
+	}
+	slot := r.agentSlot(a)
+
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, true
+	default:
+		return nil, false
+	}
 }
 
 func (r *Roles) Cooling() map[string]time.Time {
@@ -607,7 +661,13 @@ func (r *Roles) probeCooled(ctx context.Context) {
 			log.Printf("agent %s: probe: %v", n, err)
 			continue
 		}
+		release, ok := r.tryAcquireAgentSlot(r.cfg.Agents[n])
+		if !ok {
+			os.RemoveAll(dir)
+			continue
+		}
 		res := r.sb.Run(ctx, newRunID(), "", r.cfg.Agents[n], dir, probePrompt, probeSchema, 0)
+		release()
 		os.RemoveAll(dir)
 		if res.Err != nil {
 			log.Printf("agent %s: probe failed, still cooling: %v", n, res.Err)
@@ -623,6 +683,25 @@ func (r *Roles) probeCooled(ctx context.Context) {
 
 // step runs one agent and records it in runs.
 func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
+	release, err := r.acquireAgentSlot(ctx, a)
+	if err != nil {
+		return StepResult{Err: err}, ""
+	}
+	defer release()
+	return r.runStep(ctx, b, role, a, dir, prompt, schema)
+}
+
+func (r *Roles) tryStep(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string, bool) {
+	release, ok := r.tryAcquireAgentSlot(a)
+	if !ok {
+		return StepResult{}, "", false
+	}
+	defer release()
+	res, runID := r.runStep(ctx, b, role, a, dir, prompt, schema)
+	return res, runID, true
+}
+
+func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
 	retries := 0 // the worker's product is the worktree; a rerun for JSON alone wastes a run
 	if role != "worker" {
 		retries = 1
@@ -654,7 +733,7 @@ func (r *Roles) step(ctx context.Context, b *Bead, role string, a *Agent, dir, p
 			r.store.SetCooling(a.Name, until)
 			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))
 			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
-		} else if res.Status == api.StepBackendError {
+		} else if res.Status == api.StepBackendError || res.Status == api.StepTimeout {
 			r.noteBroken(a.Name, true)
 		}
 	} else {
@@ -716,12 +795,20 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	}
 	var errs []string
 	limited := true
+	capacityBlocked := false
 	for _, name := range r.order("worker", r.cfg.Roles.Worker) {
 		a := r.cfg.Agents[name]
 		if r.cooling(name) {
 			continue
 		}
-		res, runID := r.step(ctx, b, "worker", a, wt.Dir, prompt, workerSchema)
+		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt, workerSchema)
+		if !acquired {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			capacityBlocked = true
+			continue
+		}
 		var ans workerAnswer
 		prTitle, prBody := "", ""
 		if res.Err == nil {
@@ -816,6 +903,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			return r.forge.UpdatePRText(ctx, runID, b.Repo, pr, prTitle, prBody)
 		}
 		return nil
+	}
+	if len(errs) == 0 && capacityBlocked {
+		return fmt.Errorf("%w: every worker agent is at max_parallel", errLimit)
 	}
 	return limitedErr(errs, limited, "every worker agent is cooling down")
 }
@@ -1029,6 +1119,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		fmt.Fprintf(&s, "\n## Maintainer's ruling (binding; made by hive-lite's decider on the maintainer's behalf)\n%s\n", b.Direction)
 	}
 	if fb == nil {
+		if strings.Contains(b.LastError, api.StepTimeout+":") {
+			s.WriteString("\nThe previous attempt hit the run timeout. Take a smaller slice of the issue, make a focused change, and mark the result partial if more work remains. Do not retry the same oversized approach.\n")
+		}
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
@@ -1265,6 +1358,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			}
 		}
 		if res.Err == nil && d.Decision == "WAIT_UNTIL" {
+			d.waitDeadline = in.Now.Add(maxWait + waitGrace)
 			if _, why := checkWaitUntil(&d, time.Now()); why != "" {
 				res.Err = errors.New("wait refused: " + why)
 				infra = false
@@ -1397,8 +1491,8 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	writeCommentsN(&s, in.Comments, lim.comments, lim.comment)
 	section("comments")
 	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, lim.why))
-	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
-		in.Now.UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
+	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nLatest accepted until (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
+		in.Now.UTC().Format(time.RFC3339), in.Now.Add(maxWait+waitGrace).UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
 	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed))
 	section("why")
 	if in.Direction != "" {
@@ -1867,24 +1961,48 @@ func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) st
 // maxCINames bounds the check names a prompt lists.
 const maxCINames = 40
 
-// ciNote tells the decider the CI state and the exact names of the checks
-// that gate the merge, so its check evidence names a real check (rulings
-// cited "CI" and "CI on PR head" and were rejected for it).
+// ciNote tells the decider the CI state and the exact names of reported checks
+// that gate the merge, so its check evidence names a real check (rulings cited
+// "CI" and "CI on PR head" and were rejected for it).
 func ciNote(ci CI) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "\nCI on the head: %s", ci.State)
 	for _, c := range ci.Failed {
 		fmt.Fprintf(&s, " · failed: %s", trunc(c.Name, 200))
 	}
-	if len(ci.Checks) > 0 {
+	var reported, expected []CheckRun
+	for _, c := range ci.Checks {
+		if c.Status == "expected" {
+			expected = append(expected, c)
+		} else {
+			reported = append(reported, c)
+		}
+	}
+	listed, omitted := 0, 0
+	if len(reported) > 0 {
 		s.WriteString("\nChecks that gate the merge (cite a check by one of these exact names):")
-		for i, c := range ci.Checks {
-			if i == maxCINames {
-				fmt.Fprintf(&s, "\n- … %d more", len(ci.Checks)-maxCINames)
+		for i, c := range reported {
+			if listed == maxCINames {
+				omitted += len(reported) - i
 				break
 			}
 			fmt.Fprintf(&s, "\n- %s: %s", trunc(c.Name, 200), firstNonEmpty(c.Conclusion, c.Status))
+			listed++
 		}
+	}
+	if len(expected) > 0 {
+		s.WriteString("\nRequired checks still expected/missing (not yet reported; do not cite as existing evidence):")
+		for i, c := range expected {
+			if listed == maxCINames {
+				omitted += len(expected) - i
+				break
+			}
+			fmt.Fprintf(&s, "\n- %s: %s", trunc(c.Name, 200), firstNonEmpty(c.Conclusion, c.Status))
+			listed++
+		}
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&s, "\n- … %d more", omitted)
 	}
 	s.WriteString("\n")
 	return s.String()
@@ -1991,10 +2109,9 @@ func checkFollowUps(cfg *Config, d *Decision) string {
 	return ""
 }
 
-// brokenAfter backend failures in a row rest an agent for brokenRest, as a
-// usage limit does. An agent that fails every run (muse, whose model-catalog
-// fetch 404s) would otherwise stay "ready", be tried first, and keep the
-// fallback agents from ever running while the others cool down.
+// brokenAfter backend failures or timeouts in a row rest an agent for
+// brokenRest, as a usage limit does. An agent that fails every run would
+// otherwise stay "ready", be tried first, and keep fallback agents waiting.
 const (
 	brokenAfter = 3
 	brokenRest  = 30 * time.Minute
@@ -2015,7 +2132,7 @@ func (r *Roles) noteBroken(name string, failed bool) {
 		r.cool[name] = time.Now().Add(brokenRest)
 		r.store.SetCooling(name, r.cool[name])
 		r.broken[name] = 0
-		log.Printf("agent %s: %d backend failures in a row, resting until %s", name, brokenAfter, r.cool[name].UTC().Format(time.RFC3339))
+		log.Printf("agent %s: %d failed runs in a row, resting until %s", name, brokenAfter, r.cool[name].UTC().Format(time.RFC3339))
 	}
 }
 

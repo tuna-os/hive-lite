@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -44,6 +45,7 @@ type fakeGH struct {
 	prs                                        map[int]*fakePR
 	comments                                   map[int][]Comment
 	checks                                     map[string]string         // sha -> "success" | "failure" | "pending"
+	checkRuns                                  map[string][]CheckRun     // sha -> explicitly supplied check runs
 	statuses                                   map[string][]commitStatus // sha -> commit statuses
 	required                                   []string                  // checks the default branch requires (a ruleset)
 	rulesErr                                   bool                      // reading the rules fails
@@ -73,6 +75,7 @@ type fakeGH struct {
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
 	behind                                     int                        // commits the base has that a PR head lacks (compare)
 	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
+	removeLabelFailures                        int                        // DELETE label requests that should fail
 }
 
 func newFake() *fakeGH {
@@ -256,6 +259,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(ls)
 	case len(seg) >= 4 && seg[0] == "issues" && seg[2] == "labels" && r.Method == "DELETE":
+		if f.removeLabelFailures > 0 {
+			f.removeLabelFailures--
+			http.Error(w, `{"message":"temporary label removal failure"}`, http.StatusInternalServerError)
+			return
+		}
 		ls := f.labels(num(1))
 		name, _ := url.PathUnescape(strings.Join(seg[3:], "/")) // the server decodes %2F in a label name
 		var keep []Label
@@ -272,9 +280,22 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			http.Error(w, `{"message":"Not Found"}`, 404)
 			return
 		}
-		out(is)
+		copy := *is
+		copy.State = "open"
+		if _, closed := f.closed[num(1)]; closed {
+			copy.State = "closed"
+		}
+		out(&copy)
 	case len(seg) == 2 && seg[0] == "issues" && r.Method == "PATCH":
-		f.closed[num(1)] = in["state_reason"].(string)
+		if state, ok := in["state"].(string); ok && state == "closed" {
+			f.closed[num(1)] = in["state_reason"].(string)
+		}
+		if body, ok := in["body"].(string); ok {
+			f.issues[num(1)].Body = body
+		}
+		if title, ok := in["title"].(string); ok {
+			f.issues[num(1)].Title = title
+		}
 		out(map[string]any{})
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "PATCH":
 		if f.patchPRErr {
@@ -419,6 +440,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(append([]Review{}, pr.reviews...))
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
+		if runs, ok := f.checkRuns[seg[1]]; ok {
+			out(map[string]any{"total_count": len(runs), "check_runs": runs})
+			return
+		}
 		runs := []CheckRun{}
 		if f.checks[seg[1]] == "failure-on-page-2" { // a big matrix: the red check is past the first 100
 			if r.URL.Query().Get("page") == "2" {
@@ -577,7 +602,8 @@ case "$p" in
 *"Resolve the merge conflicts"*)
    sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md
    echo '{"summary":"Kept both sides."}' ;;
-*) [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
+*) [ -n "$WORKER_TIMEOUT_MARKER" ] && [ ! -e "$WORKER_TIMEOUT_MARKER" ] && { : > "$WORKER_TIMEOUT_MARKER"; sleep "$WORKER_TIMEOUT_SECONDS"; }
+   [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
    [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
    case "$p" in
       *"already holds the earlier attempt"*)
@@ -640,7 +666,8 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 		"DECISION_JSON": os.Getenv("DECISION_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
 		"WORKER_PR_TEXT": os.Getenv("WORKER_PR_TEXT"),
 		"WORKER_PR_BODY": os.Getenv("WORKER_PR_BODY"),
-		"TRIAGE_JSON":    os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON")}}}
+		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON"),
+		"WORKER_TIMEOUT_MARKER": os.Getenv("WORKER_TIMEOUT_MARKER"), "WORKER_TIMEOUT_SECONDS": os.Getenv("WORKER_TIMEOUT_SECONDS")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
 	cfg.defaults()
@@ -1117,6 +1144,222 @@ func TestCIRedOnBaseGoesToDecider(t *testing.T) {
 	}
 }
 
+func TestMainWideFailureGroupedOnce(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	t.Run("same required failure creates one issue and waits for it to close", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		setMainBreakageChecks(t, r, "same failure", "same failure", "same failure")
+
+		r.tick(t)
+		var mainIssue *Issue
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				mainIssue = is
+			}
+		}
+		if mainIssue == nil || !hasLabel(mainIssue.Labels, r.a.cfg.Labels.Actionable) {
+			t.Fatalf("no actionable main-breakage issue: %+v", mainIssue)
+		}
+		if strings.Count(mainIssue.Body, "#7") != 1 || strings.Count(mainIssue.Body, "#8") != 1 {
+			t.Fatalf("main-breakage issue does not name both items:\n%s", mainIssue.Body)
+		}
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			if b.Stage != StWaiting || !strings.Contains(b.WaitThen, "main-breakage-issue:"+strconv.Itoa(mainIssue.Number)) {
+				t.Fatalf("item #%d is not waiting on issue #%d: %+v", n, mainIssue.Number, b)
+			}
+			if b.Escalated || hasLabel(r.fk.issues[n].Labels, r.a.cfg.Labels.NeedsHuman) || hasLabel(r.fk.issues[n].Labels, r.a.cfg.Labels.Operator) {
+				t.Fatalf("item #%d was separately escalated: %+v", n, b)
+			}
+		}
+		count := 0
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("got %d main-breakage issues, want one", count)
+		}
+
+		r.fk.closed[mainIssue.Number] = "completed"
+		r.fk.checkRuns["main"][0].Conclusion = "success"
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			b.WaitUntil = time.Now().Add(-time.Minute).Unix()
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.tick(t)
+		for _, n := range []int{7, 8} {
+			if b := r.bead(t, n); b.Stage == StWaiting {
+				t.Fatalf("item #%d remained waiting after issue #%d closed: %+v", n, mainIssue.Number, b)
+			}
+		}
+	})
+
+	t.Run("different signatures still escalate separately", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge",
+			`DECISION_JSON={"decision":"ESCALATE","rationale":"Needs an operator.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`))
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		setMainBreakageChecks(t, r, "main failure", "failure one", "failure two")
+		r.tick(t)
+
+		for _, n := range []int{7, 8} {
+			for i := 0; i < 3 && !r.bead(t, n).Escalated; i++ {
+				r.tick(t)
+			}
+			if b := r.bead(t, n); !b.Escalated || b.Stage != StNeedsHuman {
+				t.Fatalf("item #%d did not escalate normally: %+v", n, b)
+			}
+		}
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				t.Fatalf("different signatures shared issue #%d", is.Number)
+			}
+		}
+	})
+
+	t.Run("green main keeps normal escalation path", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge",
+			`DECISION_JSON={"decision":"ESCALATE","rationale":"Needs an operator.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`))
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		setMainBreakageChecks(t, r, "", "same failure", "same failure")
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			b.Retries = r.a.cfg.Governor.MaxRetries
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.tick(t)
+
+		for _, n := range []int{7, 8} {
+			for i := 0; i < 3 && !r.bead(t, n).Escalated; i++ {
+				r.tick(t)
+			}
+			if b := r.bead(t, n); !b.Escalated || b.Stage != StNeedsHuman {
+				t.Fatalf("item #%d did not escalate normally: %+v", n, b)
+			}
+		}
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				t.Fatalf("green main created a breakage issue #%d", is.Number)
+			}
+		}
+	})
+
+	t.Run("same required commit status failure groups once", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "")
+		const description = "dependency repository is unavailable"
+		r.fk.statuses = map[string][]commitStatus{"main": {
+			{Context: "Lint", State: "failure", Description: description},
+		}}
+		for _, n := range []int{7, 8} {
+			var pr *fakePR
+			for _, candidate := range r.fk.prs {
+				if candidate.Head.Ref == branchFor(n) {
+					pr = candidate
+					break
+				}
+			}
+			if pr == nil {
+				t.Fatalf("no PR for issue #%d", n)
+			}
+			state := "failure"
+			if n == 8 {
+				state = "error"
+			}
+			r.fk.statuses[pr.Head.SHA] = []commitStatus{
+				{Context: "Lint", State: state, Description: description},
+			}
+		}
+
+		r.tick(t)
+		var mainIssue *Issue
+		count := 0
+		for _, is := range r.fk.issues {
+			if strings.Contains(is.Body, "<!-- hive-lite:main-breakage:") {
+				mainIssue = is
+				count++
+			}
+		}
+		if count != 1 || mainIssue == nil || !hasLabel(mainIssue.Labels, r.a.cfg.Labels.Actionable) {
+			t.Fatalf("got %d actionable main-breakage issues, issue=%+v", count, mainIssue)
+		}
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			if b.Stage != StWaiting || b.WaitThen != mainBreakageWaitMark+strconv.Itoa(mainIssue.Number) {
+				t.Fatalf("item #%d is not waiting on issue #%d: %+v", n, mainIssue.Number, b)
+			}
+		}
+	})
+
+	t.Run("rules read failure does not stop reconciliation", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.required = []string{"Lint"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "first", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[8] = &Issue{Number: 8, Title: "second", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		r.fk.rulesErr = true
+
+		if _, err := r.a.gov.reconcile(context.Background(), "o/r"); err != nil {
+			t.Fatalf("reconcile stopped on optional rules read failure: %v", err)
+		}
+		for _, n := range []int{7, 8} {
+			b := r.bead(t, n)
+			if b.Stage != StPROpen || b.Escalated {
+				t.Fatalf("item #%d did not continue normally: %+v", n, b)
+			}
+		}
+	})
+}
+
+func setMainBreakageChecks(t *testing.T, r *rig, main string, failures ...string) {
+	t.Helper()
+	r.fk.syncHeads(t, r.remote, "")
+	r.fk.checkRuns = map[string][]CheckRun{}
+	mainRun := CheckRun{Name: "Lint", Status: "completed", Conclusion: "success"}
+	if main != "" {
+		mainRun.Conclusion = "failure"
+		mainRun.Output.Text = main
+	}
+	r.fk.checkRuns["main"] = []CheckRun{mainRun}
+	for i, n := range []int{7, 8} {
+		var pr *fakePR
+		for _, candidate := range r.fk.prs {
+			if candidate.Head.Ref == branchFor(n) {
+				pr = candidate
+				break
+			}
+		}
+		if pr == nil || i >= len(failures) {
+			t.Fatalf("no PR for issue #%d", n)
+		}
+		run := CheckRun{Name: "Lint", Status: "completed", Conclusion: "failure"}
+		run.Output.Text = failures[i]
+		r.fk.checkRuns[pr.Head.SHA] = []CheckRun{run}
+	}
+}
+
 func TestCIRedOnHeadOnlyStillFixed(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -1410,6 +1653,51 @@ func TestWorkerFailureBackoff(t *testing.T) {
 	r.tick(t) // backoff: nothing runs
 	if runs, _ := r.a.store.Runs(10); len(runs) != 1 {
 		t.Fatalf("ran during backoff: %d", len(runs))
+	}
+}
+
+func TestWorkerTimeoutRetryUsesDifferentAgentAndSmallerSlice(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.RunTimeoutSec = 1
+	marker := filepath.Join(t.TempDir(), "timeout-once")
+	fake := r.a.cfg.Agents["fake"]
+	fake.Env["WORKER_TIMEOUT_MARKER"] = marker
+	fake.Env["WORKER_TIMEOUT_SECONDS"] = "3"
+	otherPrompt := filepath.Join(t.TempDir(), "other-prompt.log")
+	other := *fake
+	other.Name = "other"
+	other.Env = maps.Clone(fake.Env)
+	delete(other.Env, "WORKER_TIMEOUT_MARKER")
+	delete(other.Env, "WORKER_TIMEOUT_SECONDS")
+	other.Env["PROMPT_LOG"] = otherPrompt
+	r.a.cfg.Agents["other"] = &other
+	r.a.cfg.Roles.Worker = []string{"fake", "other"}
+	r.a.roles.cool = map[string]time.Time{"other": time.Now().Add(time.Hour)}
+	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Body: "make a change", Labels: []Label{{"hive/actionable"}}}
+
+	r.tick(t)
+	b := r.bead(t, 4)
+	if !strings.Contains(b.LastError, api.StepTimeout) {
+		t.Fatalf("first round did not time out: %q", b.LastError)
+	}
+	r.a.roles.coolMu.Lock()
+	timeouts := r.a.roles.broken["fake"]
+	delete(r.a.roles.cool, "other")
+	r.a.roles.coolMu.Unlock()
+	if timeouts != 1 {
+		t.Fatalf("timeout failure count for fake = %d, want 1", timeouts)
+	}
+
+	r.clearBackoff(t)
+	r.tick(t)
+	prompt, err := os.ReadFile(otherPrompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompt), "previous attempt hit the run timeout") ||
+		!strings.Contains(string(prompt), "smaller") ||
+		!strings.Contains(string(prompt), "partial") {
+		t.Fatalf("retry prompt does not ask for a smaller partial slice:\n%s", prompt)
 	}
 }
 
@@ -2140,6 +2428,104 @@ func TestWorktreeSurvivesMirrorRefresh(t *testing.T) {
 	}
 }
 
+func TestConflictRoundAcceptsOursWhenTreeMatchesBranch(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	ctx := context.Background()
+
+	branchDir := filepath.Join(t.TempDir(), "branch")
+	sh(t, filepath.Dir(branchDir), "git", "clone", "-q", r.remote, branchDir)
+	if err := os.WriteFile(filepath.Join(branchDir, "README.md"), []byte("branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, branchDir, "git", "add", "README.md")
+	sh(t, branchDir, "git", "-c", "user.name=b", "-c", "user.email=b@b", "commit", "-qm", "branch change")
+	sh(t, branchDir, "git", "push", "-q", "origin", "HEAD:refs/heads/feature")
+
+	baseDir := filepath.Join(t.TempDir(), "base")
+	sh(t, filepath.Dir(baseDir), "git", "clone", "-q", r.remote, baseDir)
+	if err := os.WriteFile(filepath.Join(baseDir, "README.md"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, baseDir, "git", "add", "README.md")
+	sh(t, baseDir, "git", "-c", "user.name=b", "-c", "user.email=b@b", "commit", "-qm", "base change")
+	sh(t, baseDir, "git", "push", "-q", "origin", "main")
+	mainTip := strings.TrimSpace(sh(t, baseDir, "git", "rev-parse", "HEAD"))
+
+	aborted, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "aborted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aborted.Remove()
+	if _, err := aborted.MergeIn(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.roles.git.run(ctx, aborted.Dir, "merge", "--abort"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aborted.Accept(ctx, nil); err == nil {
+		t.Fatal("Accept after aborting the merge succeeded")
+	}
+	if got := aborted.Head(ctx); got != aborted.Base {
+		t.Fatalf("HEAD moved after aborted merge: %q, want %q", got, aborted.Base)
+	}
+
+	plain, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Remove()
+	if _, err := plain.Accept(ctx, nil); !errors.Is(err, errNoChange) {
+		t.Fatalf("outside merge, empty change error = %v, want %v", err, errNoChange)
+	}
+
+	wt, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wt.Remove()
+	conflicts, err := wt.MergeIn(ctx, "main")
+	if err != nil || len(conflicts) != 1 || conflicts[0] != "README.md" {
+		t.Fatalf("MergeIn = %v, %v; want README.md conflict", conflicts, err)
+	}
+
+	marked, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "markers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer marked.Remove()
+	if _, err := marked.MergeIn(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := marked.Accept(ctx, nil); err == nil || !strings.Contains(err.Error(), "conflict markers left in: README.md") {
+		t.Fatalf("Accept with unresolved markers = %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wt.Dir, "README.md"), []byte("branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.roles.git.run(ctx, wt.Dir, "add", "README.md"); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := r.a.roles.git.run(ctx, wt.Dir, "write-tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTree := strings.TrimSpace(sh(t, wt.Dir, "git", "rev-parse", wt.Base+"^{tree}"))
+	if strings.TrimSpace(tree) != baseTree {
+		t.Fatalf("resolved tree %s differs from branch tree %s", strings.TrimSpace(tree), baseTree)
+	}
+	if _, err := wt.Accept(ctx, nil); err != nil {
+		t.Fatalf("Accept branch-side resolution: %v", err)
+	}
+	if err := wt.Commit(ctx, "merge base"); err != nil {
+		t.Fatal(err)
+	}
+	gotParents := strings.Fields(sh(t, wt.Dir, "git", "log", "-1", "--format=%P", "HEAD"))
+	if len(gotParents) != 2 || gotParents[0] != wt.Base || gotParents[1] != mainTip {
+		t.Fatalf("merge parents = %v, want %s %s", gotParents, wt.Base, mainTip)
+	}
+}
+
 // A decider that is out of usage waits for it and keeps all its rulings.
 func TestDeciderWaitsOutUsageLimit(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_FAIL=boom"))
@@ -2530,14 +2916,21 @@ func TestCIGatesOnRequiredChecks(t *testing.T) {
 // why its last ruling's evidence was rejected, so it cites a real check.
 func TestDeciderSeesCheckNamesAndRejection(t *testing.T) {
 	r := newRig(t, "auto-merge")
-	r.fk.required = []string{"required-checks"}
-	r.fk.checks["s"] = "success"
+	r.fk.required = []string{"hive-lite-test"}
+	r.fk.checkRuns = map[string][]CheckRun{}
+	r.fk.checkRuns["s"] = []CheckRun{{
+		Name: "Pipelines as Code CI / hive-lite-test", Status: "completed", Conclusion: "cancelled",
+	}}
 	ci, err := r.a.forge.CIState(context.Background(), "o/r", "s")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := ciNote(ci); !strings.Contains(n, "- required-checks: expected") {
-		t.Errorf("required check missing from the note:\n%s", n)
+	if ci.State != "pending" {
+		t.Fatalf("missing required check state = %q, want pending", ci.State)
+	}
+	if n := ciNote(ci); !strings.Contains(n, "hive-lite-test: expected") ||
+		strings.Contains(n, "cite a check by one of these exact names):\n- hive-lite-test") {
+		t.Errorf("missing required check must be described as expected, not citeable:\n%s", n)
 	}
 	r2 := newRig(t, "auto-merge")
 	r2.fk.checks["s"] = "success"
@@ -2872,6 +3265,8 @@ func TestLimitReset(t *testing.T) {
 		"Resets in 400h": 8 * 24 * time.Hour, // at most eight days
 		// muse: the window's end as a timestamp.
 		"API error 429: Subscription quota exhausted. Your usage window resets at 2026-12-21T00:00:00Z.": 72 * time.Hour,
+		// codex: a date far off (here past the clamp).
+		"You’ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Jan 14th, 2027 6:44 PM.": 8 * 24 * time.Hour,
 		// Kiro: a monthly quota lasts to the month's end (here past the clamp).
 		`Kiro API error: {"__type":"ServiceQuotaExceededException","message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}`: 8 * 24 * time.Hour,
 	} {
@@ -2881,6 +3276,10 @@ func TestLimitReset(t *testing.T) {
 	}
 	if !limitReset("rate limited", now).IsZero() {
 		t.Error("no reset in the message must give zero")
+	}
+	soon := time.Date(2026, 12, 18, 3, 0, 0, 0, time.Local)
+	if got := limitReset("or try again at Dec 18th, 2026 3:30 PM.", soon); !got.Equal(time.Date(2026, 12, 18, 15, 30, 0, 0, time.Local)) {
+		t.Errorf("codex try again at: %v", got)
 	}
 	late := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	if got := limitReset("reason: MONTHLY_REQUEST_COUNT", late); !got.Equal(time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)) {
@@ -3819,6 +4218,94 @@ func TestStalledPRGoesToTheDecider(t *testing.T) {
 	}
 }
 
+func TestStallSweepWaitsForCoolingBackoff(t *testing.T) {
+	tests := []struct {
+		name      string
+		stage     string
+		lastErr   string
+		role      string
+		direction bool
+	}{
+		{
+			name:      "fixing",
+			stage:     StFixing,
+			lastErr:   errLimit.Error() + ": every worker agent is cooling down",
+			role:      "worker",
+			direction: true,
+		},
+		{
+			name:    "pr-open quorum",
+			stage:   StPROpen,
+			lastErr: errLimit.Error() + ": review quorum: 1 of 2 approvals from distinct model families; waiting for a free reviewer of another family",
+			role:    "reviewer",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			issue := &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+			r.fk.issues[7] = issue
+			r.tick(t)
+			r.fk.syncHeads(t, r.remote, "success")
+			pr := r.fk.onlyPR()
+			if pr == nil {
+				t.Fatal("no PR")
+			}
+
+			b := r.bead(t, 7)
+			b.Stage, b.LastError, b.BackoffUntil = tt.stage, tt.lastErr, time.Now().Add(time.Hour).Unix()
+			b.Decisions = r.a.cfg.Governor.MaxDecisions
+			b.DirectionPending = tt.direction
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*time.Hour).Unix(), b.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			c, ok := r.a.gov.step(context.Background(), b, issue, &pr.PRState, "")
+			if ok || b.Stage != tt.stage || b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions {
+				t.Fatalf("cooling wait was swept: candidate=%+v ok=%v bead=%+v", c, ok, b)
+			}
+
+			b.BackoffUntil = 0
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			c, ok = r.a.gov.step(context.Background(), b, issue, &pr.PRState, "")
+			if !ok || c.role != tt.role || b.Stage != tt.stage || b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions {
+				t.Fatalf("did not resume normally after cooldown: candidate=%+v ok=%v bead=%+v", c, ok, b)
+			}
+		})
+	}
+
+	t.Run("no backoff", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		issue := &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+		r.fk.issues[7] = issue
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "success")
+		pr := r.fk.onlyPR()
+		if pr == nil {
+			t.Fatal("no PR")
+		}
+		b := r.bead(t, 7)
+		b.Stage, b.LastError, b.BackoffUntil = StPROpen, "stuck", 0
+		b.Decisions = r.a.cfg.Governor.MaxDecisions
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*time.Hour).Unix(), b.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		c, ok := r.a.gov.step(context.Background(), b, issue, &pr.PRState, "")
+		if ok || b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != r.a.cfg.Governor.MaxDecisions || !strings.Contains(b.LastError, "stalled in "+StPROpen) {
+			t.Fatalf("genuinely stalled PR was not swept: candidate=%+v ok=%v bead=%+v", c, ok, b)
+		}
+	})
+}
+
 // The plumber reads clogs from the logs once per kind, not per item, and
 // leaves usage limits out (agent selection handles those).
 func TestPlumberDigestGroupsClogs(t *testing.T) {
@@ -4584,13 +5071,13 @@ func TestFixPushClearsNoChange(t *testing.T) {
 // the stall sweep, and returns to the decider with its note after the date.
 func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
-	until := time.Now().UTC().Add(14 * 24 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
-	note := "Run bench.yml to compare 14-day before/after metrics."
-	wait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":%q,"rationale":"Wait 14 days for the comparison window.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, until, note)
+	until := time.Now().UTC().Add(maxWait + 10*time.Minute).Truncate(time.Second).Format(time.RFC3339)
+	note := "Run bench.yml to compare before/after metrics."
+	wait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":%q,"rationale":"Wait through the comparison window.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, until, note)
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+wait))
 	r.a.cfg.Governor.Maintainer = "maintainer"
 	r.a.cfg.Governor.QueueProject = "Queue"
-	r.fk.issues[7] = &Issue{Number: 7, Title: "14-day comparison", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "comparison window", Body: "x", Labels: []Label{{"hive/actionable"}}}
 
 	r.tick(t) // worker: no change
 	b := r.bead(t, 7)
@@ -4669,6 +5156,37 @@ func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 	}
 }
 
+func TestWaitUntilUsesPromptTimeAndGrace(t *testing.T) {
+	promptNow := time.Date(2026, 12, 21, 11, 56, 33, 0, time.UTC)
+	d := &Decision{
+		Decision:     "WAIT_UNTIL",
+		Until:        time.Date(2027, 1, 20, 12, 0, 0, 0, time.UTC).Format(time.RFC3339),
+		Then:         "check metrics",
+		waitDeadline: promptNow.Add(maxWait + waitGrace),
+	}
+
+	if _, why := checkWaitUntil(d, promptNow.Add(20*time.Minute)); why != "" {
+		t.Fatalf("valid prompt-edge wait was refused after the agent run: %s", why)
+	}
+	d.Until = promptNow.Add(maxWait + 6*time.Hour).Format(time.RFC3339)
+	if _, why := checkWaitUntil(d, promptNow.Add(20*time.Minute)); why != "" {
+		t.Fatalf("wait within the documented grace was refused after the agent run: %s", why)
+	}
+
+	r := newRig(t, "auto-merge")
+	prompt := deciderPrompt(r.a.cfg, deciderInput{Repo: "o/r", Issue: &Issue{Number: 1}, Now: promptNow})
+	latest := promptNow.Add(maxWait + 12*time.Hour).Format(time.RFC3339)
+	if !strings.Contains(prompt, "Latest accepted until (UTC): "+latest) {
+		t.Fatalf("decider prompt did not state the latest accepted until %s:\n%s", latest, prompt)
+	}
+
+	far := promptNow.Add(31 * 24 * time.Hour).Format(time.RFC3339)
+	d.Until = far
+	if _, why := checkWaitUntil(d, promptNow.Add(20*time.Minute)); !strings.Contains(why, "more than 30 days ahead") {
+		t.Fatalf("wait beyond the prompt deadline was accepted: %s", why)
+	}
+}
+
 func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
 	now := time.Now().UTC()
 	for _, tc := range []struct {
@@ -4680,7 +5198,8 @@ func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
 		{"valid 14d", now.Add(14 * 24 * time.Hour).Format(time.RFC3339), "check metrics", true},
 		{"valid 30d", now.Add(30 * 24 * time.Hour).Format(time.RFC3339), "check metrics", true},
 		{"over 30d", now.Add(31 * 24 * time.Hour).Format(time.RFC3339), "check metrics", false},
-		{"just over 30d", now.Add(30*24*time.Hour + time.Minute).Format(time.RFC3339), "check metrics", false},
+		{"within rounding grace", now.Add(30*24*time.Hour + time.Minute).Format(time.RFC3339), "check metrics", true},
+		{"beyond rounding grace", now.Add(30*24*time.Hour + 13*time.Hour).Format(time.RFC3339), "check metrics", false},
 		{"in the past", now.Add(-time.Hour).Format(time.RFC3339), "check metrics", false},
 		{"not rfc3339", "2027-01-15", "check metrics", false},
 		{"empty until", "", "check metrics", false},
@@ -4703,7 +5222,7 @@ func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
 	r.tick(t) // decider: refused WAIT_UNTIL > 30 days
 
 	b := r.bead(t, 7)
-	if b.Stage == StWaiting || b.WaitUntil != 0 || !strings.Contains(b.LastError, "wait refused:") || !strings.Contains(b.LastError, "30 days") || b.Decisions != 1 {
+	if b.Stage == StWaiting || b.WaitUntil != 0 || !strings.Contains(b.LastError, "wait refused:") || !strings.Contains(b.LastError, "30 days") || b.Decisions != 0 {
 		t.Fatalf("date >30 days out was not refused cleanly: %+v", b)
 	}
 
@@ -4716,7 +5235,7 @@ func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
 	if !strings.Contains(string(p), "WAIT_UNTIL that hive-lite refused") {
 		t.Fatalf("decider prompt did not explain refused WAIT_UNTIL:\n%s", string(p))
 	}
-	if b := r.bead(t, 7); b.Stage != StWaiting || b.Decisions != 1 {
+	if b := r.bead(t, 7); b.Stage != StWaiting || b.Decisions != 0 {
 		t.Fatalf("valid WAIT_UNTIL after refusal did not park without spending another ruling: %+v", b)
 	}
 }
@@ -5159,6 +5678,127 @@ engine = "local"
 	}
 	if _, ok := c.managedRepo("o/stranger"); ok {
 		t.Fatal("unmanaged repo matched")
+	}
+}
+
+func TestAgentMaxParallelConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hive.toml")
+	config := `[forge]
+repos = ["o/r"]
+token_env = "TOKEN"
+
+[roles]
+worker = ["pilot"]
+
+[agents.pilot]
+backend = "process"
+cmd = ["jcode-run", "--provider", "claude"]
+max_parallel = 2
+
+[sandbox]
+engine = "local"
+`
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if c.Agents["pilot"] == nil {
+		t.Fatal("configured pilot agent was not loaded")
+	}
+	if got := c.Agents["pilot"].MaxParallel; got != 2 {
+		t.Fatalf("agent max_parallel = %d, want 2", got)
+	}
+
+	config = strings.Replace(config, "max_parallel = 2", "max_parallel = -1", 1)
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "max_parallel") {
+		t.Fatalf("negative agents.pilot.max_parallel error = %v, want validation error", err)
+	}
+}
+
+func TestAgentMaxParallelLimitsConcurrentRuns(t *testing.T) {
+	r := &Roles{}
+	a := &Agent{Name: "pilot", MaxParallel: 1}
+	releaseFirst, err := r.acquireAgentSlot(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	acquired := make(chan struct{})
+	go func() {
+		release, err := r.acquireAgentSlot(context.Background(), a)
+		if err == nil {
+			defer release()
+			close(acquired)
+		}
+	}()
+	select {
+	case <-acquired:
+		t.Fatal("second run acquired the slot while the first run held it")
+	case <-time.After(25 * time.Millisecond):
+	}
+	releaseFirst()
+	select {
+	case <-acquired:
+	case <-time.After(time.Second):
+		t.Fatal("second run did not acquire the slot after release")
+	}
+}
+
+func TestAgentMaxParallelZeroIsUnlimited(t *testing.T) {
+	r := &Roles{}
+	a := &Agent{Name: "pilot"}
+	releaseFirst, err := r.acquireAgentSlot(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseFirst()
+	releaseSecond, err := r.acquireAgentSlot(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseSecond()
+}
+
+func TestAgentMaxParallelTryAcquireSkipsBusyAgent(t *testing.T) {
+	r := &Roles{}
+	busy := &Agent{Name: "busy", MaxParallel: 1}
+	releaseBusy, ok := r.tryAcquireAgentSlot(busy)
+	if !ok {
+		t.Fatal("first run did not acquire the slot")
+	}
+	defer releaseBusy()
+
+	if _, ok := r.tryAcquireAgentSlot(busy); ok {
+		t.Fatal("second run acquired a full agent slot")
+	}
+	releaseFree, ok := r.tryAcquireAgentSlot(&Agent{Name: "free", MaxParallel: 1})
+	if !ok {
+		t.Fatal("busy agent prevented acquiring another agent's slot")
+	}
+	releaseFree()
+}
+
+func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
+	c, err := loadConfig("deploy/hive.toml.reef")
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if len(c.Agents) != 2 || c.Agents["claude"] == nil || c.Agents["opus"] == nil {
+		t.Fatalf("reef agents changed: %v", c.Agents)
+	}
+	if c.Agents["claude"].MaxParallel != 0 || c.Agents["opus"].MaxParallel != 0 {
+		t.Fatalf("reef existing agent caps changed: claude=%d opus=%d", c.Agents["claude"].MaxParallel, c.Agents["opus"].MaxParallel)
+	}
+	if strings.Join(c.Roles.Worker, ",") != "claude" ||
+		strings.Join(c.Roles.Reviewer, ",") != "claude" ||
+		strings.Join(c.Roles.Decider, ",") != "opus" {
+		t.Fatalf("reef roles changed: worker=%v reviewer=%v decider=%v", c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider)
 	}
 }
 
@@ -5854,6 +6494,31 @@ func TestEvidenceRejectionsAreFreeUntilThreeInARow(t *testing.T) {
 	b := r.bead(t, 7)
 	if !b.Escalated || b.Decisions != 0 || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
 		t.Fatalf("three rejections in a row did not go to an operator: %+v labels %v", b, r.fk.issues[7].Labels)
+	}
+}
+
+func TestAlternatingDeciderRejectionsReachRetryCap(t *testing.T) {
+	far := time.Now().UTC().Add(31 * 24 * time.Hour).Format(time.RFC3339)
+	wait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"check metrics","rationale":"Wait 31 days.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, far)
+	evidence := `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Done.","evidence":[{"kind":"file","ref":"src/gone.rs","claim":"x"}]}`
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+wait))
+	r.a.cfg.Governor.Maintainer = "boss"
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
+
+	r.tick(t) // worker: no change
+	for i, response := range []string{wait, evidence, wait} {
+		r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = response
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if i < 2 && (b.Decisions != 0 || b.Escalated || b.DecideWhy == "") {
+			t.Fatalf("rejection %d prematurely spent a ruling or parked: %+v", i+1, b)
+		}
+	}
+
+	b := r.bead(t, 7)
+	if !b.Escalated || b.Decisions != 0 || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("three alternating rejections did not go to an operator: %+v labels %v", b, r.fk.issues[7].Labels)
 	}
 }
 
