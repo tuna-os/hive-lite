@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -591,7 +592,8 @@ case "$p" in
 *"Resolve the merge conflicts"*)
    sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md
    echo '{"summary":"Kept both sides."}' ;;
-*) [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
+*) [ -n "$WORKER_TIMEOUT_MARKER" ] && [ ! -e "$WORKER_TIMEOUT_MARKER" ] && { : > "$WORKER_TIMEOUT_MARKER"; sleep "$WORKER_TIMEOUT_SECONDS"; }
+   [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
    [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
    [ -n "$WORKER_ALREADY_DONE" ] && { echo '{"summary":"The change is already on main.","already_done":true}'; exit 0; }
    case "$p" in *"Maintainer's ruling"*) [ -n "$WORKER_NOCHANGE_ALWAYS" ] && { echo '{"summary":"already merged in #41"}'; exit 0; } ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
@@ -642,7 +644,8 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
 		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
 		"DECISION_JSON": os.Getenv("DECISION_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
-		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON")}}}
+		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON"),
+		"WORKER_TIMEOUT_MARKER": os.Getenv("WORKER_TIMEOUT_MARKER"), "WORKER_TIMEOUT_SECONDS": os.Getenv("WORKER_TIMEOUT_SECONDS")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
 	cfg.defaults()
@@ -1378,6 +1381,51 @@ func TestWorkerFailureBackoff(t *testing.T) {
 	r.tick(t) // backoff: nothing runs
 	if runs, _ := r.a.store.Runs(10); len(runs) != 1 {
 		t.Fatalf("ran during backoff: %d", len(runs))
+	}
+}
+
+func TestWorkerTimeoutRetryUsesDifferentAgentAndSmallerSlice(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.RunTimeoutSec = 1
+	marker := filepath.Join(t.TempDir(), "timeout-once")
+	fake := r.a.cfg.Agents["fake"]
+	fake.Env["WORKER_TIMEOUT_MARKER"] = marker
+	fake.Env["WORKER_TIMEOUT_SECONDS"] = "3"
+	otherPrompt := filepath.Join(t.TempDir(), "other-prompt.log")
+	other := *fake
+	other.Name = "other"
+	other.Env = maps.Clone(fake.Env)
+	delete(other.Env, "WORKER_TIMEOUT_MARKER")
+	delete(other.Env, "WORKER_TIMEOUT_SECONDS")
+	other.Env["PROMPT_LOG"] = otherPrompt
+	r.a.cfg.Agents["other"] = &other
+	r.a.cfg.Roles.Worker = []string{"fake", "other"}
+	r.a.roles.cool = map[string]time.Time{"other": time.Now().Add(time.Hour)}
+	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Body: "make a change", Labels: []Label{{"hive/actionable"}}}
+
+	r.tick(t)
+	b := r.bead(t, 4)
+	if !strings.Contains(b.LastError, api.StepTimeout) {
+		t.Fatalf("first round did not time out: %q", b.LastError)
+	}
+	r.a.roles.coolMu.Lock()
+	timeouts := r.a.roles.broken["fake"]
+	delete(r.a.roles.cool, "other")
+	r.a.roles.coolMu.Unlock()
+	if timeouts != 1 {
+		t.Fatalf("timeout failure count for fake = %d, want 1", timeouts)
+	}
+
+	r.clearBackoff(t)
+	r.tick(t)
+	prompt, err := os.ReadFile(otherPrompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompt), "previous attempt hit the run timeout") ||
+		!strings.Contains(string(prompt), "smaller") ||
+		!strings.Contains(string(prompt), "partial") {
+		t.Fatalf("retry prompt does not ask for a smaller partial slice:\n%s", prompt)
 	}
 }
 
