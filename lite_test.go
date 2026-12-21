@@ -5281,6 +5281,49 @@ func TestFailureExcerptKeepsEarlyError(t *testing.T) {
 	}
 }
 
+// tuna-mail#9: the Gradle log named the fix in "* What went wrong:", but the
+// excerpt kept only the generic "* Try:" tail.
+func TestFailureExcerptKeepsGradleWhatWentWrong(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&sb, "> Task :compile%d\n", i)
+	}
+	sb.WriteString("FAILURE: Build failed with an exception.\n\n* What went wrong:\n")
+	sb.WriteString("Execution failed for task ':spotlessFlexmarkCheck'.\n> The following files had format violations:\n")
+	sb.WriteString("      docs/tunamail/device-verification.md\n          @@ -214,3 +214,4 @@\n          +\n")
+	sb.WriteString("  Run './gradlew spotlessApply' to fix all violations.\n\n")
+	sb.WriteString("* Try:\n> Run with --stacktrace option to get the stack trace.\n")
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&sb, "cleanup %d\n", i)
+	}
+	log := sb.String()
+	got := failureExcerpt(log, 2500)
+	for _, want := range []string{"* What went wrong:", "device-verification.md", "Run './gradlew spotlessApply'", "cleanup 299"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("excerpt lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "--stacktrace") {
+		t.Fatalf("excerpt runs past the * Try: line:\n%s", got)
+	}
+	if len(got) > 2500 {
+		t.Fatalf("over budget: %d", len(got))
+	}
+}
+
+func TestFailureExcerptOtherTools(t *testing.T) {
+	for _, mark := range []string{"FAILED tests/test_a.py::test_x - assert 1 == 2", "error[E0308]: mismatched types", "--- FAIL: TestFoo (0.00s)", "npm ERR! code ELIFECYCLE"} {
+		log := strings.Repeat("noise line\n", 50) + mark + "\n" + strings.Repeat("cleanup line\n", 500)
+		if got := failureExcerpt(log, 2500); !strings.Contains(got, mark) || len(got) > 2500 {
+			t.Errorf("%q: kept=%v len=%d", mark, strings.Contains(got, mark), len(got))
+		}
+	}
+	log := strings.Repeat("noise\n", 50) + "=== short test summary info ===\nFAILED a.py::t - boom\nSKIPPED x\n=== 1 failed in 0.1s ===\n" + strings.Repeat("cleanup\n", 500)
+	if got := failureExcerpt(log, 2500); !strings.Contains(got, "FAILED a.py::t - boom") || !strings.Contains(got, "SKIPPED x") {
+		t.Errorf("pytest summary lost:\n%s", got)
+	}
+}
+
 // tunaos-packages#1260: a RUN of .tekton/lint.yaml was refused as "not a file
 // name in .github/workflows". A Pipelines-as-Code check is re-run by a
 // "/retest <pipelinerun>" comment on the PR; hive-lite then waits for a new
@@ -5837,6 +5880,57 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	}
 	if strings.Contains(sec, "find the failing step in .github/workflows") {
 		t.Fatal("still points at .github/workflows")
+	}
+}
+
+// Actions job logs prefix every line with a timestamp.
+func TestFailureExcerptTimestampedLog(t *testing.T) {
+	var sb strings.Builder
+	ts := func(s string) { sb.WriteString("2026-12-20T02:37:00.1234567Z " + s + "\n") }
+	for i := 0; i < 300; i++ {
+		ts(fmt.Sprintf("> Task :compile%d", i))
+	}
+	ts("* What went wrong:")
+	ts("> The following files had format violations:")
+	ts("  Run './gradlew spotlessApply' to fix all violations.")
+	ts("")
+	ts("* Try:")
+	ts("> Run with --stacktrace option to get the stack trace.")
+	for i := 0; i < 300; i++ {
+		ts(fmt.Sprintf("cleanup %d", i))
+	}
+	got := failureExcerpt(sb.String(), 2500)
+	if !strings.Contains(got, "spotlessApply") || strings.Contains(got, "--stacktrace") || len(got) > 2500 {
+		t.Fatalf("gradle block wrong (len %d):\n%s", len(got), got)
+	}
+	sb.Reset()
+	for i := 0; i < 50; i++ {
+		ts("noise")
+	}
+	ts("=== short test summary info ===")
+	ts("FAILED tests/a.py::t - boom")
+	ts("=== 1 failed in 0.1s ===")
+	ts("mid")
+	ts("after-block-line")
+	for i := 0; i < 500; i++ {
+		ts("cleanup")
+	}
+	got = failureExcerpt(sb.String(), 2500)
+	if !strings.Contains(got, "FAILED tests/a.py::t - boom") || strings.Contains(got, "after-block-line") {
+		t.Fatalf("pytest block wrong:\n%s", got)
+	}
+}
+
+func TestFailureExcerptManyMarkersWithinBudget(t *testing.T) {
+	var sb strings.Builder
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&sb, "error: problem %d\n", i)
+		for j := 0; j < 6; j++ {
+			sb.WriteString("noise\n")
+		}
+	}
+	if got := failureExcerpt(sb.String(), 2500); len(got) > 2500 {
+		t.Fatalf("over budget: %d", len(got))
 	}
 }
 
