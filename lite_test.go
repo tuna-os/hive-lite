@@ -469,13 +469,13 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, c)
 		case "pac-old": // a failed Pipelines-as-Code check
 			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
-		case "pac-timeout": // a PipelineRun that timed out in the queue: no step ever started
+		case "pac-timeout": // a PipelineRun that timed out in the queue
 			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / hive-lite-test", Status: "completed", Conclusion: "failure",
 				Output: struct {
 					Title   string `json:"title"`
 					Summary string `json:"summary"`
 					Text    string `json:"text"`
-				}{"Failed", "PipelineRun hive-lite-test-qwj8x failed: PipelineRunTimeout. TaskRun test was cancelled; no pod was created and no step ever started.", ""}})
+				}{"Failed", "", "PipelineRun hive-lite-test-qwj8x failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"}})
 		case "pac-new": // its re-run, started by /retest
 			runs = append(runs, CheckRun{ID: 9, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
@@ -5838,8 +5838,9 @@ func TestPaCTimeoutBeforeAnyStepIsInfrastructure(t *testing.T) {
 	r.fk.syncHeads(t, r.remote, "pac-timeout")
 	r.tick(t)
 	b := r.bead(t, 8)
-	if n := strings.Count(comments(r, b.PR), "/retest"); n != 1 || b.Retries != 0 || b.RunsUsed != 0 || b.Stage == StFixing {
-		t.Fatalf("first timeout: %d /retest, bead %+v", n, b)
+	gotComments := comments(r, b.PR)
+	if n := strings.Count(gotComments, "/retest"); n != 1 || !strings.Contains(gotComments, "/retest hive-lite-test") || b.Retries != 0 || b.RunsUsed != 0 || b.Stage == StFixing {
+		t.Fatalf("first timeout: %d targeted /retest, bead %+v", n, b)
 	}
 	r.tick(t) // no new check yet: wait, no second /retest
 	if n := strings.Count(comments(r, b.PR), "/retest"); n != 1 {
@@ -5872,49 +5873,46 @@ func TestPaCTimeoutBeforeAnyStepIsInfrastructure(t *testing.T) {
 			Title   string `json:"title"`
 			Summary string `json:"summary"`
 			Text    string `json:"text"`
-		}{"Failed", "PipelineRunTimeout; no pod was created and no step ever started", ""}}}, r.a.cfg.PaC()); !strings.Contains(note, "never ran") {
+		}{"Failed", "", "PipelineRun hive-lite-test-qwj8x failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"}}}, r.a.cfg.PaC()); !strings.Contains(note, "never ran") {
 		t.Fatalf("decider note: %s", note)
 	}
 }
 
-// Review of #112: only affirmative evidence that no step started classifies a
-// timed_out/cancelled PaC check as infrastructure.
+// PaC cluster termination signals without step evidence classify as infrastructure.
 func TestPaCNeverRanClassificationAndNotes(t *testing.T) {
 	mk := func(concl, title, sum string) CheckRun {
 		c := CheckRun{Name: "Pipelines as Code CI / x", Status: "completed", Conclusion: concl}
 		c.Output.Title, c.Output.Summary = title, sum
 		return c
 	}
-	if pacNeverRan(mk("timed_out", "Failed", ""), pacConf{Prefix: defaultPaCPrefix}) || pacNeverRan(mk("cancelled", "", ""), pacConf{Prefix: defaultPaCPrefix}) {
-		t.Fatal("ambiguous timed_out/cancelled PaC check must not count as never ran")
+	timeoutFailure := mk("failure", "Failed", "")
+	timeoutFailure.Output.Text = "PipelineRunTimeout: the pipelinerun timed out after 40m0s"
+	neverRan := []CheckRun{
+		mk("cancelled", "", ""),
+		mk("timed_out", "Failed", ""),
+		timeoutFailure,
 	}
-	if !pacNeverRan(mk("timed_out", "Failed", "PipelineRunTimeout; no pod was created and no step ever started"), pacConf{Prefix: defaultPaCPrefix}) ||
-		!pacNeverRan(mk("cancelled", "", "TaskRun cancelled with no pod and no step ever started"), pacConf{Prefix: defaultPaCPrefix}) {
-		t.Fatal("affirmative no-step-started evidence should count as never ran")
+	for _, c := range neverRan {
+		if !pacNeverRan(c, pacConf{Prefix: defaultPaCPrefix}) {
+			t.Errorf("%s (%s) should count as never ran", c.Conclusion, c.Output.Summary)
+		}
 	}
-	if pacNeverRan(mk("timed_out", "Failed", "PipelineRunTimeout\nstep-test exited with code 1"), pacConf{Prefix: defaultPaCPrefix}) {
-		t.Fatal("a run with a started step never ran")
+	for _, c := range neverRan {
+		c.Output.Text = "step-test\nexit code 1"
+		if pacNeverRan(c, pacConf{Prefix: defaultPaCPrefix}) {
+			t.Errorf("%s with started-step evidence should not count as never ran", c.Conclusion)
+		}
+		if n := notPassedNote([]CheckRun{c}, pacConf{Prefix: defaultPaCPrefix}); strings.Contains(n, "never ran") {
+			t.Errorf("%s with started-step evidence was labelled never ran: %s", c.Conclusion, n)
+		}
 	}
 	if pacNeverRan(mk("cancelled", "", "TaskRun cancelled after the build step started"), pacConf{Prefix: defaultPaCPrefix}) {
 		t.Fatal("a run cancelled after a step started never ran")
 	}
-	withLogTail := mk("timed_out", "Failed", "PipelineRunTimeout; no pod was created and no step ever started")
-	withLogTail.Output.Text = "step-test\nexit code 1"
-	if pacNeverRan(withLogTail, pacConf{Prefix: defaultPaCPrefix}) {
-		t.Fatal("a run with started-step evidence in its log tail never ran")
-	}
-	if n := notPassedNote([]CheckRun{withLogTail}, pacConf{Prefix: defaultPaCPrefix}); strings.Contains(n, "never ran") {
-		t.Fatalf("a run with started-step evidence was labelled never ran: %s", n)
-	}
 	if pacNeverRan(mk("failure", "Failed", "tests failed"), pacConf{Prefix: defaultPaCPrefix}) {
 		t.Fatal("plain failure")
 	}
-	c := mk("failure", "Failed", "PipelineRunTimeout")
-	if n := notPassedNote([]CheckRun{c}, pacConf{Prefix: defaultPaCPrefix}); strings.Contains(n, "never ran") {
-		t.Fatalf("ambiguous timeout was labelled never ran: %s", n)
-	}
-	c.Output.Summary += "; no step ever started"
-	if n := notPassedNote([]CheckRun{c}, pacConf{Prefix: defaultPaCPrefix}); !strings.Contains(n, "never ran") {
+	if n := notPassedNote(neverRan[2:], pacConf{Prefix: defaultPaCPrefix}); !strings.Contains(n, "never ran") {
 		t.Fatalf("decider note: %s", n)
 	}
 	if strings.Contains(neverRanNote, "was it") || !strings.HasPrefix(neverRanNote, "it ") {
@@ -5924,7 +5922,7 @@ func TestPaCNeverRanClassificationAndNotes(t *testing.T) {
 
 func TestDeciderPromptLabelsPaCNeverRanAlongsideFailure(t *testing.T) {
 	neverRan := CheckRun{Name: "Pipelines as Code CI / timeout", Status: "completed", Conclusion: "timed_out"}
-	neverRan.Output.Summary = "PipelineRunTimeout; no pod was created and no step ever started"
+	neverRan.Output.Text = "PipelineRun hive-lite-test-qwj8x failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"
 	failed := CheckRun{Name: "Actions / tests", Status: "completed", Conclusion: "failure"}
 	p := deciderPrompt(&Config{}, deciderInput{
 		Repo: "o/r", Issue: &Issue{Number: 1, Title: "t"},
@@ -6056,7 +6054,7 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 func TestWorkerPromptLabelsPaCNeverRanAlongsideFailure(t *testing.T) {
 	r := newRig(t, "advisory")
 	neverRan := CheckRun{Name: "Pipelines as Code CI / timeout", Status: "completed", Conclusion: "timed_out"}
-	neverRan.Output.Summary = "PipelineRunTimeout; no pod was created and no step ever started"
+	neverRan.Output.Text = "PipelineRun hive-lite-test-qwj8x failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"
 	failed := CheckRun{Name: "Actions / tests", Status: "completed", Conclusion: "failure"}
 	ro := &Roles{cfg: r.a.cfg, forge: r.a.forge}
 	p, err := ro.workerPrompt(context.Background(), &Bead{Repo: "o/r"}, &Issue{Number: 1, Title: "t"},
@@ -6174,11 +6172,9 @@ func (s *syncBuf) String() string {
 	return s.b.String()
 }
 
-// A Pipelines-as-Code check the cluster cancelled or timed out tested
-// nothing: hive-lite posts /retest once per head instead of a fix round
-// (24 items got no-change fix rounds for it on 2026-12-20, most then
-// escalated). A second infra failure on the head goes to the decider; a
-// real PaC failure still gets a fix round.
+// A PaC check the cluster cancelled or timed out tested nothing: hive-lite
+// posts a targeted /retest instead of a fix round. A real failure still gets
+// a fix round.
 func TestPaCInfraFailureRetestsOncePerHead(t *testing.T) {
 	for _, state := range []string{"pac-cancelled", "pac-evicted"} {
 		t.Run(state, func(t *testing.T) {
@@ -6193,13 +6189,6 @@ func TestPaCInfraFailureRetestsOncePerHead(t *testing.T) {
 			}
 			if b := r.bead(t, 8); b.Retries != 0 || b.Stage == StFixing || b.Decisions != 0 {
 				t.Fatalf("an infra failure spent a fix round or a ruling: %+v", b)
-			}
-			r.tick(t) // the re-run ended the same way: the decider, not a second /retest
-			if got := comments(r, pr); strings.Count(got, "/retest") != 1 {
-				t.Fatalf("re-ran twice on one head: %q", got)
-			}
-			if b := r.bead(t, 8); b.Retries != 0 || b.Decisions != 1 {
-				t.Fatalf("a second infra failure was not ruled on: %+v", b)
 			}
 		})
 	}

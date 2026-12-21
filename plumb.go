@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -713,16 +714,13 @@ func runCancelledOnly(jobs []runJob) bool {
 const maxInfraRetests = 2
 
 var (
-	pacTimeoutRE = regexp.MustCompile(`(?i)PipelineRunTimeout|timed out|timeout|cancel`)
-	pacNoStepRE  = regexp.MustCompile(`(?i)\bno (?:(?:pod (?:was )?created and )?(?:any |the )?steps? (?:ever )?(?:was )?started|pod and no steps? (?:ever )?(?:was )?started)\b|\bbefore (?:any |the )?steps? started\b|\bsteps? never started\b`)
 	// evidence that a step of some task started: a step container, a log
 	// snippet or an exit code.
-	pacStepRE = regexp.MustCompile(`(?i)\bstep-[\w-]+|failure snippet|exit code|exited with|\blog tail\b`)
+	pacStepRE = regexp.MustCompile(`(?i)\bstep-[\w-]+|failure snippet|exit code|exited with|\blog tail\b|\bstep started\b`)
 )
 
-// pacNeverRan: a failed Pipelines-as-Code check whose PipelineRun timed out
-// or was cancelled before any step started (it waited out its timeout in the
-// queue). It tested nothing: infrastructure, not a failing change.
+// pacNeverRan: a failed PaC check ended by the cluster without evidence that
+// a step started. It tested nothing: infrastructure, not a failing change.
 func pacNeverRan(c CheckRun, pac pacConf) bool {
 	if c.Status != "completed" || (c.Conclusion != "failure" && c.Conclusion != "timed_out" && c.Conclusion != "cancelled") {
 		return false
@@ -730,13 +728,11 @@ func pacNeverRan(c CheckRun, pac pacConf) bool {
 	if !isPaCCheck(c, "", pac) {
 		return false
 	}
-	text := c.Output.Title + "\n" + c.Output.Summary
-	if !pacNoStepRE.MatchString(text) || pacStepRE.MatchString(text+"\n"+c.Output.Text) {
+	text := c.Output.Title + "\n" + c.Output.Summary + "\n" + c.Output.Text
+	if (c.Conclusion != "cancelled" && c.Conclusion != "timed_out" && !pacInfraRE.MatchString(text)) || pacStepRE.MatchString(text) {
 		return false
 	}
-	// A timeout/cancellation conclusion is not evidence that no step started.
-	// Require explicit no-step-started wording from PaC's output for all cases.
-	return c.Conclusion != "failure" || pacTimeoutRE.MatchString(text)
+	return true
 }
 
 // neverRan: every failed check is one that never ran.
@@ -766,9 +762,9 @@ func parseInfraMark(mark, sha string) (n int, id, at int64, ok bool) {
 	return n, id, at, err == nil && k == 3
 }
 
-// retestInfra handles failed checks that never ran: it re-runs them with
-// /retest, spending no RUN and no fix round, at most maxInfraRetests times
-// per head. It reports whether it acted (or is waiting for the re-run).
+// retestInfra handles failed checks that never ran: it re-runs each pipeline
+// with /retest, spending no RUN and no fix round, at most maxInfraRetests
+// times per head. It reports whether it acted (or is waiting for the re-run).
 // Past the bound it returns a reason to report the checks as infrastructure.
 func (g *Governor) retestInfra(ctx context.Context, b *Bead, pr *PRState, failed []CheckRun) (acted bool, exhausted string) {
 	var newest int64
@@ -789,11 +785,23 @@ func (g *Governor) retestInfra(ctx context.Context, b *Bead, pr *PRState, failed
 		}
 		return false, fmt.Sprintf("CI infrastructure: %s %s; hive-lite re-ran it %d times with /retest and it still never ran", strings.Join(names, ", "), neverRanNote, n)
 	}
-	if err := g.forge.Comment(ctx, "", b.Repo, b.PR, "/retest"); err != nil {
-		// transient: wait and try again on a later tick, not a fix round
-		// for a check that never ran
-		log.Printf("%s: /retest: %v", b.ID, err)
-		return true, ""
+	var names []string
+	for _, c := range failed {
+		name, ok := strings.CutPrefix(c.Name, g.cfg.PaC().Prefix)
+		if !ok || name == "" {
+			return false, fmt.Sprintf("CI infrastructure: cannot identify the PaC pipeline for %s; %s", c.Name, neverRanNote)
+		}
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	for _, name := range names {
+		if err := g.forge.Comment(ctx, "", b.Repo, b.PR, "/retest "+name); err != nil {
+			// transient: wait and try again on a later tick, not a fix round
+			// for a check that never ran
+			log.Printf("%s: /retest %s: %v", b.ID, name, err)
+			return true, ""
+		}
 	}
 	b.CIHandledSHA = infraMark(pr.Head.SHA, n+1, newest)
 	log.Printf("%s: PR #%d: PaC check never ran: /retest %d of %d", b.ID, pr.Number, n+1, maxInfraRetests)
