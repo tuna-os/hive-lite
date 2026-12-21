@@ -200,6 +200,21 @@ func (f *Forge) GetPR(ctx context.Context, repo string, n int) (*PRState, error)
 	return &p, err
 }
 
+// BehindBy is how many commits base has that head lacks (compare API).
+func (f *Forge) BehindBy(ctx context.Context, repo, base, head string) (int, error) {
+	var c struct {
+		BehindBy int `json:"behind_by"`
+	}
+	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(base), url.PathEscape(head)), nil, &c)
+	return c.BehindBy, err
+}
+
+// UpdateBranch merges the PR's base into its head on GitHub, if the head is
+// still sha. GitHub refuses (422) when the merge conflicts.
+func (f *Forge) UpdateBranch(ctx context.Context, repo string, pr int, sha string) error {
+	return f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, pr), repo, map[string]string{"expected_head_sha": sha}, nil)
+}
+
 func (f *Forge) GetIssue(ctx context.Context, repo string, n int) (*Issue, error) {
 	var is Issue
 	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues/%d", repo, n), nil, &is)
@@ -463,7 +478,13 @@ func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int
 		// Other check apps have no job log to fetch, but may put one in
 		// the check's text: Pipelines-as-Code writes the failing step's
 		// tail there, and its details link is often not reachable.
-		return checkText(c.Output.Text, n)
+		t := checkText(c.Output.Text, n)
+		if isPaCCheck(c, "", f.cfg.PaC()) && !failureMarkRE.MatchString(t) {
+			if lg := pacClusterLog(ctx, c.Output.Text); lg != "" {
+				return failureExcerpt(lg, n)
+			}
+		}
+		return t
 	}
 	return f.JobLog(ctx, repo, c.ID, n)
 }

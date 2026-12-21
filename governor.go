@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,6 +121,7 @@ func (g *Governor) Tick(ctx context.Context) {
 	if quota {
 		errs = append([]string{"github quota exhausted (shared App installation); waiting for reset"}, errs...)
 	}
+	go g.roles.probeCooled(ctx)
 	since, _ := g.store.StageSince()
 	rank(cands, since)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
@@ -566,6 +568,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if len(onBase) > 0 {
 			failed = own
 		}
+		if g.updateStale(ctx, b, pr) {
+			return candidate{}, false
+		}
 		return fix(&Feedback{Why: "ci", Checks: failed})
 	}
 	if conflicted(b, pr.Head.SHA) {
@@ -629,6 +634,21 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 						return g.park(ctx, b, is, pr, "CI failed again after hive-lite re-ran the cancelled jobs on this head")
 					}
 				} else if g.rerunRuns(ctx, b, pr, ids, "CI failed only through cancelled jobs") {
+					return candidate{}, false
+				}
+			}
+			// a Pipelines-as-Code check cancelled or timed out by the
+			// cluster (a k3s restart, a Kueue eviction, a full quota) tested
+			// nothing: /retest it once per head, spending no fix round and
+			// no RUN. 24 items got no-change fix rounds for exactly this on
+			// 2026-12-20, and most then escalated.
+			if names := pacInfraOnly(ci.Failed, g.cfg.PaC().Prefix); len(names) > 0 {
+				if rerunTried(b, pr.Head.SHA) {
+					if g.deciderOn() && b.Decisions < gc.MaxDecisions {
+						b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
+						return g.park(ctx, b, is, pr, "CI failed again through the cluster (cancelled or timed out) after hive-lite re-ran "+strings.Join(names, ", ")+" on this head")
+					}
+				} else if g.retestPaC(ctx, b, pr, names) {
 					return candidate{}, false
 				}
 			}
@@ -794,6 +814,46 @@ func (g *Governor) rerunRuns(ctx context.Context, b *Bead, pr *PRState, ids []in
 	return true
 }
 
+// pacInfraRE: what Pipelines-as-Code writes into a check the cluster ended
+// before the change was tested: a timeout, a cancelled or evicted run.
+var pacInfraRE = regexp.MustCompile(`PipelineRunTimeout|TaskRunCancelled|PipelineRunCancelled|TaskRunTimeout|\bEvicted\b|ExceededNodeResources`)
+
+// pacInfraOnly returns the pipeline names of the failed checks when every one
+// is a Pipelines-as-Code check the cluster ended (cancelled, timed out, or a
+// timeout or eviction in its output); nil when any failure may be the
+// change's own.
+func pacInfraOnly(failed []CheckRun, prefix string) []string {
+	var names []string
+	for _, c := range failed {
+		n, ok := strings.CutPrefix(c.Name, prefix)
+		if !ok || n == "" {
+			return nil
+		}
+		out := c.Output.Title + "\n" + c.Output.Summary + "\n" + c.Output.Text
+		if c.Conclusion != "cancelled" && !(c.Conclusion == "timed_out" || pacInfraRE.MatchString(out)) {
+			return nil
+		}
+		if !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// retestPaC posts "/retest <pipeline>" for each name on the PR and marks the
+// head as re-run, so a second failure there is not re-run again.
+func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []string) bool {
+	for _, n := range names {
+		if err := g.forge.Comment(ctx, "", b.Repo, pr.Number, "/retest "+n); err != nil {
+			log.Printf("%s: /retest %s on #%d: %v", b.ID, n, pr.Number, err)
+			return false
+		}
+	}
+	b.CIHandledSHA = rerunMark(pr.Head.SHA)
+	log.Printf("%s: PR #%d: Pipelines-as-Code %s ended by the cluster: posted /retest", b.ID, pr.Number, strings.Join(names, ", "))
+	return true
+}
+
 func (g *Governor) refusedCheckRuns(ctx context.Context, repo, sha string, names []string) (failed []CheckRun, pending bool, err error) {
 	runs, err := g.forge.CheckRuns(ctx, repo, sha)
 	if err != nil {
@@ -826,6 +886,35 @@ func (g *Governor) matchingFailedChecks(ctx context.Context, repo, sha string, n
 		out = append(out, CheckRun{Name: n, Status: "completed", Conclusion: "failure"})
 	}
 	return out
+}
+
+// branchUpdatedMark starts last_error after hive-lite merged a PR's base into
+// its head: the next CI failure gets a fix round, not a second update.
+const branchUpdatedMark = "branch updated onto its base: "
+
+// updateStale merges the base into a PR whose CI failed while it is behind
+// its base, once per fix round: main has often fixed the failure since
+// (gtk-office-suite#1337 and #1966, tunaOS#5128, tuna-desktop#365 and #1722
+// were escalated on 2026-12-20, and updating the branch fixed them). The
+// failing checks are already known not to be red on the base. It reports
+// whether it updated the branch; then CI runs again on the new head.
+func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) bool {
+	if strings.HasPrefix(b.LastError, branchUpdatedMark) || pr.Base.Ref == "" ||
+		pr.Head.Repo == nil || !strings.EqualFold(pr.Head.Repo.FullName, b.Repo) {
+		return false
+	}
+	n, err := g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
+	if err != nil || n == 0 {
+		return false
+	}
+	if err := g.forge.UpdateBranch(ctx, b.Repo, pr.Number, pr.Head.SHA); err != nil {
+		log.Printf("%s: PR #%d is %d behind %s; update-branch: %v", b.ID, pr.Number, n, pr.Base.Ref, err)
+		return false
+	}
+	b.LastError = fmt.Sprintf("%s%d commits of %s merged into %s after CI failed", branchUpdatedMark, n, pr.Base.Ref, short(pr.Head.SHA))
+	b.BackoffUntil = time.Now().Add(time.Minute).Unix() // GitHub makes the new head
+	log.Printf("%s: PR #%d: CI failed %d commits behind %s: updated the branch", b.ID, pr.Number, n, pr.Base.Ref)
+	return true
 }
 
 // rerunMark records "the failed jobs of a cancelled CI run were re-run on this
@@ -1201,6 +1290,9 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	if b.Escalated {
 		return
 	}
+	// one line per new escalation: escalations per hour are counted from
+	// the log ("needs an operator" / "needs the owner")
+	log.Printf("%s: %s: %s", b.ID, escalationLog(who), trunc(firstLine(why), 200))
 	label := g.cfg.Labels.NeedsHuman
 	if who == whoOperator {
 		label = g.cfg.Labels.Operator
@@ -1260,6 +1352,13 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	if g.cfg.mode() == "advisory" {
 		b.Escalated = false
 	}
+}
+
+func escalationLog(who string) string {
+	if who == whoOperator {
+		return "needs an operator"
+	}
+	return "needs the owner"
 }
 
 // answeredWhy starts the decider's reason when a person replied to an escalation.
