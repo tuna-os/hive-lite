@@ -198,8 +198,13 @@ type Bead struct {
 	MergedOpenRounds                 int    // merged-and-open questions that got a fresh ruling budget
 }
 
+// storePragmas are applied to every store connection. Tests add
+// synchronous(OFF): a throwaway database need not fsync each commit, and on a
+// busy disk those fsyncs were most of the suite's time.
+var storePragmas = "?_pragma=busy_timeout(5000)"
+
 func openStore(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", "file:"+path+storePragmas)
 	if err != nil {
 		return nil, err
 	}

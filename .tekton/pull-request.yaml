@@ -17,7 +17,7 @@ spec:
   taskRunTemplate:
     serviceAccountName: pac-runner
   timeouts:
-    pipeline: 40m
+    pipeline: 70m
   workspaces:
     # One task, one pod: an emptyDir holds the checkout without provisioning
     # a PersistentVolumeClaim for every run.
@@ -87,7 +87,8 @@ spec:
               script: cd crux && go vet ./...
             - name: test-race
               image: mirror.gcr.io/library/golang:1.26
-              # Measured: ~0.2 CPU typical, 0.5 peak, over a 3-minute run.
+              # The suite turns fsync off for its throwaway SQLite and git stores
+              # (main_test.go); with it on, a busy node's disk made it 25+ min.
               computeResources:
                 requests: {cpu: "1", memory: 1Gi}
                 limits: {cpu: "8", memory: 6Gi}
