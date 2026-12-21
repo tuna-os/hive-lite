@@ -666,7 +666,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 		"DECISION_JSON": os.Getenv("DECISION_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
 		"WORKER_PR_TEXT": os.Getenv("WORKER_PR_TEXT"),
 		"WORKER_PR_BODY": os.Getenv("WORKER_PR_BODY"),
-		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON"),
+		"TRIAGE_JSON":    os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON"),
 		"WORKER_TIMEOUT_MARKER": os.Getenv("WORKER_TIMEOUT_MARKER"), "WORKER_TIMEOUT_SECONDS": os.Getenv("WORKER_TIMEOUT_SECONDS")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
