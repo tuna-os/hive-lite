@@ -719,8 +719,8 @@ var (
 	pacStepRE = regexp.MustCompile(`(?i)\bstep-[\w-]+|failure snippet|exit code|exited with|\blog tail\b|\bstep started\b`)
 )
 
-// pacNeverRan: a failed PaC check ended by the cluster without evidence that
-// a step started. It tested nothing: infrastructure, not a failing change.
+// pacNeverRan: a failed PaC check has explicit evidence of cluster termination
+// and no evidence that a step started. It tested nothing: infrastructure.
 func pacNeverRan(c CheckRun, pac pacConf) bool {
 	if c.Status != "completed" || (c.Conclusion != "failure" && c.Conclusion != "timed_out" && c.Conclusion != "cancelled") {
 		return false
@@ -729,7 +729,7 @@ func pacNeverRan(c CheckRun, pac pacConf) bool {
 		return false
 	}
 	text := c.Output.Title + "\n" + c.Output.Summary + "\n" + c.Output.Text
-	if (c.Conclusion != "cancelled" && c.Conclusion != "timed_out" && !pacInfraRE.MatchString(text)) || pacStepRE.MatchString(text) {
+	if !pacInfraRE.MatchString(text) || pacStepRE.MatchString(text) {
 		return false
 	}
 	return true

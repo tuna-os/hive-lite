@@ -462,7 +462,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		case "matrix-no-lint-red": // the required check never reports; another check the PR broke failed
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
 		case "pac-cancelled": // the cluster cancelled a Pipelines-as-Code run
-			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "cancelled"})
+			c := CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "cancelled"}
+			c.Output.Text = "PipelineRunCancelled: the pipelinerun was cancelled"
+			runs = append(runs, c)
 		case "pac-evicted": // a run the cluster timed out before it tested anything
 			c := CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"}
 			c.Output.Text = "PipelineRun tunaos-lint-x7 failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"
@@ -5885,11 +5887,21 @@ func TestPaCNeverRanClassificationAndNotes(t *testing.T) {
 		c.Output.Title, c.Output.Summary = title, sum
 		return c
 	}
+	if pacNeverRan(mk("timed_out", "", ""), pacConf{Prefix: defaultPaCPrefix}) {
+		t.Fatal("a timed-out check without infrastructure evidence counts as never ran")
+	}
+	if pacNeverRan(mk("cancelled", "", ""), pacConf{Prefix: defaultPaCPrefix}) {
+		t.Fatal("a cancelled check without infrastructure evidence counts as never ran")
+	}
 	timeoutFailure := mk("failure", "Failed", "")
 	timeoutFailure.Output.Text = "PipelineRunTimeout: the pipelinerun timed out after 40m0s"
+	timedOut := mk("timed_out", "Failed", "")
+	timedOut.Output.Text = "PipelineRunTimeout: the pipelinerun timed out after 40m0s"
+	cancelled := mk("cancelled", "", "")
+	cancelled.Output.Text = "PipelineRunCancelled: the pipelinerun was cancelled"
 	neverRan := []CheckRun{
-		mk("cancelled", "", ""),
-		mk("timed_out", "Failed", ""),
+		cancelled,
+		timedOut,
 		timeoutFailure,
 	}
 	for _, c := range neverRan {
@@ -5906,7 +5918,7 @@ func TestPaCNeverRanClassificationAndNotes(t *testing.T) {
 			t.Errorf("%s with started-step evidence was labelled never ran: %s", c.Conclusion, n)
 		}
 	}
-	if pacNeverRan(mk("cancelled", "", "TaskRun cancelled after the build step started"), pacConf{Prefix: defaultPaCPrefix}) {
+	if pacNeverRan(mk("cancelled", "", "TaskRunCancelled after the build step started"), pacConf{Prefix: defaultPaCPrefix}) {
 		t.Fatal("a run cancelled after a step started never ran")
 	}
 	if pacNeverRan(mk("failure", "Failed", "tests failed"), pacConf{Prefix: defaultPaCPrefix}) {
