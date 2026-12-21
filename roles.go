@@ -1202,6 +1202,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	prompt := deciderPrompt(r.cfg, in)
 	var errs []string
 	infra := true // every failure was an outage (cancelled, watchdog, backend), not a bad ruling
+	allRunRefRejections := true
 	for _, name := range r.order("decider", r.cfg.Roles.Decider) {
 		if r.cooling(name) {
 			continue
@@ -1225,14 +1226,19 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 				why = fmt.Sprintf("this item has had its %d runs; rule on what they showed", maxRuns)
 			}
 			if why != "" {
-				res.Err = errors.New("run refused: " + why)
 				refRefusal := !isPaC(d.Run.Workflow, r.cfg.PaC().Prefix) &&
 					why == runRefRefusal(d.Run.Ref, base, pr)
-				if !refRefusal {
-					infra = false
+				res.Err = fmt.Errorf("run refused: %s", why)
+				if refRefusal {
+					res.Err = fmt.Errorf("%w: %w", errRunRefRejected, res.Err)
 				}
-				prompt += "\nThe previous decider's RUN was refused by hive-lite: " + why +
-					". Rule again, using only a ref explicitly allowed above.\n"
+				infra = false
+				prompt += "\nThe previous decider's RUN was refused by hive-lite: " + why + ". "
+				if refRefusal {
+					prompt += "Rule again, using only a ref explicitly allowed above.\n"
+				} else {
+					prompt += "Correct the RUN or choose a different decision.\n"
+				}
 			}
 		}
 		if res.Err == nil && d.Decision == "WAIT_UNTIL" {
@@ -1255,6 +1261,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			}
 		}
 		if res.Err != nil {
+			allRunRefRejections = allRunRefRejections && errors.Is(res.Err, errRunRefRejected)
 			errs = append(errs, name+": "+res.Err.Error())
 			continue
 		}
@@ -1264,6 +1271,9 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	if len(errs) == 0 {
 		return nil, fmt.Errorf("%w: every decider agent is cooling down", errLimit)
+	}
+	if allRunRefRejections {
+		return nil, fmt.Errorf("%w: %s", errRunRefRejected, strings.Join(errs, "; "))
 	}
 	if infra {
 		return nil, fmt.Errorf("%w: %s", errInfra, strings.Join(errs, "; "))
@@ -1459,6 +1469,8 @@ func (r *Roles) CoolUntil(names []string) time.Time {
 // errInfra marks a failure that is not the decider's: the forge, the quota,
 // a checkout, a cooling agent. It does not use up one of the item's rulings.
 var errInfra = errors.New("infrastructure")
+
+var errRunRefRejected = errors.New("RUN ref rejected")
 
 func formatVerdict(v verdict, agent string) string {
 	var s strings.Builder

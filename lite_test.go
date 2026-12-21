@@ -3980,6 +3980,80 @@ func TestRefusedRunRefIsFedToNextDeciderWithoutSpendingRuling(t *testing.T) {
 	}
 }
 
+func TestRefusedRunRefEscalatesAfterBoundedRetries(t *testing.T) {
+	t.Setenv("GIT_CONFIG_VALUE_1", "all")
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"bad-branch","dispatch":false},"rationale":"Check the work branch.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository"}]}`
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+run))
+	r.a.cfg.Governor.MaxDecisions = 3
+
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	wf := filepath.Join(dir, ".github", "workflows")
+	if err := os.MkdirAll(wf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wf, "check.yml"), []byte("on:\n  schedule:\n    - cron: '0 3 * * *'\njobs: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "workflow")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	for attempt := 1; attempt <= maxDeciderRejections; attempt++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.Decisions != 0 {
+			t.Fatalf("refusal %d spent a ruling: %+v", attempt, b)
+		}
+		if attempt < maxDeciderRejections && (b.Escalated || !strings.Contains(b.LastError, "RUN ref rejected")) {
+			t.Fatalf("refusal %d was not tracked for bounded retry: %+v", attempt, b)
+		}
+	}
+	if b := r.bead(t, 7); !b.Escalated {
+		t.Fatalf("the ref rejection did not escalate after %d attempts: %+v", maxDeciderRejections, b)
+	}
+}
+
+func TestDeciderFeedbackDoesNotMislabelNonRefusal(t *testing.T) {
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","dispatch":false},"rationale":"Check the default branch.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository"}]}`
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+run))
+	second := *r.a.cfg.Agents["judge"]
+	second.Name = "judge2"
+	r.a.cfg.Agents["judge2"] = &second
+	r.a.cfg.Roles.Decider = []string{"judge", "judge2"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	b := r.bead(t, 7)
+	b.RunsUsed = maxRuns
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+
+	prompts, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retryPrompt string
+	for _, prompt := range strings.Split(string(prompts), "=====\n") {
+		if strings.Contains(prompt, "The previous decider's RUN was refused by hive-lite") {
+			retryPrompt = prompt
+		}
+	}
+	if !strings.Contains(retryPrompt, "this item has had its "+strconv.Itoa(maxRuns)+" runs") ||
+		!strings.Contains(retryPrompt, "Correct the RUN or choose a different decision.") {
+		t.Fatalf("feedback did not explain the run-limit refusal:\n%s", prompts)
+	}
+	if strings.Contains(retryPrompt, "using only a ref explicitly allowed above") {
+		t.Fatalf("non-refusal feedback incorrectly asked for a different ref:\n%s", retryPrompt)
+	}
+}
+
 // The stall sweep: an item in a PR stage for over 6 hours with nothing
 // running goes to the decider with the reason, whatever kept it there
 // (bst-ci PR #205 sat 3 hours on a required check that never came, and

@@ -800,6 +800,7 @@ func conflictMark(sha string) string { return "merge conflict @" + sha }
 const (
 	evidenceRejectMark   = "decider: evidence rejected ("
 	waitRejectMark       = "decider: wait rejected ("
+	runRefRejectMark     = "decider: RUN ref rejected ("
 	maxDeciderRejections = 3
 )
 
@@ -836,8 +837,20 @@ func waitRejections(lastErr string) int {
 	return n
 }
 
+func runRefRejections(lastErr string) int {
+	var n int
+	if _, err := fmt.Sscanf(lastErr, runRefRejectMark+"%d):", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
 func deciderRejections(lastErr string) int {
-	return max(evidenceRejections(lastErr), waitRejections(lastErr))
+	return max(evidenceRejections(lastErr), waitRejections(lastErr), runRefRejections(lastErr))
+}
+
+func runRefRejected(err error) bool {
+	return errors.Is(err, errRunRefRejected) && !errors.Is(err, errInfra)
 }
 
 // reviewFailMark prefixes LastError after a failed review run, carrying the
@@ -1761,6 +1774,16 @@ func (g *Governor) dispatch(ctx context.Context, c candidate) bool {
 				g.escalate(ctx, b, b.LastError)
 			}
 			log.Printf("%s: decider's wait rejected (%d in a row): %v", b.ID, n, err)
+		} else if err != nil && c.role == "decider" && runRefRejected(err) {
+			// A rejected ref costs no ruling, but repeated refusals reach an operator.
+			n := deciderRejections(b.LastError) + 1
+			b.LastError = fmt.Sprintf("%s%d): %s", runRefRejectMark, n, err.Error())
+			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
+			if n >= maxDeciderRejections {
+				b.DecideWhy = ""
+				g.escalate(ctx, b, b.LastError)
+			}
+			log.Printf("%s: decider's RUN ref rejected (%d in a row): %v", b.ID, n, err)
 		} else if err != nil && c.role == "decider" {
 			// A failed ruling counts (the cap bounds what a stuck item costs);
 			// an outage does not.
