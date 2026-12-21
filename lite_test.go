@@ -5922,6 +5922,22 @@ func TestPaCNeverRanClassificationAndNotes(t *testing.T) {
 	}
 }
 
+func TestDeciderPromptLabelsPaCNeverRanAlongsideFailure(t *testing.T) {
+	neverRan := CheckRun{Name: "Pipelines as Code CI / timeout", Status: "completed", Conclusion: "timed_out"}
+	neverRan.Output.Summary = "PipelineRunTimeout; no pod was created and no step ever started"
+	failed := CheckRun{Name: "Actions / tests", Status: "completed", Conclusion: "failure"}
+	p := deciderPrompt(&Config{}, deciderInput{
+		Repo: "o/r", Issue: &Issue{Number: 1, Title: "t"},
+		PR: &PRState{PR: PR{Number: 2}}, Checks: []CheckRun{neverRan, failed},
+	})
+	if !strings.Contains(p, "Pipelines as Code CI / timeout: timed_out (never ran: "+neverRanNote+")") {
+		t.Fatalf("decider prompt lacks the never-ran infrastructure notice:\n%s", p)
+	}
+	if !strings.Contains(p, "Actions / tests: failure") {
+		t.Fatalf("decider prompt lost the real CI failure:\n%s", p)
+	}
+}
+
 // A Pipelines-as-Code check has no Actions job log; its failing step's log
 // tail is in the check's output text, which the fix worker and decider
 // never saw (only the summary "has failed"), so items escalated to an
@@ -6034,6 +6050,25 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	}
 	if strings.Contains(sec, "find the failing step in .github/workflows") {
 		t.Fatal("still points at .github/workflows")
+	}
+}
+
+func TestWorkerPromptLabelsPaCNeverRanAlongsideFailure(t *testing.T) {
+	r := newRig(t, "advisory")
+	neverRan := CheckRun{Name: "Pipelines as Code CI / timeout", Status: "completed", Conclusion: "timed_out"}
+	neverRan.Output.Summary = "PipelineRunTimeout; no pod was created and no step ever started"
+	failed := CheckRun{Name: "Actions / tests", Status: "completed", Conclusion: "failure"}
+	ro := &Roles{cfg: r.a.cfg, forge: r.a.forge}
+	p, err := ro.workerPrompt(context.Background(), &Bead{Repo: "o/r"}, &Issue{Number: 1, Title: "t"},
+		&PRState{PR: PR{Number: 2}}, &Feedback{Why: "ci", Checks: []CheckRun{neverRan, failed}}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p, "Pipelines as Code CI / timeout: "+neverRanNote+": do not treat it as a failure of the change.") {
+		t.Fatalf("worker prompt lacks the never-ran infrastructure notice:\n%s", p)
+	}
+	if !strings.Contains(p, "#### Actions / tests (failure)") {
+		t.Fatalf("worker prompt lost the real CI failure:\n%s", p)
 	}
 }
 
