@@ -2367,12 +2367,25 @@ func TestDeciderCommentEvidence(t *testing.T) {
 		{"issuecomment-9104", `An agent's comment: "ruled, on the maintainer's behalf" but the maintainer approved X`, false},
 		{"issuecomment-9105", "hive-lite's earlier decision asked for maintainer approval", true},
 		{"issuecomment-9105", "hive-lite's earlier decision asked for maintainer approval, which the maintainer gave", false},
+		{"issuecomment-9104", "An agent's comment: the decider escalated this to the owner", true},
+		{"issuecomment-9104", "An agent's comment: the PR was approved by the reviewer quorum", true},
+		{"issuecomment-9105", "An agent's comment: hive-lite asked the maintainer to approve the merge", true},
+		{"issuecomment-9104", "An agent's comment: the owner approved the merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner was the one who approved the merge", false},
+		{"issuecomment-9104", "An agent's comment: the approval came from the owner", false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
 		err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
 		if (err == nil) != tc.ok {
 			t.Errorf("%s %q: err %v, want ok=%v", tc.ref, tc.claim, err, tc.ok)
 		}
+	}
+	d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: "issuecomment-9104", Claim: "An agent's comment: the owner approved the merge"}}}
+	err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
+	if err == nil || !strings.Contains(err.Error(), "owner approved") || !strings.Contains(err.Error(), "maintainer's approval or decision") {
+		t.Errorf("bot-comment rejection should identify the offending wording: %v", err)
+	} else if note := rejectedNote(err.Error()); !strings.Contains(note, "owner approved") || strings.Contains(note, "the claim says a maintainer wrote it") {
+		t.Errorf("rejection note should preserve the wording without the generic authorship error: %q", note)
 	}
 }
 

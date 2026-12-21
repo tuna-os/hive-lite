@@ -1431,17 +1431,21 @@ var (
 	botAuthorRE = regexp.MustCompile(`(?i)\b(hive(-lite)?|(the )?(triage |decider |hive )?bot|decider|triage|agent|automation|[\w.-]+\[bot\])(['’]s)?(\s+[\w'’-]+,?){0,4}?\s+(wrote|posted|asked|ruled|ruling|directed|said|noted|stated|recorded|reported|comment|note|question)\b`)
 	// botMaintainerOKRE: ways a bot's comment may refer to the maintainer
 	// without being the maintainer's word.
-	botMaintainerOKRE = regexp.MustCompile(`(?i)\b(asked|asks|ask|requested|needs?|awaiting|for)( for)? (the )?(maintainer|owner)(['’]s)? (approval|decision|call|input)\b|\bon (the )?(maintainer|owner)s?['’]s? behalf\b|\b(asked|asks|ask|told|requested|needs?|for) (the )?(maintainer|owner)(['’]s (decision|call|input))?`)
+	botMaintainerOKRE    = regexp.MustCompile(`(?i)\b(asked|asks|ask|requested|needs?|awaiting|for)( for)? (the )?(maintainer|owner)(['’]s)? (approval|decision|call|input)\b|\bon (the )?(maintainer|owner)s?['’]s? behalf\b|\b(asked|asks|ask|told|requested|needs?|for) (the )?(maintainer|owner)(['’]s (decision|call|input))?|\b(asked|asks|ask|requested) (the )?(maintainer|owner) to (approve|decide|direct|instruct|authorize|authorise)\b|\b(asked|asks|ask|requested|needs?|awaiting) (for )?(the )?(approval|decision|call|input) (of|from|by) (the )?(maintainer|owner)\b`)
+	botMaintainerClaimRE = regexp.MustCompile(`(?i)\b(?:the\s+)?(?:maintainer|owner)(?:s)?(?:['’]s)?\s+(?:approv\w*|decid\w*|direct\w*|instruct\w*|authori[sz]\w*|wrote|said|posted|stated|noted|reported|gave|grant\w*|provid\w*|made|approval|decision|direction|instruction|authorization)\b|\b(?:approv\w*|decid\w*|direct\w*|instruct\w*|authori[sz]\w*|wrote|said|posted|stated|noted|reported)\s+by\s+(?:the\s+)?(?:maintainer|owner)\b|\b(?:approval|decision|direction)\s+(?:(?:came|comes|was|is|has been|had been)\s+)?(?:(?:granted|given|made|provided)\s+)?(?:by|from)\s+(?:the\s+)?(?:maintainer|owner)\b|\bwho\s+(?:approv\w*|decid\w*|direct\w*|instruct\w*)\b`)
 )
 
 // creditsBot reports whether a claim about a bot account's comment says the
-// bot or an agent wrote it, without presenting it as the maintainer's own word.
-// hive-lite's own comments are about the maintainer's decision, so the claim
-// may say "on the maintainer's behalf" or "asked the maintainer"; any other
-// mention of a maintainer, owner or approval fails, whatever the voice.
+// bot or an agent wrote it, without presenting the maintainer as the actor.
 func creditsBot(claim, login string) bool {
-	return botLoginRE.MatchString(login) && botAuthorRE.MatchString(claim) &&
-		!maintainerRE.MatchString(botMaintainerOKRE.ReplaceAllString(stripQuotes(claim), " "))
+	return botLoginRE.MatchString(login) && botAuthorRE.MatchString(claim) && botMaintainerClaim(claim) == ""
+}
+
+// botMaintainerClaim returns wording that attributes an approval, decision,
+// direction, or authorship to a maintainer instead of merely mentioning one.
+func botMaintainerClaim(claim string) string {
+	claim = botMaintainerOKRE.ReplaceAllString(stripQuotes(claim), " ")
+	return botMaintainerClaimRE.FindString(claim)
 }
 
 // stripQuotes drops the quoted phrases from a claim. checkEvidence verifies
@@ -1628,6 +1632,11 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 		if found == nil {
 			return "no such comment on this issue or its PR", nil
 		}
+		if botLoginRE.MatchString(found.User.Login) {
+			if wording := botMaintainerClaim(e.Claim); wording != "" {
+				return fmt.Sprintf("the wording %q reads as a maintainer's approval or decision, but %s is %s; cite a \"(maintainer)\" comment", wording, found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
+			}
+		}
 		if claimsMaintainer(e.Claim) && !writer(found.AuthorAssociation) && !creditsBot(e.Claim, found.User.Login) {
 			return fmt.Sprintf("the claim says a maintainer wrote it, but %s is %s", found.User.Login, strings.ToLower(firstNonEmpty(found.AuthorAssociation, "unknown"))), nil
 		}
@@ -1807,6 +1816,9 @@ func rejectedNote(lastErr string) string {
 		hint := ""
 		if strings.Contains(lastErr, "the claim says a maintainer wrote it") {
 			hint = " Only comments the Discussion tags \"(maintainer)\" are a maintainer's. For a comment tagged as a bot account's or an agent's, begin the claim with \"An agent's comment:\" (never call it a user's or contributor's comment); for any other comment, describe it as a user's or contributor's comment and do not use the words maintainer, owner, approve or decide about it; or cite a \"(maintainer)\" comment instead."
+		}
+		if strings.Contains(lastErr, "reads as a maintainer's approval or decision") {
+			hint = " For a bot comment, begin with \"An agent's comment:\" and describe what the bot said about the maintainer; only a \"(maintainer)\" comment can support the maintainer's approval or decision."
 		}
 		return "\nYour last ruling was rejected because its evidence did not check out: " + lastErr[i+len("evidence does not check out: "):] + ". Cite only what exists, by its exact name." + hint + "\n"
 	}
