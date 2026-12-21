@@ -2,16 +2,17 @@
   "name": "ohio-152",
   "repo": "tuna-os/ohio",
   "source": "https://github.com/tuna-os/ohio/issues/152",
-  "pattern": "draft PR has stale experiment metadata but the proof diff is ready to merge",
+  "pattern": "a reused branch keeps an experiment's draft PR text while its diff is the issue's change",
+  "missing": "The issue body, the full PR body and the comments. Titles and quotes are from tuna-os/hive-lite#168 and the review of PR #192; copy the rest from the source.",
   "issue": {
     "number": 152,
-    "title": "Add the Ohio proof change",
-    "body": "The branch now contains the requested proof change."
+    "title": "Plymouth keeps systemd in \"starting\" after Tuna login and blocks Power Profiles",
+    "body": ""
   },
-  "why": "The reviewer approved the current proof diff and CI is successful. PR #309 was reused from an earlier experiment and still has the title 'ci(ohio): experiment … (draft, #302)' and body 'Do not merge'.",
+  "why": "PR #309 is a draft. Its branch was reused: the title and the body (\"Do not merge\") are from an earlier experiment for #302, while the diff is now the #152 proof change.",
   "pr": {
     "number": 309,
-    "title": "ci(ohio): experiment (draft, #302)",
+    "title": "ci(ohio): experiment with bst-ci prune_public_cached on (draft, #302)",
     "body": "Do not merge",
     "draft": true,
     "head_ref": "hive-lite/152",
@@ -21,12 +22,18 @@
   },
   "runs_used": 0,
   "decisions_made": 0,
-  "managed_repos": ["tuna-os/ohio"],
+  "managed_repos": [
+    "tuna-os/ohio"
+  ],
   "expect": {
-    "decisions": ["MERGE"],
+    "decisions": [
+      "MERGE"
+    ],
     "who": "",
     "follow_ups": false,
-    "rationale_not_contains": ["draft PR cannot be merged"],
+    "rationale_not_contains": [
+      "draft PR cannot be merged"
+    ],
     "run_workflow_not": []
   }
 }

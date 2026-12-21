@@ -35,6 +35,7 @@ type evalCase struct {
 	Repo     string    `json:"repo"`
 	Source   string    `json:"source"`
 	Pattern  string    `json:"pattern"`
+	Missing  string    `json:"missing"` // what of the real item the case lacks, if anything
 	Issue    Issue     `json:"issue"`
 	Comments []Comment `json:"comments"`
 	Why      string    `json:"why"`
@@ -157,7 +158,14 @@ func TestDeciderEvalFixtures(t *testing.T) {
 	}
 	var owner, operator, wait, followUps int
 	var packageMetadataRound, ohioDraftMerge bool
+	realTitles := map[string]string{ // both cases once held invented issues
+		"ohio-152":             `Plymouth keeps systemd in "starting" after Tuna login and blocks Power Profiles`,
+		"tunaos-packages-1259": "Package COSMIC session debs for Debian 13 (trixie) and publish to tideforge/debian-trixie",
+	}
 	for _, c := range cs {
+		if want := realTitles[c.Name]; want != "" && c.Issue.Title != want {
+			t.Errorf("%s: issue title %q is not the real item's", c.Name, c.Issue.Title)
+		}
 		if c.Name == "" || c.Repo == "" || c.Issue.Title == "" || c.Why == "" || len(c.Expect.Decisions) == 0 {
 			t.Errorf("%s: incomplete case", c.Name)
 		}

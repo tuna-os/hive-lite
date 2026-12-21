@@ -789,6 +789,12 @@ func (s *Store) Approvals(bead, sha string) ([]Approval, error) {
 	return out, rows.Err()
 }
 
+// DropApproval forgets one agent's approval of sha.
+func (s *Store) DropApproval(bead, sha, agent string) error {
+	_, err := s.db.Exec(`DELETE FROM approvals WHERE bead_id = ? AND sha = ? AND agent = ?`, bead, sha, agent)
+	return err
+}
+
 // ClearApprovals forgets every approval of sha: a reviewer asked for
 // changes, so the quorum starts over.
 func (s *Store) ClearApprovals(bead, sha string) error {

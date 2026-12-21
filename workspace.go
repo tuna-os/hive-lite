@@ -147,6 +147,35 @@ func (g *Git) PRRef(ctx context.Context, repo string, pr *PRState) (string, erro
 	return ref, nil
 }
 
+// prCommit is one commit of a PR's branch.
+type prCommit struct{ Subject, Body string }
+
+// PRChange reads what a PR on hive-lite's own branch changes: the files of
+// its diff, and, newest first, the commits that touched them (not merges, nor
+// a commit whose files the diff no longer holds).
+func (g *Git) PRChange(ctx context.Context, repo string, pr *PRState) (files []string, commits []prCommit, err error) {
+	mirror, err := g.mirror(ctx, repo)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
+	}
+	base, head := "refs/heads/"+pr.Base.Ref, pr.Head.SHA
+	out, err := g.run(ctx, mirror, "diff", "--name-only", "--no-renames", base+"..."+head)
+	if err != nil {
+		return nil, nil, err
+	}
+	files = strings.FieldsFunc(out, func(r rune) bool { return r == '\n' })
+	args := []string{"--literal-pathspecs", "log", "--no-merges", "--full-history", "--format=%s%x1f%b%x1e", base + ".." + head, "--"}
+	if out, err = g.run(ctx, mirror, append(args, files[:min(len(files), 500)]...)...); err != nil {
+		return nil, nil, err
+	}
+	for _, c := range strings.Split(out, "\x1e") {
+		if subject, body, ok := strings.Cut(c, "\x1f"); ok {
+			commits = append(commits, prCommit{strings.TrimSpace(subject), strings.TrimSpace(body)})
+		}
+	}
+	return files, commits, nil
+}
+
 func (w *Worktree) Remove() {
 	_, _ = w.g.run(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
 	_ = removeTree(w.Dir)
@@ -161,7 +190,8 @@ func (w *Worktree) Reset(ctx context.Context) {
 }
 
 // TakePRText reads the optional PR title/body channel and restores those
-// control files to the checkout's base so they never become source changes.
+// control files to the checkout's base so they never become source changes. A
+// file the base already tracks with the same text is not the worker's answer.
 func (w *Worktree) TakePRText(ctx context.Context) (string, string, error) {
 	title, err := readPRTextFile(w.Dir, prTitlePath, prTitleMaxLen, true)
 	if err != nil {
@@ -188,6 +218,12 @@ func (w *Worktree) TakePRText(ctx context.Context) (string, string, error) {
 		content, err := w.g.run(ctx, w.Dir, "show", w.Base+":"+path)
 		if err != nil {
 			return "", "", err
+		}
+		if path == prTitlePath && title == cleanPRText(content, prTitleMaxLen, true) {
+			title = ""
+		}
+		if path == prBodyPath && body == cleanPRText(content, prBodyMaxLen, false) {
+			body = ""
 		}
 		dest := filepath.Join(w.Dir, path)
 		if err := ensurePRTextDir(w.Dir); err != nil {
@@ -222,12 +258,16 @@ func readPRTextFile(dir, path string, max int, firstLine bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	text := strings.TrimSpace(string(data))
+	return cleanPRText(string(data), max, firstLine), nil
+}
+
+func cleanPRText(text string, max int, firstLine bool) string {
+	text = strings.TrimSpace(text)
 	if firstLine {
 		text, _, _ = strings.Cut(text, "\n")
 		text = strings.TrimSpace(text)
 	}
-	return truncatePRText(text, max), nil
+	return truncatePRText(text, max)
 }
 
 func ensurePRTextDir(dir string) error {

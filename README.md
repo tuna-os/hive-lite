@@ -91,6 +91,10 @@ issue labelled [labels] actionable or [intake] actionable_label
   → merge gate: one merge per repo per tick              → 060
 ```
 
+A draft PR on hive-lite's own branch merges once the decider rules MERGE on its head: hive-lite
+replaces a stale experiment title or "Do not merge" body with one built from the branch's commits
+and changed files, then marks it ready. Any other approved draft waits, and its `last_error` says why.
+
 ## Modules
 
 | Spec module | File | Notes |
@@ -601,6 +605,9 @@ HIVE_LITE_DECIDER_EVAL=1 HIVE_LITE_EVAL_AGENT='claude -p --model claude-opus-5-5
 It prints each case's ruling and a score. `HIVE_LITE_EVAL_RULES_FILE` swaps in other rules text
 to compare prompts. `TestDeciderEvalFixtures` runs in the normal suite: every case loads and
 builds a prompt that carries the rules it tests. Add a case when the decider fumbles a new way.
+`ohio-152` and `tunaos-packages-1259` are partial: they hold only what
+[#168](https://github.com/tuna-os/hive-lite/issues/168) and its PR's review quote from the real
+items, and say what is missing.
 
 ## Deploy (karnataka, rootless)
 

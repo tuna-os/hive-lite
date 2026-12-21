@@ -71,6 +71,7 @@ type fakeGH struct {
 	minted                                     []map[string]any // scoped installation tokens asked for
 	repos                                      map[string]*fakeGH
 	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
+	readyRefuse                                int                        // the next "mark ready for review" calls fail
 	mergeRefuse                                string                     // if set, merges are refused over this required check
 	commentID                                  int64                      // the last comment id handed out
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
@@ -528,6 +529,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "markPullRequestReadyForReview") {
+			if f.readyRefuse > 0 {
+				f.readyRefuse--
+				out(map[string]any{"errors": []map[string]any{{"message": "Something went wrong"}}})
+				return
+			}
 			v := in["variables"].(map[string]any)
 			for _, pr := range f.prs {
 				if pr.NodeID == v["id"].(string) {
@@ -617,7 +623,7 @@ case "$p" in
       *"already holds the earlier attempt"*)
          if [ -n "$WORKER_PR_TEXT" ]; then
             mkdir -p .hive
-            printf '%s\n' 'docs: document proof results' > .hive/pr-title.txt
+            printf '%s\n' "${WORKER_PR_TITLE:-docs: document proof results}" > .hive/pr-title.txt
             printf '%s\n' "${WORKER_PR_BODY:-The PR now contains the proof change.}" > .hive/pr-body.md
             echo '{"summary":"Updated the PR description to match the proof change."}'
             exit 0
@@ -672,9 +678,9 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
 		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
 		"DECISION_JSON": os.Getenv("DECISION_JSON"), "DECISION_RETRY_JSON": os.Getenv("DECISION_RETRY_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
-		"WORKER_PR_TEXT": os.Getenv("WORKER_PR_TEXT"),
-		"WORKER_PR_BODY": os.Getenv("WORKER_PR_BODY"),
-		"TRIAGE_JSON":    os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON"),
+		"WORKER_PR_TEXT":  os.Getenv("WORKER_PR_TEXT"),
+		"WORKER_PR_TITLE": os.Getenv("WORKER_PR_TITLE"), "WORKER_PR_BODY": os.Getenv("WORKER_PR_BODY"),
+		"TRIAGE_JSON": os.Getenv("TRIAGE_JSON"), "SCAN_JSON": os.Getenv("SCAN_JSON"), "SECURITY_JSON": os.Getenv("SECURITY_JSON"),
 		"WORKER_TIMEOUT_MARKER": os.Getenv("WORKER_TIMEOUT_MARKER"), "WORKER_TIMEOUT_SECONDS": os.Getenv("WORKER_TIMEOUT_SECONDS")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
@@ -830,7 +836,7 @@ func TestFixRoundSanitizesPRMetadataAndAddsFooter(t *testing.T) {
 	r.tick(t)
 
 	if closingRE(300).MatchString(pr.Body) || closingRE(301).MatchString(pr.Body) ||
-		!strings.Contains(pr.Body, "Refs #300") || !strings.Contains(pr.Body, "Refs #301") {
+		!strings.Contains(pr.Body, "Refs #300") || !strings.Contains(pr.Body, "Refs tuna-os/ohio#301") {
 		t.Fatalf("fix-round body still closes another issue: %q", pr.Body)
 	}
 	if !strings.Contains(pr.Body, "\n\n---\n🐝 hive-lite") {
@@ -867,13 +873,21 @@ func TestFixRoundCapsPRBodyWithFooter(t *testing.T) {
 func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
-	r.fk.issues[7].Title = "Add the Ohio proof change"
-	r.fk.issues[7].Body = "The branch now contains the requested proof change. Fixes #300"
+	r.fk.issues[7].Title = "Plymouth keeps systemd in starting"
 	dir := filepath.Join(t.TempDir(), "pr")
 	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", pr.Head.Ref, r.remote, dir)
 	sh(t, dir, "git", "config", "user.name", "hive")
 	sh(t, dir, "git", "config", "user.email", "hive@example.com")
-	sh(t, dir, "git", "commit", "--allow-empty", "-qm", "fix: address description feedback")
+	commit := func(file, msg string) {
+		os.WriteFile(filepath.Join(dir, file), []byte(msg), 0o644)
+		sh(t, dir, "git", "add", ".")
+		sh(t, dir, "git", "commit", "-qm", msg)
+	}
+	commit("proof.sh", "ci: prove boot with Plymouth on. Fixes #300")
+	commit("reverted.sh", "ci: a change that was taken back")
+	os.Remove(filepath.Join(dir, "reverted.sh"))
+	sh(t, dir, "git", "commit", "-qam", "Drop reverted.sh")
+	commit("proof.sh", "fix: address review feedback\n\nThe proof now fails when a unit is stuck.\n\nRefs: #7")
 	sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/"+pr.Head.Ref)
 	pr.Head.SHA = strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
 	r.fk.syncHeads(t, r.remote, "success")
@@ -888,13 +902,18 @@ func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	if pr.Draft || !pr.Merged {
 		t.Fatalf("draft PR was not marked ready and merged: draft=%v merged=%v", pr.Draft, pr.Merged)
 	}
-	if pr.Title != "Add the Ohio proof change" || !strings.Contains(pr.Body, "Issue: Add the Ohio proof change") ||
-		!strings.Contains(pr.Body, "Closes #7") || closingRE(300).MatchString(pr.Body) ||
-		!strings.Contains(pr.Body, "earlier draft description was replaced before merge") ||
-		!strings.Contains(pr.Body, "🐝 hive-lite") ||
-		strings.Contains(pr.Body, "The branch now contains") ||
-		strings.Contains(pr.Body, "Do not merge") {
-		t.Fatalf("stale PR metadata was not safely refreshed: title=%q body=%q", pr.Title, pr.Body)
+	if pr.Title != "ci: prove boot with Plymouth on. Refs #300" {
+		t.Fatalf("the title does not describe the branch: %q", pr.Title)
+	}
+	for _, want := range []string{"Closes #7", "- `README.md`", "- `proof.sh`", "- ci: prove boot with Plymouth on. Refs #300", "- The proof now fails when a unit is stuck.", "🐝 hive-lite"} {
+		if !strings.Contains(pr.Body, want) {
+			t.Errorf("the refreshed body lacks %q:\n%s", want, pr.Body)
+		}
+	}
+	for _, not := range []string{"Do not merge", "Plymouth keeps", "reverted.sh", "taken back", "address review feedback", "Fixes #300"} {
+		if strings.Contains(pr.Body, not) {
+			t.Errorf("the refreshed body holds %q:\n%s", not, pr.Body)
+		}
 	}
 	ready, merge := -1, -1
 	for i, write := range r.fk.writes {
@@ -1019,7 +1038,7 @@ func TestPrepareDraftPRForMergeRequiresBeadPRLink(t *testing.T) {
 	b := r.bead(t, 7)
 	b.PR++
 
-	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), b, nil, &pr.PRState, false); err == nil {
+	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), b, &pr.PRState, false); err == nil {
 		t.Fatal("prepared a draft PR that is not linked to this bead")
 	}
 	if !pr.Draft || pr.Title != "stale experiment" || pr.Body != "Do not merge" {
@@ -1035,9 +1054,10 @@ func TestPrepareDraftPRForMergeDoesNotReadyWhenStaleMetadataCannotRefresh(t *tes
 	pr := approvedPR(t, r)
 	pr.Draft = true
 	pr.Body = "Do not merge"
+	pr.Head.SHA = strings.Repeat("0", 40) // the branch cannot be read
 
-	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), r.bead(t, 7), nil, &pr.PRState, false); err == nil {
-		t.Fatal("marked a draft ready without a current issue description")
+	if err := r.a.gov.prepareDraftPRForMerge(context.Background(), r.bead(t, 7), &pr.PRState, false); err == nil {
+		t.Fatal("marked a draft ready without a current description")
 	}
 	if !pr.Draft || pr.Merged {
 		t.Fatalf("changed draft state after metadata refresh failed: draft=%v merged=%v", pr.Draft, pr.Merged)

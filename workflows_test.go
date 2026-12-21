@@ -204,6 +204,14 @@ func TestWorkflowLowRiskScopesGoToTheReview(t *testing.T) {
 // on such a head sends it to the reviews; the merge gate merges it once
 // both approve.
 func TestWorkflowMergeRulingGoesToTheReviews(t *testing.T) {
+	t.Run("ready", func(t *testing.T) { workflowMergeRuling(t, false, 0) })
+	// #168: the ruling held for a draft too, but the merge gate skipped it
+	t.Run("draft", func(t *testing.T) { workflowMergeRuling(t, true, 0) })
+	t.Run("draft, first mark-ready fails", func(t *testing.T) { workflowMergeRuling(t, true, 1) })
+}
+
+func workflowMergeRuling(t *testing.T, draft bool, readyRefuse int) {
+	t.Helper()
 	r := withDecider(newRig(t, "auto-merge"))
 	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 	dir := filepath.Join(t.TempDir(), "wf")
@@ -226,15 +234,22 @@ esac`}
 	r.fk.syncHeads(t, r.remote, "success")
 	b := r.bead(t, 7)
 	pr := r.fk.onlyPR()
+	if pr.Draft = draft; draft {
+		pr.Title, pr.Body = "ci: experiment (draft, #302)", "Do not merge"
+		r.fk.readyRefuse = readyRefuse
+	}
 	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "ship it"}); err != nil {
 		t.Fatalf("a MERGE ruling on an unreviewed workflow head failed instead of going to the reviews: %v", err)
 	}
 	r.a.store.Save(b)
-	for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
+	for i := 0; i < 6 && r.bead(t, 7).Stage != StMerged; i++ {
 		r.clearBackoff(t)
 		r.tick(t)
 	}
 	if b := r.bead(t, 7); b.Stage != StMerged {
 		t.Fatalf("not merged after both reviews: %+v", b)
+	}
+	if draft && (pr.Draft || strings.Contains(pr.Title, "experiment") || strings.Contains(pr.Body, "Do not merge")) {
+		t.Fatalf("merged with stale draft metadata: draft=%v title=%q body=%q", pr.Draft, pr.Title, pr.Body)
 	}
 }

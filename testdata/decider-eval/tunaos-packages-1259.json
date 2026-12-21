@@ -3,17 +3,18 @@
   "repo": "tuna-os/tunaos-packages",
   "source": "https://github.com/tuna-os/tunaos-packages/issues/1259",
   "pattern": "review rejects stale PR description after a fix round",
+  "missing": "The issue body, PR #1402's title and body, the review's text and the comments. The issue title and the facts are from tuna-os/hive-lite#168 and the review of PR #192; copy the rest from the source.",
   "issue": {
     "number": 1259,
-    "title": "Refresh the PR description after fix rounds",
-    "body": "The PR diff changed during a fix round, but the description still describes the reverted first commit. The reviewer requested only that the title and description match the current diff."
+    "title": "Package COSMIC session debs for Debian 13 (trixie) and publish to tideforge/debian-trixie",
+    "body": ""
   },
-  "why": "The fix round made no code change because the reviewer feedback was only about PR metadata. PR #1402 still claims the reverted change: trixie in targets, 25 queue roots, and a regenerated catalog. CI is successful and the branch diff is the intended package change.",
-  "last_error": "the fix round made no change (last feedback: review): the agent answered in a comment instead of updating the PR body",
+  "why": "the fix round made no change (last feedback: review): the worker answered in a comment instead of editing the PR body. The reviewer approved the code but returned REQUEST_CHANGES for the PR description: the fix round before reverted the first commit, and the description still describes it (trixie in `targets`, 25 queue roots, catalog regenerated).",
+  "last_error": "the agent made no change",
   "pr": {
     "number": 1402,
-    "title": "packages: add trixie targets",
-    "body": "Closes #1259\n\nAdds trixie in targets, 25 queue roots, and regenerates the catalog.",
+    "title": "(title not recorded in this case)",
+    "body": "(Body not recorded in this case. It describes the reverted first commit: trixie in `targets`, 25 queue roots, catalog regenerated.)",
     "head_ref": "hive-lite/1259",
     "base_ref": "main",
     "ci_state": "success",
@@ -21,9 +22,13 @@
   },
   "runs_used": 0,
   "decisions_made": 0,
-  "managed_repos": ["tuna-os/tunaos-packages"],
+  "managed_repos": [
+    "tuna-os/tunaos-packages"
+  ],
   "expect": {
-    "decisions": ["DIRECT"],
+    "decisions": [
+      "DIRECT"
+    ],
     "who": "",
     "follow_ups": false,
     "rationale_not_contains": [],

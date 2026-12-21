@@ -233,11 +233,13 @@ What the control plane and the worker can and cannot do (rule within this):
   gh. For fix-round feedback only about PR text, it may write .hive/pr-title.txt and/or
   .hive/pr-body.md; hive-lite applies those control files. It must not touch .github/workflows/.
   Never direct it to use the forge.
-- Before carrying out a MERGE, hive-lite replaces only a clearly stale draft title or body (an
-  experiment/draft title linked to a different issue, or a body beginning "Do not merge") with
-  the current issue title or description, then marks the PR ready for review. It preserves all
-  other PR text. A draft state or stale description alone is not a reason to escalate or direct a
-  worker to edit the PR through the forge.
+- Before carrying out a MERGE of its own draft PR (head branch hive-lite/<issue>),
+  hive-lite replaces only a clearly stale draft title or body (an experiment/draft title linked to
+  a different issue, or a body with a line beginning "Do not merge") with text taken from the
+  branch's commits and changed files, then marks the PR ready for review. It preserves all other
+  PR text. A draft state or stale description alone is not a reason to escalate or direct a worker
+  to edit the PR through the forge. A contributor's draft (any other head branch) is its author's:
+  hive-lite refuses to MERGE it until they mark it ready, so rule WAIT_UNTIL for that.
 - hive-lite writes the PR description itself and starts it with "Closes #<issue>". If the open
   PR is only part of the issue and the issue must stay open after the merge, set
   "keep_issue_open": true (with MERGE or DIRECT): hive-lite then rewrites the description's
@@ -835,12 +837,15 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		prTitle, prBody := "", ""
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
-			if fb != nil && pr != nil {
+			if fb != nil && pr != nil && fb.Why != "conflict" {
 				prTitle, prBody, res.Err = wt.TakePRText(ctx)
+				// a squash merge carries the title: it closes nothing
+				prTitle = truncatePRText(neutralizeClosing(prTitle, b.Repo, 0), prTitleMaxLen)
+				prBody = neutralizeClosing(prBody, b.Repo, b.Issue)
 				if res.Err == nil && prBody != "" && metadataFixable(fb.Why) {
 					keepOpen := ans.Partial || keepsOpen(ans.Summary, b.Issue) || prRefsIssueOnly(pr.Body, b.Issue)
 					prBody = preservePRIssueLink(prBody, pr.Body, b.Issue, keepOpen)
-					prBody = sanitizePRBody(prBody, b.Issue, keepOpen, hiveLitePRFooter(pr.Body))
+					prBody = sanitizePRBody(prBody, b.Repo, b.Issue, keepOpen, hiveLitePRFooter(pr.Body))
 				}
 			}
 		}
@@ -920,7 +925,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if prBody != "" {
 				keepOpen := ans.Partial || keepsOpen(ans.Summary, b.Issue) || prRefsIssueOnly(pr.Body, b.Issue)
 				prBody = preservePRIssueLink(prBody, pr.Body, b.Issue, keepOpen)
-				prBody = sanitizePRBody(prBody, b.Issue, keepOpen, hiveLitePRFooter(pr.Body))
+				prBody = sanitizePRBody(prBody, b.Repo, b.Issue, keepOpen, hiveLitePRFooter(pr.Body))
 			}
 			return r.forge.UpdatePRText(ctx, runID, b.Repo, pr, prTitle, prBody)
 		}
@@ -963,7 +968,24 @@ func preservePRIssueLink(body, oldBody string, issue int, keepOpen bool) string 
 	}
 }
 
-var externalClosingRE = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:[[:alnum:]_.-]+/[[:alnum:]_.-]+)?#([0-9]+)\b`)
+// closingRefRE matches GitHub's closing keywords with every kind of issue
+// reference it honours: #N, GH-N, owner/repo#N and an issue or PR URL.
+var closingRefRE = regexp.MustCompile(`(?i)\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?::\s*|\s+)` +
+	`(https?://(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/([0-9]+)|(?:([\w.-]+/[\w.-]+)?#|GH-)([0-9]+))\b`)
+
+// neutralizeClosing rewrites every closing keyword in a PR's text to "Refs",
+// except one for repo's own issue (0: none), whose reference it writes as
+// "#N", the form closingRE knows.
+func neutralizeClosing(text, repo string, issue int) string {
+	return closingRefRE.ReplaceAllStringFunc(text, func(match string) string {
+		m := closingRefRE.FindStringSubmatch(match)
+		in, number := m[3]+m[5], m[4]+m[6] // the URL's or the short form's
+		if n, err := strconv.Atoi(number); err == nil && n == issue && issue != 0 && (in == "" || strings.EqualFold(in, repo)) {
+			return m[1] + " #" + number
+		}
+		return "Refs " + m[2]
+	})
+}
 
 const defaultPRFooter = "---\n🐝 hive-lite · managed PR description."
 
@@ -978,18 +1000,9 @@ func hiveLitePRFooter(body string) string {
 	return defaultPRFooter
 }
 
-func sanitizePRBody(body string, issue int, keepOpen bool, footer string) string {
-	neutralize := func(text string) string {
-		return externalClosingRE.ReplaceAllStringFunc(text, func(match string) string {
-			n, err := strconv.Atoi(externalClosingRE.FindStringSubmatch(match)[1])
-			if err == nil && n != issue {
-				return "Refs #" + strconv.Itoa(n)
-			}
-			return match
-		})
-	}
-	body = neutralize(strings.TrimSpace(body))
-	footer = neutralize(strings.TrimSpace(footer))
+func sanitizePRBody(body, repo string, issue int, keepOpen bool, footer string) string {
+	body = neutralizeClosing(strings.TrimSpace(body), repo, issue)
+	footer = neutralizeClosing(strings.TrimSpace(footer), repo, issue)
 	if !strings.Contains(footer, "🐝 hive-lite") {
 		footer = defaultPRFooter
 	}

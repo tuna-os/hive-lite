@@ -1102,6 +1102,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if len(gs.findings) > 0 && !quorum {
 			return errors.New("MERGE refused: workflow safety check: " + strings.Join(gs.findings, "; "))
 		}
+		if pr.Draft && !ownsPR(b, pr) {
+			return fmt.Errorf("MERGE refused: PR #%d is a draft that hive-lite does not own: its author marks it ready, so rule WAIT_UNTIL for that", pr.Number)
+		}
 	}
 	if closeNow {
 		var err error
@@ -1200,6 +1203,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				// the decider is no bypass: the head goes to its review
 				// quorum, and back to the decider once the quorum approves
 				b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
+				if err := g.refreshDraftPRText(ctx, b, pr, d.KeepOpen); err != nil {
+					log.Printf("%s: refresh draft PR #%d: %v", b.ID, pr.Number, err) // the second ruling refreshes it again
+				}
 				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d independent reviews approve this head and the decider rules MERGE again.", n)
 				unpark()
 				log.Printf("%s: decider MERGE of a guarded PR: to its review quorum first", b.ID)
@@ -1212,8 +1218,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			unpark()
 			b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
 			b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
-			if err := g.prepareDraftPRForMerge(ctx, b, is, pr, d.KeepOpen); err != nil {
-				return fmt.Errorf("prepare draft PR for merge: %w", err)
+			if err := g.recordDraftRuling(b, pr, d.KeepOpen); err != nil {
+				return err
+			}
+			if !g.readyRuledDraft(ctx, b, pr, d.KeepOpen) {
+				b.Stage = StPROpen // the merge gate tries again
+				return nil
 			}
 			if ci.State != "success" {
 				b.Stage = StPROpen // the merge gate merges it once CI is green
@@ -1241,6 +1251,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			// them, and the merge gate merges it once both approve. Refusing
 			// spent two rulings on escape-hatch#238 (2026-12-19).
 			b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
+			if err := g.recordDraftRuling(b, pr, d.KeepOpen); err != nil {
+				return err
+			}
+			// now, so that the reviews see the current text and keep_issue_open
+			// is in it; the merge gate marks the PR ready once they approve
+			if err := g.refreshDraftPRText(ctx, b, pr, d.KeepOpen); err != nil {
+				log.Printf("%s: refresh draft PR #%d: %v", b.ID, pr.Number, err)
+			}
 			statusBody = body + "\n\nIt changes a workflow, so it merges once the reviewer and the workflow security review approve this head."
 			unpark()
 			log.Printf("%s: decider MERGE of a workflow change: to the reviews first", b.ID)
@@ -1251,8 +1269,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
 		statusBody = body
 		unpark()
-		if err := g.prepareDraftPRForMerge(ctx, b, is, pr, d.KeepOpen); err != nil {
-			return fmt.Errorf("prepare draft PR for merge: %w", err)
+		if err := g.recordDraftRuling(b, pr, d.KeepOpen); err != nil {
+			return err
+		}
+		if !g.readyRuledDraft(ctx, b, pr, d.KeepOpen) {
+			b.Stage = StPROpen // the merge gate tries again
+			return nil
 		}
 		if ci.State == "pending" {
 			b.Stage = StPROpen // the merge gate merges it once CI is green
@@ -1909,8 +1931,12 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if err != nil || p.State != "open" || p.Head.SHA != b.HeadSHA || hasHold(g.cfg, p.Labels) {
 				continue // in pr-hold, waits here until a human removes the hold label
 			}
-			if p.Draft {
-				continue // only the decider ruling that applies a merge can mark it ready
+			if p.Draft && !ownsPR(b, p) {
+				g.holdDraft(b, p, "its author marks it ready")
+				continue
+			}
+			if !p.Draft && strings.HasPrefix(b.LastError, draftHoldMark) {
+				b.LastError = "" // marked ready since
 			}
 			if b.Verdict != "APPROVE" || b.ReviewSHA != p.Head.SHA {
 				continue
@@ -1934,6 +1960,19 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if gs.quorum(n) && !g.quorumReady(ctx, b, p, gs) {
 				_ = g.store.Save(b)
 				continue
+			}
+			if p.Draft {
+				ruled, keepOpen := draftRuled(g.store, b, p.Head.SHA)
+				if !ruled {
+					// never ruled on, or made a draft again after its ruling
+					g.holdDraft(b, p, "it merges once the decider rules MERGE or a person marks it ready")
+					continue
+				}
+				ready := g.readyRuledDraft(ctx, b, p, keepOpen)
+				_ = g.store.Save(b)
+				if !ready {
+					continue
+				}
 			}
 			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
 			if err != nil {
@@ -2006,52 +2045,161 @@ func (g *Governor) mergeGate(ctx context.Context) {
 	}
 }
 
-func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, issue *Issue, p *PRState, keepOpen bool) error {
+// draftHoldMark starts last_error while a draft keeps an approved PR from merging.
+const draftHoldMark = "waiting on a draft: "
+
+// holdDraft records why an approved draft does not merge.
+func (g *Governor) holdDraft(b *Bead, p *PRState, until string) {
+	if why := fmt.Sprintf("%sPR #%d is a draft; %s", draftHoldMark, p.Number, until); b.LastError != why {
+		b.LastError = why
+		_ = g.store.Save(b)
+	}
+}
+
+// ownsPR: p is b's PR on hive-lite's own branch. An item can also hold a
+// contributor's PR, whose text and draft state are its author's.
+func ownsPR(b *Bead, p *PRState) bool {
+	return p.Number > 0 && b.PR == p.Number && p.Head.Ref == branchFor(b.Issue) &&
+		p.Head.Repo != nil && strings.EqualFold(p.Head.Repo.FullName, b.Repo) &&
+		!strings.HasPrefix(b.AuthorAgent, "contributor:")
+}
+
+// recordDraftRuling keeps a MERGE ruling on a draft until the PR is ready.
+// It is not the decider's quorum approval (deciderAgent): a guarded PR still
+// needs that one.
+func (g *Governor) recordDraftRuling(b *Bead, p *PRState, keepOpen bool) error {
 	if !p.Draft {
 		return nil
 	}
-	if p.Number <= 0 || b.PR != p.Number {
-		return fmt.Errorf("draft PR #%d is not linked to bead %s (bead PR #%d)", p.Number, b.ID, b.PR)
+	if err := g.dropDraftRuling(b, p.Head.SHA); err != nil {
+		return err
 	}
-	if err := g.refreshDraftPRText(ctx, b, issue, p, keepOpen); err != nil {
-		return fmt.Errorf("refresh draft PR #%d metadata: %w", p.Number, err)
+	agent := draftRulingAgent
+	if keepOpen {
+		agent = draftKeepOpenAgent
 	}
-	return g.forge.MarkReadyForReview(ctx, "", b.Repo, p)
+	return g.store.AddApproval(b.ID, p.Head.SHA, agent, "")
 }
 
-func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, issue *Issue, p *PRState, keepOpen bool) error {
-	staleTitle := staleDraftPRTitle(p.Title, b.Issue)
-	staleBody := strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.Body)), "do not merge")
-	if !staleTitle && !staleBody {
+func (g *Governor) dropDraftRuling(b *Bead, sha string) error {
+	return errors.Join(g.store.DropApproval(b.ID, sha, draftRulingAgent), g.store.DropApproval(b.ID, sha, draftKeepOpenAgent))
+}
+
+// readyRuledDraft prepares a draft the decider ruled MERGE on. The ruling is
+// spent once the PR is ready, so a later draft state holds the PR again. On
+// a failure the ruling stays and the merge gate retries after a wait.
+func (g *Governor) readyRuledDraft(ctx context.Context, b *Bead, p *PRState, keepOpen bool) bool {
+	if !p.Draft {
+		return true
+	}
+	if err := g.prepareDraftPRForMerge(ctx, b, p, keepOpen); err != nil {
+		log.Printf("%s: %v", b.ID, err)
+		b.LastError, b.BackoffUntil = draftHoldMark+err.Error(), time.Now().Add(mergeRetryWait).Unix()
+		return false
+	}
+	if err := g.dropDraftRuling(b, p.Head.SHA); err != nil {
+		log.Printf("%s: drop the draft ruling: %v", b.ID, err)
+	}
+	if strings.HasPrefix(b.LastError, draftHoldMark) {
+		b.LastError = ""
+	}
+	return true
+}
+
+func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, p *PRState, keepOpen bool) error {
+	if !p.Draft {
 		return nil
 	}
-	if issue == nil {
-		return errors.New("issue metadata is unavailable")
+	if !ownsPR(b, p) {
+		return fmt.Errorf("draft PR #%d is not hive-lite's PR for %s (its PR is #%d)", p.Number, b.ID, b.PR)
 	}
-	title, body := p.Title, p.Body
+	if err := g.refreshDraftPRText(ctx, b, p, keepOpen); err != nil {
+		return fmt.Errorf("refresh the text of draft PR #%d: %w", p.Number, err)
+	}
+	if err := g.forge.MarkReadyForReview(ctx, "", b.Repo, p); err != nil {
+		return fmt.Errorf("mark draft PR #%d ready: %w", p.Number, err)
+	}
+	return nil
+}
+
+// staleDraftBodyRE: a line that opens with "Do not merge".
+var staleDraftBodyRE = regexp.MustCompile(`(?im)^\W*do not merge\b`)
+
+// refreshDraftPRText replaces a draft's clearly stale title or body with text
+// taken from its branch: the commits and the files the diff changes. An
+// experiment's title means the body is the experiment's too.
+func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState, keepOpen bool) error {
+	if !p.Draft {
+		return nil
+	}
+	staleTitle := staleDraftPRTitle(p.Title, b.Issue)
+	if !staleTitle && !staleDraftBodyRE.MatchString(p.Body) {
+		return nil
+	}
+	files, commits, err := g.roles.git.PRChange(ctx, b.Repo, p)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return errors.New("the branch changes no files")
+	}
+	title := p.Title
 	if staleTitle {
-		if strings.TrimSpace(issue.Title) == "" {
-			return errors.New("issue title is empty")
-		}
-		title = truncatePRText(strings.TrimSpace(issue.Title), prTitleMaxLen)
+		title = truncatePRText(neutralizeClosing(branchTitle(files, commits, b.Issue), b.Repo, 0), prTitleMaxLen)
 	}
-	if staleBody {
-		if strings.TrimSpace(issue.Title) == "" {
-			return errors.New("issue title is empty")
-		}
-		refsRE := regexp.MustCompile(`(?i)\brefs\s+#` + strconv.Itoa(b.Issue) + `\b`)
-		body = fmt.Sprintf("Issue: %s\n\nThe earlier draft description was replaced before merge.", strings.TrimSpace(issue.Title))
-		body = preservePRIssueLink(body, p.Body, b.Issue, keepOpen)
-		if !closingRE(b.Issue).MatchString(body) && !refsRE.MatchString(body) {
-			link := fmt.Sprintf("Closes #%d", b.Issue)
-			if keepOpen {
-				link = fmt.Sprintf("Refs #%d", b.Issue)
-			}
-			body = link + "\n\n" + body
-		}
-		body = sanitizePRBody(body, b.Issue, keepOpen, hiveLitePRFooter(p.Body))
+	link := fmt.Sprintf("Closes #%d", b.Issue)
+	if keepOpen = keepOpen || prRefsIssueOnly(p.Body, b.Issue); keepOpen {
+		link = fmt.Sprintf("Refs #%d", b.Issue)
 	}
-	return g.forge.UpdatePRText(ctx, "", b.Repo, p, title, body)
+	// a commit must not close anything: the link above is the only one
+	body := link + "\n\n" + neutralizeClosing(branchSummary(files, commits, b.Issue), b.Repo, 0)
+	return g.forge.UpdatePRText(ctx, "", b.Repo, p, title, sanitizePRBody(body, b.Repo, b.Issue, keepOpen, hiveLitePRFooter(p.Body)))
+}
+
+// fixRoundSubjectRE matches the subjects publish gives fix rounds: they say
+// nothing about the change.
+var fixRoundSubjectRE = regexp.MustCompile(`^(?:fix: address \w+ feedback|Merge \S+ into \S+)$`)
+
+// branchTitle is the subject of the newest commit that describes the change,
+// or else the files the diff changes.
+func branchTitle(files []string, commits []prCommit, issue int) string {
+	for _, c := range commits {
+		if !fixRoundSubjectRE.MatchString(c.Subject) && !staleDraftPRTitle(c.Subject, issue) {
+			return c.Subject
+		}
+	}
+	if len(files) == 1 {
+		return "Update " + files[0]
+	}
+	return fmt.Sprintf("Update %s and %d more", files[0], len(files)-1)
+}
+
+// branchSummary lists what the diff changes and the commits that did it.
+func branchSummary(files []string, commits []prCommit, issue int) string {
+	const most = 50
+	var s strings.Builder
+	s.WriteString("hive-lite replaced this PR's stale draft description with what its branch holds.\n\nFiles changed:\n\n")
+	for i, f := range files {
+		if i == most {
+			fmt.Fprintf(&s, "- and %d more\n", len(files)-most)
+			break
+		}
+		fmt.Fprintf(&s, "- `%s`\n", f)
+	}
+	var lines []string
+	for _, c := range commits {
+		line := c.Subject
+		if fixRoundSubjectRE.MatchString(line) {
+			line, _, _ = strings.Cut(c.Body, "\n") // the worker's summary
+		}
+		if line = strings.TrimSpace(line); line != "" && !staleDraftPRTitle(line, issue) && len(lines) < most {
+			lines = append(lines, "- "+truncatePRText(line, prTitleMaxLen))
+		}
+	}
+	if len(lines) > 0 {
+		s.WriteString("\nCommits, newest first:\n\n" + strings.Join(lines, "\n"))
+	}
+	return s.String()
 }
 
 func staleDraftPRTitle(title string, issue int) bool {

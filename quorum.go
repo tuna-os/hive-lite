@@ -319,11 +319,28 @@ func approvalAgent(row string) string {
 // deciderAgent is the approvals row of a decider's MERGE ruling.
 const deciderAgent = "decider"
 
+// draftRulingAgent is the approvals row of a MERGE ruling on a draft that is
+// not marked ready yet; draftKeepOpenAgent is one with keep_issue_open. They
+// have no family, so they are no quorum approval.
+const (
+	draftRulingAgent   = "decider-draft"
+	draftKeepOpenAgent = "decider-draft-keep-open"
+)
+
+// draftRuled: a MERGE ruling on the draft at sha still waits to be carried
+// out, and whether the issue stays open after it.
+func draftRuled(st *Store, b *Bead, sha string) (ruled, keepOpen bool) {
+	keepOpen = approvedBy(st, b, sha, draftKeepOpenAgent)
+	return keepOpen || approvedBy(st, b, sha, draftRulingAgent), keepOpen
+}
+
 // deciderMerged: the decider ruled MERGE on sha.
-func deciderMerged(st *Store, b *Bead, sha string) bool {
+func deciderMerged(st *Store, b *Bead, sha string) bool { return approvedBy(st, b, sha, deciderAgent) }
+
+func approvedBy(st *Store, b *Bead, sha, agent string) bool {
 	as, _ := st.Approvals(b.ID, sha)
 	for _, a := range as {
-		if a.Agent == deciderAgent {
+		if a.Agent == agent {
 			return true
 		}
 	}
