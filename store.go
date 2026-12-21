@@ -200,7 +200,7 @@ type Bead struct {
 	RunsLastSpec                     string // last RUN spec, for detecting consecutive repeats
 	WaitUntil                        int64  // unix time a WAIT_UNTIL ruling wakes
 	WaitThen                         string // what to check when wait_until arrives
-	ConflictRounds                   int    // conflict rounds queued; never zeroed by the merge gate or the decider
+	ConflictRounds                   int    // conflict rounds pushed; never zeroed by the merge gate or the decider
 	MergedOpenRounds                 int    // merged-and-open questions that got a fresh ruling budget
 }
 
@@ -225,7 +225,10 @@ func openStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
 	// columns added to tables an earlier build created
-	for _, c := range [][3]string{{"triage", "category", `TEXT NOT NULL DEFAULT ''`}} {
+	for _, c := range [][3]string{
+		{"triage", "category", `TEXT NOT NULL DEFAULT ''`},
+		{"contrib_tasks", "conflict_head", `TEXT NOT NULL DEFAULT ''`},
+	} {
 		var n int
 		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c[0], c[1]).Scan(&n)
 		if n == 0 {

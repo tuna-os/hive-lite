@@ -565,3 +565,111 @@ func TestRegisterURLFromConfig(t *testing.T) {
 		t.Errorf("set: %q", got)
 	}
 }
+
+// A conflict round on a contributor's PR counts toward the conflict-round cap
+// only once the author pushed for it: a task that failed, was declined, expired
+// or never reached the relay left the head as it was, and counting it parked
+// the PR as not converging with no round behind it (hive-lite#87).
+func TestContributorConflictRoundCountsOnlyWhenPushed(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "trusted", "tok-a")
+	b := cr.ready(t, 7)
+	head := strings.TrimSpace(sh(t, cr.remote, "git", "rev-parse", "main"))
+	pr := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "fix: the thing", Body: "Closes #7"}, State: "open"}}
+	pr.Head.SHA, pr.Head.Ref, pr.Base.Ref = head, "fix-7", "main"
+	pr.Head.Repo = &struct {
+		FullName string `json:"full_name"`
+	}{"alice/r"}
+	cr.fk.prs[55] = pr
+	cr.fk.conflict = true
+	max := cr.a.cfg.Governor.MaxRetries
+	b.PR, b.HeadSHA, b.AuthorAgent, b.ConflictRounds = 55, head, "contributor:alice", max-1
+	if err := cr.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',55)`)
+	a, _ := dial(t, cr.url, "tok-a")
+	// conflict is the merge gate finding that the current head conflicts
+	conflict := func() {
+		t.Helper()
+		b := cr.bead(t, 7)
+		b.Stage, b.Retries, b.BackoffUntil, b.LastError = StPROpen, 0, 0, conflictMark(pr.Head.SHA)
+		if err := cr.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		cr.tick(t)
+	}
+	ended := func(want string) {
+		t.Helper()
+		for i := 0; i < 100 && cr.a.store.Leased("o/r#7"); i++ {
+			time.Sleep(20 * time.Millisecond)
+		}
+		var state string
+		_ = cr.a.store.db.QueryRow(`SELECT state FROM contrib_tasks ORDER BY rowid DESC LIMIT 1`).Scan(&state)
+		if state != want {
+			t.Fatalf("task state %q, want %q", state, want)
+		}
+	}
+	assigned := func() wsMsg {
+		t.Helper()
+		m := next(t, a)
+		if m.Type != "task_assign" || m.Kind != "fix-pr" || m.FixPRs[0].ConflictDetail == "" {
+			t.Fatalf("want a conflict round, got %+v", m)
+		}
+		return m
+	}
+	for _, end := range []string{"task_failed", "task_declined", "task_failed"} {
+		conflict()
+		m := assigned()
+		if n := cr.bead(t, 7).ConflictRounds; n != max-1 {
+			t.Fatalf("conflict rounds = %d on dispatch, want %d", n, max-1)
+		}
+		_ = a.WriteJSON(wsMsg{Type: end, TaskID: m.TaskID, TaskGen: 1, Reason: "no"})
+		ended(strings.TrimPrefix(end, "task_"))
+	}
+	// the last round is pushed: it counts, once
+	conflict()
+	m := assigned()
+	work := filepath.Join(t.TempDir(), "w")
+	sh(t, filepath.Dir(work), "git", "clone", "-q", cr.remote, work)
+	sh(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "--allow-empty", "-m", "merge main")
+	sh(t, work, "git", "push", "-q", "origin", "HEAD:refs/pull/55/head")
+	pushed := strings.TrimSpace(sh(t, work, "git", "rev-parse", "HEAD"))
+	cr.fk.mu.Lock()
+	pr.Head.SHA = pushed
+	cr.fk.checks[pushed] = "pending"
+	cr.fk.mu.Unlock()
+	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: m.TaskID, TaskGen: 1})
+	ended("done")
+	for i := 0; i < 2; i++ {
+		cr.clearBackoff(t)
+		cr.tick(t)
+		if n := cr.bead(t, 7).ConflictRounds; n != max {
+			t.Fatalf("conflict rounds = %d after the push, want %d", n, max)
+		}
+	}
+	conflict()
+	if b := cr.bead(t, 7); !strings.Contains(b.LastError+b.DecideWhy, "conflict rounds did not converge") {
+		t.Fatalf("not parked at the cap: %+v", b)
+	}
+}
+
+// A store from before conflict_head gains the column when it opens.
+func TestContribTasksGainsConflictHead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	s, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE contrib_tasks DROP COLUMN conflict_head`); err != nil {
+		t.Fatal(err)
+	}
+	s.db.Close()
+	if s, err = openStore(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.db.Close()
+	if _, err := s.db.Exec(`SELECT conflict_head FROM contrib_tasks`); err != nil {
+		t.Fatal(err)
+	}
+}

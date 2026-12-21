@@ -632,6 +632,7 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		return true
 	}
 	fp := wsFixPR{Repo: b.Repo, Number: n, HeadSHA: pr.Head.SHA}
+	conflictHead := "" // counted in ConflictRounds once the author pushes (ConflictPushed)
 	switch fb.Why {
 	case "ci":
 		for _, c := range fb.Checks {
@@ -649,28 +650,23 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		fp.ReviewAsks = []string{trunc(fb.Verdict, 4000)}
 		b.DirectionPending = false
 	case "conflict":
+		conflictHead = pr.Head.SHA
 		fp.ConflictDetail = "the PR conflicts with its base: merge the base branch in and resolve"
 		b.LastError = ""
 	}
 	now := time.Now()
 	id := "hl_" + randomHex(8)
-	if _, err := h.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at) VALUES (?,1,?,?,'fix-pr',?,?)`,
-		id, cid, b.ID, now.Unix(), now.Unix()); err != nil {
+	if _, err := h.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at, conflict_head) VALUES (?,1,?,?,'fix-pr',?,?,?)`,
+		id, cid, b.ID, now.Unix(), now.Unix(), conflictHead); err != nil {
 		return true
 	}
 	b.Retries++ // each round counts toward max_retries, as a worker's would
-	if fb.Why == "conflict" {
-		b.ConflictRounds++
-	}
 	t := &wsMsg{Type: "task_assign", TaskID: id, TaskGen: 1, Kind: "fix-pr", Repo: b.Repo, Number: n, Title: pr.Title,
 		URL: fmt.Sprintf("https://github.com/%s/pull/%d", b.Repo, n), Forge: "github", Host: "github.com", FixPRs: []wsFixPR{fp},
 		Prompt: fmt.Sprintf("Rework your PR %s#%d (head %s) so it can merge: %s. Push to the same branch; do not open a new PR.", b.Repo, n, short(pr.Head.SHA), fb.Why)}
 	if !s.takeIdle(t) {
-		_, _ = h.store.db.Exec(`UPDATE contrib_tasks SET state = 'declined' WHERE task_id = ?`, id)
+		_, _ = h.store.db.Exec(`UPDATE contrib_tasks SET state = 'declined', conflict_head = '' WHERE task_id = ?`, id)
 		b.Retries--
-		if fb.Why == "conflict" {
-			b.ConflictRounds--
-		}
 		return true // it took other work meanwhile; the next tick tries again
 	}
 	if s.send(*t) != nil {

@@ -567,6 +567,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if g.roles.headLags(b.ID, pr.Head.SHA) {
 		return candidate{}, false // GitHub has not caught up with our push yet
 	}
+	if g.contrib != nil && g.store.ConflictPushed(b.ID, pr.Number, pr.Head.SHA) {
+		b.ConflictRounds++
+	}
 	if pr.Head.SHA != b.HeadSHA {
 		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
 		if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
