@@ -4289,6 +4289,111 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 	}
 }
 
+func TestMalformedNoChangeReportGetsOneRetry(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	agent := filepath.Join(t.TempDir(), "worker.sh")
+	script := `#!/bin/sh
+p=$(cat)
+printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
+case "$p" in
+*"previous response was a malformed no-change report"*)
+  echo "implemented change" >> README.md
+  echo '{"summary":"Implemented the requested change."}'
+  ;;
+*)
+  echo '{"summary":"## Inline reply from the notification\n\nRemoves stale retry logic."}'
+  ;;
+esac
+`
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{agent}
+
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Stage == StNeedsHuman || b.Decisions != 0 {
+		t.Fatalf("malformed report was sent to the decider: %+v", b)
+	}
+
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if pr := r.fk.onlyPR(); pr == nil || b.PR == 0 || b.Decisions != 0 {
+		t.Fatalf("corrective retry did not publish without a ruling: bead=%+v pr=%+v", b, pr)
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompts), "previous response was a malformed no-change report") {
+		t.Fatalf("retry prompt did not require a change or structured reason:\n%s", prompts)
+	}
+	if got := strings.Count(string(prompts), "=====\n"); got != 2 {
+		t.Fatalf("worker got %d prompts, want exactly one retry (2 total):\n%s", got, prompts)
+	}
+}
+
+func TestMalformedFixNoChangeGetsOneRetry(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.checks[pr.Head.SHA] = "failure"
+	baseSHA := pr.Head.SHA
+	agent := filepath.Join(t.TempDir(), "worker.sh")
+	script := `#!/bin/sh
+p=$(cat)
+printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
+case "$p" in
+*"previous response was a malformed no-change report"*)
+  echo "implemented fix" >> README.md
+  echo '{"summary":"Implemented the requested fix."}'
+  ;;
+*)
+  echo '{"summary":"Puts four real documents on trial."}'
+  ;;
+esac
+`
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{agent}
+	b := r.bead(t, 7)
+	b.BackoffUntil, b.CIHandledSHA = 0, "none"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Stage == StNeedsHuman || b.Decisions != 0 {
+		t.Fatalf("malformed fix report was sent to the decider: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Decisions != 0 || b.HeadSHA == baseSHA {
+		t.Fatalf("fix retry did not publish without a ruling: bead=%+v pr=%+v", b, r.fk.onlyPR())
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(prompts), "=====\n"); got != 3 || !strings.Contains(string(prompts), "previous response was a malformed no-change report") {
+		t.Fatalf("fix retry prompt was not bounded and explicit (got %d):\n%s", got, prompts)
+	}
+}
+
 // a successful fix push clears an earlier no-change from the bead
 func TestFixPushClearsNoChange(t *testing.T) {
 	r := newRig(t, "auto-merge")

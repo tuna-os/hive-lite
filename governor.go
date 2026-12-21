@@ -485,12 +485,17 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.Stage = StActionable // PR gone (closed/deleted branch): start over
 			b.PR, b.HeadSHA = 0, ""
 		}
-		// "No change" is the agent saying it does not know what is wanted or
-		// thinks it cannot be done: a ruling helps; a blind retry rarely does.
+		malformedReport := b.Retries > 0 && malformedNoChange(b.LastError)
+		if malformedReport && malformedNoChangeRetryUsed(b.LastError) {
+			g.escalate(ctx, b, "the worker returned a malformed no-change report after its one retry: "+b.LastError)
+			return candidate{}, false
+		}
+		// "No change" normally needs a ruling, but a PR-description-shaped
+		// response gets one bounded retry before it can reach the decider.
 		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
 			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports the issue is already satisfied on the default branch and made no change: "+b.LastError)
 		}
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
 			if b.Direction != "" {
 				// already ruled on, and the worker still has nothing to do: a
 				// further ruling would only loop; only a person can go on
@@ -501,7 +506,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				return g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError)
 			}
 		}
-		if b.Retries >= gc.MaxRetries {
+		if b.Retries >= gc.MaxRetries && !malformedReport {
 			return g.park(ctx, b, is, pr, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError)
 		}
 		if load == "drain" {
@@ -527,19 +532,25 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false // in the merge queue at this head: GitHub merges it
 	}
 	fix := func(fb *Feedback) (candidate, bool) {
+		malformedReport := b.Retries > 0 && malformedNoChange(b.LastError)
+		if malformedReport && malformedNoChangeRetryUsed(b.LastError) {
+			g.escalate(ctx, b, "the fix worker returned a malformed no-change report after its one retry: "+b.LastError)
+			return candidate{}, false
+		}
 		// A fix round that changed nothing says why: the decider rules on
-		// that instead of the worker being re-dispatched blindly.
+		// that instead of the worker being re-dispatched blindly. PR-body-
+		// shaped reports are the exception: they get one bounded retry.
 		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
 			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
 		}
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
 			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
 			return g.park(ctx, b, is, pr, why)
 		}
-		if b.Retries >= gc.MaxRetries {
+		if b.Retries >= gc.MaxRetries && !malformedReport {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
@@ -2134,8 +2145,18 @@ func rank(cands []candidate, since map[string]int64) {
 // A worker that made no change because the head already satisfies the task
 // says so (already_done). That is a claim to verify, not a stuck worker.
 const (
-	alreadyDoneMark = "the agent reports the change is already present"
-	alreadyDoneWhy  = "WORKER CLAIM TO VERIFY (not evidence): verify it in the code at the PR head or the default branch, then CLOSE_ISSUE (no PR) or MERGE (green CI and review at the head), or DIRECT if the claim is wrong. "
+	alreadyDoneMark            = "the agent reports the change is already present"
+	alreadyDoneWhy             = "WORKER CLAIM TO VERIFY (not evidence): verify it in the code at the PR head or the default branch, then CLOSE_ISSUE (no PR) or MERGE (green CI and review at the head), or DIRECT if the claim is wrong. "
+	malformedNoChangeMark      = "malformed no-change report"
+	malformedNoChangeRetryMark = "malformed no-change retry used"
 )
 
 func alreadyDone(b *Bead) bool { return strings.Contains(b.LastError, alreadyDoneMark) }
+
+func malformedNoChange(lastError string) bool {
+	return strings.Contains(lastError, malformedNoChangeMark)
+}
+
+func malformedNoChangeRetryUsed(lastError string) bool {
+	return strings.Contains(lastError, malformedNoChangeRetryMark)
+}

@@ -37,6 +37,8 @@ var workerSchema = json.RawMessage(`{
   }
 }`)
 
+var noChangePRBodyRE = regexp.MustCompile(`(?i)^(?:#{2,}\s|(?:feat|fix|docs|refactor|test|chore|perf|build|ci)(?:\([^)]*\))?:\s|(?:one slice of #\d+\b|adds?\b|fixes?\b|puts?\b|removes?\b|updates?\b|changes?\b|implements?\b|introduces?\b|refactors?\b|improves?\b))`)
+
 var reviewerSchema = json.RawMessage(`{
   "type": "object",
   "required": ["verdict", "summary"],
@@ -743,6 +745,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				res.Err = fmt.Errorf("%w; the agent said: %s", res.Err, trunc(ans.Summary, 1500))
 				if ans.AlreadyDone {
 					res.Err = fmt.Errorf("%w; %s", res.Err, alreadyDoneMark)
+				} else if malformedNoChangeSummary(ans.Summary) {
+					res.Err = fmt.Errorf("%w; %s", res.Err, malformedNoChangeMark)
+					if malformedNoChange(b.LastError) {
+						res.Err = fmt.Errorf("%w; %s", res.Err, malformedNoChangeRetryMark)
+					}
 				}
 			}
 		}
@@ -776,6 +783,17 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 // metadataFixable: feedback a rewritten PR description can satisfy (not CI or conflicts).
 func metadataFixable(why string) bool {
 	return why == "review" || why == "decision" || why == "human"
+}
+
+func malformedNoChangeSummary(summary string) bool {
+	summary = strings.TrimSpace(summary)
+	lower := strings.ToLower(summary)
+	for _, claim := range []string{"already", "cannot", "can't", "can not", "unable", "blocked", "not possible", "couldn't"} {
+		if strings.Contains(lower, claim) {
+			return false
+		}
+	}
+	return noChangePRBodyRE.MatchString(summary)
 }
 
 func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) error {
@@ -888,6 +906,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	var s strings.Builder
 	fmt.Fprintf(&s, wfRules(r.cfg, workerRules), b.Repo)
 	s.WriteString(r.envNote())
+	if malformedNoChange(b.LastError) {
+		s.WriteString("\n## Required correction\nYour previous response was a malformed no-change report: it read like a PR description rather than why you made no edit. This is the one bounded retry. Make the requested edit and report what changed, or give a structured reason that the work is already done or blocked/cannot be done. Do not return another PR description without changing the workspace.\n")
+	}
 	if f := facts(r.cfg, dir); f != "" {
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
 	}
