@@ -2,6 +2,7 @@ package agentstep
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -143,6 +144,68 @@ func TestCodexBackendCommandAndParse(t *testing.T) {
 	out = Backends["codex"].Parse(spec, sandbox.Result{ExitCode: 2}, read)
 	if out.Status != api.StepBackendError || !strings.Contains(out.Reason, "exited 2") {
 		t.Fatalf("Parse silent failure = %+v", out)
+	}
+}
+
+func TestCodexCommandResume(t *testing.T) {
+	const flags = " --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox"
+	const id = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+	for _, tc := range []struct {
+		name string
+		spec Spec
+		want string
+	}{
+		{"fresh", Spec{}, "codex exec" + flags + " --output-last-message 'a.txt' - < 'p.md'"},
+		{"fresh with a model", Spec{Model: "o3"}, "codex exec" + flags + " --model 'o3' --output-last-message 'a.txt' - < 'p.md'"},
+		{"resume", Spec{ResumeID: id}, "codex exec resume '" + id + "'" + flags + " --output-last-message 'a.txt' - < 'p.md'"},
+		{"resume with a model", Spec{ResumeID: id, Model: "o3"}, "codex exec resume '" + id + "'" + flags + " --model 'o3' --output-last-message 'a.txt' - < 'p.md'"},
+		{"resume id is quoted", Spec{ResumeID: "a'; id"}, `codex exec resume 'a'\''; id'` + flags + " --output-last-message 'a.txt' - < 'p.md'"},
+	} {
+		tc.spec.PromptRel, tc.spec.AnswerRel = "p.md", "a.txt"
+		cmd, err := Backends["codex"].Command(tc.spec)
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if want := []string{"sh", "-lc", tc.want}; !slices.Equal(cmd, want) {
+			t.Errorf("%s:\n got %q\nwant %q", tc.name, cmd, want)
+		}
+	}
+	// "--last" would resume whichever session is newest, not the one named.
+	var reqErr *RequestError
+	if _, err := Backends["codex"].Command(Spec{ResumeID: "--last"}); !errors.As(err, &reqErr) {
+		t.Errorf("flag as resume id: %v", err)
+	}
+	var unsupported *UnsupportedError
+	for name, spec := range map[string]Spec{
+		"claude":  {ResumeID: id},
+		"process": {ResumeID: id, Command: []string{"x"}},
+	} {
+		if _, err := Backends[name].Command(spec); !errors.As(err, &unsupported) {
+			t.Errorf("%s with a resume id: %v", name, err)
+		}
+	}
+}
+
+func TestCodexParseSessionID(t *testing.T) {
+	const started = `{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}`
+	const answer = `{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"{\"ok\":true}"}}`
+	const completed = `{"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"output_tokens":3}}`
+	for _, tc := range []struct {
+		name   string
+		stdout []string
+		exit   int
+		want   string
+	}{
+		{"answered", []string{started, `{"type":"turn.started"}`, answer, completed}, 0, "0199a213-81c0-7800-8aa1-bbab2a035a53"},
+		{"failed turn", []string{started, `{"type":"error","message":"quota"}`}, 1, "0199a213-81c0-7800-8aa1-bbab2a035a53"},
+		{"no thread event", []string{answer, completed}, 0, ""},
+		{"thread_id on another event", []string{`{"type":"turn.started","thread_id":"other"}`, answer}, 0, ""},
+	} {
+		out := Backends["codex"].Parse(Spec{}, sandbox.Result{Stdout: strings.Join(tc.stdout, "\n"), ExitCode: tc.exit}, nil)
+		if out.SessionID != tc.want {
+			t.Errorf("%s: SessionID = %q, want %q", tc.name, out.SessionID, tc.want)
+		}
 	}
 }
 
