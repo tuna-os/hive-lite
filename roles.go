@@ -1438,7 +1438,8 @@ var (
 		regexp.MustCompile(`(?i)\b(?:needs?|need|awaiting|for)\s+(?:the\s+)?(?:maintainer|owner)s?(?:['’]s)?\s+(?:approval|decision|call|input)\b`),
 		regexp.MustCompile(`(?i)\bon\s+(?:the\s+)?(?:maintainer|owner)s?['’]s?\s+behalf\b`),
 	}
-	botMaintainerMentionRE = regexp.MustCompile(`(?i)\b(?:maintainers?|owners?)\b`)
+	botMaintainerMentionRE      = regexp.MustCompile(`(?i)\b(?:maintainers?|owners?)\b`)
+	botMaintainerContinuationRE = regexp.MustCompile(`(?i)\b(?:who|whom|that|they|he|she)\b`)
 )
 
 // creditsBot reports whether a claim about a bot account's comment says the
@@ -1455,15 +1456,15 @@ func botMaintainerClaim(claim string) string {
 		matches := re.FindAllStringIndex(claim, -1)
 		for j := len(matches) - 1; j >= 0; j-- {
 			start, end := matches[j][0], matches[j][1]
-			// A recipient phrase followed by a comma may continue by
-			// attributing an action back to that recipient. Keep its actor
-			// visible so the fail-closed mention check rejects the claim.
+			// A recipient phrase may be followed by a continuation attributing
+			// an action back to that recipient. Keep its actor visible so the
+			// fail-closed mention check rejects the claim.
 			if i != len(botMaintainerOKRE)-1 {
 				tail := claim[end:]
 				if clauseEnd := strings.IndexAny(tail, ".!?;\n"); clauseEnd >= 0 {
 					tail = tail[:clauseEnd]
 				}
-				if strings.Contains(tail, ",") {
+				if strings.Contains(tail, ",") || botMaintainerContinuationRE.MatchString(tail) {
 					continue
 				}
 			}
