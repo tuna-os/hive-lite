@@ -1,6 +1,7 @@
-# hive-lite@reef on karnataka, beside the reef hive. Starts in advisory mode: it only
-# comments a proposed diff on issues a maintainer labels hive-lite/actionable.
-# Labels are namespaced so they never interact with the school/reef hives.
+# hive-lite@reef on karnataka, beside the reef hive. It works issues that carry
+# hive-lite/actionable (a maintainer's label), and runs in auto-merge mode (see [governor]).
+# [intake] actionable_label is pinned to the same label, so the namespace stays isolated from
+# the full hive's stage/010-actionable. Per-repo PR/queue caps and feed-skip.txt still apply.
 
 data_dir = "/var/home/james/.local/share/hive-lite/reef"
 listen   = "127.0.0.1:3109"
@@ -36,6 +37,9 @@ poll_interval_sec = 120          # opt-in labels: polls are ETag 304s, free
 app_id = 5546574
 installation_id = 177007234
 key_file = "/var/home/james/.config/hive-lite/reef/gh-app-key.pem"
+
+[intake]
+actionable_label = "hive-lite/actionable"   # same as [labels] actionable: no second label to poll
 
 [labels]
 actionable  = "hive-lite/actionable"

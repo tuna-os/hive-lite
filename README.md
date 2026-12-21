@@ -14,7 +14,7 @@ code; rounded boxes are LLM agents, each run in a sandbox with no forge access.
 flowchart TD
     subgraph intake [Intake: the top of the funnel]
         SCAN(["scanner agent<br/>finds work in a repo"]) --> NEW[new issue]
-        TRIAGE(["triager agent"]) -->|ACTIONABLE| LBL[label hive-lite/actionable]
+        TRIAGE(["triager agent"]) -->|ACTIONABLE| LBL[label intake.actionable_label]
         NEW --> TRIAGE
     end
     LBL --> A["010 actionable<br/>admission: per-repo PR and queue caps"]
@@ -81,7 +81,7 @@ flowchart LR
 The stages as text:
 
 ```
-issue labelled hive-lite/actionable
+issue labelled [labels] actionable or [intake] actionable_label
   → governor claims it (SQLite)                          010 → 020
   → worker runs in a sandbox, daemon pushes + opens PR   → 030
   → forge CI runs
@@ -274,7 +274,7 @@ one of four verdicts:
 
 | Verdict | What hive-lite does |
 |---|---|
-| ACTIONABLE | Puts a "Done when" a reviewer can check in the issue's one status comment (an edit notifies nobody), and labels the issue `stage/010-actionable`, which the feeder picks up. A good but vague issue gets a sharpened done-when. |
+| ACTIONABLE | Puts a "Done when" a reviewer can check in the issue's one status comment (an edit notifies nobody), and labels the issue with `[intake] actionable_label` (default `stage/010-actionable`). The feeder picks up an issue that carries either that label or `[labels] actionable` (once, when it carries both). A good but vague issue gets a sharpened done-when. |
 | NEEDS_DECISION | Comments the question, its options and a recommendation, and labels the issue `stage/045-needs-decision`. Only for a step that is the owner's under the decider's (a)-(g) test, or an operator's hands. It asks only once. When someone answers, the issue is triaged again. |
 | CLOSE | Posts one close comment with the reason and evidence, then closes, but only on evidence that hive-lite checks, the same check as a decider's close. |
 | SKIP | Writes nothing on GitHub. Used for trackers, epics and discussions. |

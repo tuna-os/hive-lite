@@ -6017,6 +6017,30 @@ func TestPaCInfraFailureRetestsOncePerHead(t *testing.T) {
 	})
 }
 
+// ActionableIssues must return an issue labelled only by intake
+// (intake.actionable_label), and an issue with both labels once.
+func TestActionableIssuesAcceptsIntakeLabel(t *testing.T) {
+	r := newRig(t, "pr-hold")
+	r.fk.issues[1] = &Issue{Number: 1, Title: "intake only", Labels: []Label{{Name: r.a.cfg.Intake.Actionable}}}
+	r.fk.issues[2] = &Issue{Number: 2, Title: "feeder only", Labels: []Label{{Name: r.a.cfg.Labels.Actionable}}}
+	r.fk.issues[3] = &Issue{Number: 3, Title: "both", Labels: []Label{{Name: r.a.cfg.Labels.Actionable}, {Name: r.a.cfg.Intake.Actionable}}}
+	r.fk.issues[4] = &Issue{Number: 4, Title: "neither"}
+	if r.a.cfg.Intake.Actionable == r.a.cfg.Labels.Actionable {
+		t.Fatal("test needs two different labels")
+	}
+	got, err := r.a.forge.ActionableIssues(context.Background(), "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := map[int]int{}
+	for _, i := range got {
+		n[i.Number]++
+	}
+	if len(n) != 3 || n[1] != 1 || n[2] != 1 || n[3] != 1 {
+		t.Fatalf("got %v, want 1,2,3 once each", n)
+	}
+}
+
 // A long cooldown parks an agent that may still work (agy-gemini, 2026-12-20:
 // a 140h limit, yet runs kept succeeding). A cooled agent whose probe
 // succeeds becomes ready; one whose probe hits the limit stays cooling.

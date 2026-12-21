@@ -140,16 +140,30 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 	return err
 }
 
+// ActionableIssues returns open issues that carry labels.actionable or
+// intake.actionable_label (what triage sets), each once.
 func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, error) {
-	var is []Issue
-	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues?state=open&per_page=100&labels=%s", repo, url.QueryEscape(f.cfg.Labels.Actionable)), nil, &is)
+	names := []string{f.cfg.Labels.Actionable}
+	if l := f.cfg.Intake.Actionable; l != "" && l != names[0] {
+		names = append(names, l)
+	}
 	var out []Issue
-	for _, i := range is {
-		if i.PullRequest == nil {
-			out = append(out, i)
+	seen := map[int]bool{}
+	var firstErr error
+	for _, name := range names {
+		var is []Issue
+		err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues?state=open&per_page=100&labels=%s", repo, url.QueryEscape(name)), nil, &is)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		for _, i := range is {
+			if i.PullRequest == nil && !seen[i.Number] {
+				seen[i.Number] = true
+				out = append(out, i)
+			}
 		}
 	}
-	return out, err
+	return out, firstErr
 }
 
 // OpenPRs returns hive-lite's open PRs keyed by issue number, and every
