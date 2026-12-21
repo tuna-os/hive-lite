@@ -731,7 +731,7 @@ func pacNeverRan(c CheckRun, pac pacConf) bool {
 		return false
 	}
 	text := c.Output.Title + "\n" + c.Output.Summary
-	if !pacNoStepRE.MatchString(text) || pacStepRE.MatchString(text) {
+	if !pacNoStepRE.MatchString(text) || pacStepRE.MatchString(text+"\n"+c.Output.Text) {
 		return false
 	}
 	// A timeout/cancellation conclusion is not evidence that no step started.

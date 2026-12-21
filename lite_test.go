@@ -5898,6 +5898,14 @@ func TestPaCNeverRanClassificationAndNotes(t *testing.T) {
 	if pacNeverRan(mk("cancelled", "", "TaskRun cancelled after the build step started"), pacConf{Prefix: defaultPaCPrefix}) {
 		t.Fatal("a run cancelled after a step started never ran")
 	}
+	withLogTail := mk("timed_out", "Failed", "PipelineRunTimeout; no pod was created and no step ever started")
+	withLogTail.Output.Text = "step-test\nexit code 1"
+	if pacNeverRan(withLogTail, pacConf{Prefix: defaultPaCPrefix}) {
+		t.Fatal("a run with started-step evidence in its log tail never ran")
+	}
+	if n := notPassedNote([]CheckRun{withLogTail}, pacConf{Prefix: defaultPaCPrefix}); strings.Contains(n, "never ran") {
+		t.Fatalf("a run with started-step evidence was labelled never ran: %s", n)
+	}
 	if pacNeverRan(mk("failure", "Failed", "tests failed"), pacConf{Prefix: defaultPaCPrefix}) {
 		t.Fatal("plain failure")
 	}
