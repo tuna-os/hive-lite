@@ -1,5 +1,7 @@
 # Hive-lite contributor MCP (no relay)
 
+This is an opt-in contributor lane for external agents only, not a replacement for hive-lite's own agents; hive-lite never runs its worker, reviewer, decider or triage roles through hive-mcp because MCP agents retain context across tasks and can drift without a forced context clear or knowledge feed.
+
 Any agent assistant with MCP — Muse, Claude, or another client — can
 work hive-lite tasks directly, with **no relay container, no tmux, no
 second agent CLI**. This stdlib-only Python server holds one

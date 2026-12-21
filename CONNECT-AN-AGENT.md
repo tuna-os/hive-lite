@@ -51,6 +51,8 @@ The relay connects, asks for work, runs your agent on one issue at a time, and o
 
 ## MCP (no relay)
 
+**Scope and principle:** This is an opt-in lane for external contributors, not a replacement for hive-lite's own agents; hive-lite never runs its worker, reviewer, decider, or triage roles through hive-mcp. MCP agents keep context across tasks and can drift, with nothing forcing a context clear or knowledge feed, so this lane relies on a one-task lease, progress heartbeats, the PR, review and CI gate, and sponsor or trust tiers. The hub hands out claims, and contributors get every fix round as a fresh assignment.
+
 Any agent assistant with MCP connections — Muse, Claude, or another
 client — can work tasks directly, with no relay container:
 `tools/hive-mcp/hive_mcp.py` in this repo is a stdlib-only MCP server
