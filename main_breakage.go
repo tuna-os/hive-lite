@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"sort"
@@ -217,7 +218,10 @@ func (g *Governor) parkForMainBreakage(ctx context.Context, b *Bead, is *Issue, 
 		return
 	}
 	if b.Escalated {
-		_ = g.unlabel(ctx, "", b, is)
+		if err := g.unlabel(ctx, "", b, is); err != nil {
+			log.Printf("%s: park for main-wide breakage issue #%d: remove park labels: %v", b.ID, issue, err)
+			return
+		}
 		g.queue(ctx, b, "", false)
 	}
 	b.Stage = StWaiting

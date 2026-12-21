@@ -74,6 +74,7 @@ type fakeGH struct {
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
 	behind                                     int                        // commits the base has that a PR head lacks (compare)
 	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
+	removeLabelFailures                        int                        // DELETE label requests that should fail
 }
 
 func newFake() *fakeGH {
@@ -257,6 +258,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(ls)
 	case len(seg) >= 4 && seg[0] == "issues" && seg[2] == "labels" && r.Method == "DELETE":
+		if f.removeLabelFailures > 0 {
+			f.removeLabelFailures--
+			http.Error(w, `{"message":"temporary label removal failure"}`, http.StatusInternalServerError)
+			return
+		}
 		ls := f.labels(num(1))
 		name, _ := url.PathUnescape(strings.Join(seg[3:], "/")) // the server decodes %2F in a label name
 		var keep []Label
