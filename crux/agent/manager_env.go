@@ -155,16 +155,38 @@ func (m *Manager) secretEnvTmuxArgs(agent *AgentProcess) [][]string {
 func (m *Manager) buildEnvPrefix(agent *AgentProcess) string {
 	pairs := m.agentEnvPairs(agent)
 	var parts []string
+	piHeapLimitEnabled := m.piMaxOldSpaceSizeMiB > 0 && effectiveBackend(agent) == "pi"
+	heapLimitOption := ""
+	if piHeapLimitEnabled {
+		heapLimitOption = fmt.Sprintf("--max-old-space-size=%d", m.piMaxOldSpaceSizeMiB)
+	}
+	nodeOptionsSet := false
 	for _, p := range pairs {
 		if p.Secret {
 			continue
 		}
+		if piHeapLimitEnabled && p.Key == "NODE_OPTIONS" {
+			parts = append(parts, shellEnvVar(p.Key, appendNodeOption(p.Value, heapLimitOption)))
+			nodeOptionsSet = true
+			continue
+		}
 		parts = append(parts, shellEnvVar(p.Key, p.Value))
+	}
+	if piHeapLimitEnabled && !nodeOptionsSet {
+		parts = append(parts, shellEnvVar("NODE_OPTIONS", appendNodeOption(os.Getenv("NODE_OPTIONS"), heapLimitOption)))
 	}
 	if len(parts) == 0 {
 		return ""
 	}
 	return strings.Join(parts, " ") + " "
+}
+
+func appendNodeOption(options, option string) string {
+	options = strings.TrimSpace(options)
+	if options == "" {
+		return option
+	}
+	return options + " " + option
 }
 
 // embeddedTokenRe matches git remote URLs with embedded credentials:

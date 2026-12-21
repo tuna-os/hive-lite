@@ -49,18 +49,29 @@ RUN npm install -g --no-fund --no-audit \
         @github/copilot@1.0.129 \
     && npm cache clean --force
 
-# Antigravity (agy) and opencode, at the versions on the host, checksummed.
+# Antigravity (agy), opencode and jcode, at pinned, checksummed versions.
 # hive-lite runs them through crux's process backend (see README, Inference).
 ARG AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/linux-x64/cli_linux_x64.tar.gz
 ARG AGY_SHA256=fa87f972d284c69cc2dad2ed3f080c7a3ef2293ab49798ac6f338acd7db8b4c6
 ARG OPENCODE_URL=https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz
 ARG OPENCODE_SHA256=44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def
+ARG JCODE_URL=https://registry.npmjs.org/@1jehuang/jcode-linux-x64/-/jcode-linux-x64-1.2.0.tgz
+ARG JCODE_SHA256=f649413fd0650e09ad00b40774fea60f1d7cc23e74a548639003451557012e64
 RUN set -e; t=$(mktemp -d); \
     curl -fsSL "$AGY_URL" -o $t/agy.tgz; echo "$AGY_SHA256  $t/agy.tgz" | sha256sum -c -; \
     tar xzf $t/agy.tgz -C $t; install -m 0755 $t/antigravity /usr/local/bin/agy; \
     curl -fsSL "$OPENCODE_URL" -o $t/oc.tgz; echo "$OPENCODE_SHA256  $t/oc.tgz" | sha256sum -c -; \
     tar xzf $t/oc.tgz -C $t; install -m 0755 "$(find $t -type f -name opencode | head -1)" /usr/local/bin/opencode; \
-    rm -rf $t; agy --version; opencode --version
+    curl -fsSL "$JCODE_URL" -o $t/jcode.tgz; echo "$JCODE_SHA256  $t/jcode.tgz" | sha256sum -c -; \
+    tar xzf $t/jcode.tgz -C $t; \
+    install -m 0755 $t/package/bin/jcode /usr/local/bin/jcode; \
+    install -m 0755 $t/package/bin/jcode-linux-x86_64.bin /usr/local/bin/jcode-linux-x86_64.bin; \
+    rm -rf $t; agy --version; opencode --version; jcode --version
+
+# jcode's `run` takes a positional message; process backends provide the
+# prompt on stdin, so this adapter turns that stream into the required argument.
+COPY deploy/jcode-run /usr/local/bin/jcode-run
+RUN chmod 0755 /usr/local/bin/jcode-run
 
 # Kiro (Amazon Ergo and Kiro's Claude models) runs as pi + pi-kiro-api, the
 # path the full hive uses: `pi -e /usr/local/lib/node_modules/pi-kiro-api`.

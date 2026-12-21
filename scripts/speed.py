@@ -16,12 +16,14 @@ For each system and window it reports, over PRs the Apps authored:
   reopened      of those, issues reopened after the merge (closed too early)
   human_touch   merged PRs a person committed to (rescued by hand)
 
-Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--daily]
+Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--daily] [--backlog]
 --daily prints one row per day and system: the trend. Reopens falling and
 human touches staying near zero is hive-lite getting better.
 --split compares the full hive before it with hive-lite after it, the fair
 reading when one ran instead of the other. Without it, both systems are
 counted over the whole window.
+--backlog prints a UTC-dated snapshot of open issues and PRs in tunaOS and
+tuna-desktop.
 """
 import argparse, json, statistics, subprocess, sys
 from datetime import datetime, timedelta, timezone
@@ -99,6 +101,22 @@ def measure(rows, start, end):
             "reopened": reopened, "reopen_rate": round(reopened / closed, 3) if closed else None, "human_touch": touched}
 
 
+def open_backlog(repo):
+    endpoint = f"repos/{repo}/issues?state=open&per_page=100"
+    r = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", endpoint],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        sys.exit("gh api failed: " + r.stderr[:300])
+    pages = json.loads(r.stdout)
+    items = [item for page in pages for item in page]
+    return (
+        sum("pull_request" not in item for item in items),
+        sum("pull_request" in item for item in items),
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     now = datetime.now(timezone.utc)
@@ -107,8 +125,16 @@ def main():
     ap.add_argument("--split")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--daily", action="store_true", help="one row per UTC day, per system: the trend (is quality improving?)")
+    ap.add_argument("--backlog", action="store_true", help="open issue and PR counts for tunaOS and tuna-desktop")
     a = ap.parse_args()
     since, until = ts(a.since if "T" in a.since else a.since + "T00:00:00Z"), ts(a.until if "T" in a.until else a.until + "T00:00:00Z")
+    if a.backlog:
+        print(f"UTC date: {now:%Y-%m-%d}")
+        print(f"{'repository':<20} {'open issues':<12} open PRs")
+        for repo in ("tuna-os/tunaOS", "tuna-os/tuna-desktop"):
+            issues, pull_requests = open_backlog(repo)
+            print(f"{repo:<20} {issues:<12} {pull_requests}")
+        return
     rows, seen = [], set()
     for app in APPS:
         for field in ("created", "closed"):

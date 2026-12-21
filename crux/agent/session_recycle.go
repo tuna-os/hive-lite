@@ -27,31 +27,35 @@ const (
 	sessionRecycleStartupGrace = 5 * time.Minute
 )
 
-// procTreeRSSMB sums VmRSS (MiB) over rootPid and every descendant found
-// under root (a /proc mount). It scans the tree once, so the cost is one
-// readdir plus one small read per process, not one per agent per process.
-// Missing or unreadable entries (a child that exited mid-scan) are skipped.
-func procTreeRSSMB(root string, rootPid int) int {
+// procTreeStats sums resident memory and process CPU ticks for rootPid and
+// every descendant found under root (a /proc mount). Missing or unreadable
+// entries (a child that exited mid-scan) are skipped.
+func procTreeStats(root string, rootPid int) (int, uint64) {
 	if rootPid <= 0 {
-		return 0
+		return 0, 0
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return 0
+		return 0, 0
 	}
 	children := map[int][]int{}
+	rssByPID := map[int]int{}
+	cpuByPID := map[int]uint64{}
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 0 {
 			continue
 		}
-		ppid, ok := procPPID(filepath.Join(root, e.Name(), "stat"))
+		ppid, cpuTicks, ok := procStatStats(filepath.Join(root, e.Name(), "stat"))
 		if !ok {
 			continue
 		}
 		children[ppid] = append(children[ppid], pid)
+		cpuByPID[pid] = cpuTicks
+		rssByPID[pid] = procVmRSSKB(filepath.Join(root, e.Name(), "status"))
 	}
 	totalKB := 0
+	totalCPUTicks := uint64(0)
 	seen := map[int]bool{}
 	stack := []int{rootPid}
 	for len(stack) > 0 {
@@ -61,34 +65,56 @@ func procTreeRSSMB(root string, rootPid int) int {
 			continue
 		}
 		seen[pid] = true
-		totalKB += procVmRSSKB(filepath.Join(root, strconv.Itoa(pid), "status"))
+		totalKB += rssByPID[pid]
+		totalCPUTicks += cpuByPID[pid]
 		stack = append(stack, children[pid]...)
 	}
-	return totalKB / 1024
+	return totalKB / 1024, totalCPUTicks
+}
+
+func procTreeRSSMB(root string, rootPid int) int {
+	rssMB, _ := procTreeStats(root, rootPid)
+	return rssMB
 }
 
 // procPPID parses the parent pid (field 4) out of /proc/<pid>/stat. The
 // comm field is parenthesised and may itself contain spaces or parens, so
 // the fields are taken from after the LAST ')'.
 func procPPID(statPath string) (int, bool) {
+	ppid, _, ok := procStatStats(statPath)
+	return ppid, ok
+}
+
+func procStatStats(statPath string) (int, uint64, bool) {
 	data, err := os.ReadFile(statPath)
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
 	i := bytes.LastIndexByte(data, ')')
 	if i < 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	fields := strings.Fields(string(data[i+1:]))
-	// fields[0] is state, fields[1] is ppid.
+	// fields[0] is state, fields[1] is ppid, fields[11:13] are utime/stime.
 	if len(fields) < 2 {
-		return 0, false
+		return 0, 0, false
 	}
 	ppid, err := strconv.Atoi(fields[1])
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
-	return ppid, true
+	if len(fields) < 13 {
+		return ppid, 0, true
+	}
+	userTicks, err := strconv.ParseUint(fields[11], 10, 64)
+	if err != nil {
+		return ppid, 0, true
+	}
+	systemTicks, err := strconv.ParseUint(fields[12], 10, 64)
+	if err != nil {
+		return ppid, 0, true
+	}
+	return ppid, userTicks + systemTicks, true
 }
 
 // procVmRSSKB reads the VmRSS line of /proc/<pid>/status; 0 when absent
@@ -245,7 +271,8 @@ func (m *Manager) sampleAndRecycleSessions(ctx context.Context, candidates []ses
 		if agent == nil {
 			continue
 		}
-		rssMB := procTreeRSSMB(procRoot, sessionRecyclePanePID(m, agent))
+		panePID := sessionRecyclePanePID(m, agent)
+		rssMB, cpuTicks := procTreeStats(procRoot, panePID)
 
 		m.mu.Lock()
 		agent, ok := m.agents[c.name]
@@ -255,6 +282,25 @@ func (m *Manager) sampleAndRecycleSessions(ctx context.Context, candidates []ses
 		}
 		if rssMB > 0 {
 			agent.SessionRSSMB = rssMB
+			if rssMB > agent.SessionPeakRSSMB {
+				agent.SessionPeakRSSMB = rssMB
+			}
+		}
+		if panePID > 0 {
+			if !agent.lastSessionCPUSampleAt.IsZero() && cpuTicks >= agent.sessionCPUTicks {
+				// /proc stat reports process CPU in USER_HZ ticks. Linux's
+				// process accounting ABI uses 100 ticks per second, making
+				// this ratio percent of one CPU core.
+				elapsed := now.Sub(agent.lastSessionCPUSampleAt).Seconds()
+				if elapsed > 0 {
+					cpuPercent := float64(cpuTicks-agent.sessionCPUTicks) / elapsed
+					if cpuPercent > agent.SessionPeakCPUPercent {
+						agent.SessionPeakCPUPercent = cpuPercent
+					}
+				}
+			}
+			agent.sessionCPUTicks = cpuTicks
+			agent.lastSessionCPUSampleAt = now
 		}
 		in := sessionRecycleInput{
 			Policy:       agent.Config.SessionRecycle.Effective(),

@@ -142,15 +142,17 @@ func (e *Env) stream(ctx context.Context, rt crux.Runtime, name string, interval
 // processRow is the ps projection of a crux.Process: the columns an operator
 // reads at a glance, and the JSON shape --json emits.
 type processRow struct {
-	Name         string     `json:"name"`
-	ID           string     `json:"id"`
-	State        string     `json:"state"`
-	Backend      string     `json:"backend"`
-	Model        string     `json:"model,omitempty"`
-	Paused       bool       `json:"paused"`
-	StartedAt    *time.Time `json:"started_at,omitempty"`
-	LastKick     *time.Time `json:"last_kick,omitempty"`
-	RestartCount int        `json:"restart_count"`
+	Name                  string     `json:"name"`
+	ID                    string     `json:"id"`
+	State                 string     `json:"state"`
+	Backend               string     `json:"backend"`
+	Model                 string     `json:"model,omitempty"`
+	Paused                bool       `json:"paused"`
+	StartedAt             *time.Time `json:"started_at,omitempty"`
+	LastKick              *time.Time `json:"last_kick,omitempty"`
+	RestartCount          int        `json:"restart_count"`
+	SessionPeakRSSMB      int        `json:"session_peak_rss_mb,omitempty"`
+	SessionPeakCPUPercent float64    `json:"session_peak_cpu_percent,omitempty"`
 }
 
 func rowFor(p *crux.Process) processRow {
@@ -163,15 +165,17 @@ func rowFor(p *crux.Process) processRow {
 		model = p.ModelOverride
 	}
 	return processRow{
-		Name:         p.Name,
-		ID:           p.ID,
-		State:        string(p.State),
-		Backend:      backend,
-		Model:        model,
-		Paused:       p.Paused,
-		StartedAt:    p.StartedAt,
-		LastKick:     p.LastKick,
-		RestartCount: p.RestartCount,
+		Name:                  p.Name,
+		ID:                    p.ID,
+		State:                 string(p.State),
+		Backend:               backend,
+		Model:                 model,
+		Paused:                p.Paused,
+		StartedAt:             p.StartedAt,
+		LastKick:              p.LastKick,
+		RestartCount:          p.RestartCount,
+		SessionPeakRSSMB:      p.SessionPeakRSSMB,
+		SessionPeakCPUPercent: p.SessionPeakCPUPercent,
 	}
 }
 
@@ -200,15 +204,16 @@ func (e *Env) cmdPS(rt crux.Runtime, args []string) int {
 // printPS writes the ps table; it is shared with remote mode.
 func (e *Env) printPS(rows []processRow) int {
 	tw := tabwriter.NewWriter(e.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tID\tSTATE\tBACKEND\tMODEL\tUPTIME\tLAST KICK\tRESTARTS")
+	fmt.Fprintln(tw, "NAME\tID\tSTATE\tBACKEND\tMODEL\tUPTIME\tLAST KICK\tRESTARTS\tPEAK RSS\tPEAK CPU")
 	now := time.Now()
 	for _, r := range rows {
 		state := r.State
 		if r.Paused {
 			state += " (paused)"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n",
-			r.Name, r.ID, state, r.Backend, orDash(r.Model), since(now, r.StartedAt), since(now, r.LastKick), r.RestartCount)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d MiB\t%.1f%%\n",
+			r.Name, r.ID, state, r.Backend, orDash(r.Model), since(now, r.StartedAt), since(now, r.LastKick),
+			r.RestartCount, r.SessionPeakRSSMB, r.SessionPeakCPUPercent)
 	}
 	if err := tw.Flush(); err != nil {
 		fmt.Fprintln(e.Stderr, "crux:", err)

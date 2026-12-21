@@ -91,6 +91,23 @@ While a foreground `crux run` is up it serves a control socket in the work
 dir, and `ps`, `logs`, `kick` and `stop` talk to it so they see the live
 runtime; `--local` builds a fresh one instead.
 
+## Host session tuning
+
+The in-process manager accepts two optional host environment settings:
+`HIVE_MAX_CONCURRENT_SESSIONS` refuses new CLI starts once that many sessions
+are running, and `HIVE_PI_MAX_OLD_SPACE_SIZE_MIB` sets
+`NODE_OPTIONS=--max-old-space-size=<MiB>` for pi lanes. The heap cap applies
+to every Node process that agent starts, including npm builds and tests, not
+only pi. Empty or zero values leave the defaults unchanged. These settings
+apply to runs managed by the in-process `crux/agent` manager; hive-lite's own
+agent runs use `crux/agentstep` and are not affected.
+
+The manager samples each session's process-tree RSS and CPU percentage
+(percent of one core) from `/proc`. Current-session peaks are visible in
+`crux ps` and `crux ps --json` (also `GET /v1/agents`); the manager logs the
+finished session's peaks and age before relaunch and on stop, so the numbers
+remain collectable after the live snapshot resets.
+
 ## Serve the runtime
 
 ```sh
