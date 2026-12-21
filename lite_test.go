@@ -2761,11 +2761,43 @@ Close this audit as done; ok; 5" screen.`, User: User{"owner"}, AuthorAssociatio
 		{"issuecomment-9104", "the maintainer's approval for the hive", false},
 		{"issuecomment-9104", "the owner's decision about the bot", false},
 		{"issuecomment-9104", "hive-lite's bot asked the maintainer, who approved X", false},
+		{"issuecomment-9104", "An agent's comment: hive-lite ruled on the maintainer's behalf, who approved X", false},
+		{"issuecomment-9104", "An agent's comment: hive-lite ruled on the maintainer's behalf, and they approved X", false},
 		{"issuecomment-9003", "the owner decided X", false},
 		{"issuecomment-9104", `An agent's comment: "ruled, on the maintainer's behalf"`, true},
 		{"issuecomment-9104", `An agent's comment: "ruled, on the maintainer's behalf" but the maintainer approved X`, false},
 		{"issuecomment-9105", "hive-lite's earlier decision asked for maintainer approval", true},
 		{"issuecomment-9105", "hive-lite's earlier decision asked for maintainer approval, which the maintainer gave", false},
+		{"issuecomment-9104", "An agent's comment: the decider escalated this to the owner", true},
+		{"issuecomment-9104", "An agent's comment: the decider escalated this to the owner, who approved X", false},
+		{"issuecomment-9104", "An agent's comment: the decider escalated this to the owner who approved X", false},
+		{"issuecomment-9104", "An agent's comment: the PR was approved by the reviewer quorum", true},
+		{"issuecomment-9105", "An agent's comment: hive-lite asked the maintainer to approve X, which they did", false},
+		{"issuecomment-9105", "An agent's comment: hive-lite asked the maintainer to approve X and they did", false},
+		{"issuecomment-9105", "An agent's comment: hive-lite asked the maintainer to approve X. They did.", false},
+		{"issuecomment-9104", "An agent's comment: the bot documented the owner's next step", false},
+		{"issuecomment-9105", "An agent's comment: hive-lite asked the maintainer to approve the merge", true},
+		{"issuecomment-9104", "An agent's comment: this PR has owner approval", false},
+		{"issuecomment-9104", "An agent's comment: the owner gave the go-ahead", false},
+		{"issuecomment-9104", "An agent's comment: the owner approved the merge", false},
+		{"issuecomment-9104", "An agent's comment: the maintainer wrote the ruling", false},
+		{"issuecomment-9104", "An agent's comment: the owner was the one who approved the merge", false},
+		{"issuecomment-9104", "An agent's comment: the approval came from the owner", false},
+		{"issuecomment-9104", "An agent's comment: the owner has approved the merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner also approved the merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner signed off on merging", false},
+		{"issuecomment-9104", "An agent's comment: the owner confirmed the merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner, after the team reviewed the plan and checked all evidence, finally approved the merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner chose option B", false},
+		{"issuecomment-9104", "An agent's comment: the owner's call was to merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner wants this merged", false},
+		{"issuecomment-9104", "An agent's comment: the owner okayed the merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner agreed to merge", false},
+		{"issuecomment-9104", "An agent's comment: the owner is ok to ship", false},
+		{"issuecomment-9104", "An agent's comment: the owner ruled this out", false},
+		{"issuecomment-9104", "An agent's comment: maintainer says close it", false},
+		{"issuecomment-9104", "An agent's comment: the maintainer replied yes", false},
+		{"issuecomment-9104", "An agent's comment: owner: approved", false},
 	} {
 		d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: tc.ref, Claim: tc.claim}}}
 		err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
@@ -2775,6 +2807,13 @@ Close this audit as done; ok; 5" screen.`, User: User{"owner"}, AuthorAssociatio
 		if strings.Contains(tc.claim, "ship the exporters") && (err == nil || !strings.Contains(err.Error(), fmt.Sprintf("claim %q", tc.claim))) {
 			t.Errorf("%s %q: rejection does not include the claim: %v", tc.ref, tc.claim, err)
 		}
+	}
+	d := &Decision{Decision: "CLOSE_ISSUE", Evidence: []Evidence{{Kind: "comment", Ref: "issuecomment-9104", Claim: "An agent's comment: the owner approved the merge"}}}
+	err := r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
+	if err == nil || !strings.Contains(err.Error(), "owner approved") || !strings.Contains(err.Error(), "maintainer's approval or decision") {
+		t.Errorf("bot-comment rejection should identify the offending wording: %v", err)
+	} else if note := rejectedNote(err.Error()); !strings.Contains(note, "owner approved") || strings.Contains(note, "the claim says a maintainer wrote it") {
+		t.Errorf("rejection note should preserve the wording without the generic authorship error: %q", note)
 	}
 }
 
