@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,10 +74,13 @@ func dial(t *testing.T, url, token string) (*websocket.Conn, wsMsg) {
 	return c, next(t, c)
 }
 
+// next returns the next message that is not a ping, within 30 seconds. The
+// deadline is set once: the server pings every contribHeartbeat, also 30
+// seconds, so a deadline set again after each ping would let the wait run on.
 func next(t *testing.T, c *websocket.Conn) wsMsg {
 	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
 	for {
-		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 		var m wsMsg
 		if err := c.ReadJSON(&m); err != nil {
 			t.Fatalf("read: %v", err)
@@ -84,6 +88,50 @@ func next(t *testing.T, c *websocket.Conn) wsMsg {
 		if m.Type != "ping" {
 			return m
 		}
+	}
+}
+
+// deadlineConn records each read deadline set on a client connection.
+type deadlineConn struct {
+	net.Conn
+	waits []time.Duration
+}
+
+func (d *deadlineConn) SetReadDeadline(at time.Time) error {
+	d.waits = append(d.waits, time.Until(at))
+	return d.Conn.SetReadDeadline(at)
+}
+
+// next allows 30 seconds in all: a ping on the way does not start it again.
+func TestContributeNextDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.WriteJSON(wsMsg{Type: "ping"})
+		_ = c.WriteJSON(wsMsg{Type: "auth_ok"})
+		_, _, _ = c.ReadMessage() // hold the connection until the client goes
+	}))
+	t.Cleanup(srv.Close)
+	var rec *deadlineConn
+	d := websocket.Dialer{NetDial: func(network, addr string) (net.Conn, error) {
+		nc, err := net.Dial(network, addr)
+		rec = &deadlineConn{Conn: nc}
+		return rec, err
+	}}
+	c, _, err := d.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	rec.waits = nil // drop what the handshake set
+	if m := next(t, c); m.Type != "auth_ok" {
+		t.Fatalf("want auth_ok, got %+v", m)
+	}
+	if len(rec.waits) != 1 || rec.waits[0] <= 25*time.Second || rec.waits[0] > 30*time.Second {
+		t.Fatalf("read deadlines %v, want one of 30s", rec.waits)
 	}
 }
 
