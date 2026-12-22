@@ -176,3 +176,123 @@ func TestRuledDraftKeepsItsIssueOpenWhenTheGateReadiesIt(t *testing.T) {
 		t.Fatalf("merged=%v body=%q", pr.Merged, pr.Body)
 	}
 }
+
+// scriptAgent makes every agent run from here on the given shell script.
+func (r *rig) scriptAgent(t *testing.T, script string) {
+	t.Helper()
+	agent := filepath.Join(t.TempDir(), "agent.sh")
+	if err := os.WriteFile(agent, []byte("#!/bin/sh\ncat >/dev/null\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{agent}
+}
+
+// headFiles lists the files ref tracks in the remote.
+func headFiles(t *testing.T, r *rig, ref string) string {
+	t.Helper()
+	return "\n" + sh(t, r.remote, "git", "ls-tree", "-r", "--name-only", ref)
+}
+
+// A control file committed to a PR's branch (before stage dropped them) can
+// be removed by a fix round, alone or beside other edits.
+func TestFixRoundRemovesCommittedControlFile(t *testing.T) {
+	for _, tc := range []struct{ name, change, readme string }{
+		{"only the deletion", "", ""},
+		{"with a code change", "echo fixed-too >> README.md", "fixed-too"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge", "RC_FIRST=1", "RC_COUNT="+filepath.Join(t.TempDir(), "n"))
+			r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			pr := r.fk.onlyPR()
+			dir := filepath.Join(t.TempDir(), "pr")
+			sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", pr.Head.Ref, r.remote, dir)
+			if err := os.WriteFile(filepath.Join(dir, prBodyPath), []byte("stray body\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sh(t, dir, "git", "add", ".")
+			sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "stray")
+			sh(t, dir, "git", "push", "-q", "origin", pr.Head.Ref)
+			r.fk.syncHeads(t, r.remote, "success")
+			title, body := pr.Title, pr.Body
+			r.tick(t) // reviewer requests changes
+
+			r.scriptAgent(t, "rm "+prBodyPath+"\n"+tc.change+"\necho '{\"summary\":\"Removed the leftover control file.\"}'")
+			r.tick(t) // the fix round
+			if files := headFiles(t, r, pr.Head.Ref); strings.Contains(files, "\n"+prBodyPath+"\n") {
+				t.Errorf("the deletion was not pushed; the PR head holds:%s", files)
+			}
+			if readme := sh(t, r.remote, "git", "show", pr.Head.Ref+":README.md"); !strings.Contains(readme, tc.readme) {
+				t.Errorf("the code change was not pushed:\n%s", readme)
+			}
+			if b := r.bead(t, 7); b.Stage != StPROpen || b.LastError != "" {
+				t.Errorf("stage=%s err=%q", b.Stage, b.LastError)
+			}
+			if pr.Title != title || pr.Body != body {
+				t.Errorf("the PR text changed: title=%q body=%q", pr.Title, pr.Body)
+			}
+		})
+	}
+}
+
+func TestFirstRoundCommitsNoControlFiles(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.scriptAgent(t, "mkdir -p .hive\necho first-round >> README.md\necho 'docs: stray' > "+prTitlePath+"\necho 'stray body' > "+prBodyPath+
+		"\necho '{\"summary\":\"Added a line.\"}'")
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatalf("no PR: %+v", r.bead(t, 7))
+	}
+	if readme := sh(t, r.remote, "git", "show", pr.Head.Ref+":README.md"); !strings.Contains(readme, "first-round") {
+		t.Errorf("the README change is missing:\n%s", readme)
+	}
+	if files := headFiles(t, r, pr.Head.Ref); strings.Contains(files, prTitlePath) || strings.Contains(files, prBodyPath) {
+		t.Errorf("a control file was committed:%s", files)
+	}
+}
+
+const resolveReadme = "sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md\n"
+
+// conflictRound ticks until the PR's branch moves, and checks that it moved
+// to a merge of mainTip.
+func conflictRound(t *testing.T, r *rig, pr *fakePR, mainTip string) {
+	t.Helper()
+	oldHead := pr.Head.SHA
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[0] != oldHead || ps[1] != mainTip {
+		t.Fatalf("want a merge commit of %s and %s, got parents %v; bead %+v", oldHead, mainTip, ps, r.bead(t, 7))
+	}
+}
+
+func TestConflictRoundCommitsNoControlFile(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.scriptAgent(t, resolveReadme+"mkdir -p .hive\necho 'stray body' > "+prBodyPath+"\necho '{\"summary\":\"Kept both sides.\"}'")
+	conflictRound(t, r, pr, mainTip)
+	if files := headFiles(t, r, pr.Head.Ref); strings.Contains(files, prBodyPath) {
+		t.Errorf("the merge commit holds the control file:%s", files)
+	}
+}
+
+// A control file the base branch itself added is not the worker's: dropping
+// it from the merge would delete it from the base when the PR merges.
+func TestMergeKeepsTheBasesOwnControlFile(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		r := newRig(t, "auto-merge")
+		pr := approvedPR(t, r)
+		mainTip := r.pushToMain(t, prBodyPath, "the base's own file")
+		if conflict {
+			mainTip = r.pushToMain(t, "README.md", "a line someone else landed")
+		}
+		conflictRound(t, r, pr, mainTip)
+		if files := headFiles(t, r, pr.Head.Ref); !strings.Contains(files, "\n"+prBodyPath+"\n") {
+			t.Errorf("conflict %v: the merge dropped the base's file:%s", conflict, files)
+		}
+	}
+}

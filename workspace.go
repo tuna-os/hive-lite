@@ -192,6 +192,8 @@ func (w *Worktree) Reset(ctx context.Context) {
 // TakePRText reads the optional PR title/body channel and restores those
 // control files to the checkout's base so they never become source changes. A
 // file the base already tracks with the same text is not the worker's answer.
+// A tracked file the worker deleted stays deleted: that is a source change, the
+// way a fix round removes a control file that was committed by mistake.
 func (w *Worktree) TakePRText(ctx context.Context) (string, string, error) {
 	title, err := readPRTextFile(w.Dir, prTitlePath, prTitleMaxLen, true)
 	if err != nil {
@@ -211,6 +213,9 @@ func (w *Worktree) TakePRText(ctx context.Context) (string, string, error) {
 				return "", "", err
 			}
 			continue
+		}
+		if _, err := os.Lstat(filepath.Join(w.Dir, path)); errors.Is(err, os.ErrNotExist) {
+			continue // the worker deleted it
 		}
 		if strings.HasPrefix(strings.TrimSpace(tracked), "120000 ") {
 			return "", "", fmt.Errorf("%s is a symlink in the PR base", path)
@@ -454,7 +459,8 @@ func (w *Worktree) Head(ctx context.Context) string {
 // stage adds the agent's change. An agent's own state (pip --user under
 // .local, muse's session store, tool caches) is never part of it: files new
 // to the repo there are dropped, while a change to what the repo already
-// tracks there counts.
+// tracks there counts. The PR text control files are dropped the same way,
+// unless the base branch being merged in brought them.
 func (w *Worktree) stage(ctx context.Context) error {
 	if _, err := w.g.run(ctx, w.Dir, "add", "-A"); err != nil {
 		return err
@@ -463,7 +469,27 @@ func (w *Worktree) stage(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if names := strings.Fields(added); len(names) > 0 {
+	names := strings.Fields(added)
+	for _, path := range []string{prTitlePath, prBodyPath} {
+		added, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", w.Base, "--", path)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(added) == "" {
+			continue
+		}
+		if w.mergeParent != "" {
+			fromBase, err := w.g.run(ctx, w.Dir, "ls-tree", w.mergeParent, "--", path)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(fromBase) != "" {
+				continue
+			}
+		}
+		names = append(names, path)
+	}
+	if len(names) > 0 {
 		if _, err := w.g.run(ctx, w.Dir, append([]string{"rm", "--cached", "-q", "--"}, names...)...); err != nil {
 			return err
 		}
