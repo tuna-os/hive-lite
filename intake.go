@@ -19,7 +19,7 @@ import (
 // someone else made actionable. It does two things:
 //
 //   - triage: an open issue with no stage label (or one marked covered by a
-//     PR when no open PR covers it any more) gets a verdict: actionable,
+//     PR when no live PR covers it any more) gets a verdict: actionable,
 //     needs a person's decision, close, or skip. The verdict is kept in
 //     SQLite until the issue changes, so each issue costs one run.
 //   - backlog: an open issue that already carries a stage label (the full
@@ -42,14 +42,21 @@ type Intake struct {
 	mu      sync.Mutex
 	running map[string]bool // job key -> in flight
 	lists   map[string]issueList
-	prs     map[string]prList    // repo -> issues with an open hive-lite PR
-	drained map[string]time.Time // repo -> the list in which its backlog had nothing to judge
+	prs     map[string]prList         // repo -> issues with an open hive-lite PR
+	drained map[string]time.Time      // repo -> the list in which its backlog had nothing to judge
+	covered map[string][]coveredIssue // repo -> its issues marked covered when last listed; forget keeps it
 	rr      int
 }
 
 type prList struct {
 	at   time.Time
 	nums map[int]bool
+}
+
+// coveredIssue is an open issue that carries the covered label.
+type coveredIssue struct {
+	num  int
+	held bool // its labels keep both triage and the backlog off it
 }
 
 type issueList struct {
@@ -70,7 +77,7 @@ var trackerTitleRE = regexp.MustCompile(`(?i)\[epic\]|\[owner\]|\bmeta:|\btracke
 
 func newIntake(cfg *Config, store *Store, forge *Forge, roles *Roles) *Intake {
 	return &Intake{cfg: cfg, store: store, forge: forge, roles: roles, running: map[string]bool{}, lists: map[string]issueList{},
-		prs: map[string]prList{}, drained: map[string]time.Time{}}
+		prs: map[string]prList{}, drained: map[string]time.Time{}, covered: map[string][]coveredIssue{}}
 }
 
 func (in *Intake) on() bool { return in.cfg.Intake.Triage || in.cfg.Intake.ScanHours > 0 }
@@ -192,10 +199,53 @@ func (in *Intake) list(ctx context.Context, repo string) ([]Issue, error) {
 	if err != nil {
 		return nil, err
 	}
+	var covered []coveredIssue
+	for i := range is {
+		if hasLabel(is[i].Labels, in.cfg.Intake.Covered) {
+			covered = append(covered, coveredIssue{is[i].Number, !in.untriaged(&is[i]) && !in.backlogOK(&is[i])})
+		}
+	}
 	in.mu.Lock()
 	in.lists[repo] = issueList{time.Now(), is}
+	in.covered[repo] = covered
 	in.mu.Unlock()
 	return is, nil
+}
+
+// coveredCounts splits the open issues marked covered by a PR by what is
+// known of that PR.
+type coveredCounts struct {
+	Total       int `json:"total"`
+	Live        int `json:"live"`        // a live PR, seen within coverRecheck
+	Held        int `json:"held"`        // skipped by triage, or held by a label
+	Unconfirmed int `json:"unconfirmed"` // no live PR confirmed: they wait for triage
+}
+
+// coveredCounts counts over the repos, from the last lists intake fetched and
+// the triage table: no GitHub calls. nil: no such issue.
+func (in *Intake) coveredCounts() *coveredCounts {
+	var c coveredCounts
+	for _, repo := range in.cfg.Forge.Repos {
+		in.mu.Lock()
+		issues := in.covered[repo] // list replaces it whole, never changes it
+		in.mu.Unlock()
+		for _, is := range issues {
+			c.Total++
+			verdict, _, at := in.store.Triage(beadID(repo, is.num))
+			switch {
+			case verdict == "COVERED" && time.Since(at) < coverRecheck:
+				c.Live++
+			case verdict == "SKIP" || is.held:
+				c.Held++
+			default:
+				c.Unconfirmed++
+			}
+		}
+	}
+	if c.Total == 0 {
+		return nil
+	}
+	return &c
 }
 
 // forget drops a repo's cached list after intake changed it.
