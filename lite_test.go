@@ -1926,9 +1926,12 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	if err != nil || b == nil || b.Retries != 2 {
 		t.Fatalf("bead lost: %+v %v", b, err)
 	}
-	b.Stage, b.OwnerRole, b.DecideWhy = StClosed, "decider", "why"
+	b.Stage, b.OwnerRole, b.DecideWhy, b.MalformedNoChange = StClosed, "decider", "why", 2
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
+	}
+	if b, err = st.Bead("o/r#1"); err != nil || b.MalformedNoChange != 2 {
+		t.Fatalf("malformed_no_change not kept: %+v %v", b, err)
 	}
 	if err := st.StartRun(&Run{ID: "r2", Bead: b.ID, Role: "decider", Agent: "c"}); err != nil {
 		t.Fatal(err)
@@ -1936,6 +1939,34 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	runs, _ := st.Runs(10)
 	if len(runs) != 2 {
 		t.Fatalf("runs: %d", len(runs))
+	}
+}
+
+// A database that lacks only the newest beads column is rebuilt with it.
+func TestStoreMigratesMalformedNoChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hive.db")
+	i := strings.Index(schema, ",  -- merged-and-still-open")
+	j := strings.Index(schema[i:], "\n);")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(schema[:i] + schema[i+j:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO beads (id, external_ref, title, stage, updated_at, repo, issue, merged_open_rounds) VALUES ('o/r#1','u','t','010-actionable',1,'o/r',1,2)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b, err := st.Bead("o/r#1")
+	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
+		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
 }
 
@@ -5253,6 +5284,260 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) {
 		t.Fatalf("stale no-change kept: %q", b.LastError)
+	}
+}
+
+func TestMalformedNoChangeReportGetsOneRetry(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	agent := filepath.Join(t.TempDir(), "worker.sh")
+	script := `#!/bin/sh
+p=$(cat)
+printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
+case "$p" in
+*"previous response was a malformed no-change report"*)
+  echo "implemented change" >> README.md
+  echo '{"summary":"Implemented the requested change."}'
+  ;;
+*)
+  printf '%s\n' '{"summary":"## Inline reply from the notification\n\nRemoves stale retry logic."}'
+  ;;
+esac
+`
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{agent}
+
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Stage == StNeedsHuman || b.Decisions != 0 {
+		t.Fatalf("malformed report was sent to the decider: %+v", b)
+	}
+
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if pr := r.fk.onlyPR(); pr == nil || b.PR == 0 || b.Decisions != 0 {
+		t.Fatalf("corrective retry did not publish without a ruling: bead=%+v pr=%+v", b, pr)
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompts), "previous response was a malformed no-change report") {
+		t.Fatalf("retry prompt did not require a change or structured reason:\n%s", prompts)
+	}
+	if got := strings.Count(string(prompts), "=====\n"); got != 2 {
+		t.Fatalf("worker got %d prompts, want exactly one retry (2 total):\n%s", got, prompts)
+	}
+}
+
+func TestMalformedFixNoChangeGetsOneRetry(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.checks[pr.Head.SHA] = "failure"
+	baseSHA := pr.Head.SHA
+	agent := filepath.Join(t.TempDir(), "worker.sh")
+	script := `#!/bin/sh
+p=$(cat)
+printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
+case "$p" in
+*"previous response was a malformed no-change report"*)
+  echo "implemented fix" >> README.md
+  echo '{"summary":"Implemented the requested fix."}'
+  ;;
+*)
+  echo '{"summary":"Puts four real documents on trial."}'
+  ;;
+esac
+`
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{agent}
+	b := r.bead(t, 7)
+	b.BackoffUntil, b.CIHandledSHA = 0, "none"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Stage == StNeedsHuman || b.Decisions != 0 {
+		t.Fatalf("malformed fix report was sent to the decider: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Decisions != 0 || b.HeadSHA == baseSHA {
+		t.Fatalf("fix retry did not publish without a ruling: bead=%+v pr=%+v", b, r.fk.onlyPR())
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(prompts), "=====\n"); got != 3 || !strings.Contains(string(prompts), "previous response was a malformed no-change report") {
+		t.Fatalf("fix retry prompt was not bounded and explicit (got %d):\n%s", got, prompts)
+	}
+}
+
+// malformedWorker makes the fake worker leave a clean tree: it reports first,
+// and retry once its prompt holds the corrective section. The returned log
+// holds every worker prompt.
+func malformedWorker(t *testing.T, r *rig, first, retry string) (prompts func() []string) {
+	t.Helper()
+	dir := t.TempDir()
+	plog, agent := filepath.Join(dir, "prompts"), filepath.Join(dir, "worker.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+p=$(cat)
+printf '%%s\n=====\n' "$p" >> '%s'
+case "$p" in
+*"## Required correction"*) echo '{"summary":"%s"}' ;;
+*) echo '{"summary":"%s"}' ;;
+esac
+`, plog, retry, first)
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w := *r.a.cfg.Agents["fake"]
+	w.Name, w.Cmd = "malformed", []string{agent}
+	r.a.cfg.Agents["malformed"] = &w
+	r.a.cfg.Roles.Worker = []string{"malformed"}
+	return func() []string {
+		p, _ := os.ReadFile(plog)
+		all := strings.Split(string(p), "=====\n")
+		return all[:len(all)-1]
+	}
+}
+
+// The retry state is hive-lite's own: a blocked answer that quotes the
+// corrective prompt's phrase still reaches the decider.
+func TestMalformedNoChangeEchoReachesDecider(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	prompts := malformedWorker(t, r, "## Adds a thing",
+		"My earlier malformed no-change report was wrong. The work is blocked: the render lab cannot run here.")
+	r.tick(t) // malformed
+	r.clearBackoff(t)
+	r.tick(t) // the retry: blocked, quoting the phrase
+	r.clearBackoff(t)
+	r.tick(t) // the decider rules on the blocker
+	if b := r.bead(t, 7); b.Decisions != 1 || b.Direction == "" {
+		t.Fatalf("blocked report did not reach the decider: %+v", b)
+	}
+	if n := len(prompts()); n != 2 {
+		t.Fatalf("%d worker runs before the ruling, want 2", n)
+	}
+	r.tick(t) // the worker acts on the ruling, a fresh start
+	if p := prompts(); len(p) != 3 || strings.Contains(p[2], "## Required correction") {
+		t.Fatalf("after the ruling the worker was treated as malformed (%d runs)", len(p))
+	}
+}
+
+// A worker that never stops returning PR descriptions gets exactly one
+// corrective retry, even when its tries are already used up.
+func TestMalformedNoChangeRetryIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retries int // tries used before the first malformed report
+	}{{"first try", 0}, {"at the retry cap", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			if tc.retries > 0 && tc.retries != r.a.cfg.Governor.MaxRetries-1 {
+				t.Fatalf("max_retries is %d: the case must start one below it", r.a.cfg.Governor.MaxRetries)
+			}
+			r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			prompts := malformedWorker(t, r, "## Adds a thing", "## Adds a thing")
+			b, err := r.a.store.Ensure("o/r", 7, "x", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Retries = tc.retries
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 6; i++ {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			p := prompts()
+			if len(p) != 2 || strings.Contains(p[0], "## Required correction") || !strings.Contains(p[1], "## Required correction") {
+				t.Fatalf("%d worker runs, want the first and one corrective retry", len(p))
+			}
+			if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 0 || !strings.Contains(b.LastError, "after its one retry") {
+				t.Fatalf("not escalated after the one retry: %+v", b)
+			}
+		})
+	}
+}
+
+// Every counted outcome of a corrective retry leaves the "retry owed" state,
+// so no failure can repeat the run past max_retries.
+func TestMalformedNoChangeStateMovesOn(t *testing.T) {
+	malformed := fmt.Errorf("%w; %w", errNoChange, errMalformedNoChange)
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	for _, tc := range []struct {
+		from, want int
+		err        error
+		escalated  bool
+	}{
+		{0, 1, malformed, false},
+		{1, 2, malformed, true},
+		{2, 2, malformed, true},
+		{1, 0, errNoChange, false},
+		{2, 0, errNoChange, false},
+		{0, 0, errors.New("crash"), false},
+		{1, 2, errors.New("crash"), false},
+		{2, 2, errors.New("crash"), false},
+	} {
+		b := &Bead{ID: "o/r#7", Repo: "o/r", Issue: 7, Stage: StActionable, MalformedNoChange: tc.from}
+		r.a.gov.countMalformed(context.Background(), b, "worker", tc.err)
+		if b.MalformedNoChange != tc.want || b.Escalated != tc.escalated {
+			t.Errorf("%d after %q: state %d escalated %v, want %d %v", tc.from, tc.err, b.MalformedNoChange, b.Escalated, tc.want, tc.escalated)
+		}
+	}
+}
+
+// A merge refused over a required check gets a CI fix round; a malformed
+// report from that round gets the corrective retry, not a ruling.
+func TestMalformedNoChangeAfterRefusedMergeGetsOneRetry(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.required = []string{"test"}
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+	r.fk.jobs = map[int64][]map[string]any{42: {{"id": 1, "name": "Recipe compliance", "conclusion": "failure"}}}
+	r.fk.mergeRefuse = "Recipe compliance"
+	approvedPR(t, r)
+	r.fk.syncHeads(t, r.remote, "unlisted-cancelled")
+	prompts := malformedWorker(t, r, "## Adds a thing", "## Adds a thing")
+	for i := 0; i < 8 && len(prompts()) < 2; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Decisions != 0 {
+			t.Fatalf("a malformed report spent a ruling: %+v", b)
+		}
+	}
+	p := prompts()
+	if len(p) != 2 || strings.Contains(p[0], "## Required correction") || !strings.Contains(p[1], "## Required correction") {
+		t.Fatalf("%d fix rounds, want the first and one corrective retry: %+v", len(p), r.bead(t, 7))
+	}
+	for i := 0; i < 3; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); len(prompts()) != 2 || b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 0 {
+		t.Fatalf("not escalated after the one retry (%d runs): %+v", len(prompts()), b)
 	}
 }
 

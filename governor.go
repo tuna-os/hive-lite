@@ -413,7 +413,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// its stage, so without a fresh start a re-escalation would
 			// find the same comment "after it was queued" and loop.
 			_ = g.store.RestartStage(b.ID)
-			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, 0, 0, 0
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
 			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
 			if g.deciderOn() {
@@ -469,7 +469,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
-				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed = 0, false, "", 0, 0, "", 0
+				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
 				b.Stage, needsHuman = StPROpen, false
 				g.status(ctx, "", b, fmt.Sprintf(
 					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why), "")
@@ -479,7 +479,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
-		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, "", 0, 0, 0
+		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0
 		b.Direction, b.DirectionPending = "", false
 		if assigned(is, g.cfg.Governor.Maintainer) {
 			g.queue(ctx, b, "", false)
@@ -550,12 +550,13 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.Stage = StActionable // PR gone (closed/deleted branch): start over
 			b.PR, b.HeadSHA = 0, ""
 		}
-		// "No change" is the agent saying it does not know what is wanted or
-		// thinks it cannot be done: a ruling helps; a blind retry rarely does.
+		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
+		// "No change" normally needs a ruling, but a PR-description-shaped
+		// response gets one bounded retry before it can reach the decider.
 		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
 			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports the issue is already satisfied on the default branch and made no change: "+b.LastError)
 		}
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
 			if b.Direction != "" {
 				// already ruled on, and the worker still has nothing to do: a
 				// further ruling would only loop; only a person can go on
@@ -566,7 +567,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				return g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError)
 			}
 		}
-		if b.Retries >= gc.MaxRetries {
+		if b.Retries >= gc.MaxRetries && !malformedReport {
 			return g.park(ctx, b, is, pr, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError)
 		}
 		if load == "drain" {
@@ -582,7 +583,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if pr.Head.SHA != b.HeadSHA {
 		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
 		if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
-			b.LastError = "" // an earlier no-change or review failure does not carry over to a new head
+			b.LastError, b.MalformedNoChange = "", 0 // an earlier no-change or review failure does not carry over to a new head
 		}
 	}
 	if b.Stage == StActionable || b.Stage == StClaimed {
@@ -592,19 +593,21 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false // in the merge queue at this head: GitHub merges it
 	}
 	fix := func(fb *Feedback) (candidate, bool) {
+		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
 		// A fix round that changed nothing says why: the decider rules on
-		// that instead of the worker being re-dispatched blindly.
+		// that instead of the worker being re-dispatched blindly. PR-body-
+		// shaped reports are the exception: they get one bounded retry.
 		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
 			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
 		}
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
 			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
 			return g.park(ctx, b, is, pr, why)
 		}
-		if b.Retries >= gc.MaxRetries {
+		if b.Retries >= gc.MaxRetries && !malformedReport {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
@@ -1383,7 +1386,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	default: // DIRECT
 		statusBody = body
 		unpark()
-		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError = d.Direction, "", 0, 0, ""
+		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError, b.MalformedNoChange = d.Direction, "", 0, 0, "", 0
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage, b.DirectionPending = StPROpen, true
@@ -1803,6 +1806,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			err = g.roles.Work(ctx, b, c.issue, c.pr, c.fb)
 		}
 		b.OwnerRole, b.Lease = "", 0
+		if err == nil && c.role == "worker" {
+			b.MalformedNoChange = 0
+		}
 		if err != nil && ctx.Err() != nil {
 			// hive-lite is shutting down (a deploy or restart) and cut the
 			// run short: not the item's fault, so it costs no try or ruling.
@@ -1908,6 +1914,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				b.Stage = prevStage
 			}
 			log.Printf("%s: %s failed: %v", b.ID, c.kind(), err)
+			if c.role == "worker" {
+				g.countMalformed(ctx, b, c.kind(), err)
+			}
 		}
 		if err := g.store.Save(b); err != nil {
 			log.Printf("%s: save: %v", b.ID, err)
@@ -1918,6 +1927,27 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		g.Poke()
 	}()
 	return true
+}
+
+// countMalformed moves b.MalformedNoChange on after a worker run that failed
+// and counted as a try. Every such run leaves the "retry owed" state, so a
+// malformed report buys at most one run past max_retries.
+func (g *Governor) countMalformed(ctx context.Context, b *Bead, kind string, err error) {
+	switch {
+	case errors.Is(err, errMalformedNoChange) && b.MalformedNoChange == 0:
+		b.MalformedNoChange = 1
+	case errors.Is(err, errMalformedNoChange):
+		b.MalformedNoChange = 2
+		who := "worker"
+		if kind == "fix" {
+			who = "fix worker"
+		}
+		g.escalate(ctx, b, "the "+who+" returned a malformed no-change report after its one retry: "+b.LastError)
+	case errors.Is(err, errNoChange):
+		b.MalformedNoChange = 0 // blocked or already done: the decider takes it as usual
+	case b.MalformedNoChange == 1:
+		b.MalformedNoChange = 2 // a crash or timeout uses the retry up
+	}
 }
 
 // mergeGate merges at most one PR per repo per tick (spec §7.4).
@@ -2130,7 +2160,8 @@ func (g *Governor) handleRefusedCheckNames(ctx context.Context, b *Bead, p *PRSt
 		g.park(ctx, b, nil, p, alreadyDoneWhy+"the worker reports this PR's head already fixes the failing CI and made no change: "+b.LastError)
 		return true
 	}
-	if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+	// a malformed report owed its corrective retry goes to a CI fix round below, not to a ruling
+	if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && b.MalformedNoChange != 1 && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 		b.BackoffUntil = 0
 		g.park(ctx, b, nil, p, "the fix round made no change (last feedback: ci): "+b.LastError)
 		return true
