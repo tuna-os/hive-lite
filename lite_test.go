@@ -1456,6 +1456,127 @@ func TestWorkerTimeoutRetryUsesDifferentAgentAndSmallerSlice(t *testing.T) {
 	}
 }
 
+// A fix round learns of an earlier timeout too, also when another agent
+// finished the round after it and LastError no longer names it
+// (tuta-unofficial-sdk#109: ten 1h runs of the same agent, 2026-12-21).
+func TestFixRoundAfterWorkerTimeoutAsksForSmallerSlice(t *testing.T) {
+	const note = "previous attempt hit the run timeout"
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Roles.InOrder = []string{"worker"}
+	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Body: "make a change", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // opens the PR
+	r.fk.syncHeads(t, r.remote, "failure")
+
+	dir := t.TempDir()
+	plog := filepath.Join(dir, "prompts")
+	fake := r.a.cfg.Agents["fake"]
+	other := *fake
+	other.Name, other.Env = "other", maps.Clone(fake.Env)
+	r.a.cfg.Agents["other"] = &other
+	r.a.cfg.Roles.Worker = []string{"fake", "other"}
+	r.a.cfg.Governor.RunTimeoutSec = 1
+	fake.Env["PROMPT_LOG"] = plog
+	fake.Env["WORKER_TIMEOUT_MARKER"], fake.Env["WORKER_TIMEOUT_SECONDS"] = filepath.Join(dir, "timeout-once"), "3"
+
+	for range 3 { // fake times out and other pushes; fake pushes; fake pushes
+		r.clearBackoff(t)
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "failure")
+	}
+	runs, err := r.a.store.ItemRuns(beadID("o/r", 4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, run := range runs {
+		got = append(got, run.Agent+" "+run.Status)
+	}
+	if want := []string{"fake succeeded", "fake timeout", "other succeeded", "fake succeeded", "fake succeeded"}; !slices.Equal(got, want) {
+		t.Fatalf("runs = %q, want %q", got, want)
+	}
+	data, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompts := strings.Split(strings.TrimSuffix(string(data), "\n=====\n"), "\n=====\n")
+	if len(prompts) != 3 {
+		t.Fatalf("%d fix prompts, want 3", len(prompts))
+	}
+	for i, want := range []bool{false, true, false} {
+		if !strings.Contains(prompts[i], "### Failing CI") || strings.Contains(prompts[i], note) != want {
+			t.Errorf("fix round %d: timeout note = %v, want %v:\n%s", i+1, !want, want, prompts[i])
+		}
+	}
+	if !strings.Contains(prompts[1], "smaller slice") || !strings.Contains(prompts[1], "partial") {
+		t.Errorf("the note does not ask for a smaller partial slice:\n%s", prompts[1])
+	}
+}
+
+// A conflict round cannot be done in part: it hears of the timeout, but is not
+// told to leave conflicts for later.
+func TestConflictRoundAfterWorkerTimeout(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	b := &Bead{ID: beadID("o/r", 1), Repo: "o/r"}
+	r.a.store.Ensure("o/r", 1, "t", "u")
+	run := &Run{ID: "run1", Bead: b.ID, Role: "worker", Agent: "fake", Status: api.StepTimeout}
+	if err := errors.Join(r.a.store.StartRun(run), r.a.store.FinishRun(run)); err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.a.roles.workerPrompt(context.Background(), b, &Issue{Number: 1, Title: "t"}, &PRState{PR: PR{Number: 2}}, &Feedback{Why: "conflict", Conflicts: []string{"a.go"}}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p, "previous attempt hit the run timeout") || strings.Contains(p, "smaller slice") {
+		t.Fatalf("conflict round after a timeout:\n%s", p)
+	}
+}
+
+// Workers were told to run CI's commands until they pass, but not that a
+// silent command or a long run gets them killed.
+func TestWorkerPromptStatesRunLimits(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	var c CheckRun
+	c.Name, c.Conclusion = "mutation testing", "failure"
+	ciRound := &Feedback{Why: "ci", Checks: []CheckRun{c}}
+	for _, tc := range []struct {
+		name      string
+		run, idle int
+		want      []string
+		not       string
+	}{
+		{"deployed", 3600, 600, []string{"60 minutes in total", "under 10 minutes", "`timeout 480 "}, "seconds"},
+		{"from config", 1800, 90, []string{"30 minutes in total", "under 90 seconds", "`timeout 72 "}, "10 minutes"},
+		{"run shorter than idle", 300, 600, []string{"5 minutes in total", "under 5 minutes", "`timeout 240 "}, "10 minutes"},
+		{"watchdog off", 3600, -1, []string{"60 minutes in total", "`timeout 2880 "}, "model request"},
+	} {
+		r.a.cfg.Governor.RunTimeoutSec, r.a.cfg.Governor.IdleTimeoutSec = tc.run, tc.idle
+		for round, fb := range map[string]*Feedback{"fresh": nil, "ci": ciRound} {
+			t.Run(tc.name+"/"+round, func(t *testing.T) {
+				p, err := r.a.roles.workerPrompt(context.Background(), &Bead{ID: beadID("o/r", 1), Repo: "o/r"}, &Issue{Number: 1, Title: "t"}, &PRState{PR: PR{Number: 2}}, fb, t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, sec, ok := strings.Cut(p, "## Run limits\n")
+				sec, _, _ = strings.Cut(sec, "\n## ")
+				if !ok {
+					t.Fatalf("no run limits in the prompt:\n%s", p)
+				}
+				for _, w := range append(tc.want, "every single command", "the one failing test or mutant", "in the summary", "CI must confirm") {
+					if !strings.Contains(sec, w) {
+						t.Errorf("run limits lack %q:\n%s", w, sec)
+					}
+				}
+				if strings.Contains(sec, tc.not) {
+					t.Errorf("run limits say %q:\n%s", tc.not, sec)
+				}
+				if fb != nil && !strings.Contains(p, "cannot finish within the run limits") {
+					t.Errorf("the CI round does not refer to the run limits:\n%s", p)
+				}
+			})
+		}
+	}
+}
+
 func TestAdvisoryCommentsOnly(t *testing.T) {
 	r := newRig(t, "advisory")
 	r.fk.issues[2] = &Issue{Number: 2, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -8170,7 +8291,7 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	}{ID: 6177391, Slug: "konflux-utah"}
 	c.Output.Summary = "failed"
 	c.Output.Text = strings.Repeat("x", 50000) + "<pre>PACMARKER-7f3 ``` boom</pre>"
-	ro := &Roles{cfg: r.a.cfg, forge: r.a.forge}
+	ro := &Roles{cfg: r.a.cfg, forge: r.a.forge, store: r.a.store}
 	p, err := ro.workerPrompt(context.Background(), &Bead{Repo: "o/r"}, &Issue{Number: 1, Title: "t"}, &PRState{PR: PR{Number: 2}}, &Feedback{Why: "ci", Checks: []CheckRun{c}}, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
