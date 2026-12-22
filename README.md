@@ -177,6 +177,11 @@ Two kinds of agent:
 - **Proxied** (`backend = "claude" | "codex"`): the key stays in the daemon and the run gets a per-run token through the proxy.
 - **Process** (`backend = "process"`, `cmd`): for a CLI that holds its own login (Antigravity's `agy`, opencode, or GitHub Copilot's `copilot`). `home_files` copies that login into the run's private HOME, so the agent can read it: it is the subscription's own token, not a forge credential. The Copilot token must be a fine-grained PAT holding only the "Copilot Requests" permission, because the agent can read it; the lane is skipped while its token or script file is missing. `$HIVE_LITE_HOME` names that HOME inside the sandbox. The runner image ships `agy`, `opencode`, `muse` and `jcode` at pinned, checksummed versions, plus `pi-kiro-api` (patched to take `KIRO_BASE_URL`). Kiro and muse take API keys, so they run proxied: the agent gets `$HIVE_LITE_BASE_URL` and a per-run token in `$HIVE_LITE_HOME/hive-lite-token`, and the key stays in the daemon.
 
+**Opt-in Kiro seats.** `deploy/kiro-agent.sh` runs Kiro's own CLI headless, one lane per paid
+seat, and is commented out in both deploy configs. Kiro's FAQ allows a subscription in Kiro CLI
+and in development automation, but not through a harness that routes requests outside Kiro's own
+interfaces, which the older `pi-kiro-api` lanes do. Setup: [docs/kiro-seats.md](docs/kiro-seats.md).
+
 **Opt-in jcode pilot (reef).** `deploy/hive.toml.reef` contains a commented
 Claude/Gemini-only `jcode run` example. The runner image pins jcode's Linux x64
 package and checksum; `jcode-run` adapts hive-lite's prompt-on-stdin process

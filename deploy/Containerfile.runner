@@ -84,6 +84,16 @@ RUN set -e; npm install -g --no-fund --no-audit "pi-kiro-api@${PI_KIRO_API_VERSI
     sed -i 's|const baseUrl = `https://q.${region}.amazonaws.com/`;|const baseUrl = globalThis.process?.env?.KIRO_BASE_URL \|\| `https://q.${region}.amazonaws.com/`;|' $f; \
     grep -q KIRO_BASE_URL $f
 
+# Kiro's own CLI, for lanes on paid Kiro seats (docs/kiro-seats.md), pinned to
+# a version and its published sha256.
+ARG KIRO_CLI_URL=https://prod.download.cli.kiro.dev/stable/3.13.0/kirocli-x86_64-linux.tar.gz
+ARG KIRO_CLI_SHA256=d7a4507e621ed295be888c23b51107d1d2f1ec8e5e1b221a59fad7c3e987ac15
+RUN set -e; t=$(mktemp -d); \
+    curl -fsSL "$KIRO_CLI_URL" -o $t/kiro.tgz; echo "$KIRO_CLI_SHA256  $t/kiro.tgz" | sha256sum -c -; \
+    tar xzf $t/kiro.tgz -C $t; \
+    find $t -type f -name 'kiro-cli*' -path '*/bin/*' -exec install -m 0755 -t /usr/local/bin {} +; \
+    rm -rf $t; HOME=/tmp kiro-cli --version; HOME=/tmp kiro-cli chat --help >/dev/null
+
 # muse (Meta's muse-code, for muse-spark/muse-ember), pinned to the host's
 # version and its published sha256. hive-lite runs it through the proxy.
 ARG MUSE_URL="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.0-R11039.1&file=muse-x86-linux"
