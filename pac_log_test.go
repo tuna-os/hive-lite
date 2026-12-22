@@ -2,6 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,7 +48,130 @@ esac
 `
 	os.WriteFile(filepath.Join(dir, "kubectl"), []byte(script), 0o755)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	setPacKube(t, kubeAPI{tokenPath: filepath.Join(dir, "no-token")}) // not in a cluster
 	return calls
+}
+
+func setPacKube(t *testing.T, k kubeAPI) {
+	t.Helper()
+	old := pacKube
+	pacKube = k
+	t.Cleanup(func() { pacKube = old })
+}
+
+// fakeKubeAPI serves h over TLS as the in-cluster API server and takes every
+// kubectl off PATH, as in the daemon image. Every request must be a GET with
+// the service account's token.
+func fakeKubeAPI(t *testing.T, h http.HandlerFunc) {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer sa-token" {
+			t.Errorf("%s %s with Authorization %q", r.Method, r.URL, r.Header.Get("Authorization"))
+		}
+		h(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	k := kubeAPI{server: srv.URL, tokenPath: filepath.Join(dir, "token"), caPath: filepath.Join(dir, "ca.crt")}
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := errors.Join(os.WriteFile(k.tokenPath, []byte("sa-token\n"), 0o600), os.WriteFile(k.caPath, ca, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	setPacKube(t, k)
+	t.Setenv("PATH", t.TempDir())
+}
+
+func sccacheCheck() CheckRun {
+	c := CheckRun{Name: "Pipelines as Code CI / tuna-check", Status: "completed", Conclusion: "failure"}
+	c.Output.Text = pacSccacheText
+	return c
+}
+
+const pacPodsPath = "/api/v1/namespaces/pac-tuna-os/pods"
+
+const pacPods = `{"items":[
+{"metadata":{"name":"lint-pod"},"spec":{"containers":[{"name":"step-lint"}]},"status":{"phase":"Succeeded"}},
+{"metadata":{"name":"check-pod"},"spec":{"initContainers":[{"name":"prepare"}],"containers":[{"name":"step-check"},{"name":"step-late"}]},"status":{"phase":"Failed"}}]}`
+
+// The daemon image ships no kubectl: in a cluster the failed pod's log comes
+// from the Kubernetes API, with the daemon's service account (#242).
+func TestPaCCheckLogReadsTheKubernetesAPIWithoutKubectl(t *testing.T) {
+	fakeKubeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch q := r.URL.Query(); {
+		case r.URL.Path == pacPodsPath && q.Get("labelSelector") == "tekton.dev/pipelineRun=tuna-check-k8q7f":
+			fmt.Fprint(w, pacPods)
+		case r.URL.Path == pacPodsPath+"/check-pod/log" && q.Get("container") == "step-check":
+			fmt.Fprint(w, "+ cargo test\n"+strings.Repeat("   Compiling filler v0.1.0\n", 1000)+
+				"error: test foo failed\n"+strings.Repeat("Cache hits 790\n", 1000))
+		case r.URL.Path == pacPodsPath+"/check-pod/log" && q.Get("container") == "step-late":
+			w.WriteHeader(http.StatusBadRequest) // never started: the other steps still count
+		case r.URL.Path == pacPodsPath+"/check-pod/log" && q.Get("container") == "prepare":
+		default:
+			t.Errorf("unexpected read of %s", r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	captureLog(t)
+	got := (&Forge{}).CheckLogTail(context.Background(), "o/r", sccacheCheck(), 4000)
+	if !strings.Contains(got, "error: test foo failed") || len(got) > 4000 {
+		t.Fatalf("the failed pod's error is missing (%d bytes):\n%s", len(got), got)
+	}
+	if strings.Contains(got, "sa-token") {
+		t.Fatal("the service account's token is in the log text")
+	}
+}
+
+// A cluster log that cannot be read leaves the check's text, and the daemon
+// says why, once per check.
+func TestPaCCheckLogSaysWhyTheClusterLogIsMissing(t *testing.T) {
+	forbidden := func(w http.ResponseWriter, msg string) {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprintf(w, `{"kind":"Status","message":%q}`, msg)
+	}
+	for name, tc := range map[string]struct {
+		api  http.HandlerFunc // nil: not in a cluster, no kubectl
+		want string
+	}{
+		"no kubectl": {nil, "executable file not found"},
+		"pods forbidden": {func(w http.ResponseWriter, r *http.Request) {
+			forbidden(w, "pods is forbidden")
+		}, "HTTP 403: pods is forbidden"},
+		"logs forbidden": {func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == pacPodsPath {
+				fmt.Fprint(w, pacPods)
+				return
+			}
+			forbidden(w, "pods/log is forbidden")
+		}, "HTTP 403: pods/log is forbidden"},
+		"pruned run": {func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"items":[]}`)
+		}, "no failed pod"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.api != nil {
+				fakeKubeAPI(t, tc.api)
+			} else {
+				setPacKube(t, kubeAPI{tokenPath: filepath.Join(t.TempDir(), "no-token")})
+				t.Setenv("PATH", t.TempDir())
+			}
+			logged := captureLog(t)
+			f, c := &Forge{}, sccacheCheck()
+			for range 2 {
+				if got := f.CheckLogTail(context.Background(), "o/r", c, 4000); !strings.Contains(got, "Compile errors") || strings.Contains(got, "forbidden") {
+					t.Fatalf("want the check's text alone, got:\n%s", got)
+				}
+			}
+			if s := logged.String(); strings.Count(s, "\n") != 1 || !strings.Contains(s, tc.want) || !strings.Contains(s, "tuna-check-k8q7f") {
+				t.Fatalf("want one line with %q, logged:\n%s", tc.want, s)
+			}
+			// another check gets its own line
+			c.ID++
+			f.CheckLogTail(context.Background(), "o/r", c, 4000)
+			if s := logged.String(); strings.Count(s, "\n") != 2 {
+				t.Fatalf("want a line for the second check, logged:\n%s", s)
+			}
+		})
+	}
 }
 
 func TestPaCRunFromCheckText(t *testing.T) {
