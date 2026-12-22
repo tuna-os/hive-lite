@@ -5702,6 +5702,79 @@ esac
 	}
 }
 
+// A clean tree with a PR description, however it opens, is malformed. A reason
+// for making no change is not, even when it opens or ends like a PR body.
+func TestMalformedNoChangeSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name, summary string
+		want          bool
+	}{
+		{"gtk-office-suite#1395", "This PR pins LibreOffice's line breaks for the slide-3 titles in DejaVu Sans and makes three CI repairs. The repairs should let the decks render lab get past its image build and measure this deck again.", true},
+		{"gtk-office-suite#1406", "Refs #1406 (stays open for tier C).", true},
+		{"this change", "This change lets the render lab build its image.", true},
+		{"this pull request also", "This pull request also moves the font setup.", true},
+		{"closes", "Closes #12.", true},
+		{"several refs", "Refs #12, #13", true},
+		{"pins", "Pins the line breaks.", true},
+		{"heading", "## Adds a thing", true},
+		{"conventional commit", "fix(ci): build the image", true},
+		{"body with headings", "The slide-3 titles broke one word early.\n\n## What changed\n\nThe line breaks follow LibreOffice.", true},
+		{"body with a bold heading", "The slide-3 titles broke one word early.\n\n**Changes:**\n\nThe line breaks follow LibreOffice.", true},
+		{"body with bullets", "The slide-3 titles broke one word early.\n\n- Pins the line breaks.\n- Makes three CI repairs.", true},
+		{"body with a later this PR", "The slide-3 titles broke one word early.\n\nThis PR pins the line breaks.", true},
+		{"body with a trailer", "The slide-3 titles now break where LibreOffice breaks them.\n\nThe image builds again.\n\nCloses #12", true},
+
+		{"already implemented", "Already implemented in commit 1f7ce74 on main.", false},
+		{"no code change", "No code change: tools/render-lab/baseline-real.json still marks the deck as failing.", false},
+		{"made no changes", "The targeted workflow and release tests pass (34 tests). The advisory is open. I made no changes because upgrading a security-sensitive dependency is a maintainer's call.", false},
+		{"question", "Unclear what is wanted: A or B?", false},
+		{"question with a trailer", "Which baseline is right, A or B?\n\nRefs #12", false},
+		{"options", "The issue names two designs.\n\n- Add a flag\n- Remove the check", false},
+		{"no change, with headings", "I made no change.\n\n## Tests\n\nThe suite passes on this head.", false},
+		{"this PR needs", "This PR needs the font package from the base image first.", false},
+		{"this PR's head", "This PR's head passes the check named in the feedback.", false},
+		{"this change would", "This change would break the public API.", false},
+		{"trailer, then a reason", "Refs #12: the failing check is a runner outage.", false},
+		{"reason that ends in refs", "The CI runner lost its disk during the build. A re-run fixes it.\n\nRefs #12", false},
+		{"reason with a tests heading", "The CI runner lost its disk during the build.\n\n## Tests\n\nThe suite passes on this head.", false},
+		{"blocked", "This PR adds the lab, but the run is blocked on a runner.", false},
+		{"empty", "", false},
+	} {
+		if got := malformedNoChangeSummary(tc.summary); got != tc.want {
+			t.Errorf("%s: malformedNoChangeSummary(%q) = %v, want %v", tc.name, tc.summary, got, tc.want)
+		}
+	}
+}
+
+// Issue #235: a fix round that answers a clean tree with "This PR …" gets the
+// one corrective retry, not a ruling; a second such answer escalates.
+func TestMalformedFixThisPRGetsOneRetry(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "failure")
+	const report = "This PR pins the line breaks and makes three CI repairs."
+	prompts := malformedWorker(t, r, report, report)
+	for i := 0; i < 8 && len(prompts()) < 2; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Decisions != 0 {
+			t.Fatalf("a malformed report spent a ruling: %+v", b)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	p := prompts()
+	if len(p) != 2 || strings.Contains(p[0], "## Required correction") || !strings.Contains(p[1], "## Required correction") {
+		t.Fatalf("%d fix rounds, want the first and one corrective retry: %+v", len(p), r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 0 || !strings.Contains(b.LastError, "after its one retry") {
+		t.Fatalf("not escalated after the one retry: %+v", b)
+	}
+}
+
 // The retry state is hive-lite's own: a blocked answer that quotes the
 // corrective prompt's phrase still reaches the decider.
 func TestMalformedNoChangeEchoReachesDecider(t *testing.T) {
