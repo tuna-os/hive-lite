@@ -838,7 +838,23 @@ func (r *Roles) noteUsed(name string) {
 	r.used[name] = time.Now()
 }
 
+// reviewStep is step for a review-only run (commit_review.go): dir is
+// mounted read-only, and the ledger keeps nothing the agent printed, since
+// that may tell of an unfixed vulnerability.
+func (r *Roles) reviewStep(ctx context.Context, b *Bead, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
+	release, err := r.acquireAgentSlot(ctx, a)
+	if err != nil {
+		return StepResult{Err: err}, ""
+	}
+	defer release()
+	return r.record(ctx, b, "reviewer", a, dir, prompt, schema, true)
+}
+
 func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
+	return r.record(ctx, b, role, a, dir, prompt, schema, false)
+}
+
+func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage, readOnly bool) (StepResult, string) {
 	retries := 0 // the worker's product is the worktree; a rerun for JSON alone wastes a run
 	if role != "worker" {
 		retries = 1
@@ -849,12 +865,15 @@ func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir
 		return StepResult{Err: err}, run.ID
 	}
 	defer r.noteUsed(a.Name) // a long run must not look like a long rest
-	res := r.sb.Run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries)
+	res := r.sb.run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries, readOnly)
 	run.Cost, run.Status = res.Cost, res.Status
 	run.TokIn, run.TokOut = res.Usage.InputTokens, res.Usage.OutputTokens
 	run.TokCacheR, run.TokCacheW = res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens
 	if res.Err != nil {
-		run.Exit, run.Detail = 1, res.Err.Error()+" | "+tail(res.Out, 1200)
+		run.Exit, run.Detail = 1, res.Err.Error()
+		if !readOnly {
+			run.Detail += " | " + tail(res.Out, 1200)
+		}
 		// A session that never started is the cluster's failure, not the
 		// agent's: neither a usage limit (a registry's 429 reads like one) nor
 		// a broken agent.

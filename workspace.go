@@ -122,6 +122,29 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	return w, err
 }
 
+// CheckoutCommit is Checkout of one commit by its full SHA, on a branch or
+// not: a commit no branch holds is fetched by name.
+func (g *Git) CheckoutCommit(ctx context.Context, repo, sha, name string) (*Worktree, error) {
+	mirror, err := g.mirror(ctx, repo)
+	if err != nil {
+		return nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
+	}
+	if _, err := g.run(ctx, mirror, "cat-file", "-e", sha+"^{commit}"); err != nil {
+		if _, err := g.run(ctx, mirror, "fetch", g.remote(repo), sha); err != nil {
+			return nil, fmt.Errorf("commit %s is not in %s: %w", sha, repo, err)
+		}
+	}
+	w, err := g.Checkout(ctx, repo, sha, name)
+	if err != nil {
+		return nil, err
+	}
+	if w.Base != sha { // the SHA of a tag, say
+		w.Remove()
+		return nil, fmt.Errorf("%s in %s is not a commit (it leads to %s)", sha, repo, w.Base)
+	}
+	return w, nil
+}
+
 // PRRef names a ref to check out a PR's head: its branch, or for a PR from
 // a fork (a contributor's) GitHub's refs/pull/N/head, fetched into the
 // mirror outside refs/heads so the mirror's prune leaves it alone.
@@ -381,6 +404,13 @@ func (w *Worktree) Head(ctx context.Context) string {
 	return strings.TrimSpace(s)
 }
 
+// state is the worktree's commit and every difference from it, .crux
+// (hive-lite's prompt files) aside. Two equal states: nothing changed.
+func (w *Worktree) state(ctx context.Context) (string, error) {
+	out, err := w.g.run(ctx, w.Dir, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", ".", ":(exclude).crux")
+	return w.Head(ctx) + "\n" + out, err
+}
+
 // stage adds the agent's change. An agent's own state (pip --user under
 // .local, muse's session store, tool caches) is never part of it: files new
 // to the repo there are dropped, while a change to what the repo already
@@ -399,6 +429,34 @@ func (w *Worktree) stage(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// makeReadOnly takes the write bits off everything in dir but .crux, where
+// the prompt and answer files go. removeTree still deletes it.
+func makeReadOnly(dir string) error {
+	crux := filepath.Join(dir, ".crux")
+	if err := os.Mkdir(crux, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == crux {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil // chmod would follow it out of the tree
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return os.Chmod(p, fi.Mode().Perm()&^0o222)
+	})
 }
 
 // removeTree deletes dir even when a tool left read-only directories in it

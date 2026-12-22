@@ -17,6 +17,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -39,6 +40,8 @@ const usage = `hive-lite — deterministic AI software factory
   hive-lite audit  [-tail 50]        proxy and forge-write audit log
   hive-lite tune   [-config hive.toml]  what each limit on agents at once got done
   hive-lite footprint [-config hive.toml]  memory and CPU of agent runs, by day and agent
+  hive-lite review -repo o/r -sha <commit> -checklist <path> -exclude claude,gemini
+                                     independent security review of a commit; JSON on stdout
   hive-lite pause  merge|close|all [why]  stop that class of write until resume
   hive-lite resume merge|close|all
 `
@@ -54,6 +57,11 @@ func main() {
 	cfgPath := fs.String("config", envDefault("HIVE_LITE_CONFIG", "hive.toml"), "config file")
 	dir := fs.String("dir", ".", "init: target directory")
 	n := fs.Int("tail", 50, "audit: rows")
+	var rq CommitReviewRequest
+	fs.StringVar(&rq.Repo, "repo", "", "review: owner/name")
+	fs.StringVar(&rq.SHA, "sha", "", "review: the full commit SHA")
+	fs.StringVar(&rq.Checklist, "checklist", "", "review: the checklist's path in the repository")
+	exclude := fs.String("exclude", "", "review: model families that wrote the code, comma-separated")
 	_ = fs.Parse(args)
 	var err error
 	switch cmd {
@@ -71,6 +79,9 @@ func main() {
 		err = cmdTune(*cfgPath)
 	case "footprint":
 		err = cmdFootprint(*cfgPath)
+	case "review":
+		rq.Exclude = strings.Split(*exclude, ",")
+		err = cmdReview(*cfgPath, rq, os.Stdout)
 	case "pause", "resume":
 		err = cmdPause(*cfgPath, cmd == "pause", fs.Args())
 	case "contributors":
@@ -126,10 +137,15 @@ func open(cfgPath string, withForge bool) (*app, error) {
 	return a, nil
 }
 
-func (a *app) wire() {
+// wireRoles sets up what an agent run needs, and none of the loops.
+func (a *app) wireRoles() {
 	a.proxy = newProxy(a.cfg, a.store)
 	sb := &Sandbox{cfg: a.cfg, proxy: a.proxy}
 	a.roles = &Roles{cfg: a.cfg, store: a.store, forge: a.forge, git: &Git{cfg: a.cfg, gh: a.gh}, sb: sb, cool: a.store.Cooling()}
+}
+
+func (a *app) wire() {
+	a.wireRoles()
 	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
 	a.intake = newIntake(a.cfg, a.store, a.forge, a.roles)
 	if a.contrib = newContributeHub(a.cfg, a.store, a.forge, a.gh, a.roles.git); a.contrib != nil {
@@ -479,6 +495,39 @@ func cmdPause(cfgPath string, pause bool, args []string) error {
 		why = "paused by a person"
 	}
 	return a.store.Pause(args[0], why)
+}
+
+// cmdReview does one review-only run in this process (commit_review.go) and
+// prints its report. It may run beside the daemon, which holds the proxy's
+// port, so it serves its own run's model traffic on a free one.
+func cmdReview(cfgPath string, q CommitReviewRequest, out io.Writer) error {
+	a, err := open(cfgPath, true)
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
+	host, _, err := net.SplitHostPort(a.cfg.Proxy.Listen)
+	if err != nil {
+		return fmt.Errorf("proxy.listen: %w", err)
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return err
+	}
+	a.cfg.Proxy.Listen = ln.Addr().String()
+	a.wireRoles()
+	srv := &http.Server{Handler: a.proxy, ReadHeaderTimeout: 10 * time.Second}
+	defer srv.Close()
+	go func() { _ = srv.Serve(ln) }()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	rep, err := a.roles.ReviewCommit(ctx, q)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(rep)
 }
 
 func cmdAudit(cfgPath string, n int) error {
