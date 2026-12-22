@@ -1,10 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Reviews that name one defect at a time cost a push and a full CI run each:
@@ -110,14 +112,25 @@ func blockedRig(t *testing.T, verdict, check, plog string) (*rig, string) {
 	return r, sha
 }
 
-// setCheck puts c next to the green required check on sha.
-func setCheck(r *rig, sha string, c CheckRun) {
+// setCheck puts cs next to the green required check on sha. Those that are not
+// Pipelines-as-Code checks are jobs of Actions run 42, which has completed when
+// they all have.
+func setCheck(r *rig, sha string, cs ...CheckRun) {
 	r.fk.mu.Lock()
 	defer r.fk.mu.Unlock()
-	if !strings.HasPrefix(c.Name, "Pipelines as Code") {
-		c.DetailsURL = "https://github.com/o/r/actions/runs/42/job/1"
+	run := WorkflowRun{ID: 42, Status: "completed", Conclusion: "failure"}
+	all := []CheckRun{{ID: 1, Name: "test", Status: "completed", Conclusion: "success"}}
+	for _, c := range cs {
+		if !strings.HasPrefix(c.Name, "Pipelines as Code") {
+			c.DetailsURL = "https://github.com/o/r/actions/runs/42/job/1"
+			if c.Status != "completed" {
+				run.Status, run.Conclusion = "in_progress", ""
+			}
+		}
+		all = append(all, c)
 	}
-	r.fk.checkRuns = map[string][]CheckRun{sha: {{ID: 1, Name: "test", Status: "completed", Conclusion: "success"}, c}}
+	r.fk.runs = []WorkflowRun{run}
+	r.fk.checkRuns = map[string][]CheckRun{sha: all}
 }
 
 // reruns counts the re-runs hive-lite asked for, of either kind.
@@ -204,6 +217,231 @@ func TestReviewRerunIsBoundedPerHead(t *testing.T) {
 				t.Fatalf("the decider did not rule: %+v", b)
 			}
 			noFixRound(t, r, plog)
+		})
+	}
+}
+
+// GitHub refuses to re-run a run that is still going: the head's one re-run
+// waits, unspent, for the run's other jobs, whether the review named them or not.
+func TestReviewRerunWaitsForTheRunToComplete(t *testing.T) {
+	const other = "Build OCI (GNOME, x86_64)"
+	for name, v := range map[string]string{
+		"unnamed": rerunVerdict(redJob),
+		"named":   strings.Replace(rerunVerdict(redJob), `"checks":[`, `"checks":["`+other+`",`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r, sha := blockedRig(t, v, redJob, plog)
+			red := CheckRun{ID: 2, Name: redJob, Status: "completed", Conclusion: "failure"}
+			setCheck(r, sha, red, CheckRun{ID: 3, Name: other, Status: "in_progress"})
+			r.fk.rerun403 = true
+			for range 2 {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if b := r.bead(t, 7); reruns(r) != 0 || b.Decisions != 0 || b.Escalated || rerunTried(b, sha) {
+				t.Fatalf("the re-run was spent on a run still in progress: %+v", b)
+			}
+			setCheck(r, sha, red, CheckRun{ID: 3, Name: other, Status: "completed", Conclusion: "success"})
+			r.fk.rerun403 = false
+			for range 3 {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if b := r.bead(t, 7); reruns(r) != 1 || b.Decisions != 0 || b.Escalated {
+				t.Fatalf("%d re-runs after the run completed, want 1: %+v", reruns(r), b)
+			}
+			noFixRound(t, r, plog)
+		})
+	}
+}
+
+// A check that turns green without hive-lite's re-run gets a fresh review,
+// and a review that still asks for the re-run then goes to the decider.
+func TestReviewRerunNoLongerNeeded(t *testing.T) {
+	r, sha := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
+	setCheck(r, sha, CheckRun{ID: 3, Name: redJob, Status: "completed", Conclusion: "success"})
+	r.tick(t)
+	if b := r.bead(t, 7); b.Decisions != 0 || b.ReviewSHA != sha {
+		t.Fatalf("no fresh review: %+v", b)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || reruns(r) != 0 {
+		t.Fatalf("the decider did not rule on the second review: %+v", b)
+	}
+}
+
+// Until the re-run reports, the newest result is still the old failure. It is
+// no second failure: hive-lite waits, and says so when nothing ever comes.
+func TestReviewRerunIgnoresTheOldFailure(t *testing.T) {
+	for _, check := range []string{redJob, redPaC} {
+		for _, then := range []string{"new check", "same check", "nothing"} {
+			t.Run(check+"/"+then, func(t *testing.T) {
+				plog := filepath.Join(t.TempDir(), "prompts")
+				r, sha := blockedRig(t, rerunVerdict(check), check, plog)
+				old := CheckRun{ID: 2, Name: check, Status: "completed", Conclusion: "failure", CompletedAt: "2026-12-22T10:00:00Z"}
+				setCheck(r, sha, old)
+				r.tick(t) // the re-run
+				for range 2 {
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+				b := r.bead(t, 7)
+				if reruns(r) != 1 || b.Decisions != 0 || b.Escalated {
+					t.Fatalf("the old failure was read as the re-run's: %+v", b)
+				}
+				want := "failed again after its re-run"
+				switch then {
+				case "new check":
+					setCheck(r, sha, old, CheckRun{ID: 3, Name: check, Status: "completed", Conclusion: "failure"})
+				case "same check": // updated in place
+					old.CompletedAt = "2026-12-22T10:20:00Z"
+					setCheck(r, sha, old)
+				case "nothing":
+					want = "reported no new result"
+					past := func() {
+						b := r.bead(t, 7)
+						n := neededAt(b, sha)
+						n.Since = time.Now().Add(-2 * plumbStart).Unix()
+						b.ReviewNeeds, b.BackoffUntil = n.String(), 0
+						if err := r.a.store.Save(b); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if check == redJob { // its run is still going: however long that takes, wait
+						past()
+						r.tick(t)
+						if b := r.bead(t, 7); b.Escalated {
+							t.Fatalf("did not wait for the run: %+v", b)
+						}
+						setCheck(r, sha, old)
+					}
+					past()
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+				data, _ := os.ReadFile(plog)
+				if b := r.bead(t, 7); !b.Escalated || !strings.Contains(string(data), want) {
+					t.Fatalf("the decider was not told %q: %+v", want, b)
+				}
+				if n := reruns(r); n != 1 {
+					t.Fatalf("%d re-runs, want 1", n)
+				}
+				noFixRound(t, r, plog)
+			})
+		}
+	}
+}
+
+// A person who supplies what the review asked for does not change the head.
+// Taking the park label off gets the head a fresh review, not the old one.
+func TestSuppliedBlockerIsReviewedAgain(t *testing.T) {
+	for name, v := range map[string]string{
+		"metadata": `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"metadata"}`,
+		"proof":    `{"verdict":"REQUEST_CHANGES","summary":"No boot proof.","needs":"proof"}`,
+		"rerun":    `{"verdict":"REQUEST_CHANGES","summary":"Re-run it.","needs":"rerun","checks":["nope"]}`,
+	} {
+		for _, rulingsLeft := range []bool{false, true} { // an escalation may leave some
+			t.Run(fmt.Sprintf("%s/%v", name, rulingsLeft), func(t *testing.T) {
+				plog := filepath.Join(t.TempDir(), "prompts")
+				r, sha := blockedRig(t, v, redJob, plog)
+				r.tick(t)
+				b := r.bead(t, 7)
+				if !b.Escalated {
+					t.Fatalf("not escalated: %+v", b)
+				}
+				if rulingsLeft {
+					b.Decisions = 0
+					if err := r.a.store.Save(b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r.a.cfg.Agents["fake"].Env["VERDICT_JSON"] = `{"verdict":"APPROVE","summary":"ok"}`
+				r.fk.mu.Lock()
+				r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+				r.fk.mu.Unlock()
+				r.tick(t)
+				if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != sha || b.ReviewNeeds != "" || b.Escalated {
+					t.Fatalf("no fresh review of the head: %+v", b)
+				}
+				noFixRound(t, r, plog)
+			})
+		}
+	}
+}
+
+// Taking the label off keeps what is no outdated blocker: a ruling's approval.
+func TestLabelRemovalKeepsAnApproval(t *testing.T) {
+	r, sha := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"title","needs":"metadata"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
+	r.tick(t)
+	b := r.bead(t, 7)
+	b.Verdict, b.VerdictBody = "APPROVE", "the decider's"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.mu.Lock()
+	r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+	r.fk.mu.Unlock()
+	r.tick(t)
+	if b := r.bead(t, 7); b.VerdictBody != "the decider's" || b.ReviewSHA != sha {
+		t.Fatalf("the approval was dropped: %+v", b)
+	}
+}
+
+// A PR parked on a red merge gate goes back "into the pipeline (review, then
+// the merge gate)" once CI is green: also when its last review was a blocker.
+func TestGateRecheckReviewsABlockerAgain(t *testing.T) {
+	r, _ := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"title","needs":"metadata"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
+	r.tick(t)
+	b := r.bead(t, 7)
+	b.LastError, b.BackoffUntil = "MERGE refused: CI is failing", 0
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Env["VERDICT_JSON"] = `{"verdict":"APPROVE","summary":"ok"}`
+	r.tick(t)
+	if b := r.bead(t, 7); b.Verdict != "APPROVE" {
+		t.Fatalf("no fresh review: %+v", b)
+	}
+}
+
+// An edited title or description is reviewed before anyone rules on the old
+// one. An item parked for a person stays parked: the PR's author can edit too.
+func TestEditedPRIsReviewedBeforeARuling(t *testing.T) {
+	edit := func(r *rig) {
+		r.fk.mu.Lock()
+		defer r.fk.mu.Unlock()
+		for _, p := range r.fk.prs {
+			p.Title = "fix: the right unit"
+		}
+	}
+	for _, state := range []string{"reviewed", "ruling due", "parked"} {
+		t.Run(state, func(t *testing.T) {
+			r, sha := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"metadata"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
+			switch state {
+			case "ruling due": // the decider's agents were resting
+				b := r.bead(t, 7)
+				b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, noPushHelps+": x", errLimit.Error()
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+			case "parked":
+				r.tick(t)
+			}
+			edit(r)
+			r.a.cfg.Agents["fake"].Env["VERDICT_JSON"] = `{"verdict":"APPROVE","summary":"ok"}`
+			r.clearBackoff(t)
+			r.tick(t)
+			b := r.bead(t, 7)
+			if state == "parked" {
+				if !b.Escalated || b.Verdict != "REQUEST_CHANGES" {
+					t.Fatalf("an edit took the item from a person: %+v", b)
+				}
+				return
+			}
+			if b.Verdict != "APPROVE" || b.ReviewSHA != sha || b.Decisions != 0 || b.Escalated {
+				t.Fatalf("the edited PR was not reviewed again: %+v", b)
+			}
 		})
 	}
 }

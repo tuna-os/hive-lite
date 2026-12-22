@@ -503,10 +503,25 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			return g.park(ctx, b, is, pr, why)
 		}
 	}
+	reviewAgain := false
+	if b.Stage == StNeedsHuman && !needsHuman && pr != nil {
+		if n := neededAt(b, pr.Head.SHA); n != nil && (b.Escalated || strings.HasPrefix(b.DecideWhy, noPushHelps) && n.edited(pr)) {
+			// A person took the label off, or edited the PR before the ruling
+			// on its text: what the review asked for may be there now, at the
+			// same head. A reviewer looks again before anyone rules. (An edit
+			// alone never unparks: the PR's author can make one.)
+			dropBlocker(b, pr)
+			b.DecideWhy = ""
+			if !b.Escalated {
+				b.Stage, b.LastError = StPROpen, ""
+			}
+			reviewAgain = true
+		}
+	}
 	// A person who takes the label off an item at the conflict cap starts it
 	// again (below) with a new round budget, which a ruling cannot give it.
 	capRetry := b.Escalated && !needsHuman && strings.Contains(b.LastError, parkConflictCap)
-	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) && !capRetry {
+	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) && !capRetry && !reviewAgain {
 		// parked for a human before the decider existed (or by an older
 		// build): the decider takes it now
 		b.DecideWhy = "it was parked for a human: " + b.LastError
@@ -529,6 +544,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
 				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
 				b.Stage, needsHuman = StPROpen, false
+				dropBlocker(b, pr)
 				g.status(ctx, "", b, fmt.Sprintf(
 					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why), "")
 				g.queue(ctx, b, "", false)

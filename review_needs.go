@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -18,13 +19,22 @@ type reviewNeeds struct {
 	Kind   string   `json:"kind"`             // rerun | proof | metadata
 	Checks []string `json:"checks,omitempty"` // rerun: the names of the checks
 	Rerun  bool     `json:"rerun,omitempty"`  // the re-run this review asked for has started
+	// Old is what had failed when the re-run started, check run ID to completion
+	// time: the same again is no result of the re-run.
+	Old map[int64]string `json:"old,omitempty"`
+	// Since is when the re-run started, or was last seen running.
+	Since int64 `json:"since,omitempty"`
+	// PRText is a digest of the title and description that a proof or
+	// metadata blocker was found in: an edit there may have supplied it.
+	PRText string `json:"pr_text,omitempty"`
 }
 
 // settle reads a verdict's "needs". A blocker is never an approval, so an
 // APPROVE that names one becomes REQUEST_CHANGES. A verdict that also names a
 // defect (a comment) is work for a push first, and its needs are dropped.
-// It returns the bead's review_needs: "" for an ordinary verdict.
-func (v *verdict) settle() string {
+// It returns the bead's review_needs: "" for an ordinary verdict. pr is the PR
+// as the reviewer saw it.
+func (v *verdict) settle(pr *PRState) string {
 	if v.Needs != "rerun" && v.Needs != "proof" && v.Needs != "metadata" {
 		return ""
 	}
@@ -34,7 +44,11 @@ func (v *verdict) settle() string {
 			return ""
 		}
 	}
-	return reviewNeeds{Kind: v.Needs, Checks: v.Checks}.String()
+	n := reviewNeeds{Kind: v.Needs, Checks: v.Checks}
+	if n.Kind != "rerun" {
+		n.PRText = prText(pr)
+	}
+	return n.String()
 }
 
 func (n reviewNeeds) String() string {
@@ -52,15 +66,37 @@ func neededAt(b *Bead, sha string) *reviewNeeds {
 	return &n
 }
 
+func prText(pr *PRState) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(pr.Title+"\x00"+pr.Body)))
+}
+
+// edited: the PR's title or description changed since the review.
+func (n *reviewNeeds) edited(pr *PRState) bool {
+	return n.PRText != "" && n.PRText != prText(pr)
+}
+
+// dropBlocker forgets a non-code blocker found on the PR's head, so that the
+// head is reviewed again: what it asked for can arrive without a push. It
+// approves nothing, and leaves every other verdict alone.
+func dropBlocker(b *Bead, pr *PRState) {
+	if pr != nil && neededAt(b, pr.Head.SHA) != nil {
+		b.Verdict, b.ReviewSHA, b.ReviewNeeds = "", "", ""
+	}
+}
+
 // noPushHelps starts the reason the decider gets for a non-code blocker.
 const noPushHelps = "the review found no defect in the code and blocks on something no push can supply"
 
 // supplyNeeds acts on a review's non-code blocker without a worker. Checks to
 // re-run get one re-run per head, and when they pass the head is reviewed
-// again; everything else is the decider's. review reports that the caller
+// again, as it is when the PR's text changed; everything else is the decider's. review reports that the caller
 // must have the head reviewed again now.
 func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRState, n *reviewNeeds) (c candidate, ok, review bool) {
 	b.Stage = StPROpen
+	if n.edited(pr) {
+		dropBlocker(b, pr)
+		return candidate{}, false, true
+	}
 	decide := func(what string) (candidate, bool, bool) {
 		c, ok := g.park(ctx, b, is, pr, fmt.Sprintf("%s: %s. A worker cannot clear this, so rule RUN, MERGE or ESCALATE unless files must change after all.\n\nLast review:\n%s",
 			noPushHelps, what, trunc(b.VerdictBody, 3000)))
@@ -81,6 +117,7 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 		return candidate{}, false, false // the next tick reads them again
 	}
 	var failed []CheckRun
+	var again []string // failed, and not the failure from before the re-run
 	found, pending := map[string]bool{}, false
 	for _, r := range latestRuns(runs) {
 		if !slices.Contains(n.Checks, r.Name) {
@@ -92,46 +129,87 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 			pending = true
 		case r.Conclusion != "success" && r.Conclusion != "skipped" && r.Conclusion != "neutral":
 			failed = append(failed, r)
+			if at, old := n.Old[r.ID]; !old || at != r.CompletedAt {
+				again = append(again, r.Name)
+			}
 		}
 	}
+	missing := ""
 	for _, name := range n.Checks {
 		if !found[name] {
-			return decide(fmt.Sprintf("a re-run of %q, which is no check on the head", name))
+			missing = name
+		}
+	}
+	if missing != "" && !n.Rerun {
+		return decide(fmt.Sprintf("a re-run of %q, which is no check on the head", missing))
+	}
+	ids, pipelines, why := rerunTargets(failed, g.cfg.PaC().Prefix)
+	if !pending {
+		// GitHub refuses to re-run a run whose other jobs still go, and a
+		// re-run's jobs report only as the run gets to them
+		if pending, err = g.forge.anyUnfinished(ctx, b.Repo, ids); err != nil {
+			return candidate{}, false, false
 		}
 	}
 	// spent: this head had its re-run (rerunMark), or a ruling on its CI
 	spent := rerunTried(b, pr.Head.SHA) || b.CIHandledSHA == pr.Head.SHA
-	started := func() {
-		n.Rerun = true
-		b.ReviewNeeds, b.CIHandledSHA = n.String(), rerunMark(pr.Head.SHA)
-	}
 	switch {
 	case pending:
-		if !spent {
-			started() // someone else's run counts as the head's re-run
+		if n.Rerun {
+			n.Since = time.Now().Unix()
+			b.ReviewNeeds = n.String()
 		}
 		return candidate{}, false, false
-	case n.Rerun && len(failed) == 0:
-		b.Verdict, b.ReviewSHA, b.ReviewNeeds = "", "", "" // the re-run approves nothing
+	case n.Rerun && len(again) > 0:
+		return decide("a re-run of " + asked + ": " + strings.Join(again, ", ") + " failed again after its re-run on this head")
+	case n.Rerun && (len(failed) > 0 || missing != ""):
+		if time.Since(time.Unix(n.Since, 0)) <= plumbStart {
+			return candidate{}, false, false // still the results from before the re-run
+		}
+		return decide(fmt.Sprintf("a re-run of %s, which hive-lite asked for and which reported no new result within %s", asked, plumbStart))
+	case len(failed) == 0 && (n.Rerun || !spent):
+		// green now, whoever re-ran it: that approves nothing, so the head is
+		// reviewed again, once
+		b.CIHandledSHA = rerunMark(pr.Head.SHA)
+		dropBlocker(b, pr)
 		return candidate{}, false, true
-	case n.Rerun:
-		return decide("a re-run of " + asked + ", which failed again after its re-run on this head")
+	case len(failed) == 0:
+		return decide("a re-run of " + asked + ", which does not fail on the head")
 	case spent:
 		return decide("a re-run of " + asked + ", but this head already had its one re-run")
-	case len(failed) == 0:
-		return decide("a re-run of " + asked + ", which did not fail on the head")
-	}
-	ids, pipelines, why := rerunTargets(failed, g.cfg.PaC().Prefix)
-	if why != "" {
+	case why != "":
 		return decide("a re-run of " + asked + ", but " + why)
 	}
-	started() // also when GitHub refuses: one try per head
+	n.Rerun, n.Since, n.Old = true, time.Now().Unix(), map[int64]string{}
+	for _, c := range failed {
+		n.Old[c.ID] = c.CompletedAt
+	}
+	// also when GitHub refuses: one try per head
+	b.ReviewNeeds, b.CIHandledSHA = n.String(), rerunMark(pr.Head.SHA)
 	if (len(ids) > 0 && !g.rerunRuns(ctx, b, pr, ids, "the review asks for a re-run of "+asked)) ||
 		(len(pipelines) > 0 && !g.retestPaC(ctx, b, pr, pipelines, "the review asks for a re-run")) {
 		return decide("a re-run of " + asked + ", which GitHub refused to start")
 	}
-	b.BackoffUntil = time.Now().Add(time.Minute).Unix() // until the new runs replace the failed ones
+	b.BackoffUntil = time.Now().Add(time.Minute).Unix() // nothing new to see before that
 	return candidate{}, false, false
+}
+
+// anyUnfinished: one of the Actions runs is still going. A run that is gone
+// is not.
+func (f *Forge) anyUnfinished(ctx context.Context, repo string, ids []int64) (bool, error) {
+	for _, id := range ids {
+		run, err := f.Run(ctx, repo, id)
+		if isNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if run.Status != "completed" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // rerunTargets splits failed checks into the Actions runs and the

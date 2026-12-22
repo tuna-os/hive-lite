@@ -394,7 +394,9 @@ type CheckRun struct {
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	DetailsURL string `json:"details_url"`
-	Output     struct {
+	// CompletedAt is "" while the check runs.
+	CompletedAt string `json:"completed_at"`
+	Output      struct {
 		Title   string `json:"title"`
 		Summary string `json:"summary"`
 		// Text is where a check app other than Actions puts detail;

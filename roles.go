@@ -1473,7 +1473,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
-		needs := v.settle()
+		needs := v.settle(pr)
 		body := formatVerdict(v, name)
 		if touched && v.Verdict == "APPROVE" {
 			// and an independent security review by a decider agent: the
@@ -1482,7 +1482,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			if err != nil {
 				return err
 			}
-			needs = sv.settle() // may change sv.Verdict
+			needs = sv.settle(pr) // may change sv.Verdict
 			v.Verdict = sv.Verdict
 			body += "\n\n---\n" + strings.Replace(formatVerdict(*sv, sname), "hive-lite review", "hive-lite workflow security review", 1)
 		}

@@ -87,7 +87,7 @@ issue labelled [labels] actionable or [intake] actionable_label
   → forge CI runs
   → independent reviewer runs on the head  (verdict in SQLite)
   → CI red / REQUEST_CHANGES → worker fix round          → 040 (stuck → decider → 045 needs-human)
-  → REQUEST_CHANGES that only `needs` a re-run         → one re-run per head, then a new review; a proof or PR metadata → decider
+  → REQUEST_CHANGES that only `needs` a re-run         → one re-run per head (once its workflow run is over), then a new review; a proof or PR metadata → decider; an edited PR text, or the park label taken off → a new review
   → CI green + APPROVE + not draft + no hold             → 050
   → merge gate: one merge per repo per tick              → 060
 ```
