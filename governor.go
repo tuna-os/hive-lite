@@ -339,7 +339,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		if p.Merged {
-			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
+			b.Stage, b.WaitUntil, b.WaitThen, b.ConflictRounds = StMerged, 0, "", 0
 		} else if p.State == "closed" || p.Head.SHA == "" {
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
 		}
@@ -413,7 +413,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// its stage, so without a fresh start a re-escalation would
 			// find the same comment "after it was queued" and loop.
 			_ = g.store.RestartStage(b.ID)
-			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
+			g.store.ForgetConflicts(b.ID)
 			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
 			if g.deciderOn() {
@@ -479,7 +480,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
-		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0
+		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0, 0
+		g.store.ForgetConflicts(b.ID)
 		b.Direction, b.DirectionPending = "", false
 		if assigned(is, g.cfg.Governor.Maintainer) {
 			g.queue(ctx, b, "", false)
@@ -543,6 +545,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// GitHub closed the issue: done, not "start over"
 			if p, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil && p.Merged {
 				b.Stage = StMerged
+
+				b.ConflictRounds = 0
 				return candidate{}, false
 			}
 		}
@@ -580,6 +584,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if g.roles.headLags(b.ID, pr.Head.SHA) {
 		return candidate{}, false // GitHub has not caught up with our push yet
 	}
+	if g.contrib != nil && g.store.ConflictPushed(b.ID, pr.Number, pr.Head.SHA) {
+		b.ConflictRounds++
+	}
 	if pr.Head.SHA != b.HeadSHA {
 		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
 		if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
@@ -606,6 +613,15 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
 			return g.park(ctx, b, is, pr, why)
+		}
+		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
+			return g.park(ctx, b, is, pr, fmt.Sprintf("%d conflict rounds did not converge: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, short(pr.Head.SHA)))
+		}
+		if fb.Why == "conflict" && g.contrib != nil {
+			// the author's rounds that pushed nothing: ConflictRounds has none of them
+			if n := g.store.ConflictUnpushed(b.ID, pr.Number, pr.Head.SHA); n >= gc.MaxRetries {
+				return g.park(ctx, b, is, pr, fmt.Sprintf("%d conflict rounds went to the PR's author and ended without a push: the PR still conflicts with its base (last head %s)", n, short(pr.Head.SHA)))
+			}
 		}
 		if b.Retries >= gc.MaxRetries && !malformedReport {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
@@ -662,7 +678,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
 			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
 		}
-		b.LastError = conflictMark(pr.Head.SHA)
+		g.markConflict(b, pr.Head.SHA)
 		return fix(&Feedback{Why: "conflict"})
 	}
 	// GitHub runs no pull_request workflows on a PR that conflicts with its
@@ -1054,6 +1070,13 @@ func rerunMark(sha string) string { return "rerun@" + sha }
 
 func rerunTried(b *Bead, sha string) bool { return b.CIHandledSHA == rerunMark(sha) }
 
+// markConflict records a conflicting head. Rounds are counted (ConflictRounds)
+// when they were pushed, or when hive-lite's worker ran and failed: a count the
+// merge gate and decider never zero.
+func (g *Governor) markConflict(b *Bead, sha string) {
+	b.LastError = conflictMark(sha)
+}
+
 func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
 
 // noCIGrace is how long an approved PR waits for CI to appear at all.
@@ -1250,12 +1273,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA)
 			} else if errors.Is(err, errConflict) {
-				b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
+				b.Stage = StPROpen
+				g.markConflict(b, pr.Head.SHA)
 			} else if err != nil {
 				b.Stage = StPROpen
 				return fmt.Errorf("merge: %w", err)
 			} else {
 				b.Stage = StMerged
+				b.ConflictRounds = 0
 				log.Printf("%s: decider merged guarded PR #%d on its review quorum", b.ID, pr.Number)
 			}
 			return nil
@@ -1299,7 +1324,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				g.escalate(ctx, b, fmt.Sprintf("%s: the decider ruled MERGE but GitHub still refuses it", errBaseMerged))
 				return nil
 			}
-			b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
+			b.Stage = StPROpen
+			g.markConflict(b, pr.Head.SHA)
 			log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, pr.Number)
 			return nil
 		}
@@ -1308,6 +1334,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return fmt.Errorf("merge: %w", err)
 		}
 		b.Stage = StMerged
+
+		b.ConflictRounds = 0
 		log.Printf("%s: decider merged PR #%d", b.ID, pr.Number)
 	case "CLOSE_ISSUE":
 		reason := d.CloseReason
@@ -1906,6 +1934,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				b.LastError = fmt.Sprintf("%s%d): %s", reviewFailMark, prevFails+1, err.Error())
 			}
 			b.Retries++
+			if c.role == "worker" && c.fb != nil && c.fb.Why == "conflict" && !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
+				b.ConflictRounds++ // it ran and failed; publish counts the pushed ones
+			}
 			// exponential backoff: 1, 2, 4 … minutes
 			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(b.Retries-1, 6)) * time.Minute).Unix()
 			if b.Stage == StClaimed {
@@ -2043,7 +2074,8 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				if !strings.HasPrefix(b.LastError, errBaseMerged) {
 					b.Retries = 0
 				}
-				b.Stage, b.LastError, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0
+				b.Stage, b.BackoffUntil = StPROpen, 0
+				g.markConflict(b, p.Head.SHA)
 			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
 				// handled (re-run, wait, decider park, or CI fix round)
 			} else if err != nil {
@@ -2056,6 +2088,8 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			} else {
 				log.Printf("%s: merged PR #%d", b.ID, b.PR)
 				b.Stage = StMerged
+
+				b.ConflictRounds = 0
 			}
 			_ = g.store.Save(b)
 			break // one merge per repo per tick

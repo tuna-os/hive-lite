@@ -980,6 +980,9 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		}
 		f := *fb
 		b.Retries++
+		if f.Why == "conflict" {
+			b.ConflictRounds++
+		}
 		if f.Why == "decision" {
 			b.DirectionPending = false
 		}
