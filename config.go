@@ -603,30 +603,8 @@ func (c *Config) validate() error {
 		}
 	}
 	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner) {
-		a := c.Agents[n]
-		if a == nil {
-			return fmt.Errorf("roles: unknown agent %q", n)
-		}
-		switch a.Backend {
-		case "claude", "codex":
-			if len(a.Cmd) > 0 {
-				return fmt.Errorf("agents.%s: cmd is for backend process", n)
-			}
-		case "process":
-			if len(a.Cmd) == 0 {
-				return fmt.Errorf("agents.%s: backend process needs cmd", n)
-			}
-		default:
-			return fmt.Errorf("agents.%s: backend %q: claude | codex | process", n, a.Backend)
-		}
-		if a.Provider != "" && c.Providers[a.Provider] == nil {
-			return fmt.Errorf("agents.%s: unknown provider %q", n, a.Provider)
-		}
-		for _, hf := range a.HomeFiles {
-			src, dst, ok := strings.Cut(hf, ":")
-			if !ok || src == "" || dst == "" || filepath.IsAbs(dst) || strings.HasPrefix(filepath.Clean(dst), "..") {
-				return fmt.Errorf("agents.%s: home_files %q: want \"host path:path under HOME\"", n, hf)
-			}
+		if err := c.validateAgent(n); err != nil {
+			return err
 		}
 	}
 	switch c.Sandbox.Engine {
@@ -641,6 +619,37 @@ func (c *Config) validate() error {
 	case "local":
 	default:
 		return fmt.Errorf("sandbox.engine %q: podman | kube | local", c.Sandbox.Engine)
+	}
+	return nil
+}
+
+// validateAgent checks one agent's settings. At start only the agents a role
+// names are checked; a review-only run may pick any of them.
+func (c *Config) validateAgent(n string) error {
+	a := c.Agents[n]
+	if a == nil {
+		return fmt.Errorf("roles: unknown agent %q", n)
+	}
+	switch a.Backend {
+	case "claude", "codex":
+		if len(a.Cmd) > 0 {
+			return fmt.Errorf("agents.%s: cmd is for backend process", n)
+		}
+	case "process":
+		if len(a.Cmd) == 0 {
+			return fmt.Errorf("agents.%s: backend process needs cmd", n)
+		}
+	default:
+		return fmt.Errorf("agents.%s: backend %q: claude | codex | process", n, a.Backend)
+	}
+	if a.Provider != "" && c.Providers[a.Provider] == nil {
+		return fmt.Errorf("agents.%s: unknown provider %q", n, a.Provider)
+	}
+	for _, hf := range a.HomeFiles {
+		src, dst, ok := strings.Cut(hf, ":")
+		if !ok || src == "" || dst == "" || filepath.IsAbs(dst) || strings.HasPrefix(filepath.Clean(dst), "..") {
+			return fmt.Errorf("agents.%s: home_files %q: want \"host path:path under HOME\"", n, hf)
+		}
 	}
 	return nil
 }

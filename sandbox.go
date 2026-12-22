@@ -70,6 +70,19 @@ const watchdogMark = "watchdog: "
 // agent, so the worker passes 0 (its product is the worktree, the JSON is
 // only the PR text) and the reviewer 1 (its product is the verdict).
 func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int) StepResult {
+	return s.run(ctx, runID, repo, a, dir, prompt, schema, retries, false)
+}
+
+// run is Run; readOnly mounts dir read-only in a container, all but .crux,
+// where crux puts the prompt and answer files.
+func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int, readOnly bool) StepResult {
+	if readOnly {
+		// .crux is mounted writable: a link the repository put there would
+		// mount its target
+		if fi, err := os.Lstat(filepath.Join(dir, ".crux")); err == nil && !fi.IsDir() {
+			return StepResult{Err: errors.New("the repository's .crux is not a directory")}
+		}
+	}
 	home := filepath.Join(s.cfg.DataDir, "homes", runID)
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
 		return StepResult{Err: err}
@@ -147,7 +160,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	_ = s.own(filepath.Join(dir, ".crux"))
 	defer os.RemoveAll(filepath.Join(dir, ".crux"))
 
-	l := &watchLauncher{s: s, g: g, home: home, cache: cache}
+	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: readOnly}
 	host := agentstep.Host{
 		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
 		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,
@@ -242,6 +255,7 @@ type watchLauncher struct {
 	g                *grant
 	home             string
 	cache            string // shared build cache, mounted at the same path
+	readOnly         bool   // the workspace is mounted read-only
 	idleKill         atomic.Bool
 	idleKillInFlight atomic.Int64
 	notStarted       error // why the last launch's container never started
@@ -312,6 +326,10 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		// concurrent runs needs; a plain Mount gets :Z, private to the
 		// newest container, and would lock the others out mid-build.
 		spec.VenvEntryDir = l.cache
+		if l.readOnly {
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: spec.Workspace, Target: sandbox.DefaultWorkspaceMount, ReadOnly: true})
+			spec = cruxDirOnly(spec)
+		}
 		return sandbox.PodmanLauncher{Binary: "podman"}.Run(ctx, spec)
 	}
 	if l.s.cfg.Sandbox.Engine == "kube" {
@@ -325,6 +343,9 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		if l.g != nil {
 			lr.Options.OnAgentStarted = l.g.started
 		}
+		if l.readOnly {
+			spec = cruxDirOnly(spec) // kubeLauncher added the read-only checkout
+		}
 		res, err := lr.Run(ctx, spec)
 		if fe := (*sandbox.FailError)(nil); errors.As(err, &fe) {
 			l.notStarted = fe
@@ -332,6 +353,16 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		return res, err
 	}
 	return l.local(ctx, spec)
+}
+
+// cruxDirOnly narrows a launch's writable workspace to its .crux directory;
+// the caller mounts the whole workspace read-only around it. The container
+// runtime sorts mounts by path, so the inner one is mounted last.
+func cruxDirOnly(spec sandbox.LaunchSpec) sandbox.LaunchSpec {
+	spec.Workspace = filepath.Join(spec.Workspace, ".crux")
+	spec.WorkspaceMount = sandbox.DefaultWorkspaceMount + "/.crux"
+	spec.WorkDir = sandbox.DefaultWorkspaceMount
+	return spec
 }
 
 // kubeLauncher is crux's Job launcher for one run. Every path the podman
@@ -399,6 +430,13 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 			return nil, err
 		}
 		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: "/tmp", SubPath: filepath.Join(rel, ".tmp")})
+	}
+	if l.readOnly {
+		rel, err := filepath.Rel(c.DataDir, spec.Workspace)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return nil, fmt.Errorf("the checkout %s is not under data_dir", spec.Workspace)
+		}
+		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: sandbox.DefaultWorkspaceMount, ReadOnly: true, SubPath: rel})
 	}
 	if gd := gitCommonDir(spec.Workspace); gd != "" {
 		if err := mount(gd, true); err != nil {

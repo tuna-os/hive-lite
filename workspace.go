@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -120,6 +122,29 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	sha, err := g.run(ctx, dir, "rev-parse", "HEAD")
 	w.Base = strings.TrimSpace(sha)
 	return w, err
+}
+
+// CheckoutCommit is Checkout of one commit by its full SHA, on a branch or
+// not: a commit no branch holds is fetched by name.
+func (g *Git) CheckoutCommit(ctx context.Context, repo, sha, name string) (*Worktree, error) {
+	mirror, err := g.mirror(ctx, repo)
+	if err != nil {
+		return nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
+	}
+	if _, err := g.run(ctx, mirror, "cat-file", "-e", sha+"^{commit}"); err != nil {
+		if _, err := g.run(ctx, mirror, "fetch", g.remote(repo), sha); err != nil {
+			return nil, fmt.Errorf("commit %s is not in %s: %w", sha, repo, err)
+		}
+	}
+	w, err := g.Checkout(ctx, repo, sha, name)
+	if err != nil {
+		return nil, err
+	}
+	if w.Base != sha { // the SHA of a tag, say
+		w.Remove()
+		return nil, fmt.Errorf("%s in %s is not a commit (it leads to %s)", sha, repo, w.Base)
+	}
+	return w, nil
 }
 
 // PRRef names a ref to check out a PR's head: its branch, or for a PR from
@@ -381,6 +406,57 @@ func (w *Worktree) Head(ctx context.Context) string {
 	return strings.TrimSpace(s)
 }
 
+// state is the worktree's commit and a hash of the path, mode and content of
+// everything in it, .crux (hive-lite's prompt files) aside. Two equal states:
+// nothing changed. It does not ask git status, which trusts the index and the
+// config: an agent on engine local can write both, and so hide an edit.
+func (w *Worktree) state(ctx context.Context) (string, error) {
+	h := sha256.New()
+	err := filepath.WalkDir(w.Dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		if p == filepath.Join(w.Dir, ".crux") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(w.Dir, p)
+		if err != nil {
+			return err
+		}
+		var content string
+		switch {
+		case fi.Mode()&fs.ModeSymlink != 0:
+			content, err = os.Readlink(p)
+		case fi.Mode().IsRegular(): // opening a pipe would wait for a writer
+			content, err = fileHash(p)
+		}
+		fmt.Fprintf(h, "%q %v %q\n", rel, fi.Mode(), content)
+		return err
+	})
+	return fmt.Sprintf("%s %x", w.Head(ctx), h.Sum(nil)), err
+}
+
+func fileHash(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	return fmt.Sprintf("%x", h.Sum(nil)), err
+}
+
 // stage adds the agent's change. An agent's own state (pip --user under
 // .local, muse's session store, tool caches) is never part of it: files new
 // to the repo there are dropped, while a change to what the repo already
@@ -399,6 +475,34 @@ func (w *Worktree) stage(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// makeReadOnly takes the write bits off everything in dir but .crux, where
+// the prompt and answer files go. removeTree still deletes it.
+func makeReadOnly(dir string) error {
+	crux := filepath.Join(dir, ".crux")
+	if err := os.Mkdir(crux, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == crux {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil // chmod would follow it out of the tree
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return os.Chmod(p, fi.Mode().Perm()&^0o222)
+	})
 }
 
 // removeTree deletes dir even when a tool left read-only directories in it
