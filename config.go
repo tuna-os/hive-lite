@@ -58,13 +58,18 @@ type Config struct {
 		// 3): a worker on a small issue takes up to that many related small
 		// issues, its own included, into one PR (bundle.go). Off for a repo
 		// that is not listed.
-		BundleMaxRepo  map[string]int `toml:"bundle_max_repo"`
-		MaxQueued      int            `toml:"max_queued"` // per repo: issues admitted but not yet started (default max_open_prs + 2)
-		MaxParallel    int            `toml:"max_parallel"`
-		RunTimeoutSec  int            `toml:"run_timeout_sec"`
-		IdleTimeoutSec int            `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
-		MaxRetries     int            `toml:"max_retries"`
-		MaxDecisions   int            `toml:"max_decisions"` // decider rulings per issue before a human gets it (default 3)
+		BundleMaxRepo map[string]int `toml:"bundle_max_repo"`
+		// RequiredChecksOnly lists repos ("owner/name") whose branch rules
+		// are the whole merge bar: a check they do not require is advisory
+		// and never holds a merge. In every other repo each check reported
+		// on the head must be green.
+		RequiredChecksOnly []string `toml:"required_checks_only"`
+		MaxQueued          int      `toml:"max_queued"` // per repo: issues admitted but not yet started (default max_open_prs + 2)
+		MaxParallel        int      `toml:"max_parallel"`
+		RunTimeoutSec      int      `toml:"run_timeout_sec"`
+		IdleTimeoutSec     int      `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
+		MaxRetries         int      `toml:"max_retries"`
+		MaxDecisions       int      `toml:"max_decisions"` // decider rulings per issue before a human gets it (default 3)
 		// Maintainer: the GitHub login an escalation is assigned to and
 		// @-mentions: their queue. Empty: label and comment only.
 		Maintainer string `toml:"maintainer"`
@@ -549,6 +554,11 @@ func (c *Config) validate() error {
 	if len(c.Roles.Worker) == 0 {
 		return fmt.Errorf("roles.worker is empty")
 	}
+	for _, r := range c.Governor.RequiredChecksOnly {
+		if strings.Count(r, "/") != 1 {
+			return fmt.Errorf("governor.required_checks_only: %q: want \"owner/name\"", r)
+		}
+	}
 	for r, n := range c.Governor.BundleMaxRepo {
 		if strings.Count(r, "/") != 1 || n < 0 || n > bundleMost {
 			return fmt.Errorf("governor.bundle_max_repo: %q = %d: want \"owner/name\" = 0 to %d (0 or 1: off)", r, n, bundleMost)
@@ -641,6 +651,11 @@ func (c *Config) bundleCap(repo string) int {
 		}
 	}
 	return 0
+}
+
+// requiredChecksOnly reports whether repo's non-required checks are advisory.
+func (c *Config) requiredChecksOnly(repo string) bool {
+	return slices.ContainsFunc(c.Governor.RequiredChecksOnly, func(r string) bool { return strings.EqualFold(r, repo) })
 }
 
 // queueCap is how many not-yet-started issues repo admits: max_queued, or
