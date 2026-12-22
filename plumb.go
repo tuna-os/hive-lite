@@ -73,7 +73,7 @@ const (
 	maxRuns          = 2 // RUNs whose result fails before a fresh budget is needed
 	maxRunAttempts   = 6 // per-item loop guard, including green and infrastructure-ended runs
 	plumbPoll        = 5 * time.Minute
-	plumbStart       = 30 * time.Minute // a dispatch must start a run by then
+	plumbStart       = 30 * time.Minute // a dispatch, or a wait on a PR's head, must have a run by then
 	plumbWait        = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
 )
 
@@ -162,6 +162,29 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, p
 		}
 	}
 	return ""
+}
+
+// noRunToWait is the refusal of a wait on a PR's head with no run in progress
+// there. Like directRefused, it uses no ruling (evidenceRejected).
+const noRunToWait = "there is nothing to wait for on the PR's head: "
+
+// waitRefusal refuses a plain wait (no dispatch, no rerun) on a PR's head when
+// no run of the workflow is in progress there: only a push starts the next
+// one, and nothing pushes while the item waits (hive-lite#256). A lookup that
+// fails refuses nothing; followRun then ends the wait after plumbStart.
+func (f *Forge) waitRefusal(ctx context.Context, repo string, spec RunSpec, base string, pac pacConf) string {
+	if spec.Dispatch || spec.Rerun || spec.Ref == base || isPaC(spec.Workflow, pac.Prefix) {
+		return ""
+	}
+	run, err := f.FindRun(ctx, repo, plumbing{RunSpec: spec, Since: time.Now().Unix()})
+	var he *HTTPError
+	if err != nil && !(errors.As(err, &he) && he.Status == 404) { // 404: GitHub has never run this workflow
+		return ""
+	}
+	if run != nil && run.Status != "completed" {
+		return ""
+	}
+	return noRunToWait + fmt.Sprintf(`no run of %s is in progress on %s, and a new one starts there only with a new push. To run a failed check again, give "rerun": true for an Actions run, or "workflow": ".tekton/<file>.yaml" for a Pipelines-as-Code check`, spec.Workflow, spec.Ref)
 }
 
 func runRefRefusal(ref, base string, pr *PRState) string {
@@ -589,6 +612,9 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 		case p.Dispatch && age > plumbStart:
 			result = fmt.Sprintf("the dispatch of %s on %s started no run within %s.", p.Workflow, p.Ref, plumbStart)
 			failed = true
+		case !p.Dispatch && age > plumbStart && g.onPRHead(ctx, b.Repo, p.Ref):
+			result = fmt.Sprintf("no run of %s is in progress on %s and none started within %s; a new one starts there only with a new push.", p.Workflow, p.Ref, plumbStart)
+			failed = true
 		case age > plumbWait:
 			result = fmt.Sprintf("no run of %s on %s started within %s.", p.Workflow, p.Ref, plumbWait)
 			failed = true
@@ -628,6 +654,13 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 	}
 	b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
 	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+}
+
+// onPRHead: a RUN's ref is the default branch or the PR's head (checkRun), so
+// it is the head when it is not the default branch.
+func (g *Governor) onPRHead(ctx context.Context, repo, ref string) bool {
+	base, err := g.forge.DefaultBranch(ctx, repo)
+	return err == nil && base != "" && ref != base
 }
 
 // zipTexts is the text files in a zip, by name (binary files skipped).

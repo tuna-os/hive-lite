@@ -370,7 +370,8 @@ Rule exactly one way:
 - RUN: the next step is a CI run that no agent can start or wait for: a workflow_dispatch run
   (with "dispatch": true), or the next run GitHub starts itself, such as a nightly or the push
   run on main (with "dispatch": false: a run of it still in progress on that ref counts, else the
-  next one; on a PR's head a new run starts only with a new push). Give "run": {"workflow": "<file in .github/workflows>",
+  next one; on a PR's head a new run starts only with a new push, so a wait there is refused
+  when no run of it is in progress). Give "run": {"workflow": "<file in .github/workflows>",
   "ref": "<the default branch or the PR's head branch>", "inputs": {"<name>": "<value>"},
   "dispatch": true | false}. Every input that publishes, pushes, releases, deploys or uploads
   must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the
@@ -1557,6 +1558,9 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 				why = fmt.Sprintf("this item has had its %d total RUNs; rule on what they showed", maxRunAttempts)
 			} else if b.RunsUsed >= maxRuns {
 				why = fmt.Sprintf("this item has had its %d RUNs in this failure streak; rule on what they showed", maxRuns)
+			}
+			if why == "" {
+				why = r.forge.waitRefusal(ctx, b.Repo, *d.Run, base, r.cfg.PaC())
 			}
 			if why != "" {
 				refRefusal := !isPaC(d.Run.Workflow, r.cfg.PaC().Prefix) &&
