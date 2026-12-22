@@ -53,23 +53,25 @@ type fakeGH struct {
 	rulesErr                                   bool                      // reading the rules fails
 	force422, listPRsErr, patchPRErr, rerun403 bool                      // force422/listPRsErr/patchPRErr make the PR list / PATCH answer errors; rerun403 makes rerun-failed-jobs answer 403 "cannot be retried"
 	next                                       int
-	writes                                     []string         // every non-GET, in order
-	closed                                     map[int]string   // closed issues -> state_reason
-	mq                                         bool             // repo requires a merge queue
-	ruleset                                    string           // merges are refused with this ruleset message
-	merges                                     int              // merge attempts
-	conflict                                   bool             // merges are refused: the PR conflicts with its base
-	archived                                   bool             // creating an issue gets 403: the repo is archived
-	issuesOff                                  bool             // creating an issue gets 410: the repo has issues turned off
-	baseMoved                                  int              // the next merges are refused: "Base branch was modified"
-	headMoved                                  int              // the next merges are refused: 409 "Head branch was modified"
-	queued                                     []string         // node ids enqueued
-	timeline                                   map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
-	runs                                       []WorkflowRun    // Actions runs, newest first
-	boards                                     []string         // org project boards (ids)
-	fullName                                   string           // the repo's name on GitHub, if renamed
-	prAuthor                                   map[int]string   // PR number -> author login (default the App)
-	minted                                     []map[string]any // scoped installation tokens asked for
+	writes                                     []string                 // every non-GET, in order
+	closed                                     map[int]string           // closed issues -> state_reason
+	mq                                         bool                     // repo requires a merge queue
+	ruleset                                    string                   // merges are refused with this ruleset message
+	merges                                     int                      // merge attempts
+	conflict                                   bool                     // merges are refused: the PR conflicts with its base
+	archived                                   bool                     // creating an issue gets 403: the repo is archived
+	issuesOff                                  bool                     // creating an issue gets 410: the repo has issues turned off
+	baseMoved                                  int                      // the next merges are refused: "Base branch was modified"
+	headMoved                                  int                      // the next merges are refused: 409 "Head branch was modified"
+	queued                                     []string                 // node ids enqueued
+	timeline                                   map[int]string           // issue -> state of a PR that refers to it ("open" | "closed")
+	events                                     map[int][]map[string]any // issue -> its timeline, served in pages; replaces timeline
+	commitAt                                   map[string]time.Time     // sha -> committer date
+	runs                                       []WorkflowRun            // Actions runs, newest first
+	boards                                     []string                 // org project boards (ids)
+	fullName                                   string                   // the repo's name on GitHub, if renamed
+	prAuthor                                   map[int]string           // PR number -> author login (default the App)
+	minted                                     []map[string]any         // scoped installation tokens asked for
 	repos                                      map[string]*fakeGH
 	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
 	mergeRefuse                                string                     // if set, merges are refused over this required check
@@ -239,6 +241,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		w.WriteHeader(201)
 		out(is)
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "timeline":
+		if all := f.events[num(1)]; all != nil {
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			start := min((max(page, 1)-1)*100, len(all))
+			out(all[start:min(start+100, len(all))])
+			return
+		}
 		ev := []map[string]any{}
 		if st := f.timeline[num(1)]; st != "" {
 			ev = append(ev, map[string]any{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"state": st, "pull_request": map[string]any{}}}})
@@ -446,12 +454,14 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		out(append([]Review{}, pr.reviews...))
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "comments" && r.Method == "GET":
+		out([]Comment{})
 	case len(seg) == 2 && seg[0] == "commits" && r.Method == "GET":
 		parents, msg := []map[string]string{{"sha": "a"}}, "fix: address ci feedback"
 		if f.updated[seg[1]] {
 			parents, msg = append(parents, map[string]string{"sha": "b"}), "Merge branch 'main' into hive-lite/8"
 		}
-		out(map[string]any{"sha": seg[1], "parents": parents, "commit": map[string]any{"message": msg}})
+		out(map[string]any{"sha": seg[1], "parents": parents, "commit": map[string]any{"message": msg, "committer": map[string]any{"date": f.commitAt[seg[1]]}}})
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
 		if runs, ok := f.checkRuns[seg[1]]; ok {
 			out(map[string]any{"total_count": len(runs), "check_runs": runs})

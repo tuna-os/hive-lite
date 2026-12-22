@@ -135,15 +135,19 @@ type Config struct {
 	// Intake feeds the pipeline: it triages issues nobody has staged and
 	// scans repos that are running out of work (intake.go).
 	Intake struct {
-		Triage      bool     `toml:"triage"`
-		ScanHours   int      `toml:"scan_hours"`       // per repo; 0: no scans
-		ScanBelow   int      `toml:"scan_below"`       // scan only a repo with fewer open actionable issues (default 5)
-		MaxFindings int      `toml:"max_findings"`     // issues one scan may open (default 3)
-		Parallel    int      `toml:"parallel"`         // intake runs at once (default 2)
-		Actionable  string   `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable)
-		Decision    string   `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
-		Covered     string   `toml:"covered_label"`    // re-triaged once no open PR covers it (default stage/040-covered-by-pr)
-		SkipLabels  []string `toml:"skip_labels"`
+		Triage      bool   `toml:"triage"`
+		ScanHours   int    `toml:"scan_hours"`       // per repo; 0: no scans
+		ScanBelow   int    `toml:"scan_below"`       // scan only a repo with fewer open actionable issues (default 5)
+		MaxFindings int    `toml:"max_findings"`     // issues one scan may open (default 3)
+		Parallel    int    `toml:"parallel"`         // intake runs at once (default 2)
+		Actionable  string `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable)
+		Decision    string `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
+		Covered     string `toml:"covered_label"`    // re-triaged once no open PR covers it (default stage/040-covered-by-pr)
+		// CoveredStaleDays: how many days a PR covers an issue after its last
+		// commit or human comment (forge.go, livePRCovers). Default 0: any open
+		// PR that refers to the issue covers it, however old.
+		CoveredStaleDays int      `toml:"covered_stale_days"`
+		SkipLabels       []string `toml:"skip_labels"`
 		// BacklogPerTick: issues that already carry a stage label (from the
 		// full hive, or an agent) but have no hive-lite verdict, judged per
 		// intake tick, after new issues (default 2; below 0: none).
