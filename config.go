@@ -163,6 +163,11 @@ type Config struct {
 		Decisions []string `toml:"decisions"`
 	} `toml:"intake"`
 
+	// E2EProof: "owner/name" -> the required check that wants the URL of a
+	// green end-to-end run in the PR's description (e2e_proof.go). Off for a
+	// repo that is not listed.
+	E2EProof map[string]*E2EProof `toml:"e2e_proof"`
+
 	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
 	// only, the one whose roster holds hive-lite's own source repo.
 	Plumber struct {
@@ -581,6 +586,14 @@ func (c *Config) validate() error {
 			return fmt.Errorf("governor.bundle_max_repo: %q = %d: want \"owner/name\" = 0 to %d (0 or 1: off)", r, n, bundleMost)
 		}
 	}
+	for r, p := range c.E2EProof {
+		if strings.Count(r, "/") != 1 {
+			return fmt.Errorf("e2e_proof: %q: want \"owner/name\"", r)
+		}
+		if err := p.validate(); err != nil {
+			return fmt.Errorf("e2e_proof.%q: %w", r, err)
+		}
+	}
 	for n, a := range c.Agents {
 		if a.MaxParallel < 0 {
 			return fmt.Errorf("agents.%s.max_parallel %d: must be >= 0 (0 means unlimited)", n, a.MaxParallel)
@@ -673,6 +686,16 @@ func (c *Config) bundleCap(repo string) int {
 // requiredChecksOnly reports whether repo's non-required checks are advisory.
 func (c *Config) requiredChecksOnly(repo string) bool {
 	return slices.ContainsFunc(c.Governor.RequiredChecksOnly, func(r string) bool { return strings.EqualFold(r, repo) })
+}
+
+// e2eProof is repo's proof gate, or nil.
+func (c *Config) e2eProof(repo string) *E2EProof {
+	for r, p := range c.E2EProof {
+		if strings.EqualFold(r, repo) {
+			return p
+		}
+	}
+	return nil
 }
 
 // queueCap is how many not-yet-started issues repo admits: max_queued, or

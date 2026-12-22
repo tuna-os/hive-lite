@@ -56,6 +56,7 @@ type WorkflowRun struct {
 	Event      string `json:"event"`
 	CreatedAt  string `json:"created_at"`
 	RunAttempt int    `json:"run_attempt"`
+	HeadSHA    string `json:"head_sha"`
 }
 
 var (
