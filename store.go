@@ -783,11 +783,12 @@ func (s *Store) SetRunPosted(runID, text string) {
 type ItemRun struct {
 	Role, Agent, Status, Posted string
 	Started                     int64
+	Watchdog                    bool // the idle watchdog killed it
 }
 
 // ItemRuns lists an item's runs, oldest first.
 func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
-	rows, err := s.db.Query(`SELECT role, agent_cli, status, posted, started_at FROM runs WHERE bead_id = ? ORDER BY started_at, rowid`, bead)
+	rows, err := s.db.Query(`SELECT role, agent_cli, status, posted, started_at, detail LIKE ? FROM runs WHERE bead_id = ? ORDER BY started_at, rowid`, watchdogMark+"%", bead)
 	if err != nil {
 		return nil, err
 	}
@@ -795,7 +796,7 @@ func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
 	var out []ItemRun
 	for rows.Next() {
 		var r ItemRun
-		if err := rows.Scan(&r.Role, &r.Agent, &r.Status, &r.Posted, &r.Started); err != nil {
+		if err := rows.Scan(&r.Role, &r.Agent, &r.Status, &r.Posted, &r.Started, &r.Watchdog); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

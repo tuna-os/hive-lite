@@ -62,6 +62,10 @@ type StepResult struct {
 	Err        error
 }
 
+// watchdogMark starts the error, and so the stored detail, of a run the idle
+// watchdog killed: its status is any backend failure's, backend_error.
+const watchdogMark = "watchdog: "
+
 // retries is crux's RetryOnMismatch: a corrective attempt reruns the whole
 // agent, so the worker passes 0 (its product is the worktree, the JSON is
 // only the PR text) and the reviewer 1 (its product is the verdict).
@@ -172,7 +176,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	case err != nil && step.Status == "":
 		res.Err = err
 	case res.Idle:
-		res.Err = fmt.Errorf("watchdog: no model traffic for %ds (in-flight requests: %d)", s.cfg.Governor.IdleTimeoutSec, l.idleKillInFlight.Load())
+		res.Err = fmt.Errorf(watchdogMark+"no model traffic for %ds (in-flight requests: %d)", s.cfg.Governor.IdleTimeoutSec, l.idleKillInFlight.Load())
 	case res.NotStarted:
 		// crux's step has only "command exited -1" for it
 		res.Err = l.notStarted
