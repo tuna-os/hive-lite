@@ -19,12 +19,13 @@ import (
 // session gets the CPU and memory limits, with small requests, on a pinned
 // node.
 func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
-	data, cache := "/var/home/me/.local/share/hive-lite/reef", "/home/me/.cache/hive-lite/build"
+	data, cache := t.TempDir(), "/home/me/.cache/hive-lite/build"
 	var c Config
 	c.DataDir = data
 	c.Sandbox.Engine, c.Sandbox.Image, c.Sandbox.CacheDir = "kube", "runner:x", cache
 	c.Sandbox.CPUs, c.Sandbox.MemoryMB = 2, 8192
 	c.Sandbox.Kube.Claim, c.Sandbox.Kube.CacheClaim, c.Sandbox.Kube.Node = "reef-data", "hive-lite-cache", "karnataka"
+	c.Sandbox.Kube.Tolerate = []string{"example.org/slow-link"}
 	c.Sandbox.Kube.PriorityClass = "sessions"
 	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: filepath.Join(data, "homes", "r1"), cache: filepath.Join(cache, "o-r")}
 	lr, err := l.kubeLauncher(sandbox.LaunchSpec{Workspace: filepath.Join(data, "work", "o-r-7")})
@@ -32,6 +33,9 @@ func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := lr.Options
+	if len(o.Tolerations) != 1 || o.Tolerations[0].Key != "example.org/slow-link" || o.Tolerations[0].Operator != "Exists" {
+		t.Errorf("tolerations: %+v", o.Tolerations)
+	}
 	if o.WorkspaceClaim != "reef-data" || o.WorkspaceClaimMount != data || o.NodeSelector["kubernetes.io/hostname"] != "karnataka" {
 		t.Fatalf("options: %+v", o)
 	}
@@ -44,6 +48,7 @@ func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 	}
 	want := map[string]kubejob.VolumeMount{
 		sandboxHome:                 {Claim: "reef-data", MountPath: sandboxHome, SubPath: "homes/r1"},
+		"/tmp":                      {Claim: "reef-data", MountPath: "/tmp", SubPath: "homes/r1/.tmp"},
 		filepath.Join(cache, "o-r"): {Claim: "hive-lite-cache", MountPath: filepath.Join(cache, "o-r"), SubPath: "o-r"},
 	}
 	for _, v := range o.ExtraVolumes {

@@ -15,6 +15,7 @@ memory_mb = 4096
 [sandbox.kube]
 claim = "hive-lite-state"
 node = "worker-1" # optional; use when the PVC is node-local
+tolerate = ["example.org/slow-link"] # optional; taint keys the session pods accept
 service_account = "hive-lite-session" # optional
 priority_class = "hive-lite-session" # optional; must exist in the cluster
 ```
