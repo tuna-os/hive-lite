@@ -559,6 +559,9 @@ every agent (triage, review, planning), not only PR authors.
   `--internal` podman network with a dual-homed proxy.
 - **Idle watchdog** uses model traffic seen by the proxy (5 s poll), not
   stdout: `claude -p --output-format json` prints nothing until it finishes.
+  With `engine = "kube"` it counts from the start of the agent's container; a
+  pod that never gets there fails with its own reason (`waiting_for_node`,
+  `job_never_started`, `job_start_stalled`).
 - **Agents**: one table per agent and `[roles]` fallback lists, rather than
   `[agents.worker]`/`[agents.reviewer]`; a quota error cools an agent for 30 min.
   A usage limit is not the item's fault: the item waits for the agent to cool
