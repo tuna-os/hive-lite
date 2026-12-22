@@ -215,7 +215,7 @@ Rules:
 - Make the smallest change that fully resolves the task.
 - Test first, red then green. For a bug fix or a change in behaviour, write the test before the fix, run it and see it fail on the current code, then make it pass. If the repo has no test setup, add the smallest one its language supports. In the summary, name the test and say it failed before the change and passes after.
 - Run the repo's static analysis and linters (its CI config, Justfile or Makefile shows them) on what you change, and fix what they report in your lines.
-- Before you finish, run here what the PR's CI will run on your change: read .github/workflows for the jobs that cover the paths you touched, and run their build, test and lint commands until they pass. A CI round trip takes an hour and a full suite of runner minutes; a local run takes minutes. Name the commands you ran in the summary.
+- Before you finish, run here what the PR's CI will run on your change: read .github/workflows for the jobs that cover the paths you touched, and run their build, test and lint commands until they pass, as far as the run limits below allow. A CI round trip takes an hour and a full suite of runner minutes; a local run takes minutes. Name the commands you ran in the summary.
 - When a check needs what this environment lacks (podman, KVM, a CI artifact), still do the part you can (the code, a fixture, a test), say in the summary what CI must confirm, and let the PR's CI run it. Make no change only when the work is already done or cannot start without a decision only a maintainer can make.
 - Do not commit, push, open PRs, or call the forge: the control plane does that after you exit. You have no forge credentials.
 - Do not touch .github/workflows/.
@@ -226,6 +226,35 @@ Rules:
 - Your final message must be only this JSON object:
   {"summary": "<markdown: what changed and why — this becomes the PR description>", "title": "<conventional-commit style PR title>", "partial": false}
 `
+
+// runLimits tells a worker what stops its run: the run timeout, and the idle
+// watchdog, which sees no model traffic while one long command runs.
+func (r *Roles) runLimits() string {
+	limit, idleNote := r.cfg.Governor.RunTimeoutSec, ""
+	if idle := r.cfg.Governor.IdleTimeoutSec; idle > 0 && idle < limit {
+		idleNote = fmt.Sprintf(", and as soon as it makes no model request for %s, as happens while one long command runs", inWords(idle))
+		limit = min(limit, idle)
+	}
+	return fmt.Sprintf(`
+## Run limits
+hive-lite stops this run without warning after %s in total%s. A stopped run loses all its work. These limits come before any instruction to run a check until it passes.
+- Keep every single command under %s: start any that may be long with `+"`timeout %d <command>`"+`.
+- Keep the whole run under %s, with time left to finish the change and write the summary.
+- When a suite is too long, run the part that matters: the one failing test or mutant, or the package you changed. Skip a step that cannot fit, and name it in the summary as what CI must confirm.
+`, inWords(r.cfg.Governor.RunTimeoutSec), idleNote, inWords(limit), max(1, limit*4/5), inWords(r.cfg.Governor.RunTimeoutSec))
+}
+
+// inWords writes a limit in minutes, or in seconds when it is not whole minutes.
+func inWords(sec int) string {
+	n, unit := sec, "second"
+	if sec%60 == 0 {
+		n, unit = sec/60, "minute"
+	}
+	if n != 1 {
+		unit += "s"
+	}
+	return fmt.Sprintf("%d %s", n, unit)
+}
 
 const reviewerRules = `You are the independent reviewer for a pull request in %s. You did not write it.
 Review the diff for correctness, security, and whether it does what the issue asks.
@@ -1169,9 +1198,32 @@ func (r *Roles) verify(ctx context.Context, repo, dir string) error {
 	return err
 }
 
+// workerTimedOut: some agent's latest worker run on the item hit the run
+// timeout. LastError cannot tell: the next agent's answer in the same round
+// replaces it.
+func (r *Roles) workerTimedOut(b *Bead) (bool, error) {
+	runs, err := r.store.ItemRuns(b.ID)
+	if err != nil {
+		return false, err
+	}
+	last := map[string]string{}
+	for _, run := range runs {
+		if run.Role == "worker" {
+			last[run.Agent] = run.Status
+		}
+	}
+	for _, status := range last {
+		if status == api.StepTimeout {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, dir string) (string, error) {
 	var s strings.Builder
 	fmt.Fprintf(&s, wfRules(r.cfg, workerRules), b.Repo)
+	s.WriteString(r.runLimits())
 	s.WriteString(r.envNote())
 	if b.MalformedNoChange == 1 {
 		s.WriteString("\n## Required correction\nYour previous response was a malformed no-change report: it read like a PR description rather than why you made no edit. This is the one bounded retry. Make the requested edit and report what changed, or give a structured reason that the work is already done or blocked/cannot be done. Do not return another PR description without changing the workspace.\n")
@@ -1191,10 +1243,17 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	if err := r.bundleText(ctx, &s, b, bundleObjective); err != nil {
 		return "", err
 	}
+	timedOut, err := r.workerTimedOut(b)
+	if err != nil {
+		return "", err
+	}
+	if timedOut && fb != nil && fb.Why == "conflict" {
+		// a merge cannot be resolved in part
+		s.WriteString("\nThe previous attempt hit the run timeout. Do not retry the same oversized approach: resolve the conflicts and run only short checks.\n")
+	} else if timedOut {
+		s.WriteString("\nThe previous attempt hit the run timeout. Take a smaller slice of the issue, make a focused change, and mark the result partial if more work remains. Do not retry the same oversized approach.\n")
+	}
 	if fb == nil {
-		if strings.Contains(b.LastError, api.StepTimeout+":") {
-			s.WriteString("\nThe previous attempt hit the run timeout. Take a smaller slice of the issue, make a focused change, and mark the result partial if more work remains. Do not retry the same oversized approach.\n")
-		}
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
@@ -1211,7 +1270,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 				break
 			}
 		}
-		fmt.Fprintf(&s, "\n### Failing CI\nReproduce each failure here first: find the failing step in %s, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here, say which and why in the summary.\n", where)
+		fmt.Fprintf(&s, "\n### Failing CI\nReproduce each failure here first: find the failing step in %s, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here or cannot finish within the run limits above, run the part of it that failed (one test, one mutant) and say in the summary which step CI must confirm and why.\n", where)
 		for _, c := range fb.Checks {
 			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s\n%s\n", c.Name, c.Conclusion, c.Output.Title, trunc(c.Output.Summary, 3000))
 			if lg := r.forge.CheckLog(ctx, b.Repo, c); lg != "" {
