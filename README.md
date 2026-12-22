@@ -210,7 +210,7 @@ disable the jcode agents and restore the prior pi lane configuration.
 **Few pushes.** Every push to a PR runs its repo's full CI, so a round is made to count:
 - A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
 - A fix round for a review fixes every point and the other cases of the same kind in the PR.
-- A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update.
+- A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update. If GitHub refuses the update because the PR conflicts with its base, a conflict round follows instead.
 - A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`.
 
 **E2E proof** (off by default). Some repos require a check that passes only when the PR's description names a green end-to-end run. No agent can know that URL, so hive-lite writes the line (`e2e_proof.go`):

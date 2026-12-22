@@ -702,6 +702,14 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		b.Stage = StFixing
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
 	}
+	conflictRound := func(why string) (candidate, bool) {
+		log.Printf("%s: PR #%d conflicts with its base%s: conflict round", b.ID, pr.Number, why)
+		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
+			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
+		}
+		g.markConflict(b, pr.Head.SHA)
+		return fix(&Feedback{Why: "conflict"})
+	}
 	// ciFix hands a worker the checks that fail on the head only. A check that
 	// also fails on the PR's base is not the PR's to fix: that goes to the
 	// decider, with no round spent. Merge gating is untouched.
@@ -718,7 +726,11 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if len(onBase) > 0 {
 			failed = own
 		}
-		if g.updateStale(ctx, b, pr) {
+		updated, err := g.updateStale(ctx, b, pr)
+		if errors.Is(err, errConflict) {
+			return conflictRound(", so GitHub refused to update its branch")
+		}
+		if updated {
 			return candidate{}, false
 		}
 		return fix(&Feedback{Why: "ci", Checks: failed})
@@ -741,14 +753,6 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
 	if err != nil {
 		return candidate{}, false
-	}
-	conflictRound := func(why string) (candidate, bool) {
-		log.Printf("%s: PR #%d conflicts with its base%s: conflict round", b.ID, pr.Number, why)
-		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
-			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
-		}
-		g.markConflict(b, pr.Head.SHA)
-		return fix(&Feedback{Why: "conflict"})
 	}
 	// GitHub runs no pull_request workflows on a PR that conflicts with its
 	// base: nothing reports on the head and CI would read pending forever.
@@ -1121,26 +1125,28 @@ const branchUpdatedMark = "branch updated onto its base: "
 // 2026-12-21 that let 9 of 42 updates go onto a head that was itself an
 // update (tuna-desktop#2181 got four in a row). None of the 9 fixed CI, and
 // each one hid the worker's "no change" from the decider.
-func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) bool {
+// The error is GitHub's refusal of the update: errConflict means the head
+// needs a conflict round, as a CI fix would leave the conflict in place.
+func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) (bool, error) {
 	if strings.HasPrefix(b.LastError, branchUpdatedMark) || pr.Base.Ref == "" ||
 		pr.Head.Repo == nil || !strings.EqualFold(pr.Head.Repo.FullName, b.Repo) {
-		return false
+		return false, nil
 	}
 	n, err := g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 	if err != nil || n == 0 {
-		return false
+		return false, nil
 	}
 	if done, err := g.forge.UpdatedOnto(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err != nil || done {
-		return false
+		return false, nil
 	}
 	if err := g.forge.UpdateBranch(ctx, b.Repo, pr.Number, pr.Head.SHA); err != nil {
 		log.Printf("%s: PR #%d is %d behind %s; update-branch: %v", b.ID, pr.Number, n, pr.Base.Ref, err)
-		return false
+		return false, err
 	}
 	b.LastError = fmt.Sprintf("%s%d commits of %s merged into %s after CI failed", branchUpdatedMark, n, pr.Base.Ref, short(pr.Head.SHA))
 	b.BackoffUntil = time.Now().Add(time.Minute).Unix() // GitHub makes the new head
 	log.Printf("%s: PR #%d: CI failed %d commits behind %s: updated the branch", b.ID, pr.Number, n, pr.Base.Ref)
-	return true
+	return true, nil
 }
 
 // rerunMark records "the failed jobs of a cancelled CI run were re-run on this

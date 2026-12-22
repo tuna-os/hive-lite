@@ -238,9 +238,15 @@ func (f *Forge) BehindBy(ctx context.Context, repo, base, head string) (int, err
 }
 
 // UpdateBranch merges the PR's base into its head on GitHub, if the head is
-// still sha. GitHub refuses (422) when the merge conflicts.
+// still sha. GitHub refuses (422) when the merge conflicts: errConflict. It
+// also answers 422 when the head moved, which says nothing about a conflict.
 func (f *Forge) UpdateBranch(ctx context.Context, repo string, pr int, sha string) error {
-	return f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, pr), repo, map[string]string{"expected_head_sha": sha}, nil)
+	err := f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, pr), repo, map[string]string{"expected_head_sha": sha}, nil)
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == 422 && strings.Contains(strings.ToLower(he.Body), "merge conflict") {
+		return fmt.Errorf("%w: %w", errConflict, err)
+	}
+	return err
 }
 
 // UpdatedOnto says whether sha is the merge commit GitHub's update-branch
@@ -944,7 +950,7 @@ func (f *Forge) PostReview(ctx context.Context, runID, repo string, pr int, sha,
 // queue's checks pass. Callers treat it as "merging", not as a failure.
 var errQueued = errors.New("in the merge queue")
 
-// errConflict: GitHub refused the merge because the branch conflicts with its
+// errConflict: GitHub refused the merge (or the branch update) because the branch conflicts with its
 // base. Retrying cannot help; a conflict round on the worker can.
 var errConflict = errors.New("the PR has merge conflicts with its base")
 
