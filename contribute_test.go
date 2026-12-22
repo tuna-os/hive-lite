@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -618,7 +619,7 @@ func TestContributorConflictRoundCountsOnlyWhenPushed(t *testing.T) {
 		}
 		return m
 	}
-	for _, end := range []string{"task_failed", "task_declined", "task_failed"} {
+	for _, end := range []string{"task_failed", "task_declined"} {
 		conflict()
 		m := assigned()
 		if n := cr.bead(t, 7).ConflictRounds; n != max-1 {
@@ -652,6 +653,88 @@ func TestContributorConflictRoundCountsOnlyWhenPushed(t *testing.T) {
 	if b := cr.bead(t, 7); !strings.Contains(b.LastError+b.DecideWhy, "conflict rounds did not converge") {
 		t.Fatalf("not parked at the cap: %+v", b)
 	}
+}
+
+// An author whose conflict rounds all end without a push leaves the head
+// approved and green, so the merge gate zeroes Retries and hands out the same
+// round again. Those rounds must run out too (hive-lite#87).
+func TestContributorConflictRoundsWithoutAPushAreBounded(t *testing.T) {
+	cr := newContribRig(t)
+	max := 4 // one round for each way a task ends
+	cr.a.cfg.Governor.MaxRetries = max
+	pr := approvedPR(t, cr.rig)
+	cr.fk.conflict = true
+	head := pr.Head.SHA
+	cr.contributor(t, "alice", "trusted", "tok-a")
+	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',?)`, pr.Number)
+	a, _ := dial(t, cr.url, "tok-a")
+	busy := func() bool {
+		cr.h.mu.Lock()
+		defer cr.h.mu.Unlock()
+		for _, s := range cr.h.sessions {
+			if s.cur() != nil {
+				return true
+			}
+		}
+		return false
+	}
+	assigned := func() wsMsg {
+		t.Helper()
+		for i := 0; i < 6 && !cr.a.store.Leased("o/r#7"); i++ {
+			cr.clearBackoff(t)
+			cr.tick(t) // the merge gate finds the conflict, then the round goes out
+		}
+		if !cr.a.store.Leased("o/r#7") {
+			t.Fatalf("no conflict round went out: %+v", cr.bead(t, 7))
+		}
+		for {
+			if m := next(t, a); m.Type == "task_assign" {
+				if m.Kind != "fix-pr" || m.FixPRs[0].ConflictDetail == "" {
+					t.Fatalf("want a conflict round, got %+v", m)
+				}
+				return m
+			}
+		}
+	}
+	for _, end := range []string{"task_failed", "task_declined", "task_complete", "expired"} {
+		m := assigned()
+		if end == "expired" {
+			_, _ = cr.a.store.db.Exec(`UPDATE contrib_tasks SET progress_at = ?`, time.Now().Add(-leaseIdle-time.Minute).Unix())
+			cr.h.expire()
+		} else {
+			_ = a.WriteJSON(wsMsg{Type: end, TaskID: m.TaskID, TaskGen: 1, Reason: "no"})
+		}
+		for i := 0; i < 100 && (cr.a.store.Leased("o/r#7") || busy()); i++ {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	for i := 0; i < 6 && !cr.bead(t, 7).Escalated; i++ {
+		cr.clearBackoff(t)
+		cr.tick(t)
+	}
+	b := cr.bead(t, 7)
+	if b.Stage != StNeedsHuman || !b.Escalated {
+		t.Fatalf("conflict rounds without a push never parked: %+v", b)
+	}
+	if pr.Head.SHA != head || b.ConflictRounds != 0 {
+		t.Fatalf("head %s (was %s), %d pushed rounds counted", short(pr.Head.SHA), short(head), b.ConflictRounds)
+	}
+	for _, want := range []string{fmt.Sprintf("%d conflict rounds", max), "without a push", "last head " + short(head)} {
+		if !strings.Contains(b.LastError, want) {
+			t.Fatalf("park reason lacks %q: %s", want, b.LastError)
+		}
+	}
+	// once adopted, hive-lite's worker owes none of the author's rounds
+	_, _ = cr.a.store.db.Exec(`UPDATE contrib_prs SET adopted = 1`)
+	if n := cr.a.store.ConflictUnpushed("o/r#7", pr.Number, head); n != 0 {
+		t.Fatalf("%d of the author's rounds count against the adopted PR", n)
+	}
+	_, _ = cr.a.store.db.Exec(`UPDATE contrib_prs SET adopted = 0`)
+	// a person re-opens it: the author gets a fresh budget
+	cr.fk.mu.Lock()
+	cr.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+	cr.fk.mu.Unlock()
+	assigned()
 }
 
 // A store from before conflict_head gains the column when it opens.

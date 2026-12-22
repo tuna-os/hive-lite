@@ -400,6 +400,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// find the same comment "after it was queued" and loop.
 			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds = 0, false, 0, 0, 0, 0
+			g.store.ForgetConflicts(b.ID)
 			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
 			if g.deciderOn() {
@@ -466,6 +467,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
 		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds = 0, false, "", 0, 0, 0, 0
+		g.store.ForgetConflicts(b.ID)
 		b.Direction, b.DirectionPending = "", false
 		if assigned(is, g.cfg.Governor.Maintainer) {
 			g.queue(ctx, b, "", false)
@@ -597,6 +599,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
 			return g.park(ctx, b, is, pr, fmt.Sprintf("%d conflict rounds did not converge: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, short(pr.Head.SHA)))
+		}
+		if fb.Why == "conflict" && g.contrib != nil {
+			// the author's rounds that pushed nothing: ConflictRounds has none of them
+			if n := g.store.ConflictUnpushed(b.ID, pr.Number, pr.Head.SHA); n >= gc.MaxRetries {
+				return g.park(ctx, b, is, pr, fmt.Sprintf("%d conflict rounds went to the PR's author and ended without a push: the PR still conflicts with its base (last head %s)", n, short(pr.Head.SHA)))
+			}
 		}
 		if b.Retries >= gc.MaxRetries {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)

@@ -256,6 +256,20 @@ func (s *Store) ConflictPushed(bead string, pr int, head string) bool {
 	return n > 0
 }
 
+// ConflictUnpushed counts the conflict rounds at this head that the author of
+// PR pr ended (failed, declined, done or expired) without a push. An adopted PR
+// has none: hive-lite's worker takes it on, perhaps at the same head.
+func (s *Store) ConflictUnpushed(bead string, pr int, head string) (n int) {
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM contrib_tasks t JOIN contrib_prs p ON p.bead = t.bead
+		WHERE t.bead = ? AND p.pr = ? AND p.adopted = 0 AND t.conflict_head = ? AND t.state <> 'leased'`, bead, pr, head).Scan(&n)
+	return n
+}
+
+// ForgetConflicts drops a bead's unpushed conflict rounds: a person re-opened it.
+func (s *Store) ForgetConflicts(bead string) {
+	_, _ = s.db.Exec(`UPDATE contrib_tasks SET conflict_head = '' WHERE bead = ?`, bead)
+}
+
 func (s *Store) ContribPR(bead string) (contributor, login string, pr int, adopted bool, ok bool) {
 	err := s.db.QueryRow(`SELECT contributor, login, pr, adopted FROM contrib_prs WHERE bead = ?`, bead).Scan(&contributor, &login, &pr, &adopted)
 	return contributor, login, pr, adopted, err == nil
