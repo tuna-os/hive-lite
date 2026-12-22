@@ -79,6 +79,7 @@ type fakeGH struct {
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
 	behind                                     int                        // commits the base has that a PR head lacks (compare)
 	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
+	updateFail                                 *HTTPError                 // update-branch answers this error instead
 	updated                                    map[string]bool            // heads that are update-branch merge commits
 	removeLabelFailures                        int                        // DELETE label requests that should fail
 	repoErr, runsErr                           bool                       // reading the repository / a workflow's runs answers 403
@@ -405,6 +406,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case len(seg) == 2 && seg[0] == "compare" && r.Method == "GET":
 		out(map[string]any{"behind_by": f.behind, "ahead_by": 1})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
+		if f.updateFail != nil {
+			http.Error(w, f.updateFail.Body, f.updateFail.Status)
+			return
+		}
 		if f.updateRefuse {
 			http.Error(w, `{"message":"merge conflict between base and head"}`, 422)
 			return
