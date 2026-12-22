@@ -2577,6 +2577,96 @@ func TestDeciderCheckEvidence(t *testing.T) {
 	}
 }
 
+// #157: a true claim about an open PR was rejected because the word "merged"
+// described something else in it. Only a claim that the cited PR itself is
+// merged is false when it is not.
+func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	open := *r.fk.onlyPR()
+	open.Number, open.Merged = 204, false
+	r.fk.prs[204] = &open
+	merged := open
+	merged.Number, merged.Merged = 205, true
+	r.fk.prs[205] = &merged
+	b := r.bead(t, 7)
+	wt := &Worktree{Dir: r.remote, g: r.a.roles.git}
+	check := func(ref, claim string) error {
+		d := &Decision{Decision: "RUN", Evidence: []Evidence{{Kind: "pr", Ref: ref, Claim: claim}}}
+		return r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
+	}
+	for _, claim := range []string{
+		"Open PR that splits the RUN budget into a failure-streak count (maxRuns 2) and a per-item cap of 6 (maxRunAttempts), and resets the streak after a distinct green or cancelled run or a merged PR.",
+		"open",
+		"unmerged",
+		"#204 is not merged",
+		"#204 is not yet merged",
+		"PR #204 hasn't been merged",
+		"#204 is open and counts merged PRs",
+		"#204 is still open; it changes the merged-PR streak",
+		"Draft PR that reads the merged state from the forge",
+		"Open PR that resets the count when a PR was merged",
+		"Resets the streak after a merged PR",
+		"Counts merged PRs per day",
+		"Closes #7 once merged",
+		"The fix would be merged by the gate when it is green",
+	} {
+		if err := check("#204", claim); err != nil {
+			t.Errorf("true claim %q on an open PR: %v", claim, err)
+		}
+	}
+	for _, claim := range []string{
+		"merged",
+		"#204 is merged",
+		"Merged PR that adds X",
+		"PR #204 was merged on main",
+		"merged in #204",
+		"A merged PR that adds X",
+		"#204 is a merged PR",
+		"#204, a merged PR, adds X",
+		"#204 is one of the merged PRs",
+		"#204 and #205 are merged PRs",
+		"Fixed by a merged PR",
+		"One of the day's merged PRs, including #204",
+		"#204 (merged)",
+		"Open PR that a maintainer merged",
+		"Fixed after a merged PR (#204)",
+		"After #204 was merged, main is green",
+		"#204 closed #7 when merged",
+		"Merged PR that resets the streak after a merged PR",
+		"Merged PR that keeps the file open",
+		"#204 is not a draft: it is merged",
+		"Not merged at first, #204 is merged now",
+		"Open PR, now merged",
+		"Open PR, now a merged PR",
+		"Open PR that was merged on main",
+		"Open issue #7 was fixed by a merged PR",
+		"#204 was open and is a merged PR",
+	} {
+		err := check("#204", claim)
+		if err == nil {
+			t.Errorf("false claim %q on an open PR was accepted", claim)
+			continue
+		}
+		if !strings.Contains(err.Error(), "the claim says merged, but it is not") {
+			t.Errorf("claim %q: rejection %v", claim, err)
+		}
+		if err := check("#205", claim); err != nil {
+			t.Errorf("claim %q on a merged PR: %v", claim, err)
+		}
+	}
+
+	// The rejection names the wording, and the note says how to rephrase it.
+	err := check("#204", "Adds a streak count to the governor. PR #204 was merged on main yesterday.")
+	if err == nil || !strings.Contains(err.Error(), `(wording "PR #204 was merged on main yesterday.")`) {
+		t.Fatalf("rejection does not name the wording: %v", err)
+	}
+	if n := rejectedNote(err.Error()); !strings.Contains(n, `begin the claim with "Open PR"`) {
+		t.Errorf("no hint on how to rephrase: %s", n)
+	}
+}
+
 // A commit status (a DCO bot, external CI) is a check the decider may cite.
 func TestDeciderCheckEvidenceCommitStatus(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))

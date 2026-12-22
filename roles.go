@@ -328,7 +328,8 @@ Evidence (required for every ruling except ESCALATE): list what your ruling rest
 hive-lite can check before it acts. A ruling whose evidence does not check out is rejected.
 - {"kind": "file", "ref": "path/in/repo.rs:120", "claim": "..."}: a file (and line) in this checkout.
 - {"kind": "commit", "ref": "<sha>", "claim": "..."}: a commit in this repository.
-- {"kind": "pr", "ref": "#123" or "owner/repo#123", "claim": "..."}: a PR; say "merged" only if it is.
+- {"kind": "pr", "ref": "#123" or "owner/repo#123", "claim": "..."}: a PR; say it is merged
+  only if it is. Begin a claim about an open one with "Open PR"; it may then mention other, merged PRs.
 - {"kind": "issue", "ref": "#45" or "owner/repo#45", "claim": "..."}: an issue.
 - {"kind": "comment", "ref": "issuecomment-<id>", "claim": "..."}: a comment on this issue or its PR
   (the Discussion lists each comment's id). Any claim that a maintainer approved or decided
@@ -1742,7 +1743,6 @@ var (
 	refRE       = regexp.MustCompile(`^(?:([\w.-]+/[\w.-]+))?#(\d+)$`)
 	fileLineRE  = regexp.MustCompile(`^(.+?)(?::(\d+)(?:-\d+)?)?$`)
 	mergedRE    = regexp.MustCompile(`(?i)\bmerged\b`)
-	unmergedRE  = regexp.MustCompile(`(?i)\b(not|never|un)[ -]?merged\b`)
 	passRE      = regexp.MustCompile(`(?i)\b(pass(es|ed)?|green|succe(ss|eded|eds))\b`)
 	failRE      = regexp.MustCompile(`(?i)\b(fail(s|ed|ing|ure)?|red)\b`)
 
@@ -1757,6 +1757,83 @@ var (
 	agentWordRE = regexp.MustCompile(`(?i)\b(agent|bot|hive|decider|automat)`)
 	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]|^Deliberated on \S+ behalf`)
 )
+
+const (
+	prNounRE = `(?:PR|pull[ -]request)`
+	// openStateRE: the words that say a PR is not merged.
+	openStateRE = `(?:open|draft|unmerged|not (?:yet )?merged)`
+)
+
+var (
+	// notMergedREs: "merged" as something that has not happened: "not yet
+	// merged", "hasn't been merged", "once merged", "would be merged".
+	notMergedREs = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)(?:\b(?:not|never|un)|n['’]t)(?:[ -](?:yet|been|be|currently|already))*[ -]?merged\b`),
+		regexp.MustCompile(`(?i)\b(?:once|until|unless|if)\s+(?:(?:it|this|(?:(?:an?|any|the|this)\s+)?` + prNounRE + `)\s+)?(?:(?:is|gets)\s+)?merged\b`),
+		regexp.MustCompile(`(?i)\bwhen(?:ever)?\s+(?:it|this|(?:(?:an?|any|the|this)\s+)?` + prNounRE + `)\s+(?:is|gets)\s+merged\b`),
+		regexp.MustCompile(`(?i)\b(?:will|would|can|could|cannot|should|must|may|might|(?:ready|waiting|needs|has|have|due) to)\s+(?:(?:not|only|then|now)\s+)?be\s+merged\b`),
+	}
+	// genericMergedRE: PRs in general that are merged: "a merged PR", "merged
+	// PRs", "the merged-PR streak", "a PR that was merged".
+	genericMergedRE = regexp.MustCompile(`(?i)\b(?:(?:an?|any|each|every|another|no)\s+merged[ -]` + prNounRE +
+		`|(?:(?:the|all|both|other|recently|previously)\s+)*merged(?:[ -]` + prNounRE + `s|-PR)` +
+		`|(?:an?|any|each|every|another)\s+` + prNounRE + `\s+(?:(?:that|which)\s+)?(?:(?:is|was|gets|has been)\s+)?merged)\b`)
+	// mergedThingRE: any other merged thing, as in "the merged state". Only a
+	// claim that calls the cited PR open may use it.
+	mergedThingRE = regexp.MustCompile(`(?i)\b(?:an?|any|each|every|another|no|the)\s+merged[ -]\w+`)
+	// otherPRLeadRE: words before a singular "a merged PR" that make it a PR
+	// other than the cited one, also when the claim does not call that open.
+	otherPRLeadRE = regexp.MustCompile(`(?i)\b(?:after|before|upon|without|per|than|or|for|if|when|unless|until)\s*$`)
+	pluralEndRE   = regexp.MustCompile(`(?i)(?:s|-PR)$`)
+	wordsBeforeRE = regexp.MustCompile(`(?:\S+\s+){0,3}\S*$`)
+	wordsAfterRE  = regexp.MustCompile(`^\S*(?:\s+\S+){0,3}`)
+)
+
+// mergedClaim returns the wording in a claim about PR n that says that PR is
+// merged, or "" when no word "merged" does: a claim may well mention merged
+// PRs in saying what an open one does (#157). Wording it cannot place counts
+// as saying so, and the rejection tells the decider how to rephrase.
+func mergedClaim(claim string, n int) string {
+	ref := fmt.Sprintf(`(?:[\w./-]*#)?%d\b`, n)
+	// The claim begins by calling the cited PR open: "Open PR that ...",
+	// "PR #204 is still open; ...". "Open issue ..." does not.
+	saysOpen := regexp.MustCompile(`(?i)^\W*(?:(?:this|the|an?)\s+)?(?:` + prNounRE + `\b\s*)?(?:` + ref + `)?[\s:,(-]*(?:(?:is|remains|still|currently|an?)\s+)*` +
+		openStateRE + `(?:[ ,/-]+` + openStateRE + `)*(?:\s*(?:[.,;:()]|$)|\s+(?:` + prNounRE + `|and|but|that|which)\b)`).MatchString(claim)
+	// Before a noun phrase, these make it describe the cited PR: "is a merged
+	// PR", "one of the merged PRs", or the start of a clause.
+	aboutCited := regexp.MustCompile(`(?i)(?:^|[^\w\s]|\b(?:is|are|was|were|be|been|being|becomes?|became|as|now|then|currently|already|among|(?:one|some|part|both) of|` + ref + `))\s*$`)
+	namesCited := regexp.MustCompile(`(?i)^[\s(:,-]*(?:(?:includ\w+|like|such as)\s+)?(?:` + prNounRE + `\s+)?` + ref)
+
+	// Blank each "merged" that is not about the cited PR, keeping offsets.
+	left := claim
+	blank := func(m []int) {
+		left = left[:m[0]] + mergedRE.ReplaceAllString(left[m[0]:m[1]], "______") + left[m[1]:]
+	}
+	for _, re := range notMergedREs {
+		for _, m := range re.FindAllStringIndex(left, -1) {
+			blank(m)
+		}
+	}
+	for _, m := range genericMergedRE.FindAllStringIndex(left, -1) {
+		before, phrase, after := left[:m[0]], left[m[0]:m[1]], left[m[1]:]
+		other := saysOpen || pluralEndRE.MatchString(phrase) || otherPRLeadRE.MatchString(before)
+		if other && !aboutCited.MatchString(before) && !namesCited.MatchString(after) {
+			blank(m)
+		}
+	}
+	if saysOpen {
+		for _, m := range mergedThingRE.FindAllStringIndex(left, -1) {
+			if !aboutCited.MatchString(left[:m[0]]) && !namesCited.MatchString(left[m[1]:]) {
+				blank(m)
+			}
+		}
+	}
+	m := mergedRE.FindStringIndex(left)
+	if m == nil {
+		return ""
+	}
+	return wordsBeforeRE.FindString(claim[:m[0]]) + claim[m[0]:m[1]] + wordsAfterRE.FindString(claim[m[1]:])
+}
 
 func prNumber(pr *PRState) int {
 	if pr == nil {
@@ -1853,8 +1930,8 @@ func (r *Roles) checkOne(ctx context.Context, b *Bead, pr *PRState, wt *Worktree
 				}
 				return "", err
 			}
-			if mergedRE.MatchString(e.Claim) && !unmergedRE.MatchString(e.Claim) && !p.Merged {
-				return "the claim says merged, but it is not", nil
+			if wording := mergedClaim(e.Claim, n); wording != "" && !p.Merged {
+				return fmt.Sprintf("the claim says merged, but it is not (wording %q)", wording), nil
 			}
 			e.URL = fmt.Sprintf("%s/%s/pull/%d", gh, repo, n)
 		} else {
@@ -2103,6 +2180,9 @@ func rejectedNote(lastErr string) string {
 		}
 		if strings.Contains(lastErr, "reads as a maintainer's approval or decision") {
 			hint = " For a bot comment, begin with \"An agent's comment:\" and describe what the bot said about the maintainer; only a \"(maintainer)\" comment can support the maintainer's approval or decision."
+		}
+		if strings.Contains(lastErr, "the claim says merged, but it is not") {
+			hint += " The quoted wording reads as saying the cited PR is merged, and it is not. If you meant something else, begin the claim with \"Open PR\" and reword that part (\"after a merged PR\", \"once merged\"), or leave the word merged out; cite another PR that is merged as its own item."
 		}
 		return "\nYour last ruling was rejected because its evidence did not check out: " + lastErr[i+len("evidence does not check out: "):] + ". Cite only what exists, by its exact name." + hint + "\n"
 	}
