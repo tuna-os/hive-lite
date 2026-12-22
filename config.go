@@ -115,6 +115,9 @@ type Config struct {
 		ProbeAfter string `toml:"probe_after"`
 	} `toml:"governor"`
 
+	// Tune lets hive-lite choose max_parallel itself (tune.go). Off by default.
+	Tune TuneConfig `toml:"tune"`
+
 	// Roles name agents in fallback order.
 	Roles struct {
 		Worker   []string `toml:"worker"`
@@ -402,6 +405,7 @@ func (c *Config) defaults() {
 	if g.MaxParallel <= 0 {
 		g.MaxParallel = 2
 	}
+	c.tuneDefaults()
 	if g.RunTimeoutSec <= 0 {
 		g.RunTimeoutSec = 600
 	}
@@ -522,6 +526,9 @@ func (c *Config) defaults() {
 }
 
 func (c *Config) validate() error {
+	if err := c.Tune.validate(); err != nil {
+		return err
+	}
 	if c.Forge.Type != "github" {
 		return fmt.Errorf("forge.type %q: only github is implemented", c.Forge.Type)
 	}

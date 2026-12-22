@@ -30,6 +30,10 @@ type Governor struct {
 	mu   sync.Mutex
 	jobs map[string]*Job // bead id -> running job
 
+	tune      *tuner // nil unless [tune] is on; used only by Tick
+	tuned     int    // the tuner's limit on agents at once (under mu)
+	unslotted int    // items this tick that found every slot taken (under mu)
+
 	triedLeft map[string]bool // left PRs already tried this start (stale.go)
 
 	lastTick, tickTook time.Time
@@ -46,8 +50,21 @@ type Job struct {
 }
 
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
-	return &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
-		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}}
+	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
+		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{},
+		tune: newTuner(cfg, store)}
+	if g.tune != nil {
+		g.tuned = g.tune.limit
+	}
+	return g
+}
+
+// maxParallel is how many agents may run at once now. The caller holds mu.
+func (g *Governor) maxParallel() int {
+	if g.tune != nil {
+		return g.tuned
+	}
+	return g.cfg.Governor.MaxParallel
 }
 
 func (g *Governor) Loop(ctx context.Context) {
@@ -128,6 +145,9 @@ func (g *Governor) Tick(ctx context.Context) {
 	rank(cands, since)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
 	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
+	g.mu.Lock()
+	g.unslotted = 0
+	g.mu.Unlock()
 	dispatched := 0
 	for _, c := range cands {
 		if overBudget {
@@ -136,6 +156,15 @@ func (g *Governor) Tick(ctx context.Context) {
 		if g.dispatch(ctx, c, cands...) {
 			dispatched++
 		}
+	}
+	if g.tune != nil {
+		g.mu.Lock()
+		running, waiting := len(g.jobs), g.unslotted
+		g.mu.Unlock()
+		g.tune.tick(time.Now(), running, waiting)
+		g.mu.Lock()
+		g.tuned = g.tune.limit
+		g.mu.Unlock()
 	}
 	g.mergeGate(ctx)
 	g.mu.Lock()
@@ -1791,7 +1820,10 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		return false // it went into another candidate's PR this tick
 	}
 	g.mu.Lock()
-	if len(g.jobs) >= g.cfg.Governor.MaxParallel || g.jobs[c.bead.ID] != nil {
+	if full := len(g.jobs) >= g.maxParallel(); full || g.jobs[c.bead.ID] != nil {
+		if full && g.jobs[c.bead.ID] == nil {
+			g.unslotted++
+		}
 		g.mu.Unlock()
 		return false
 	}
@@ -1804,7 +1836,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				n++
 			}
 		}
-		if n >= max(1, g.cfg.Governor.MaxParallel/2) {
+		if n >= max(1, g.maxParallel()/2) {
 			g.mu.Unlock()
 			return false
 		}
