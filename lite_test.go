@@ -2578,8 +2578,8 @@ func TestDeciderCheckEvidence(t *testing.T) {
 }
 
 // #157: a true claim about an open PR was rejected because the word "merged"
-// described something else in it. Only a claim that the cited PR itself is
-// merged is false when it is not.
+// described something else in it. A claim that calls the cited PR open may do
+// that; one that says it is merged, or does not say whose merge it means, may not.
 func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -2607,16 +2607,35 @@ func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 		"#204 is still open; it changes the merged-PR streak",
 		"Draft PR that reads the merged state from the forge",
 		"Open PR that resets the count when a PR was merged",
-		"Resets the streak after a merged PR",
-		"Counts merged PRs per day",
-		"Closes #7 once merged",
 		"The fix would be merged by the gate when it is green",
+		"#204 can be merged now: every check passed",
+		"#204 can't be merged until CI is green",
+		"PR #204 wasn't merged",
+		"Open PR #204 that resets the streak after a merged PR",
+		"Open PR that closes #7 once merged",
+		"Open PR that closes the item when merged",
+		"Open PR that closes #7 when it is merged",
+		"Open PR that resets after a closed or merged PR",
+		"Open PR that counts open and merged PRs",
+		"Open PR that conflicts with a merged PR",
+		"Open PR superseded by a merged PR",
+		"Open PR that needs to skip already merged PRs",
+		"Open PR that follows up on #205, which was merged yesterday",
+		"Open PR that builds on merged #205",
+		"Open PR, follow-up to merged PR #205",
+		"Open PR that reverts #205 (merged)",
+		"Open PR; #205 is already merged",
+		"Open PR; #205 and #206 are merged",
+		"Open PR that can land once #205 is merged",
+		"Open PR that is blocked until #205 is merged",
+		`Open PR that accepts a claim with the word "merged" in it`,
+		"Open PR that reverts merged PRs #205 and #206",
 	} {
 		if err := check("#204", claim); err != nil {
 			t.Errorf("true claim %q on an open PR: %v", claim, err)
 		}
 	}
-	for _, claim := range []string{
+	for _, claim := range []string{ // false, or not clear, about an open PR
 		"merged",
 		"#204 is merged",
 		"Merged PR that adds X",
@@ -2643,6 +2662,57 @@ func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 		"Open PR that was merged on main",
 		"Open issue #7 was fixed by a merged PR",
 		"#204 was open and is a merged PR",
+		// Without "Open PR" at its start, a claim does not say whose merge it means.
+		"Resets the streak after a merged PR",
+		"Counts merged PRs per day",
+		"Closes #7 once merged",
+		// A conditional word after a past-tense verb tells of a merge.
+		"#204 closed #7 once merged",
+		"#204 fixed main once merged",
+		"Main went green once the PR merged",
+		"The bug stopped once it merged",
+		"The regression was fixed once this PR merged",
+		"Open PR that closed #7 once merged",
+		"Open PR; main went green once it merged",
+		"Open PR; once merged, it fixed main",
+		// Merged PRs that take in the cited one.
+		"#204 is one of several merged PRs",
+		"#204 is one of two merged PRs",
+		"#204 is one of today's merged PRs",
+		"#204 is in the list of merged PRs",
+		"#204 belongs to the merged PRs",
+		"#204 landed with the other merged PRs",
+		"Fixed by merged PRs #205 and #204",
+		"The fix shipped in the merged PRs (#205, #204)",
+		"Main is fixed by the merged PRs",
+		"The fix is in the recently merged PRs",
+		"Open PR, one of several merged PRs",
+		"Open PR that belongs to the merged PRs",
+		"Open PR that counts merged PRs, including this one",
+		"Open PR that counts merged PRs #205 and #204",
+		// Not merged at one time, merged later.
+		"#204 wasn't merged until yesterday",
+		"#204 was not merged until yesterday",
+		"#204 hadn't been merged before Monday but is now",
+		"#204 wasn't merged at first, but is now",
+		"#204 wasn't merged by hand but by the queue",
+		"#204 could not be merged until yesterday",
+		"#204 should be merged by now",
+		// The cited PR changed state after the "open".
+		"Open PR in the merged state",
+		"Open PR until yesterday; in the merged state now",
+		"Open PR until yesterday; closes #7 once merged",
+		"Draft PR turned into a merged PR",
+		"Open PR which ended up a merged PR",
+		"Open PR that has the merged label",
+		// Another PR's number does not carry the cited PR's merge.
+		"Open PR; #205 and #204 are merged",
+		"Open PR; #205 is merged and so is #204, a merged PR",
+		"Open PR that fixes #205 is merged",
+		"Open PR that fixes #7 and #205 is merged",
+		"Open PR for #205, merged yesterday",
+		"Open PR, merged in #205",
+		"Open PR that fixes #7 (now merged)",
 	} {
 		err := check("#204", claim)
 		if err == nil {
