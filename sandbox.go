@@ -371,6 +371,9 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 	if k.Node != "" {
 		o.NodeSelector = map[string]string{"kubernetes.io/hostname": k.Node}
 	}
+	for _, key := range k.Tolerate {
+		o.Tolerations = append(o.Tolerations, kubejob.Toleration{Key: key, Operator: "Exists"})
+	}
 	mount := func(path string, ro bool) error {
 		for _, cl := range []struct{ claim, root string }{{k.Claim, c.DataDir}, {k.CacheClaim, c.Sandbox.CacheDir}} {
 			if cl.claim == "" || cl.root == "" {

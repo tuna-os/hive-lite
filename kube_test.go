@@ -25,6 +25,7 @@ func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 	c.Sandbox.Engine, c.Sandbox.Image, c.Sandbox.CacheDir = "kube", "runner:x", cache
 	c.Sandbox.CPUs, c.Sandbox.MemoryMB = 2, 8192
 	c.Sandbox.Kube.Claim, c.Sandbox.Kube.CacheClaim, c.Sandbox.Kube.Node = "reef-data", "hive-lite-cache", "karnataka"
+	c.Sandbox.Kube.Tolerate = []string{"example.org/slow-link"}
 	c.Sandbox.Kube.PriorityClass = "sessions"
 	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: filepath.Join(data, "homes", "r1"), cache: filepath.Join(cache, "o-r")}
 	lr, err := l.kubeLauncher(sandbox.LaunchSpec{Workspace: filepath.Join(data, "work", "o-r-7")})
@@ -32,6 +33,9 @@ func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := lr.Options
+	if len(o.Tolerations) != 1 || o.Tolerations[0].Key != "example.org/slow-link" || o.Tolerations[0].Operator != "Exists" {
+		t.Errorf("tolerations: %+v", o.Tolerations)
+	}
 	if o.WorkspaceClaim != "reef-data" || o.WorkspaceClaimMount != data || o.NodeSelector["kubernetes.io/hostname"] != "karnataka" {
 		t.Fatalf("options: %+v", o)
 	}

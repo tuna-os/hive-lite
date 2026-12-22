@@ -213,6 +213,8 @@ type Config struct {
 			Node           string `toml:"node"`            // nodeSelector kubernetes.io/hostname (the claims are node-local)
 			ServiceAccount string `toml:"service_account"` // for the session pods (none: the namespace default)
 			PriorityClass  string `toml:"priority_class"`  // for the session pods; must exist (none: the cluster default)
+			// Tolerate lists taint keys the session pods accept, for a node that keeps other pods off.
+			Tolerate []string `toml:"tolerate"`
 		} `toml:"kube"`
 	} `toml:"sandbox"`
 
