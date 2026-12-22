@@ -89,6 +89,20 @@ class PublishedImagesTest(unittest.TestCase):
                 self.assertIn(image, docs)
                 self.assertIn(image, handoff)
 
+    def test_docs_give_the_deployment_image(self):
+        docs = (ROOT / "deploy/IMAGES.md").read_text()
+        self.assertIn("## Kubernetes Deployment template", docs)
+        current, deployment = docs.split(
+            "## Kubernetes Deployment template", 1
+        )
+        daemon = r"ghcr\.io/tuna-os/hive-lite@sha256:[0-9a-f]{64}\b"
+
+        self.assertIn("hanthor/dotfiles", deployment)
+        self.assertEqual(
+            re.findall(rf"(?m)^\s*image: ({daemon})$", deployment),
+            re.findall(daemon, current),
+        )
+
     def test_daemon_data_directory_is_writable_by_runtime_user(self):
         containerfile = (ROOT / "deploy/Containerfile.daemon").read_text()
 
