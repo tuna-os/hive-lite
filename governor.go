@@ -503,7 +503,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			return g.park(ctx, b, is, pr, why)
 		}
 	}
-	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) {
+	// A person who takes the label off an item at the conflict cap starts it
+	// again (below) with a new round budget, which a ruling cannot give it.
+	capRetry := b.Escalated && !needsHuman && strings.Contains(b.LastError, parkConflictCap)
+	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) && !capRetry {
 		// parked for a human before the decider existed (or by an older
 		// build): the decider takes it now
 		b.DecideWhy = "it was parked for a human: " + b.LastError
@@ -674,7 +677,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			return g.park(ctx, b, is, pr, why)
 		}
 		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
-			return g.park(ctx, b, is, pr, fmt.Sprintf("%d conflict rounds did not converge: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, short(pr.Head.SHA)))
+			// No ruling clears this cap, so none is spent on it: MERGE and
+			// DIRECT both came straight back here (tuna-desktop#2034).
+			g.escalate(ctx, b, fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(pr.Head.SHA)))
+			return candidate{}, false
 		}
 		if fb.Why == "conflict" && g.contrib != nil {
 			// the author's rounds that pushed nothing: ConflictRounds has none of them
@@ -2382,6 +2388,10 @@ const parkNoCI = "the reviewer approved, but the repo reports no CI on this PR"
 
 // gateRecheck is how often a PR parked at the merge gate is checked again.
 var gateRecheck = 10 * time.Minute
+
+// parkConflictCap follows the round count in the reason for parking a PR that
+// used up its conflict rounds.
+const parkConflictCap = "conflict rounds did not converge"
 
 // parkNoRequired starts the reason for parking a PR whose required check
 // never reports.

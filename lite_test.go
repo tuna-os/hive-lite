@@ -7581,6 +7581,67 @@ func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
+// No ruling can clear the conflict-round cap: only a merge or a person does.
+// So a PR at the cap goes straight to a person instead of spending every
+// ruling on the same state first (hive-lite#277).
+func TestConflictCapSkipsTheDecider(t *testing.T) {
+	for name, ruling := range map[string]string{
+		"MERGE":  `DECISION_JSON={"decision":"MERGE","rationale":"The change is sound.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`,
+		"DIRECT": `DECISION_JSON={"decision":"DIRECT","rationale":"Keep going.","direction":"Finish the change.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", ruling))
+			pr := approvedPR(t, r)
+			max := r.a.cfg.Governor.MaxRetries
+			remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+			r.fk.conflict = true
+			for i := 0; i < max+8 && !r.bead(t, 7).Escalated; i++ {
+				head := remoteHead()
+				r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+				for j := 0; j < 6 && remoteHead() == head && !r.bead(t, 7).Escalated; j++ {
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+				if !r.bead(t, 7).Escalated {
+					r.fk.syncHeads(t, r.remote, "success")
+					r.tick(t) // review of the new head
+				}
+			}
+			check := func() {
+				t.Helper()
+				b := r.bead(t, 7)
+				if n := roleRuns(t, r, "decider"); n != 0 || b.Decisions != 0 {
+					t.Fatalf("%d decider runs and %d rulings at the conflict cap, want none: %+v", n, b.Decisions, b)
+				}
+				if b.Stage != StNeedsHuman || !b.Escalated || b.ConflictRounds != max || !r.a.cfg.parkedFor(r.fk.issues[7].Labels) {
+					t.Fatalf("not with a person at the conflict cap (labels %v): %+v", r.fk.issues[7].Labels, b)
+				}
+				for _, want := range []string{fmt.Sprintf("%d conflict rounds", max), "last head " + short(remoteHead())} {
+					if !strings.Contains(b.LastError, want) {
+						t.Fatalf("reason lacks %q: %+v", want, b)
+					}
+				}
+			}
+			check()
+			for i := 0; i < 3; i++ { // it stays with the person
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			check()
+
+			// The label comes off: a fresh round budget, not a ruling.
+			r.fk.mu.Lock()
+			r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+			r.fk.mu.Unlock()
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Escalated || b.Stage == StNeedsHuman || b.ConflictRounds >= max || roleRuns(t, r, "decider") != 0 {
+				t.Fatalf("removing the label did not start the PR again: %+v", b)
+			}
+		})
+	}
+}
+
 // A worker that cannot resolve the conflict pushes nothing: the head stays
 // approved and green, so the merge gate zeroes Retries and asks for the same
 // round again. Failed rounds must count too (hive-lite#87).
