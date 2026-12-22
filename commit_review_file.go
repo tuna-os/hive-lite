@@ -193,19 +193,39 @@ func (rf *reviewFiler) public(ctx context.Context, fd SecurityFinding, filed *Fi
 		}
 	}
 	// The store may be another host's, so the advisories themselves decide.
+	// If hive-lite may not see the drafts it still files, and says so: it
+	// then creates no advisories either, and a repository may have no blocking
+	// findings at all.
+	var unseen string
 	switch _, held, err := rf.findAdvisory(filed.Number); {
 	case held:
 		return errPrivate
 	case noAccess(err):
-		// Without the permission hive-lite creates no advisories either, and a
-		// repository may have no blocking findings at all: file it, and say so.
-		filed.Warning = fmt.Sprintf("the repository's security advisories cannot be listed (%v), so only the store and the public references were checked for an earlier private filing; %s", bare(err), advisoryPermission)
+		unseen = fmt.Sprintf("they cannot be listed (%v); %s", bare(err), advisoryPermission)
 	case err != nil:
 		return fmt.Errorf("not filed: the repository's security advisories cannot be listed, to see whether one holds it: %w", bare(err))
+	default:
+		unseen = rf.draftsUnseen()
 	}
 	filed.Issue, err = rf.createIssue(ctx, filed.Number, kindIssue,
 		"security-review: "+inertLine(fd.Title, 200), rf.details(fd))
+	if err == nil && unseen != "" {
+		filed.Warning = "an earlier private filing by another host may have gone unnoticed, as the repository's draft security advisories were not checked: " + unseen
+	}
 	return err
+}
+
+// draftsUnseen says why the advisories' list, which GitHub did answer, may lack
+// the drafts, or "" if it has them. The answer itself does not tell: anyone can
+// list a public repository's advisories, and gets the published ones.
+func (rf *reviewFiler) draftsUnseen() string {
+	switch access, known := rf.f.gh.permission("repository_advisories"); {
+	case !known:
+		return "GitHub does not say whether hive-lite's token can see them"
+	case access == "":
+		return "the App lacks the permission `repository_advisories: write`"
+	}
+	return "" // "read" is enough to see them
 }
 
 // private files a blocking finding as a draft advisory, then the neutral
@@ -228,6 +248,8 @@ func (rf *reviewFiler) private(ctx context.Context, fd SecurityFinding, filed *F
 	}
 	filed.Existed = held && ref > 0
 	if !held {
+		// The list may lack the drafts (draftsUnseen). That makes no second
+		// one: a token that cannot see them is refused creating one too.
 		made, err := rf.stored(filed.Number, kindAdvisory)
 		if err != nil {
 			return err

@@ -319,9 +319,15 @@ hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
   closed. If the issues cannot be listed, it creates nothing.
 - **Another bar on a second run** does not move a finding between public and private: it reports it as
   failed. Before it publishes a finding, hive-lite checks its store and the advisories for an earlier
-  private filing, also one that GitHub never confirmed. If GitHub denies it the advisories (403 or 404),
-  it still files findings below the bar, with a `warning`: an advisory that a run on another host
-  created without its public reference would then go unnoticed. On any other error it does not publish.
+  private filing, also one that GitHub never confirmed. If it may not see draft advisories, it still
+  files findings below the bar, with a `warning`: a draft that a run on another host created without
+  its public reference would then go unnoticed. If the list fails in any way but a 403 or 404, it does
+  not publish.
+- **Whether it can see drafts** does not follow from the list: for a public repository, GitHub answers
+  200 to everyone, with the published advisories only. hive-lite reads the permissions that GitHub
+  names when it issues the App's token, and needs `repository_advisories` there (`read` is enough to
+  see drafts). GitHub does not name them for a plain token (`token_env`), so there every finding filed
+  below the bar has the `warning`.
 - **Output:** JSON on stdout: `{"findings": [...]}`, each with `number`, `private`, `issue`,
   `ghsa_id`, `existed` (this run created nothing for it), `warning` (filed, but a check could not be
   made) and, if it failed, `error`.

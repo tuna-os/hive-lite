@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -26,13 +29,30 @@ func fileFinding(name, vector string) SecurityFinding {
 	return f
 }
 
-// fileRig is a rig with gate issue #14 and a saved report of fs.
+var testAppKey = sync.OnceValue(func() *rsa.PrivateKey {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	return key
+})
+
+// fileRig is a rig with gate issue #14 and a saved report of fs. hive-lite is
+// an App with every permission it needs.
 func fileRig(t *testing.T, fs ...SecurityFinding) (*rig, *CommitReview) {
 	t.Helper()
 	r := newRig(t, "auto-merge", "FAKE_TOKEN=gh-hive-lite[bot]")
+	r.a.gh.key, r.a.cfg.Forge.AppID, r.a.cfg.Forge.InstallationID = testAppKey(), 1, 1
+	r.auth(map[string]string{"issues": "write", "repository_advisories": "write"})
 	r.fk.issues[14] = &Issue{Number: 14, Title: "gate", Body: "- [ ] approve"}
 	return r, &CommitReview{Repo: "o/r", Commit: strings.Repeat("a", 40), RunID: fileRunID, Model: "gpt-x", Family: "openai",
 		Findings: fs, Approval: approvalPending}
+}
+
+// auth makes hive-lite's next installation token one that grants perms; nil
+// is an answer that does not name them.
+func (r *rig) auth(perms map[string]string) {
+	r.fk.tokenPerms, r.a.gh.tok = perms, ""
 }
 
 func fileReview(r *rig, rep *CommitReview, bar string) ([]FiledFinding, error) {
@@ -119,8 +139,14 @@ func TestReviewFileAtTheBarIsPrivate(t *testing.T) {
 }
 
 func TestReviewFileFailsClosedWithoutAdvisories(t *testing.T) {
-	for _, c := range []struct{ list, post int }{{0, 403}, {0, 422}, {403, 0}, {404, 0}, {500, 0}} {
+	for _, c := range []struct {
+		list, post int
+		hidden     bool // a public repository: the list answers 200, without the drafts
+	}{{0, 403, false}, {0, 422, false}, {403, 0, false}, {404, 0, false}, {500, 0, false}, {0, 0, true}} {
 		r, rep := fileRig(t, fileFinding("hole", vecCritical), fileFinding("med", vecMedium))
+		if r.fk.advisoryHidden = c.hidden; c.hidden {
+			r.auth(map[string]string{"issues": "write"})
+		}
 		r.fk.advisoryListCode, r.fk.advisoryPostCode = c.list, c.post
 		got, err := fileReview(r, rep, "high")
 		if err == nil || !strings.Contains(err.Error(), "finding 1") || !strings.Contains(err.Error(), "repository_advisories: write") {
@@ -138,7 +164,7 @@ func TestReviewFileFailsClosedWithoutAdvisories(t *testing.T) {
 		} else if len(is) != 1 || is[0].Title != "security-review: med-title" || got[1].Issue == 0 || got[1].Error != "" {
 			t.Errorf("%+v: %+v, issues %+v", c, got[1], is)
 		}
-		if c.list == 403 || c.list == 404 {
+		if c.list == 403 || c.list == 404 || c.hidden {
 			if !strings.Contains(got[1].Warning, "repository_advisories: write") {
 				t.Errorf("%+v: the unread list is not reported: %+v", c, got[1])
 			}
@@ -248,6 +274,60 @@ func TestReviewFileHigherBarNeverPublishesAnAdvisory(t *testing.T) {
 	}
 }
 
+// A public repository's list answers 200 also to a caller that cannot see the
+// drafts. It counts as complete only if the token is known to grant them.
+func TestReviewFileListWithoutDraftsIsNotTrusted(t *testing.T) {
+	for name, c := range map[string]struct {
+		perms map[string]string
+		plain bool // a token from the environment, not an App
+		sees  bool
+		want  string // in the warning
+	}{
+		"no permission":       {perms: map[string]string{"issues": "write"}, want: "repository_advisories: write"},
+		"permissions unknown": {want: "does not say"},
+		"plain token":         {plain: true, want: "does not say"},
+		"read permission":     {perms: map[string]string{"issues": "write", "repository_advisories": "read"}, sees: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, rep := fileRig(t, fileFinding("hole", vecHigh))
+			r.fk.archived = true // the draft is created, the public reference is not
+			if _, err := fileReview(r, rep, "high"); err == nil || len(r.fk.advisories) != 1 {
+				t.Fatalf("%v, advisories %v", err, r.fk.advisories)
+			}
+			r.fk.archived, r.fk.advisoryHidden, r.fk.writes = false, !c.sees, nil
+			r.auth(c.perms)
+			if c.plain {
+				r.a.gh.key = nil
+			}
+			// this host's store knows about the draft
+			if got, err := fileReview(r, rep, "critical"); err == nil || len(r.fk.writes) != 0 {
+				t.Errorf("published against the store: %+v", got)
+			}
+			// another host's does not
+			if _, err := r.a.store.db.Exec(`DELETE FROM follow_ups`); err != nil {
+				t.Fatal(err)
+			}
+			if !c.sees {
+				got, err := fileReview(r, rep, "high")
+				if err == nil || got[0].Issue != 0 || len(r.fk.advisories) != 1 {
+					t.Errorf("without the drafts, at the bar: %+v %v", got, err)
+				}
+				r.noLeak(t, "hole", err)
+			}
+			got, err := fileReview(r, rep, "critical")
+			if c.sees {
+				if err == nil || got[0].Issue != 0 || len(r.fk.writes) != 0 {
+					t.Errorf("published a finding that is tracked privately: %+v %v", got, err)
+				}
+				return
+			}
+			if err != nil || got[0].Issue == 0 || !strings.Contains(got[0].Warning, c.want) {
+				t.Errorf("published without a warning: %+v %v", got, err)
+			}
+		})
+	}
+}
+
 // A clear refusal creates no advisory, so it does not bind the finding to the
 // bar of that run.
 func TestReviewFileRefusedAdvisoryLeavesTheBarOpen(t *testing.T) {
@@ -326,7 +406,7 @@ func TestReviewFileRefusals(t *testing.T) {
 		"missing gate":    {"high", 15, nil, "gate"},
 		"gate is a PR":    {"high", 14, func(r *rig, _ *CommitReview) { r.fk.issues[14].PullRequest = &struct{}{} }, "pull request"},
 		"advisory mode":   {"high", 14, func(r *rig, _ *CommitReview) { r.a.cfg.Governor.AutonomyMode = "advisory" }, "advisory"},
-		"unknown account": {"high", 14, func(r *rig, _ *CommitReview) { os.Setenv("FAKE_TOKEN", "other") }, "account"},
+		"unknown account": {"high", 14, func(r *rig, _ *CommitReview) { r.a.gh.key = nil; os.Setenv("FAKE_TOKEN", "other") }, "account"},
 		"bad vector": {"high", 14, func(_ *rig, q *CommitReview) {
 			q.Findings = append(q.Findings, fileFinding("bad", "CVSS:3.1/secret"))
 		}, "finding 2"},

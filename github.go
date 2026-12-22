@@ -33,6 +33,7 @@ type GH struct {
 	mu   sync.Mutex
 	tok  string
 	exp  time.Time
+	perm map[string]string // what tok grants; nil when GitHub did not say
 	key  *rsa.PrivateKey
 	tags map[string]etagEntry
 
@@ -190,14 +191,27 @@ func (g *GH) Token(ctx context.Context) (string, error) {
 		return "", &HTTPError{resp.StatusCode, trunc(string(b), 300)}
 	}
 	var out struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
+		Token       string            `json:"token"`
+		ExpiresAt   time.Time         `json:"expires_at"`
+		Permissions map[string]string `json:"permissions"`
 	}
 	if err := json.Unmarshal(b, &out); err != nil {
 		return "", err
 	}
-	g.tok, g.exp = out.Token, out.ExpiresAt
+	g.tok, g.exp, g.perm = out.Token, out.ExpiresAt, out.Permissions
 	return g.tok, nil
+}
+
+// permission is the access ("read", "write") that the App's current token has
+// to name, or "" for none. known is false when that cannot be told: a plain
+// token, or an answer without its permissions.
+func (g *GH) permission(name string) (access string, known bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.key == nil || g.perm == nil {
+		return "", false
+	}
+	return g.perm[name], true
 }
 
 // Do performs one request. GETs go through the ETag cache. out may be nil.
