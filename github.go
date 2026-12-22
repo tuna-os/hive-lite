@@ -428,21 +428,26 @@ func urlPathEscape(s string) string { return url.PathEscape(s) }
 
 var failureMarkRE = regexp.MustCompile(`FAILURE|error:|Error:|FAILED:|fatal:|Command failed|exit code|^FAILED |--- FAIL|error\[|ERR!`)
 
-// testFailRE matches the lines test runners report a failure with, which
-// failureMarkRE misses (#254). Only failureExcerpt uses it: a check's text that
-// holds nothing but a runner's summary must still send CheckLogTail to the
-// cluster for the full log. A pattern must not match a runner's lines on
-// skipped, passed and expected failures, nor a count of zero.
+// testCauseRE matches the lines test runners say with why a test failed, which
+// failureMarkRE misses (#254).
+var testCauseRE = regexp.MustCompile(strings.Join([]string{
+	// GLib: a failed g_assert, a fatal g_error
+	`ERROR:\S+:\d+:`, `Bail out!`, `ERROR \*\*:`,
+	// Rust
+	`\bpanicked at `,
+}, "|"))
+
+// testFailRE matches the lines that only say that, or how many, tests failed.
+// A pattern must not match a runner's lines on skipped, passed and expected
+// failures, nor a count of zero.
 var testFailRE = regexp.MustCompile(strings.Join([]string{
 	// meson: "13/300 suite / x  FAIL  0.31s  killed by signal 6", and its summary
 	`^\s*\d+/\d+ .*\s(?:FAIL|TIMEOUT|ERROR|INTERRUPT|UNEXPECTEDPASS)\s+\d[\d.]*s\b`,
 	`^\s*(?:Fail|Timeout|Unexpected Pass):\s+[1-9]`,
-	// GLib: a failed g_assert, a fatal g_error
-	`ERROR:\S+:\d+:`, `Bail out!`, `ERROR \*\*:`,
 	// TAP
 	`^\s*not ok\b`,
 	// Rust: libtest, then nextest's "FAIL [   0.103s] x" or "SIGABRT [ …"
-	`\bpanicked at `, `^test .* \.\.\. FAILED`, `^test result: FAILED`,
+	`^test .* \.\.\. FAILED`, `^test result: FAILED`,
 	`^\s*(?:TRY \d+ )?(?:FAIL|TIMEOUT|ABORT|SIG[A-Z]+)\s+\[\s*\d`,
 }, "|"))
 
@@ -451,10 +456,63 @@ var tapExpectedRE = regexp.MustCompile(`(?i)^\s*not ok\b.*# *(?:TODO|SKIP)\b`)
 
 var ansiColorRE = regexp.MustCompile(`\x1b\[[\d;]*m`)
 
+// plainLine is a log line without its prefix (stripTS) and its colors.
+func plainLine(l string) string { return ansiColorRE.ReplaceAllString(stripTS(l), "") }
+
 // marksFailure reports whether a log line says that something failed.
 func marksFailure(l string) bool {
-	l = ansiColorRE.ReplaceAllString(stripTS(l), "")
-	return failureMarkRE.MatchString(l) || testFailRE.MatchString(l) && !tapExpectedRE.MatchString(l)
+	l = plainLine(l)
+	return marksCause(l) || testFailRE.MatchString(l) && !tapExpectedRE.MatchString(l)
+}
+
+// marksCause reports whether a plain log line says what failed, not only that
+// a test did.
+func marksCause(l string) bool { return failureMarkRE.MatchString(l) || testCauseRE.MatchString(l) }
+
+var (
+	// skipLineRE matches a line that reports one skipped test: "SKIP: x: …",
+	// meson's "13/300 suite / x  SKIP  0.01s", TAP's "ok 3 # SKIP …", or exit
+	// code 77, with which a test tells automake and meson that it was skipped.
+	skipLineRE = regexp.MustCompile(strings.Join([]string{
+		`^[\s\[(*-]*(?:SKIP(?:PED)?|[Ss]kip(?:ped)?)(?:[\s:\])]|$)`,
+		`^\s*\d+/\d+ .*\sSKIP\s+\d[\d.]*s\b`,
+		`(?i)^\s*(?:not )?ok\b.*# *SKIP\b`,
+		`(?i)\bexit (?:code|status) 77\b`,
+	}, "|"))
+	// skipReportRE matches the line that heads or closes a list of skipped
+	// tests: "10 skipped test(s), all explained".
+	skipReportRE = regexp.MustCompile(`(?i)\bskipped tests?\b|\btests? skipped\b`)
+	// listItemRE matches a line of such a list: indented or bulleted.
+	listItemRE = regexp.MustCompile(`^(?:\s+|[*-] )\S`)
+)
+
+// showsFailure reports whether a check's text says what failed. The reasons in
+// a list of skipped tests often name an error ("exit code 77", "Error: no
+// display"): they do not count (#267).
+func showsFailure(text string) bool {
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		lines[i] = plainLine(l)
+	}
+	skip := make([]bool, len(lines))
+	for i, l := range lines {
+		// "error: 2 skipped tests without a reason" is a failure itself
+		if !skipReportRE.MatchString(l) || marksCause(l) {
+			continue
+		}
+		for j := i + 1; j < len(lines) && listItemRE.MatchString(lines[j]); j++ {
+			skip[j] = true
+		}
+		for j := i - 1; j >= 0 && listItemRE.MatchString(lines[j]); j-- {
+			skip[j] = true
+		}
+	}
+	for i, l := range lines {
+		if !skip[i] && !skipLineRE.MatchString(l) && marksCause(l) {
+			return true
+		}
+	}
+	return false
 }
 
 // logPrefixRE matches what stripTS drops.

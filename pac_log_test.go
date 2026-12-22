@@ -329,6 +329,91 @@ func TestPaCCheckLogShowsTestRunnerFailureBeforeLongSummary(t *testing.T) {
 	}
 }
 
+// skipReports are the forms a step's list of explained skips takes; the words
+// in the reasons ("exit code", "Error:") tell of no failure (#267).
+var skipReports = map[string]string{
+	"list under its count": "10 skipped test(s), all explained:\n  test-needs-display-1: needs a display (exit code 77)\n  test-needs-display-2: Error: no display",
+	"list above its count": "Skips:\n  test-needs-display-2: Error: no display\n10 skipped test(s), all explained",
+	"bulleted list":        "Skipped tests:\n- test-needs-display-2: Error: no display\n* test-net: fatal: no network",
+	"exit code 77":         "test-needs-display-1: needs a display (exit code 77)",
+	"status first":         "SKIP: test-needs-display-2: Error: no display\n[SKIPPED] test-net: fatal: no network",
+	"meson":                " 13/300 office:a11y / test-needs-display-1   SKIP   0.01s   Error: no display",
+	"TAP":                  "ok 3 - /ruler/drag # SKIP Error: no display",
+	"colored":              "\x1b[33mSKIP\x1b[0m test-needs-display-2: Error: no display",
+}
+
+// A snippet that holds only a skip report and sccache's statistics shows no
+// failure: the worker and the decider get the failing test from the cluster.
+func TestPaCCheckLogReadsTheClusterWhenTheSnippetHasOnlyExplainedSkips(t *testing.T) {
+	for name, report := range skipReports {
+		t.Run(name, func(t *testing.T) {
+			calls := fakeKubectl(t, mesonPodLog())
+			c := sccacheCheck()
+			c.Output.Text = strings.Replace(pacSccacheText, "<pre>", "<pre>"+report+"\n+ sccache --show-stats\n", 1)
+			f := &Forge{}
+			for role, read := range map[string]func() string{
+				"worker":  func() string { return f.CheckLog(context.Background(), "o/r", c) },
+				"decider": func() string { return (&Roles{forge: f}).failLogs(context.Background(), "o/r", []CheckRun{c}) },
+			} {
+				os.Remove(calls)
+				got := read()
+				if _, err := os.Stat(calls); err != nil {
+					t.Errorf("%s: the cluster was not read", role)
+				}
+				for _, want := range []string{"office:ui / test-ruler ", "ERROR:../tests/ruler.c:212:test_ruler_drag: assertion failed"} {
+					if !strings.Contains(got, want) {
+						t.Errorf("%s: %q is missing (%d bytes):\n%s", role, want, len(got), got)
+					}
+				}
+			}
+			// an unreadable cluster leaves the check's text
+			captureLog(t)
+			t.Setenv("PATH", t.TempDir())
+			if got := f.CheckLog(context.Background(), "o/r", c); !strings.Contains(got, "Compile requests") {
+				t.Errorf("lost the check's text:\n%s", got)
+			}
+		})
+	}
+}
+
+// A real error still stops the cluster read, also next to a skip report.
+func TestShowsFailure(t *testing.T) {
+	for _, l := range []string{
+		"error[E0425]: cannot find value `skip` in this scope",
+		"src/skip.rs:10:5: error: expected `;`",
+		"skip.c:10:5: error: expected ';'",
+		"FAILED: src/ruler.o",
+		"FAILED tests/test_ruler.py::test_drag - assert 39 == 40",
+		"--- FAIL: TestRuler (0.00s)",
+		"make: the command ended with exit code 2",
+		"error: 2 skipped test(s) without a reason",
+		"ERROR:../tests/ruler.c:212:test_ruler_drag: assertion failed (width == 40)",
+		"thread 'ruler::tests::drag' panicked at src/ruler.rs:10:5:",
+	} {
+		if !showsFailure(l) {
+			t.Errorf("%q alone shows a failure", l)
+		}
+		for name, report := range skipReports {
+			for _, text := range []string{l + "\n" + report + "\n" + sccacheStats, report + "\n" + l + "\n" + sccacheStats} {
+				if !showsFailure(text) {
+					t.Errorf("%s: the failure is missed in:\n%s", name, text)
+				}
+			}
+		}
+	}
+	// that a test failed, without the reason, is not enough
+	for _, l := range []string{
+		"Fail:               1",
+		"test result: FAILED. 41 passed; 1 failed; 0 ignored",
+		" 13/300 office:ui / test-ruler   FAIL   0.31s   killed by signal 6 SIGABRT",
+		"not ok 3 - known bug # TODO fix the ruler",
+	} {
+		if showsFailure(l) {
+			t.Errorf("%q does not say why a test failed", l)
+		}
+	}
+}
+
 func TestFailureExcerptKeepsTestRunnerFailures(t *testing.T) {
 	before := strings.Repeat("  1/300 suite / test-a   OK   0.10s\n", 200)
 	after := strings.Repeat("  2/300 suite / test-b   SKIP   0.01s\n", 300) + sccacheStats
