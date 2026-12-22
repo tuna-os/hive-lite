@@ -576,7 +576,9 @@ func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
 		// Other check apps have no job log to fetch, but may put one in
 		// the check's text: Pipelines-as-Code writes the failing step's
-		// tail there, and its details link is often not reachable.
+		// tail there, and its details link is often not reachable. A test
+		// runner's failure lines (testFailRE) do not stop the cluster read:
+		// the snippet may hold only its summary.
 		t := checkText(c.Output.Text, 12000)
 		if isPaCCheck(c, "", f.cfg.PaC()) && !failureMarkRE.MatchString(t) {
 			lg, err := pacClusterLog(ctx, c.Output.Text)

@@ -428,14 +428,45 @@ func urlPathEscape(s string) string { return url.PathEscape(s) }
 
 var failureMarkRE = regexp.MustCompile(`FAILURE|error:|Error:|FAILED:|fatal:|Command failed|exit code|^FAILED |--- FAIL|error\[|ERR!`)
 
+// testFailRE matches the lines test runners report a failure with, which
+// failureMarkRE misses (#254). Only failureExcerpt uses it: a check's text that
+// holds nothing but a runner's summary must still send CheckLogTail to the
+// cluster for the full log. A pattern must not match a runner's lines on
+// skipped, passed and expected failures, nor a count of zero.
+var testFailRE = regexp.MustCompile(strings.Join([]string{
+	// meson: "13/300 suite / x  FAIL  0.31s  killed by signal 6", and its summary
+	`^\s*\d+/\d+ .*\s(?:FAIL|TIMEOUT|ERROR|INTERRUPT|UNEXPECTEDPASS)\s+\d[\d.]*s\b`,
+	`^\s*(?:Fail|Timeout|Unexpected Pass):\s+[1-9]`,
+	// GLib: a failed g_assert, a fatal g_error
+	`ERROR:\S+:\d+:`, `Bail out!`, `ERROR \*\*:`,
+	// TAP
+	`^\s*not ok\b`,
+	// Rust: libtest, then nextest's "FAIL [   0.103s] x" or "SIGABRT [ …"
+	`\bpanicked at `, `^test .* \.\.\. FAILED`, `^test result: FAILED`,
+	`^\s*(?:TRY \d+ )?(?:FAIL|TIMEOUT|ABORT|SIG[A-Z]+)\s+\[\s*\d`,
+}, "|"))
+
+// tapExpectedRE matches the directive of a TAP "not ok" that is no failure.
+var tapExpectedRE = regexp.MustCompile(`(?i)^\s*not ok\b.*# *(?:TODO|SKIP)\b`)
+
+var ansiColorRE = regexp.MustCompile(`\x1b\[[\d;]*m`)
+
+// marksFailure reports whether a log line says that something failed.
+func marksFailure(l string) bool {
+	l = ansiColorRE.ReplaceAllString(stripTS(l), "")
+	return failureMarkRE.MatchString(l) || testFailRE.MatchString(l) && !tapExpectedRE.MatchString(l)
+}
+
+// logPrefixRE matches what stripTS drops.
+var logPrefixRE = regexp.MustCompile(`^(?:\[pod/[^\]\s]+\] )?(?:\d{4}-\d\d-\d\dT[\d:.]+Z ?)?`)
+
+// stripTS drops what is put before every line of a log: the timestamp of an
+// Actions job log, the "[pod/<pod>/<container>] " of kubectl logs --prefix.
+func stripTS(l string) string { return l[len(logPrefixRE.FindString(l)):] }
+
 // failureBlocks marks in blk the error blocks build tools print in full:
 // Gradle's "* What went wrong:" through the next "* Try:", and pytest's
 // "short test summary info" through its closing rule. At most 40 lines each.
-var logTimeRE = regexp.MustCompile(`^\d{4}-\d\d-\d\dT[\d:.]+Z ?`)
-
-// stripTS drops the timestamp Actions job logs put before every line.
-func stripTS(l string) string { return logTimeRE.ReplaceAllString(l, "") }
-
 func failureBlocks(lines []string, blk []bool) {
 	for i := 0; i < len(lines); i++ {
 		t := strings.TrimSpace(stripTS(lines[i]))
@@ -463,7 +494,8 @@ func failureBlocks(lines []string, blk []bool) {
 // tools' error blocks (Gradle "What went wrong", pytest short summary), the
 // lines matching failure markers with two lines of context each (merged,
 // deduplicated), then a shorter tail. Build tools print long cleanups after
-// the failure, so the tail alone often misses the cause.
+// the failure, so the tail alone often misses the cause. Without any of these
+// lines the tail gets the whole budget.
 func failureExcerpt(log string, budget int) string {
 	if len(log) <= budget {
 		return log
@@ -475,7 +507,7 @@ func failureExcerpt(log string, budget int) string {
 	blk := make([]bool, len(lines))
 	failureBlocks(lines, blk)
 	for i, l := range lines {
-		if failureMarkRE.MatchString(stripTS(l)) {
+		if marksFailure(l) {
 			for j := max(0, i-2); j <= min(len(lines)-1, i+2); j++ {
 				keep[j] = true
 			}
@@ -533,7 +565,7 @@ func failureExcerpt(log string, budget int) string {
 		b.WriteString(l + "\n")
 	}
 	if b.Len() == 0 {
-		return tl
+		return tail(log, max(0, budget-len("…")))
 	}
 	return b.String() + "…\n" + strings.TrimPrefix(tl, "…")
 }
