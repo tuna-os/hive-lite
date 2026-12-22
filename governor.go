@@ -515,6 +515,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
 		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0, 0
+		b.MergedOpenRounds = 0 // a person said go on: a multi-part issue gets its phases again
 		g.store.ForgetConflicts(b.ID)
 		b.Direction, b.DirectionPending = "", false
 		if assigned(is, g.cfg.Governor.Maintainer) {

@@ -7216,6 +7216,25 @@ func TestMergedOpenFreshBudgetIsBounded(t *testing.T) {
 	}
 }
 
+// Removing the needs-human label also resets the phase count: a multi-part
+// issue a person sent on must not escalate at every later merge
+// (tuna-desktop#1548 and #596, 2026-12-22).
+func TestRetrySignalResetsMergedOpenRounds(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	b := r.bead(t, 7)
+	b.Stage, b.Escalated, b.MergedOpenRounds = StNeedsHuman, true, maxMergedOpenRounds
+	b.Decisions = r.a.cfg.Governor.MaxDecisions
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b = r.bead(t, 7); b.Escalated || b.MergedOpenRounds != 0 {
+		t.Fatalf("the retry signal left the phase count: %+v", b)
+	}
+}
+
 // The commit list in a prompt is bounded like the diff: tuna-os/hive#183's
 // decider prompt listed every commit between main and the PR's base (v4) and
 // reached 1,090,033 bytes, over the 1 MiB bound (2026-12-19).
