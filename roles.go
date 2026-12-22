@@ -1082,9 +1082,10 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			}
 		}
 		f := *fb
-		b.Retries++
 		if f.Why == "conflict" {
-			b.ConflictRounds++
+			b.ConflictRounds++ // its own budget: a moving base spends no fix round
+		} else {
+			b.Retries++
 		}
 		if f.Why == "decision" {
 			b.DirectionPending = false

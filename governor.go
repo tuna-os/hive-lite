@@ -623,7 +623,14 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				return g.park(ctx, b, is, pr, fmt.Sprintf("%d conflict rounds went to the PR's author and ended without a push: the PR still conflicts with its base (last head %s)", n, short(pr.Head.SHA)))
 			}
 		}
-		if b.Retries >= gc.MaxRetries && !malformedReport {
+		maxTries := gc.MaxRetries
+		if fb.Why == "conflict" {
+			// ConflictRounds caps these: used-up fix rounds must not stop one,
+			// or the last fix is never reviewed. Retries still holds the rounds
+			// an outage stopped or that had nothing to merge, so it stays a bound.
+			maxTries *= 2
+		}
+		if b.Retries >= maxTries && !malformedReport {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
@@ -1933,12 +1940,13 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			if c.role == "reviewer" {
 				b.LastError = fmt.Sprintf("%s%d): %s", reviewFailMark, prevFails+1, err.Error())
 			}
-			b.Retries++
+			tries := &b.Retries
 			if c.role == "worker" && c.fb != nil && c.fb.Why == "conflict" && !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
-				b.ConflictRounds++ // it ran and failed; publish counts the pushed ones
+				tries = &b.ConflictRounds // it ran and failed; publish counts the pushed ones
 			}
+			*tries++
 			// exponential backoff: 1, 2, 4 … minutes
-			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(b.Retries-1, 6)) * time.Minute).Unix()
+			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(*tries-1, 6)) * time.Minute).Unix()
 			if b.Stage == StClaimed {
 				b.Stage = StActionable
 			} else if c.role == "reviewer" {
