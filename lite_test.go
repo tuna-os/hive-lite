@@ -4578,6 +4578,65 @@ func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	}
 }
 
+// tuna-desktop, 2026-12-22: 13 dispatches of the same full battery on main in 8
+// hours, one per item. A dispatched run answers other items too, until the
+// decider that got its result asks again.
+func TestDispatchReusesARecentRun(t *testing.T) {
+	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339) }
+	spec := RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true}
+	onPR := RunSpec{Workflow: "check.yml", Ref: "work-7", Dispatch: true}
+	inputs := RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true, Inputs: map[string]string{"publish": "false"}}
+	run := func(status, conclusion, event, sha string, age time.Duration) WorkflowRun {
+		return WorkflowRun{ID: 77, Status: status, Conclusion: conclusion, Event: event, HeadSHA: sha, CreatedAt: ago(age)}
+	}
+	for name, tc := range map[string]struct {
+		spec     RunSpec
+		run      WorkflowRun
+		lastSpec string
+		reuse    bool
+	}{
+		"in progress":             {spec, run("in_progress", "", "workflow_dispatch", "old", time.Hour), "", true},
+		"failed":                  {spec, run("completed", "failure", "workflow_dispatch", "main", time.Hour), "", true},
+		"cancelled":               {spec, run("completed", "cancelled", "workflow_dispatch", "main", time.Hour), "", false},
+		"too old":                 {spec, run("completed", "success", "workflow_dispatch", "main", 4*time.Hour), "", false},
+		"a push run":              {spec, run("completed", "success", "push", "main", time.Hour), "", false},
+		"with inputs":             {inputs, run("in_progress", "", "workflow_dispatch", "main", time.Hour), "", false},
+		"asked again":             {spec, run("completed", "failure", "workflow_dispatch", "main", time.Hour), runSpecKey(spec), false},
+		"PR head, same commit":    {onPR, run("in_progress", "", "workflow_dispatch", "work-7", time.Hour), "", true},
+		"PR head, another commit": {onPR, run("in_progress", "", "workflow_dispatch", "old", time.Hour), "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge", "WORKER_NOCHANGE=1")
+			r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			b := r.bead(t, 7)
+			b.RunsLastSpec = tc.lastSpec
+			r.fk.runs = []WorkflowRun{tc.run}
+			s := tc.spec
+			if err := r.a.gov.startRun(context.Background(), b, &Decision{Decision: "RUN", Run: &s, RunID: "test"}); err != nil {
+				t.Fatal(err)
+			}
+			started := strings.Contains(strings.Join(r.fk.writes, "\n"), "/dispatches")
+			var p plumbing
+			if err := json.Unmarshal([]byte(b.Plumb), &p); err != nil {
+				t.Fatal(err)
+			}
+			if started == tc.reuse || (p.RunID == 77) != tc.reuse || (p.Reused != "") != tc.reuse {
+				t.Fatalf("reuse %v, but started a run: %v, and wait for %+v", tc.reuse, started, p)
+			}
+			if tc.reuse && tc.run.HeadSHA == "old" && !strings.Contains(p.Reused, "commit old, while main was at main") {
+				t.Fatalf("the decider is not told that the run is of another commit: %s", p.Reused)
+			}
+			if tc.reuse && tc.run.Status == "completed" {
+				b.BackoffUntil = 0
+				if _, ok := r.a.gov.followRun(context.Background(), b, r.fk.issues[7], nil); !ok || !strings.Contains(b.DecideWhy, "No new run was started") || b.RunsLastSpec != runSpecKey(spec) {
+					t.Fatalf("the result did not go back to the decider: %+v", b)
+				}
+			}
+		})
+	}
+}
+
 func TestGreenRunRefreshesRunBudget(t *testing.T) {
 	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","inputs":{"publish":"false"},"dispatch":true},"rationale":"Measure it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+run))
