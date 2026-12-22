@@ -2188,6 +2188,7 @@ func (r *rig) pushToMain(t *testing.T, file, line string) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "other")
 	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Dir(filepath.Join(dir, file)), 0o755)
 	f, _ := os.OpenFile(filepath.Join(dir, file), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	fmt.Fprintln(f, line)
 	f.Close()
@@ -8560,6 +8561,157 @@ func TestRefusedCheckRunsBelieveGitHubOverNewerTwins(t *testing.T) {
 		failed, pending, err := r.a.gov.refusedCheckRuns(ctx, "o/r", sha, []string{"Unit Tests (no display)", "e2e-proof-gate", "test"})
 		if err != nil || pending || len(failed) != 1 || failed[0].Conclusion != want {
 			t.Errorf("%s: failed %+v pending %v err %v, want one %s", sha, failed, pending, err, want)
+		}
+	}
+}
+
+// noChangeAfterDirect is a PR whose Pipelines-as-Code check failed, whose CI
+// fix round changed nothing, and whose worker then changed nothing again under
+// the decider's DIRECT ruling at the same head.
+func noChangeAfterDirect(t *testing.T, workerEnv ...string) *rig {
+	t.Helper()
+	r := withDecider(newRig(t, "auto-merge"))
+	r.pushToMain(t, ".tekton/lint.yaml", "kind: PipelineRun\nmetadata:\n  name: tunaos-lint\nspec: {}")
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pac-old")
+	for _, k := range workerEnv {
+		r.a.cfg.Agents["fake"].Env[k] = "1"
+	}
+	r.tick(t) // CI fix round: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider: DIRECT
+	if b := r.bead(t, 8); b.Decisions != 1 || !b.DirectionPending {
+		t.Fatalf("no DIRECT ruling after the first no-change round: %+v", b)
+	}
+	r.tick(t) // the ruling's round: no change, same head
+	if b := r.bead(t, 8); b.Retries != 1 || !strings.Contains(b.LastError, errNoChange.Error()) {
+		t.Fatalf("the ruling's round did not end without a change: %+v", b)
+	}
+	return r
+}
+
+func roleRuns(t *testing.T, r *rig, role string) int {
+	t.Helper()
+	runs, err := r.a.store.Runs(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, x := range runs {
+		if x.Role == role {
+			n++
+		}
+	}
+	return n
+}
+
+// hive-lite#249: five gtk-office-suite PRs with a red Pipelines-as-Code check
+// the diff could not cause went DIRECT, no change, DIRECT, no change until an
+// operator got them. A DIRECT whose round changed nothing is not followed by
+// another at that head; the decider is asked again and RUN re-runs the check.
+func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
+	const retest = `{"decision":"RUN","run":{"workflow":".tekton/lint.yaml","dispatch":false},"rationale":"The diff cannot cause it: re-run the check.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`
+	for name, env := range map[string][]string{
+		"no change":    {"WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS"},
+		"already done": {"WORKER_ALREADY_DONE"},
+	} {
+		t.Run(name+", then RUN", func(t *testing.T) {
+			r := noChangeAfterDirect(t, env...)
+			workers := roleRuns(t, r, "worker")
+			r.clearBackoff(t)
+			r.tick(t) // decider: DIRECT again, refused
+			b := r.bead(t, 8)
+			if b.Decisions != 1 || b.DecideWhy == "" || b.Stage != StNeedsHuman || b.Escalated {
+				t.Fatalf("a second DIRECT at the same head went through: %+v", b)
+			}
+			if note := rejectedNote(b.LastError); !strings.Contains(note, "DIRECT") || !strings.Contains(note, "RUN") {
+				t.Fatalf("the decider is not told why, or what to rule instead: %q", note)
+			}
+			r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = retest
+			r.clearBackoff(t)
+			r.tick(t) // decider: RUN
+			b = r.bead(t, 8)
+			if b.LastError != "waiting for the re-run of .tekton/lint.yaml" || b.Escalated || b.Decisions != 1 || b.RunsUsed != 1 || b.RunsTotal != 1 {
+				t.Fatalf("not waiting for the re-run: %+v", b)
+			}
+			if got := comments(r, b.PR); strings.Count(got, "/retest tunaos-lint") != 1 {
+				t.Fatalf("want one /retest on the PR, got %q", got)
+			}
+			if n := roleRuns(t, r, "worker"); n != workers {
+				t.Fatalf("%d more worker runs at the same head", n-workers)
+			}
+		})
+	}
+	t.Run("only DIRECT: a person, no worker", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		workers := roleRuns(t, r, "worker")
+		for i := 0; i < 8; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		if b := r.bead(t, 8); !b.Escalated || roleRuns(t, r, "worker") != workers || roleRuns(t, r, "decider") != 1+maxDeciderRejections {
+			t.Fatalf("still looping: %d worker runs, want %d; %d decider runs; %+v", roleRuns(t, r, "worker"), workers, roleRuns(t, r, "decider"), b)
+		}
+	})
+	t.Run("a new head may be directed", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.clearBackoff(t)
+		r.tick(t) // refused at the old head
+		dir := filepath.Join(t.TempDir(), "human")
+		sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", "hive-lite/8", r.remote, dir)
+		sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-q", "--allow-empty", "-m", "push")
+		sh(t, dir, "git", "push", "-q", "origin", "hive-lite/8")
+		r.fk.syncHeads(t, r.remote, "pac-old")
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); b.Decisions != 2 || !b.DirectionPending {
+			t.Fatalf("DIRECT refused on a new head: %+v", b)
+		}
+	})
+	t.Run("GitHub refused the re-run", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.clearBackoff(t)
+		r.tick(t) // refused; the decider then tried a rerun that GitHub refuses
+		b := r.bead(t, 8)
+		b.LastError = evidenceRejectMark + "2): " + errRerunRefused.Error() + ": re-run of ci.yml was refused by GitHub: cannot be retried"
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); b.Decisions != 2 || !b.DirectionPending {
+			t.Fatalf("no way left to start CI again: %+v", b)
+		}
+	})
+}
+
+// RUN and WAIT_UNTIL use no ruling, and neither does checking a worker's
+// "already done" claim: together they must not hand one back.
+func TestRunOnAlreadyDoneClaimKeepsTheRulingCount(t *testing.T) {
+	r := noChangeAfterDirect(t, "WORKER_ALREADY_DONE")
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"look again","rationale":"Wait.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`,
+		time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339))
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 8); b.Stage != StWaiting || b.Decisions != 1 {
+		t.Fatalf("want waiting with 1 ruling used: %+v", b)
+	}
+}
+
+// Re-running a check is a RUN, not an operator's step, and a no-change report
+// that leaves only a red check is not answered with DIRECT (hive-lite#249).
+func TestDeciderRulesRerunChecksWithRun(t *testing.T) {
+	_, operator, ok := strings.Cut(deciderRules, `"operator":`)
+	operator, _, ok2 := strings.Cut(operator, "an admin merge")
+	if !ok || !ok2 || strings.Contains(operator, "re-running") {
+		t.Errorf("re-running checks is still an operator's step: %q", operator)
+	}
+	_, direct, _ := strings.Cut(deciderRules, "- DIRECT: ")
+	direct, _, _ = strings.Cut(direct, "- MERGE: ")
+	for _, want := range []string{"already holds", "rule RUN", `".tekton/<file>.yaml"`, `"rerun": true`, "not DIRECT"} {
+		if !strings.Contains(direct, want) {
+			t.Errorf("the DIRECT rule lacks %q:\n%s", want, direct)
 		}
 	}
 }

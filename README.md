@@ -289,7 +289,9 @@ name) or `operator` (any other person's step: a guarded-path or workflow-securit
 an admin merge, retargeting a base, host or cluster access, a live test in a VM).
 Cross-repo work goes to `follow_ups`, never to a person. Evidence that does not check
 out costs no ruling: the decider is asked again with the checker's message, and three
-rejections in a row go to an operator.
+rejections in a row go to an operator. The same goes for a DIRECT on a PR head
+where the worker already made no change under the last DIRECT: a red check the diff
+cannot cause needs a RUN (a `/retest` or a re-run), not another worker round.
 Rulings are passive notice, not requests: the work goes on, and the person
 reads what was decided and can overrule it. Each ruling is one public
 comment on the issue (notification streams come after the PoC). A person is

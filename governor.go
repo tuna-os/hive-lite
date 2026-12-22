@@ -635,14 +635,18 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	fix := func(fb *Feedback) (candidate, bool) {
 		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
+		directed := ""
+		if b.DirectionPending {
+			directed = directedNoChangeWhy(pr.Head.SHA) // Decide refuses another DIRECT at this head
+		}
 		// A fix round that changed nothing says why: the decider rules on
 		// that instead of the worker being re-dispatched blindly. PR-body-
 		// shaped reports are the exception: they get one bounded retry.
 		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
-			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
+			return g.park(ctx, b, is, pr, alreadyDoneWhy+directed+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
 		}
 		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
-			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
+			why := directed + fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
@@ -890,7 +894,8 @@ func evidenceRejections(lastErr string) int {
 }
 
 // evidenceRejected: the ruling failed only because its evidence did not
-// check out, or GitHub refused the re-run it asked for (not an outage, not a bad ruling of another kind).
+// check out, GitHub refused the re-run it asked for, or it was a DIRECT the
+// worker already had nothing to do under (not an outage, not a bad ruling of another kind).
 func evidenceRejected(err error) bool {
 	if errors.Is(err, errInfra) {
 		return false
@@ -899,7 +904,7 @@ func evidenceRejected(err error) bool {
 		return true
 	}
 	m := err.Error()
-	return strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+	return strings.Contains(m, directRefused) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
 }
 
 func waitRejected(err error) bool {
@@ -1206,7 +1211,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	}
 	b.Decisions++
 	rejectedBefore := b.LastError
-	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" {
+	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" && d.Decision != "RUN" && d.Decision != "WAIT_UNTIL" {
+		// (RUN and WAIT_UNTIL give their ruling back below)
 		b.Decisions-- // verifying a worker's "already done" claim uses no ruling unless it sends work back
 	}
 	if evidenceRejections(b.LastError) > 0 {
@@ -2461,7 +2467,29 @@ func rank(cands []candidate, since map[string]int64) {
 // says so (already_done). That is a claim to verify, not a stuck worker.
 const (
 	alreadyDoneMark = "the agent reports the change is already present"
-	alreadyDoneWhy  = "WORKER CLAIM TO VERIFY (not evidence): verify it in the code at the PR head or the default branch, then CLOSE_ISSUE (no PR) or MERGE (green CI and review at the head), or DIRECT if the claim is wrong. "
+	alreadyDoneWhy  = "WORKER CLAIM TO VERIFY (not evidence): verify it in the code at the PR head or the default branch, then CLOSE_ISSUE (no PR), MERGE (green CI and review at the head) or RUN (only a red check the diff cannot cause is left: re-run it), or DIRECT if the claim is wrong. "
 )
 
 func alreadyDone(b *Bead) bool { return strings.Contains(b.LastError, alreadyDoneMark) }
+
+// directedNoChangeWhy starts the decider's reason when the worker made no
+// change under the decider's own DIRECT ruling, at this head. Another DIRECT
+// there only buys another round like it (hive-lite#249: 10 such rounds on 5
+// PRs whose one red check needed a re-run).
+func directedNoChangeWhy(sha string) string {
+	return "the worker made no change under the decider's DIRECT ruling (head " + sha + "): "
+}
+
+// directRefused is the error of such a DIRECT. It uses no ruling: the decider
+// is asked again, as after evidence that does not check out.
+const directRefused = "DIRECT refused: the worker already made no change under your last DIRECT ruling at this head"
+
+// refuseDirect: the bead waits for a ruling after a no-change round under a
+// DIRECT ruling, and the head is still the one that round ran on. When GitHub
+// has refused the re-run, a new commit is the way left to start CI: then
+// DIRECT stays open.
+func refuseDirect(b *Bead, pr *PRState) bool {
+	rerunRefused := evidenceRejections(b.LastError) > 0 && strings.Contains(b.LastError, errRerunRefused.Error())
+	return pr != nil && !rerunRefused &&
+		strings.HasPrefix(strings.TrimPrefix(b.DecideWhy, alreadyDoneWhy), directedNoChangeWhy(pr.Head.SHA))
+}
