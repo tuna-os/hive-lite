@@ -329,6 +329,39 @@ func TestE2EProofDispatchOnlyAtTheCheckedHead(t *testing.T) {
 	}
 }
 
+// A contributor's PR that an item has adopted comes from a fork: its branch is
+// not in this repository, and one of the same name here would be another's.
+func TestE2EProofNoDispatchForAFork(t *testing.T) {
+	r, pr := proofRig(t, "failure")
+	r.a.cfg.E2EProof["O/r"].Dispatch = true
+	pr.Head.Repo.FullName = "contributor/r"
+	sh(t, r.remote, "git", "update-ref", fmt.Sprintf("refs/pull/%d/head", pr.Number), pr.Head.SHA) // GitHub's ref for a fork PR
+	r.tick(t)
+	if n := r.wrote(dispatched); n != 0 {
+		t.Fatalf("%d dispatches for a fork's PR", n)
+	}
+	if n := roleRuns(t, r, "worker"); n != 2 {
+		t.Fatalf("%d worker runs, want the usual fix round", n)
+	}
+}
+
+// A push after the PRs were listed: the green run is at the old head, so it is
+// no proof for the new one, and the PR is looked at again.
+func TestE2EProofNoLineWhenTheHeadMoved(t *testing.T) {
+	r, pr := proofRig(t, "failure")
+	r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "completed", "success")}
+	r.fk.listPRs = []PRState{pr.PRState}
+	pr.Head.SHA = "ne3head"
+	before := pr.Body
+	r.tick(t)
+	if n := r.wrote("PATCH /pulls/"); n != 0 || pr.Body != before {
+		t.Fatalf("%d edits, body = %q, want %q", n, pr.Body, before)
+	}
+	if n := roleRuns(t, r, "worker"); n != 1 {
+		t.Fatalf("%d worker runs, want no fix round", n)
+	}
+}
+
 // A check that is red on the base too does not hold the PR, or is not its to
 // fix: it neither stops the line nor starts a fix round for the proof gate.
 func TestE2EProofLineDespiteACheckRedOnTheBase(t *testing.T) {
