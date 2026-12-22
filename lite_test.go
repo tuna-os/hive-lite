@@ -7208,6 +7208,111 @@ func TestFailedConflictRoundsAreBounded(t *testing.T) {
 	t.Fatalf("failed conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
+// A conflict round is hive-lite's own upkeep for a moving base and has its own
+// budget: on a PR nobody approved yet it must not use up a round that answers
+// the reviewer (hive-lite#238). PR #192 was parked after two review rounds.
+func TestConflictRoundsSpendNoFixRounds(t *testing.T) {
+	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"still wrong"}`)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	max := r.a.cfg.Governor.MaxRetries
+	remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+	// round ticks until one round of the given kind pushed, then checks both budgets
+	round := func(kind string, retries, conflicts int) {
+		t.Helper()
+		head := remoteHead()
+		for i := 0; i < 6 && remoteHead() == head; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+				t.Fatalf("parked before %s round (want %d fix and %d conflict rounds): %+v", kind, retries, conflicts, b)
+			}
+		}
+		if remoteHead() == head {
+			t.Fatalf("no %s round pushed: %+v", kind, r.bead(t, 7))
+		}
+		if n := len(parents(t, r.remote, pr.Head.Ref)); (n == 2) != (kind == "conflict") {
+			t.Fatalf("%s round pushed a commit with %d parents", kind, n)
+		}
+		if b := r.bead(t, 7); b.Retries != retries || b.ConflictRounds != conflicts {
+			t.Fatalf("after a %s round: %d fix and %d conflict rounds counted, want %d and %d", kind, b.Retries, b.ConflictRounds, retries, conflicts)
+		}
+	}
+	for i := 1; i <= max; i++ {
+		r.fk.conflict = false
+		r.fk.syncHeads(t, r.remote, "success")
+		round("review", i, i-1)
+		// main moves: GitHub calls the new head dirty and runs no checks on it
+		r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+		r.fk.conflict = true
+		r.fk.syncHeads(t, r.remote, "")
+		round("conflict", i, i)
+	}
+	// the last fix is still reviewed; only then are the fix rounds used up
+	r.fk.conflict = false
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 4 && !r.bead(t, 7).Escalated; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	b := r.bead(t, 7)
+	if want := fmt.Sprintf("%d fix rounds did not converge (last feedback: review)", max); !b.Escalated || !strings.Contains(b.LastError, want) {
+		t.Fatalf("not parked with %q: %+v", want, b)
+	}
+}
+
+// Conflict rounds that ran and failed on a PR nobody approved spend no fix
+// round either, and still run out (hive-lite#238).
+func TestFailedConflictRoundsSpendNoFixRounds(t *testing.T) {
+	r := newRig(t, "auto-merge", "CONFLICT_UNRESOLVED=1")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	max := r.a.cfg.Governor.MaxRetries
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	r.fk.conflict = true
+	r.fk.syncHeads(t, r.remote, "")
+	for i := 1; i <= max; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.Retries != 0 || b.ConflictRounds != i || b.Escalated {
+			t.Fatalf("after failed conflict round %d: %+v", i, b)
+		}
+		// 1, 2, 4 … minutes, as for any failed round
+		if wait := time.Until(time.Unix(b.BackoffUntil, 0)); wait > time.Minute<<(i-1) || wait < time.Minute<<(i-1)-30*time.Second {
+			t.Fatalf("backoff after failed conflict round %d is %s", i, wait)
+		}
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, fmt.Sprintf("%d conflict rounds did not converge", max)) {
+		t.Fatalf("not parked at the conflict cap: %+v", b)
+	}
+}
+
+// A conflict round an outage stopped, or that found the base already merged in,
+// is in Retries, not in ConflictRounds. Used-up fix rounds do not stop a
+// conflict round, but Retries still bounds it (hive-lite#238).
+func TestConflictRoundsStayBoundedByRetries(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	r.fk.syncHeads(t, r.remote, "")
+	b := r.bead(t, 7)
+	b.Retries = 2 * r.a.cfg.Governor.MaxRetries
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || b.ConflictRounds != 0 {
+		t.Fatalf("not parked: %+v", b)
+	}
+}
+
 func TestTrimCleanupDropsPostJobLines(t *testing.T) {
 	ts := "2026-01-01T00:00:00.0000000Z "
 	in := ts + "build\n" + ts + "::error::emerge failed\n" + ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n"

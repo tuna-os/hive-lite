@@ -203,6 +203,7 @@ disable the jcode agents and restore the prior pi lane configuration.
 - A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
 - A fix round for a review fixes every point and the other cases of the same kind in the PR.
 - A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update.
+- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`.
 
 **Pause.** `hive-lite pause merge|close|all [why]` stops that class of write until `hive-lite resume`. While merges are paused, approved PRs wait. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal for a person. The pause is kept in SQLite, so only a person lifts it; a restart does not. The status view shows it.
 

@@ -673,6 +673,9 @@ func TestContributorConflictRoundCountsOnlyWhenPushed(t *testing.T) {
 		if n := cr.bead(t, 7).ConflictRounds; n != max-1 {
 			t.Fatalf("conflict rounds = %d on dispatch, want %d", n, max-1)
 		}
+		if n := cr.bead(t, 7).Retries; n != 0 {
+			t.Fatalf("a conflict round spent %d of the author's fix rounds", n)
+		}
 		_ = a.WriteJSON(wsMsg{Type: end, TaskID: m.TaskID, TaskGen: 1, Reason: "no"})
 		ended(strings.TrimPrefix(end, "task_"))
 	}
