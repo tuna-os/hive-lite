@@ -5014,6 +5014,50 @@ func TestDeployConfigsCopilotFallback(t *testing.T) {
 	}
 }
 
+// tuna-os/hive-lite#220: on a schema mismatch agentstep reruns the whole
+// command in the same HOME, so the script must find its token both times.
+func TestCopilotAgentRunsTwiceInOneHome(t *testing.T) {
+	const token = "stub-copilot-token"
+	home, bin := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".copilot-token"), []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stub := `#!/bin/sh
+printf '%s\n' "$COPILOT_GITHUB_TOKEN" >> "$HOME/seen-tokens"
+printf '%s\n' "$@" > "$HOME/seen-args"
+echo answer
+`
+	if err := os.WriteFile(filepath.Join(bin, "copilot"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		prompt := fmt.Sprintf("prompt %d", attempt)
+		cmd := exec.Command("sh", "deploy/copilot-agent.sh")
+		cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HIVE_LITE_HOME=" + home, "COPILOT_MODEL=stub-model"}
+		cmd.Stdin = strings.NewReader(prompt)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("attempt %d: %v\n%s", attempt, err, out)
+		}
+		if string(out) != "answer\n" {
+			t.Errorf("attempt %d printed %q, want only copilot's answer", attempt, out)
+		}
+		if task, _ := os.ReadFile(filepath.Join(home, "task.md")); string(task) != prompt {
+			t.Errorf("attempt %d: task.md = %q, want %q", attempt, task, prompt)
+		}
+		args, _ := os.ReadFile(filepath.Join(home, "seen-args"))
+		if !slices.Contains(strings.Split(string(args), "\n"), "--secret-env-vars=COPILOT_GITHUB_TOKEN") {
+			t.Errorf("attempt %d: --secret-env-vars missing from copilot's arguments:\n%s", attempt, args)
+		}
+		if strings.Contains(string(args), token) {
+			t.Errorf("attempt %d: the token is in copilot's arguments", attempt)
+		}
+	}
+	if seen, _ := os.ReadFile(filepath.Join(home, "seen-tokens")); string(seen) != token+"\n"+token+"\n" {
+		t.Errorf("tokens copilot received = %q, want the token on both attempts", seen)
+	}
+}
+
 // James, 2026-12-19: the plumber files the symptom and its root cause as an
 // issue; another agent brings the PR through the normal pipeline, so a
 // reviewer's objection becomes a fix round instead of a discarded attempt.
