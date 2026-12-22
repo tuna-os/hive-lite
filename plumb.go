@@ -41,6 +41,8 @@ type plumbing struct {
 	Since   int64 `json:"since"`
 	RunID   int64 `json:"run_id,omitempty"`
 	Attempt int   `json:"attempt,omitempty"` // a rerun: the attempt to wait for
+	// Reused says which run stands in for a dispatch ("" when one was started)
+	Reused string `json:"reused,omitempty"`
 	// a Pipelines-as-Code re-run: the check runs on SHA newer than MinID
 	PaC   bool   `json:"pac,omitempty"`
 	SHA   string `json:"sha,omitempty"`
@@ -54,6 +56,7 @@ type WorkflowRun struct {
 	Conclusion string `json:"conclusion"`
 	HTMLURL    string `json:"html_url"`
 	Event      string `json:"event"`
+	HeadSHA    string `json:"head_sha"`
 	CreatedAt  string `json:"created_at"`
 	RunAttempt int    `json:"run_attempt"`
 }
@@ -74,6 +77,7 @@ const (
 	maxRunAttempts   = 6 // per-item loop guard, including green and infrastructure-ended runs
 	plumbPoll        = 5 * time.Minute
 	plumbStart       = 30 * time.Minute // a dispatch, or a wait on a PR's head, must have a run by then
+	plumbReuse       = 3 * time.Hour    // a dispatched run on the default branch answers later RUNs for this long
 	plumbWait        = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
 )
 
@@ -363,6 +367,59 @@ func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*Workflow
 	return first, nil
 }
 
+// ReusableRun is a dispatched run that can stand in for one more dispatch of s,
+// and the commit s.Ref points at now. On 2026-12-22 the deciders of separate
+// items started tuna-desktop's full battery (600 machine-minutes) on main 13
+// times in 8 hours, up to four at once, and each failed in the same jobs.
+//
+// Only a dispatched run counts: a push run may leave jobs out (tuna-desktop
+// runs its full battery once in 3 hours of pushes). A dispatch with inputs is
+// never replaced, since GitHub does not say which inputs a run had, and a
+// cancelled run measured nothing. On the default branch the run may be of an
+// older commit, for plumbReuse; on a PR's head it must be of the same one.
+func (f *Forge) ReusableRun(ctx context.Context, repo string, s RunSpec) (run *WorkflowRun, head string, err error) {
+	if len(s.Inputs) > 0 {
+		return nil, "", nil
+	}
+	base, err := f.DefaultBranch(ctx, repo)
+	if err != nil {
+		return nil, "", err
+	}
+	var c struct {
+		SHA string `json:"sha"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s", repo, url.PathEscape(s.Ref)), nil, &c); err != nil {
+		return nil, "", err
+	}
+	var r struct {
+		Runs []WorkflowRun `json:"workflow_runs"`
+	}
+	q := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=30&branch=%s&event=workflow_dispatch", repo, url.PathEscape(s.Workflow), url.QueryEscape(s.Ref))
+	if err := f.gh.Do(ctx, "GET", q, nil, &r); err != nil {
+		return nil, "", err
+	}
+	for i := range r.Runs { // newest first
+		w := &r.Runs[i]
+		t, err := time.Parse(time.RFC3339, w.CreatedAt)
+		if err != nil || time.Since(t) > plumbReuse || w.Event != "workflow_dispatch" || (s.Ref != base && w.HeadSHA != c.SHA) {
+			continue
+		}
+		if w.Status != "completed" || w.Conclusion == "success" || w.Conclusion == "failure" {
+			return w, c.SHA, nil
+		}
+	}
+	return nil, c.SHA, nil
+}
+
+// reusedNote tells the decider that the result is of a run it did not start.
+func reusedNote(run *WorkflowRun, ref, head string) string {
+	at := "the commit " + ref + " was at when you ruled"
+	if run.HeadSHA != head {
+		at = fmt.Sprintf("commit %.10s, while %s was at %.10s when you ruled", run.HeadSHA, ref, head)
+	}
+	return fmt.Sprintf("No new run was started: this one, dispatched at %s for another ruling, is of %s. If it cannot answer your question (it lacks a change that merged later, or you need a second measurement), give the same RUN again and a new one starts.", run.CreatedAt, at)
+}
+
 // LatestRun is the newest run of the workflow on ref, or nil.
 func (f *Forge) LatestRun(ctx context.Context, repo, workflow, ref string) (*WorkflowRun, error) {
 	var r struct {
@@ -502,7 +559,16 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 		}
 		p.RunID, p.Attempt = run.ID, run.RunAttempt+1
 	}
-	if p.Dispatch {
+	if p.Dispatch && runSpecKey(p.RunSpec) != b.RunsLastSpec { // the same RUN twice in a row asks for a new run
+		run, head, err := g.forge.ReusableRun(ctx, b.Repo, p.RunSpec)
+		if err != nil {
+			log.Printf("%s: RUN %s: no look for a run to reuse: %v", b.ID, p.Workflow, err)
+		} else if run != nil {
+			p.RunID, p.Reused = run.ID, reusedNote(run, p.Ref, head)
+			log.Printf("%s: RUN %s: reuse run %d (%s)", b.ID, p.Workflow, run.ID, run.Status)
+		}
+	}
+	if p.Dispatch && p.RunID == 0 {
 		if err := g.forge.Dispatch(ctx, d.RunID, b.Repo, p.RunSpec); err != nil {
 			return fmt.Errorf("dispatch %s: %w", p.Workflow, err)
 		}
@@ -646,6 +712,9 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 			failed = runConclusionFailed(run.Conclusion)
 			g.status(ctx, "", b, fmt.Sprintf("🐝 hive-lite: the `%s` run the decider asked for finished: **%s** (%s). The decider rules again with its result.", p.Workflow, run.Conclusion, run.HTMLURL), "the decider rules again with its result.")
 		}
+	}
+	if p.Reused != "" {
+		result = p.Reused + " " + result
 	}
 	why := fmt.Sprintf("the %s run you asked for (RUN on %s): %s", p.Workflow, p.Ref, result)
 	log.Printf("%s: RUN %s done: %s", b.ID, p.Workflow, firstLine(result))
