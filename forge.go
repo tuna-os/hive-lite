@@ -34,6 +34,8 @@ type Forge struct {
 	renamed map[string]bool     // repo -> configured under an old name (Renamed)
 
 	queue queueState // the maintainer's queue (queue.go)
+
+	pacLogged sync.Map // checks whose unreadable cluster log was logged (pac_log.go)
 }
 
 type reqEntry struct {
@@ -577,7 +579,11 @@ func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int
 		// tail there, and its details link is often not reachable.
 		t := checkText(c.Output.Text, 12000)
 		if isPaCCheck(c, "", f.cfg.PaC()) && !failureMarkRE.MatchString(t) {
-			if lg := pacClusterLog(ctx, c.Output.Text); lg != "" {
+			lg, err := pacClusterLog(ctx, c.Output.Text)
+			if err != nil {
+				f.pacLogFailed(repo, c, err)
+			}
+			if lg != "" {
 				return failureExcerpt(lg, n)
 			}
 		}

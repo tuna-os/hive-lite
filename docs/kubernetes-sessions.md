@@ -84,6 +84,45 @@ NetworkPolicy. It deliberately leaves finished Jobs to their TTL. The
 controller's ServiceAccount token is used only by the controller; the Job's
 pod template disables token automount.
 
+## Reading Pipelines-as-Code logs
+
+When a failed Pipelines-as-Code check's text shows no error, the controller
+reads the failed pods' logs through the Kubernetes API with its own
+ServiceAccount. That needs a read-only Role in the namespace the
+PipelineRuns run in (here `pac-tuna-os`):
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hive-lite-pac-logs
+  namespace: pac-tuna-os
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hive-lite-pac-logs
+  namespace: pac-tuna-os
+subjects:
+  - kind: ServiceAccount
+    name: hive-lite-controller
+    namespace: hive-lite
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hive-lite-pac-logs
+```
+
+Without it the agents see only the check's text, and the controller logs
+`cluster log not fully read` with the API's answer, once per check.
+
 ## Job template
 
 The launcher creates one Job per session. This abbreviated example shows the
