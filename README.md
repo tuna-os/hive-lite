@@ -223,10 +223,11 @@ prefix   = "E2E proof:"    # what the line starts with; the run's URL follows
 dispatch = false           # true: start the workflow on a head that has no run of it
 ```
 
-- **When:** that check has failed and no other required check has, and GitHub's API lists a successful run of the workflow at exactly the PR's head. A URL in a comment or from an agent is never used. A line that names any other run, such as one from an older head, is replaced.
+- **When:** that check is all that holds the PR (a check that fails on the base branch too does not count), and GitHub's API lists a successful run of the workflow at exactly the PR's head. A URL in a comment or from an agent is never used. A line that names any other run, such as one from an older head, is replaced.
 - **The check must run again when the description is edited** (`pull_request: types: [..., edited]`), and the App needs to read Actions (and write them, for `dispatch`).
-- **Meanwhile:** while a run at the head is in progress, the PR waits instead of getting a fix round. With `dispatch = true` a head with no run gets one, once, without inputs (`workflow_dispatch`; not on a fork's branch). `governor.allow_publish` does not apply to it: name a workflow that publishes nothing.
-- **Otherwise** (the run failed, or the check fails with the right line in place) the PR takes the usual path for red CI.
+- **Meanwhile:** while a run at the head is in progress, the PR waits instead of getting a fix round. The same goes for a GitHub outage.
+- **`dispatch = true`:** a head with no run gets one, once, without inputs (`workflow_dispatch`; not on a fork's branch). hive-lite reads the workflow at the PR's head first and holds it to the publish rule of a RUN: unless `governor.allow_publish` is set, a workflow with a publish input (no input is sent, so its default would apply) or with steps that publish is not started. Nor is one on a PR that changes `.github/workflows` or `.github/actions`, whatever `allow_publish` says: nobody has reviewed that change yet.
+- **Otherwise** (the run failed, the workflow may not be started, or the check fails with the right line in place) the PR takes the usual path for red CI.
 
 **Pause.** `hive-lite pause merge|close|all [why]` stops that class of write until `hive-lite resume`. While merges are paused, approved PRs wait. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal for a person. The pause is kept in SQLite, so only a person lifts it; a restart does not. The status view shows it.
 

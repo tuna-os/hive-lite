@@ -6,6 +6,7 @@ package main
 // hive-lite looks the run up through the API and writes the line itself.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -23,7 +24,9 @@ type E2EProof struct {
 	Workflow string `toml:"workflow"` // the E2E workflow, a file name in .github/workflows
 	Prefix   string `toml:"prefix"`   // what the line starts with, its colon included
 	// Dispatch: hive-lite may start the workflow (workflow_dispatch, no
-	// inputs) on a head that has no run of it, once per head.
+	// inputs) on a head that has no run of it, once per head. Never when the
+	// PR changes a workflow, nor, without governor.allow_publish, when the
+	// workflow would publish.
 	Dispatch bool `toml:"dispatch"`
 }
 
@@ -49,21 +52,49 @@ type proofState int
 const (
 	proofNone    proofState = iota // nothing to do here: the usual path goes on
 	proofAdded                     // the line was written just now
-	proofRunning                   // no green run yet, and one is going
+	proofRunning                   // a run is going, or an outage hides the answer: look again
 	proofMissing                   // the workflow has not tested the head
 )
 
-// holds: the proof check is all that holds the PR. advisory: the repo's checks
-// that no branch rule requires hold nothing.
-func (p *E2EProof) holds(ci CI, advisory bool) bool {
-	failed := ci.Failed
-	switch {
-	case ci.State == "success" && ci.HeadState == "failure" && !advisory:
-		failed = ci.HeadFailures
-	case ci.State != "failure":
-		return false
+// proofHolds: the proof check is all that holds the PR. A check that fails on
+// the base too is left out as the code that acts on the failure leaves it out:
+// the merge gate (notOnBase) and the CI fix round (splitOnBase).
+func (g *Governor) proofHolds(ctx context.Context, p *E2EProof, repo string, pr *PRState, ci CI) bool {
+	split := func(failed []CheckRun) (others []CheckRun, found bool) {
+		for _, c := range failed {
+			if c.Name == p.Check {
+				found = true
+			} else {
+				others = append(others, c)
+			}
+		}
+		return others, found
 	}
-	return len(failed) > 0 && !slices.ContainsFunc(failed, func(c CheckRun) bool { return c.Name != p.Check })
+	switch {
+	case ci.State == "failure":
+		others, found := split(ci.Failed)
+		others, _ = g.forge.splitOnBase(ctx, repo, pr.Base.Ref, others)
+		return found && len(others) == 0
+	case ci.State == "success" && ci.HeadState == "failure" && !g.cfg.requiredChecksOnly(repo):
+		others, found := split(ci.HeadFailures)
+		return found && (len(others) == 0 || len(g.forge.notOnBase(ctx, repo, others)) == 0)
+	}
+	return false // pending, green, or red only on checks that hold nothing here
+}
+
+// markedOverProof: the merge gate ordered a CI fix round at sha over the proof
+// check alone.
+func (p *E2EProof) markedOverProof(b *Bead, sha string) bool {
+	names := refusedChecks(b, sha)
+	return len(names) > 0 && !slices.ContainsFunc(names, func(n string) bool { return n != p.Check })
+}
+
+// forgeRefused: GitHub answered no (a missing permission, a bad request), and
+// asking again changes nothing. An outage, a timeout and a rate limit pass.
+func forgeRefused(err error) bool {
+	var he *HTTPError
+	return errors.As(err, &he) && he.Status < 500 && he.Status != 408 && he.Status != 429 &&
+		!strings.Contains(strings.ToLower(he.Body), "rate limit")
 }
 
 // body is the description with one proof line, naming a run in green (newest
@@ -112,19 +143,24 @@ func (g *Governor) e2eProof(ctx context.Context, b *Bead, pr *PRState) proofStat
 	if p == nil || pr == nil || g.cfg.mode() == "advisory" || g.roles.headLags(b.ID, pr.Head.SHA) {
 		return proofNone
 	}
-	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
-	if err != nil || !p.holds(ci, g.cfg.requiredChecksOnly(b.Repo)) {
-		return proofNone
-	}
 	// A refusal (a missing permission) leaves the PR to the usual path; after
 	// an outage the next tick asks again.
 	failed := func(what string, err error) proofState {
 		log.Printf("%s: PR #%d: E2E proof: %s: %v", b.ID, pr.Number, what, err)
-		var he *HTTPError
-		if errors.As(err, &he) && he.Status < 500 {
+		if forgeRefused(err) {
 			return proofNone
 		}
 		return proofRunning
+	}
+	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+	if err != nil {
+		return failed("reading CI", err)
+	}
+	if !g.proofHolds(ctx, p, b.Repo, pr, ci) {
+		if p.markedOverProof(b, pr.Head.SHA) && !slices.Contains(failedCheckNames(ci.HeadFailures), p.Check) {
+			return proofRunning // the mark is out of date: the check runs again, passed, or cannot be read
+		}
+		return proofNone
 	}
 	runs, err := g.forge.RunsAt(ctx, b.Repo, p.Workflow, pr.Head.SHA)
 	if err != nil {
@@ -187,11 +223,16 @@ func (g *Governor) awaitProof(ctx context.Context, b *Bead, pr *PRState, st proo
 		if !p.Dispatch || pr.Head.Repo == nil || !strings.EqualFold(pr.Head.Repo.FullName, b.Repo) {
 			return false // a fork's branch is not ours to dispatch on
 		}
-		if err := g.forge.Dispatch(ctx, "", b.Repo, RunSpec{Workflow: p.Workflow, Ref: pr.Head.Ref}); err != nil {
-			log.Printf("%s: PR #%d: E2E proof: dispatch %s: %v", b.ID, pr.Number, p.Workflow, err)
+		why, err := g.dispatchProof(ctx, b.Repo, pr, p)
+		switch {
+		case why != "" || forgeRefused(err):
+			log.Printf("%s: PR #%d: E2E proof: %s is not dispatched: %s", b.ID, pr.Number, p.Workflow, cmp.Or(why, fmt.Sprint(err)))
 			return false
+		case err != nil: // GitHub may have taken it: a run shows by the next look
+			log.Printf("%s: PR #%d: E2E proof: dispatch %s, asking again: %v", b.ID, pr.Number, p.Workflow, err)
+		default:
+			log.Printf("%s: PR #%d: no run of %s at %s: dispatched it", b.ID, pr.Number, p.Workflow, short(pr.Head.SHA))
 		}
-		log.Printf("%s: PR #%d: no run of %s at %s: dispatched it", b.ID, pr.Number, p.Workflow, short(pr.Head.SHA))
 		b.BackoffUntil = max(b.BackoffUntil, time.Now().Add(proofSettle).Unix())
 	default:
 		return false
@@ -199,6 +240,44 @@ func (g *Governor) awaitProof(ctx context.Context, b *Bead, pr *PRState, st proo
 	b.Stage = StPROpen
 	dropRefusedMark(b, pr.Head.SHA)
 	return true
+}
+
+// dispatchProof starts the E2E workflow on the PR's branch. why refuses that:
+// the file there is the PR's own, and it runs with the repository's
+// credentials, so it must pass a RUN's publish rule (checkDispatch) and be one
+// this PR does not change, as no review or workflow safety check has passed
+// the head yet.
+func (g *Governor) dispatchProof(ctx context.Context, repo string, pr *PRState, p *E2EProof) (why string, err error) {
+	touched, _, err := g.roles.WorkflowGate(ctx, repo, pr)
+	if err != nil {
+		return "", err
+	}
+	if touched {
+		return "the PR changes workflow files", nil
+	}
+	files, err := g.roles.workflowsAt(ctx, repo, pr.Head.SHA)
+	if err != nil {
+		return "", err
+	}
+	src, ok := files[p.Workflow]
+	if !ok {
+		return "there is no such workflow at the PR's head", nil
+	}
+	spec := RunSpec{Workflow: p.Workflow, Ref: pr.Head.Ref, Dispatch: true}
+	local := func(name string) string { return files[name] }
+	if why := checkDispatch(spec, []byte(src), local, g.cfg.Governor.AllowPublish); why != "" {
+		return why, nil
+	}
+	// a dispatch names a branch, not a commit: it must still be at the head
+	// that was checked
+	now, err := g.forge.GetPR(ctx, repo, pr.Number)
+	if err != nil {
+		return "", err
+	}
+	if now.State != "open" || now.Head.SHA != pr.Head.SHA {
+		return "", errors.New("the PR changed meanwhile")
+	}
+	return "", g.forge.Dispatch(ctx, "", repo, spec)
 }
 
 // dropRefusedMark takes off the merge gate's order for a CI fix round at sha:

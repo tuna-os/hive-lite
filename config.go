@@ -81,7 +81,8 @@ type Config struct {
 		OperatorProject string `toml:"operator_project"`
 		// AllowPublish: a RUN may dispatch a run that publishes (the maintainer,
 		// 2026-12-18: "hive-lite can publish without my approval"). Off by
-		// default: RUN then refuses any run that publishes.
+		// default: RUN then refuses any run that publishes. The dispatch of
+		// an E2E workflow (e2e_proof.go) keeps the same rule.
 		AllowPublish bool `toml:"allow_publish"`
 		// AllowWorkflows: agents may change .github/workflows/ (the maintainer,
 		// 2026-12-18), behind the workflow safety check (workflows.go). Off by

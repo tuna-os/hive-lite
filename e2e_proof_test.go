@@ -1,23 +1,38 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
 	proofCheck = "proof-gate"
 	greenURL   = "https://github.com/o/r/actions/runs/42"
 	staleLine  = "Proof: https://github.com/o/r/actions/runs/7"
+	dispatched = "POST /actions/workflows/vm.yml/dispatches"
+
+	cleanVM = "on:\n  pull_request:\n  workflow_dispatch:\njobs:\n  vm:\n    steps:\n      - run: just e2e\n"
+	// publishes unless its input is set to "false"
+	publishVM = "on:\n  workflow_dispatch:\n    inputs:\n      publish:\n        type: boolean\n        default: true\njobs:\n  vm:\n    steps:\n      - run: podman push x\n"
 )
 
 // proofRig is an open PR of issue 8 whose required checks passed, except the
 // proof gate, which ended with conclusion.
 func proofRig(t *testing.T, conclusion string) (*rig, *fakePR) {
 	t.Helper()
+	return proofRigWith(t, conclusion, map[string]string{"vm.yml": cleanVM})
+}
+
+// proofRigWith: main has these workflows when the PR's branch is made.
+func proofRigWith(t *testing.T, conclusion string, workflows map[string]string) (*rig, *fakePR) {
+	t.Helper()
 	r := newRig(t, "auto-merge")
+	setWorkflows(t, r, "main", workflows)
 	r.a.cfg.E2EProof = map[string]*E2EProof{"O/r": {Check: proofCheck, Workflow: "vm.yml", Prefix: "Proof:"}}
 	r.fk.required = []string{"test", proofCheck}
 	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -26,6 +41,28 @@ func proofRig(t *testing.T, conclusion string) (*rig, *fakePR) {
 	pr := r.fk.onlyPR()
 	setGate(r, pr, conclusion)
 	return r, pr
+}
+
+// setWorkflows pushes the files to .github/workflows on branch.
+func setWorkflows(t *testing.T, r *rig, branch string, files map[string]string) {
+	t.Helper()
+	if len(files) == 0 {
+		return
+	}
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", branch, r.remote, dir)
+	wf := filepath.Join(dir, ".github", "workflows")
+	if err := os.MkdirAll(wf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(wf, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "workflows")
+	sh(t, dir, "git", "push", "-q", "origin", branch)
 }
 
 func setGate(r *rig, pr *fakePR, conclusion string) {
@@ -152,7 +189,7 @@ func TestE2EProofDispatchesOncePerHead(t *testing.T) {
 		r.a.cfg.E2EProof["O/r"].Dispatch = allowed
 		r.fk.runs = []WorkflowRun{e2eRun("0ld5ea", "completed", "success")}
 		r.tick(t)
-		n := r.wrote("POST /actions/workflows/vm.yml/dispatches")
+		n := r.wrote(dispatched)
 		if !allowed {
 			if n != 0 {
 				t.Fatal("dispatched without leave")
@@ -165,9 +202,193 @@ func TestE2EProofDispatchesOncePerHead(t *testing.T) {
 		r.fk.runs[0].HeadSHA, r.fk.runs[0].Status, r.fk.runs[0].Conclusion = pr.Head.SHA, "completed", "cancelled"
 		r.clearBackoff(t)
 		r.tick(t)
-		if n := r.wrote("POST /actions/workflows/vm.yml/dispatches"); n != 1 {
+		if n := r.wrote(dispatched); n != 1 {
 			t.Fatalf("%d dispatches at one head, want 1", n)
 		}
+	}
+}
+
+// The dispatch keeps the publish rule of a RUN: the workflow is read at the
+// PR's head, and one that would publish is not started without allow_publish.
+func TestE2EProofDispatchKeepsThePublishRule(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		workflows    map[string]string
+		allowPublish bool
+		want         int
+	}{
+		{"publishes nothing", map[string]string{"vm.yml": cleanVM}, false, 1},
+		{"a publish input left at its default", map[string]string{"vm.yml": publishVM}, false, 0},
+		{"publishing allowed", map[string]string{"vm.yml": publishVM}, true, 1},
+		{"publishes in a step", map[string]string{"vm.yml": cleanVM + "      - run: podman push x\n"}, false, 0},
+		{"publishes in a workflow it calls", map[string]string{
+			"vm.yml":   "on:\n  workflow_dispatch:\njobs:\n  vm:\n    uses: ./.github/workflows/push.yml\n",
+			"push.yml": "on: workflow_call\njobs:\n  p:\n    steps:\n      - run: podman push x\n"}, false, 0},
+		{"no workflow_dispatch", map[string]string{"vm.yml": "on: pull_request\njobs: {}\n"}, true, 0},
+		{"no such file", nil, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := proofRigWith(t, "failure", tc.workflows)
+			r.a.cfg.E2EProof["O/r"].Dispatch = true
+			r.a.cfg.Governor.AllowPublish = tc.allowPublish
+			r.tick(t)
+			if n := r.wrote(dispatched); n != tc.want {
+				t.Fatalf("%d dispatches, want %d", n, tc.want)
+			}
+		})
+	}
+}
+
+// What counts is the file at the PR's head, not the one main has by now.
+func TestE2EProofDispatchReadsTheWorkflowAtTheHead(t *testing.T) {
+	r, _ := proofRigWith(t, "failure", map[string]string{"vm.yml": publishVM})
+	r.a.cfg.E2EProof["O/r"].Dispatch = true
+	setWorkflows(t, r, "main", map[string]string{"vm.yml": cleanVM})
+	r.tick(t)
+	if n := r.wrote(dispatched); n != 0 {
+		t.Fatalf("%d dispatches of a workflow that publishes at the PR's head", n)
+	}
+}
+
+// An agent may have written the workflow, and no review or workflow safety
+// check has seen this head: a PR that changes one is not dispatched on, not
+// even where runs may publish.
+func TestE2EProofNoDispatchWhenThePRChangesAWorkflow(t *testing.T) {
+	r, pr := proofRig(t, "failure")
+	r.a.cfg.E2EProof["O/r"].Dispatch = true
+	r.a.cfg.Governor.AllowPublish = true
+	setWorkflows(t, r, pr.Head.Ref, map[string]string{"vm.yml": cleanVM + "      - run: echo more\n"})
+	r.a.roles.pushed = nil // someone else's push, not one GitHub lags behind on
+	r.fk.syncHeads(t, r.remote, "")
+	setGate(r, pr, "failure")
+	r.tick(t)
+	if n := r.wrote(dispatched); n != 0 {
+		t.Fatalf("%d dispatches of a workflow the PR changes", n)
+	}
+}
+
+// An outage on the dispatch costs no fix round: hive-lite asks again after a
+// short wait. A refusal does not change, so the PR takes the usual path.
+func TestE2EProofDispatchError(t *testing.T) {
+	for code, wait := range map[int]bool{502: true, 429: true, 403: false, 422: false} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			r, _ := proofRig(t, "failure")
+			r.a.cfg.E2EProof["O/r"].Dispatch = true
+			r.fk.dispatchCode = code
+			r.tick(t)
+			if n := r.wrote(dispatched); n != 1 {
+				t.Fatalf("%d dispatches, want 1", n)
+			}
+			if !wait {
+				if n := roleRuns(t, r, "worker"); n != 2 {
+					t.Fatalf("%d worker runs, want the usual fix round after a refusal", n)
+				}
+				return
+			}
+			if n := roleRuns(t, r, "worker"); n != 1 {
+				t.Fatalf("%d worker runs, want no fix round over an outage", n)
+			}
+			r.fk.dispatchCode = 0
+			r.tick(t)
+			if n := r.wrote(dispatched); n != 1 {
+				t.Fatalf("asked again at once: %d dispatches", n)
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			if n := r.wrote(dispatched); n != 2 || roleRuns(t, r, "worker") != 1 {
+				t.Fatalf("%d dispatches and %d worker runs, want 2 and 1", n, roleRuns(t, r, "worker"))
+			}
+		})
+	}
+}
+
+// A dispatch names a branch, so it goes only to the head that was checked; when
+// that cannot be told, hive-lite waits and looks again.
+func TestE2EProofDispatchOnlyAtTheCheckedHead(t *testing.T) {
+	for name, change := range map[string]func(r *rig, pr *fakePR){
+		"a push since the PRs were listed": func(r *rig, pr *fakePR) {
+			r.fk.listPRs = []PRState{pr.PRState}
+			pr.Head.SHA = "ne3head"
+		},
+		"the repository cannot be fetched": func(r *rig, _ *fakePR) {
+			if err := os.Rename(r.remote, r.remote+".off"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := proofRig(t, "failure")
+			r.a.cfg.E2EProof["O/r"].Dispatch = true
+			change(r, pr)
+			r.tick(t)
+			b := r.bead(t, 8)
+			if n := r.wrote(dispatched); n != 0 || roleRuns(t, r, "worker") != 1 || b.BackoffUntil <= time.Now().Unix() {
+				t.Fatalf("%d dispatches, %d worker runs, want a wait: %+v", n, roleRuns(t, r, "worker"), b)
+			}
+		})
+	}
+}
+
+// A check that is red on the base too does not hold the PR, or is not its to
+// fix: it neither stops the line nor starts a fix round for the proof gate.
+func TestE2EProofLineDespiteACheckRedOnTheBase(t *testing.T) {
+	for name, required := range map[string][]string{
+		"no rule names the gate or the check": {"test"},
+		"rules name the gate only":            {"test", proofCheck},
+		"rules name both":                     {"test", proofCheck, "casks"},
+	} {
+		for _, onBase := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, red on the base: %v", name, onBase), func(t *testing.T) {
+				r, pr := proofRig(t, "failure")
+				r.fk.required = required
+				casks := CheckRun{ID: 3, Name: "casks", Status: "completed", Conclusion: "failure"}
+				r.fk.checkRuns[pr.Head.SHA] = append(r.fk.checkRuns[pr.Head.SHA], casks)
+				if onBase {
+					r.fk.checkRuns["main"] = []CheckRun{casks}
+				}
+				r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "completed", "success")}
+				for range 3 { // review, merge gate, the step after it
+					r.tick(t)
+				}
+				// a required proof gate is all that ci.Failed has, whatever
+				// the optional check says
+				want := onBase || len(required) == 2
+				if got := strings.Contains(pr.Body, greenURL); got != want {
+					t.Fatalf("line written: %v, want %v (%q)", got, want, pr.Body)
+				}
+				if n := roleRuns(t, r, "worker"); want && n != 1 {
+					t.Fatalf("%d worker runs, want no fix round", n)
+				}
+			})
+		}
+	}
+}
+
+// The merge gate marked the head over the proof gate, and before the next look
+// GitHub stops answering, or the gate runs again: nothing says that a worker
+// is needed.
+func TestE2EProofMarkWithoutAFailingGateStartsNoFixRound(t *testing.T) {
+	for name, change := range map[string]func(r *rig, pr *fakePR){
+		"the checks cannot be read": func(r *rig, _ *fakePR) { r.fk.checksErr = true },
+		"the rules cannot be read":  func(r *rig, _ *fakePR) { r.fk.rulesErr, r.a.forge.req = true, nil },
+		"the gate passes by now":    func(r *rig, pr *fakePR) { setGate(r, pr, "success") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := proofRig(t, "failure")
+			r.fk.required = []string{"test"}
+			r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "completed", "success")}
+			b := r.bead(t, 8)
+			b.Stage, b.PR, b.HeadSHA, b.ReviewSHA, b.Verdict = StPROpen, pr.Number, pr.Head.SHA, pr.Head.SHA, "APPROVE"
+			b.LastError = refusedCIMark(pr.Head.SHA, []string{proofCheck})
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			change(r, pr)
+			r.tick(t)
+			if n := roleRuns(t, r, "worker"); n != 1 {
+				t.Fatalf("%d worker runs, want no fix round", n)
+			}
+		})
 	}
 }
 
