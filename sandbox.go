@@ -36,6 +36,9 @@ import (
 type Sandbox struct {
 	cfg   *Config
 	proxy *Proxy
+
+	tuneKube func(*kubejob.Launcher) // tests point the launcher at a fake API server
+	idlePoll time.Duration           // how often the idle watchdog looks; 0 is 5s
 }
 
 const sandboxHome = "/home/lite"
@@ -49,7 +52,11 @@ type StepResult struct {
 	Cost   float64
 	Usage  api.StepUsage
 	Idle   bool // killed by the idle watchdog
-	Err    error
+	// NotStarted: the cluster never started the session's container
+	// (waiting_for_node, job_never_started, job_start_stalled), so the run
+	// says nothing about the agent.
+	NotStarted bool
+	Err        error
 }
 
 // retries is crux's RetryOnMismatch: a corrective attempt reruns the whole
@@ -147,7 +154,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		OutputSchema: schema, RetryOnMismatch: retries,
 	}
 	step, err := agentstep.Run(ctx, host, req)
-	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load()}
+	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load(), NotStarted: l.notStarted != nil}
 	res.Usage = step.Usage
 	// Prefer the backend's own cost figure (claude reports it, cache
 	// included); else estimate from the price table, cache reads at 10%
@@ -163,6 +170,9 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		res.Err = err
 	case res.Idle:
 		res.Err = fmt.Errorf("watchdog: no model traffic for %ds (in-flight requests: %d)", s.cfg.Governor.IdleTimeoutSec, l.idleKillInFlight.Load())
+	case res.NotStarted:
+		// crux's step has only "command exited -1" for it
+		res.Err = l.notStarted
 	case step.Status == api.StepSucceeded || step.Status == api.StepSchemaMismatch:
 	default:
 		res.Err = fmt.Errorf("%s: %s", step.Status, step.Reason)
@@ -217,7 +227,9 @@ func (s *Sandbox) own(path string) error {
 
 // watchLauncher adapts crux's launch to the configured engine and runs the
 // idle watchdog: polled every 5s, it kills a run whose model traffic (seen
-// by the proxy) has been silent for idle_timeout_sec.
+// by the proxy) has been silent for idle_timeout_sec. On the kube engine the
+// silence counts from the start of the agent's container, not of the Job:
+// until then kubejob's schedule timeout and start grace bound the wait.
 type watchLauncher struct {
 	s                *Sandbox
 	g                *grant
@@ -225,14 +237,23 @@ type watchLauncher struct {
 	cache            string // shared build cache, mounted at the same path
 	idleKill         atomic.Bool
 	idleKillInFlight atomic.Int64
+	notStarted       error // why the last launch's container never started
 }
 
 func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	l.notStarted = nil
+	if l.g != nil && l.s.cfg.Sandbox.Engine == "kube" {
+		l.g.hold()
+	}
 	if idle := time.Duration(l.s.cfg.Governor.IdleTimeoutSec) * time.Second; l.g != nil && idle > 0 {
+		poll := l.s.idlePoll
+		if poll <= 0 {
+			poll = 5 * time.Second
+		}
 		go func() {
-			t := time.NewTicker(5 * time.Second)
+			t := time.NewTicker(poll)
 			defer t.Stop()
 			for {
 				select {
@@ -285,7 +306,17 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		if err != nil {
 			return sandbox.Result{}, err
 		}
-		return lr.Run(ctx, spec)
+		if l.s.tuneKube != nil {
+			l.s.tuneKube(lr)
+		}
+		if l.g != nil {
+			lr.Options.OnAgentStarted = l.g.started
+		}
+		res, err := lr.Run(ctx, spec)
+		if fe := (*sandbox.FailError)(nil); errors.As(err, &fe) {
+			l.notStarted = fe
+		}
+		return res, err
 	}
 	return l.local(ctx, spec)
 }

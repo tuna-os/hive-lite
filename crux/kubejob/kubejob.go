@@ -229,6 +229,14 @@ type Options struct {
 	// OnEvent, when set, is told about scheduling and preflight-retry events
 	// so the manager can surface them (see Event). It must not block.
 	OnEvent func(Event)
+	// OnAgentStarted, when set, is called when the kick container is first
+	// seen running (or already ended), once per Job created. Unlike
+	// LaunchSpec.OnStarted, which reports the Job's creation, it comes after
+	// the pod was placed and its images were pulled. Setting it also makes
+	// the start grace cover that whole wait: PodReadyToStartContainers turns
+	// True before the images are pulled, so on its own it does not count as
+	// started. It must not block.
+	OnAgentStarted func()
 }
 
 // ActiveDeadlineSeconds returns the activeDeadlineSeconds for a Job running

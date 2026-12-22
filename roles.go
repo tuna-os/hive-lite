@@ -744,12 +744,15 @@ func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir
 	run.TokCacheR, run.TokCacheW = res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens
 	if res.Err != nil {
 		run.Exit, run.Detail = 1, res.Err.Error()+" | "+tail(res.Out, 1200)
-		if out := tail(res.Out, 4000) + " " + res.Err.Error(); quotaRE.MatchString(out) {
+		// A session that never started is the cluster's failure, not the
+		// agent's: neither a usage limit (a registry's 429 reads like one) nor
+		// a broken agent.
+		if out := tail(res.Out, 4000) + " " + res.Err.Error(); !res.NotStarted && quotaRE.MatchString(out) {
 			until := r.limitHit(a.Name, limitReset(out, time.Now()), time.Now())
 			r.store.SetCooling(a.Name, until)
 			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))
 			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
-		} else if res.Status == api.StepBackendError || res.Status == api.StepTimeout {
+		} else if !res.NotStarted && (res.Status == api.StepBackendError || res.Status == api.StepTimeout) {
 			r.noteBroken(a.Name, true)
 		}
 	} else {
@@ -886,8 +889,8 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			limited = limited && errors.Is(res.Err, errLimit)
 			log.Printf("%s: worker %s: %v", b.ID, name, res.Err)
 			wt.Reset(ctx)
-			if res.Idle {
-				return res.Err // watchdog: back off, do not burn the fallbacks
+			if res.Idle || res.NotStarted {
+				return res.Err // watchdog, or no node: back off, do not burn the fallbacks
 			}
 			if errors.Is(res.Err, errNoChange) && (fb != nil || ans.Summary != "" || strings.HasPrefix(b.LastError, nextPartMark)) {
 				// nothing to change, and the agent said why (or this is a next
