@@ -42,6 +42,8 @@ const usage = `hive-lite — deterministic AI software factory
   hive-lite footprint [-config hive.toml]  memory and CPU of agent runs, by day and agent
   hive-lite review -repo o/r -sha <commit> -checklist <path> -exclude claude,gemini
                                      independent security review of a commit; JSON on stdout
+  hive-lite review-file -report <review.json> -gate <issue> -private-from low|medium|high|critical
+                                     file a saved review's findings; blocking ones go to draft advisories
   hive-lite pause  merge|close|all [why]  stop that class of write until resume
   hive-lite resume merge|close|all
 `
@@ -62,6 +64,9 @@ func main() {
 	fs.StringVar(&rq.SHA, "sha", "", "review: the full commit SHA")
 	fs.StringVar(&rq.Checklist, "checklist", "", "review: the checklist's path in the repository")
 	exclude := fs.String("exclude", "", "review: model families that wrote the code, comma-separated")
+	report := fs.String("report", "", "review-file: the saved report of a review")
+	gate := fs.Int("gate", 0, "review-file: the gate issue's number")
+	bar := fs.String("private-from", "", "review-file: the repository's blocking bar; findings of this severity or more are filed privately")
 	_ = fs.Parse(args)
 	var err error
 	switch cmd {
@@ -82,6 +87,8 @@ func main() {
 	case "review":
 		rq.Exclude = strings.Split(*exclude, ",")
 		err = cmdReview(*cfgPath, rq, os.Stdout)
+	case "review-file":
+		err = cmdReviewFile(*cfgPath, *report, *gate, *bar, os.Stdout)
 	case "pause", "resume":
 		err = cmdPause(*cfgPath, cmd == "pause", fs.Args())
 	case "contributors":

@@ -288,9 +288,40 @@ hive-lite review -config ~/.config/hive-lite/<instance>/hive.toml \
   and severity from the vector.
 - **Approval** always reads `pending`: it stays with the maintainer.
 - **Keep it private:** findings may be unfixed vulnerabilities. A copy goes to
-  `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only, and nothing goes to the
-  forge. If that copy cannot be saved, the report is still printed and the command fails. Filing the findings as issues, and the blocking ones through a private advisory, is not
-  built yet.
+  `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only, and `review` sends nothing
+  to the forge. If that copy cannot be saved, the report is still printed and the command fails.
+
+### Filing the findings
+
+`hive-lite review-file` files the findings of a saved report in the report's own repository. It runs
+no agent, so running it again files the same findings and creates only what is missing. For
+tuna-os/tuna-remote#14:
+
+```
+hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
+  -report review.json -gate 14 -private-from <low|medium|high|critical>
+```
+
+- **`-private-from` is the repository's blocking bar.** It has no default and must match the bar
+  recorded in that repository's `docs/security-review-gate.md`. Severity is computed again from each
+  CVSS vector; the one in the file is ignored.
+- **Below the bar,** a finding becomes a public issue, `security-review: <title>`, with its details
+  and `Refs #<gate>`. It gets no label. Mentions, issue references and HTML comments in the agent's
+  text are made inert.
+- **At or above the bar,** it becomes a draft security advisory, plus a public issue that gives only
+  the GHSA id and `Refs #<gate>`. hive-lite never publishes the advisory.
+- **App permission:** blocking findings need `repository_advisories: write` ("Repository security
+  advisories: Read and write"). If advisories cannot be listed or created, nothing about that finding
+  is published. The other findings are still filed, and the command fails and names the finding by
+  its number in the report.
+- **No duplicates:** each item carries a hidden marker with the run id, the finding's number and its
+  kind. hive-lite looks for it in its store, then in all of its own issues and advisories, open or
+  closed. If a list cannot be read, it creates nothing. A second run with another bar does not move a
+  finding between public and private: it reports it as failed.
+- **Output:** JSON on stdout: `{"findings": [...]}`, each with `number`, `private`, `issue`,
+  `ghsa_id`, `existed` (this run created nothing for it) and, if it failed, `error`.
+- **The gate issue is not changed,** and the approval stays pending. Advisory mode
+  (`autonomy_mode = "advisory"`) refuses the command.
 
 ## Footprint of agent runs
 

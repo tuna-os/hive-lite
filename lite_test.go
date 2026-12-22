@@ -85,6 +85,22 @@ type fakeGH struct {
 	noRuns                                     bool                       // a workflow's runs answer 404: GitHub has never run it
 	dispatchCode                               int                        // a dispatch answers this error status, and starts no run
 	checksErr                                  bool                       // reading a commit's check runs answers 502
+	advisories                                 []map[string]any           // repository security advisories, oldest first
+	advisoryListCode, advisoryPostCode         int                        // listing / creating an advisory answers this error status
+	issueListCode                              int                        // listing issues of every state answers this error status
+}
+
+// linked serves one page of a list as GitHub does, with the next page's URL in
+// the Link header.
+func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
+	q := r.URL.Query()
+	at, _ := strconv.Atoi(q.Get("after"))
+	end := min(at+100, len(all))
+	if end < len(all) {
+		q.Set("after", strconv.Itoa(end))
+		w.Header().Set("Link", fmt.Sprintf(`<http://%s%s?%s>; rel="next", <http://%s%s>; rel="first"`, r.Host, r.URL.Path, q.Encode(), r.Host, r.URL.Path))
+	}
+	_ = json.NewEncoder(w).Encode(append([]T{}, all[at:end]...))
 }
 
 func newFake() *fakeGH {
@@ -245,7 +261,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		http.Error(w, `{"message":"Issues has been disabled in this repository."}`, 410)
 	case p == "/issues" && r.Method == "POST":
 		f.next++
-		is := &Issue{Number: f.next, Title: in["title"].(string), Body: in["body"].(string)}
+		is := &Issue{Number: f.next, Title: in["title"].(string), Body: in["body"].(string), User: User{"hive-lite[bot]"}}
 		if ls, ok := in["labels"].([]any); ok {
 			for _, l := range ls {
 				is.Labels = append(is.Labels, Label{l.(string)})
@@ -266,6 +282,28 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			ev = append(ev, map[string]any{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"state": st, "pull_request": map[string]any{}}}})
 		}
 		out(ev)
+	case p == "/security-advisories" && (r.Method == "GET" && f.advisoryListCode != 0 || r.Method == "POST" && f.advisoryPostCode != 0):
+		w.Header().Set("X-RateLimit-Remaining", "4000") // a refusal, not a rate limit
+		b, _ := json.Marshal(in)                        // GitHub may quote what it refuses
+		w.WriteHeader(cmp.Or(map[string]int{"GET": f.advisoryListCode, "POST": f.advisoryPostCode}[r.Method], 500))
+		out(map[string]string{"message": "Resource not accessible by integration: " + string(b)})
+	case p == "/security-advisories" && r.Method == "GET":
+		linked(w, r, f.advisories)
+	case p == "/security-advisories" && r.Method == "POST":
+		in["ghsa_id"], in["state"], in["author"] = fmt.Sprintf("GHSA-aaaa-bbbb-%04d", len(f.advisories)+1), "draft", map[string]any{"login": "hive-lite[bot]"}
+		f.advisories = append(f.advisories, in)
+		w.WriteHeader(201)
+		out(in)
+	case p == "/issues" && r.Method == "GET" && r.URL.Query().Get("state") == "all":
+		if f.issueListCode != 0 {
+			w.WriteHeader(f.issueListCode)
+			return
+		}
+		all := []Issue{}
+		for _, n := range slices.Sorted(maps.Keys(f.issues)) {
+			all = append(all, *f.issues[n])
+		}
+		linked(w, r, all)
 	case p == "/issues" && r.Method == "GET":
 		l := []Issue{}
 		want := r.URL.Query().Get("labels")
