@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -32,6 +33,7 @@ type FiledFinding struct {
 	Issue   int    `json:"issue,omitempty"`   // the finding's issue, or the neutral reference to a private one
 	GHSA    string `json:"ghsa_id,omitempty"` // the draft advisory of a private one
 	Existed bool   `json:"existed"`           // all of it was there before: this run created nothing
+	Warning string `json:"warning,omitempty"` // filed, but a check could not be made
 	Error   string `json:"error,omitempty"`
 }
 
@@ -40,6 +42,9 @@ const (
 	kindIssue     = "issue"     // a finding below the bar
 	kindAdvisory  = "advisory"  // a blocking finding
 	kindReference = "reference" // the public pointer to an advisory
+	// kindIntent is only in the store: an advisory was asked for, and GitHub
+	// has not clearly refused it. It is there even if the answer got lost.
+	kindIntent = "advisory-intent"
 )
 
 const advisoryPermission = "the App most likely lacks the permission `repository_advisories: write`"
@@ -52,8 +57,11 @@ var (
 	reviewRunRE = regexp.MustCompile(`^[0-9A-Za-z]+(?:[._-][0-9A-Za-z]+)*$`)
 	ghsaRE      = regexp.MustCompile(`^GHSA(?:-[0-9a-z]{4}){3}$`)
 	nextLinkRE  = regexp.MustCompile(`<([^>]+)>;[^,]*\brel="next"`)
-	entityRE    = regexp.MustCompile(`&([#\w])`)
-	issueRefRE  = regexp.MustCompile(`#(\d)`)
+	// A numeric character reference works without its semicolon in raw HTML.
+	entityRE = regexp.MustCompile(`&(?:#\d|#[xX][0-9a-fA-F]|[A-Za-z][A-Za-z0-9]*;)`)
+	// The forms GitHub links to an issue or PR: #14 and o/r#14, GH-14, and a
+	// URL. Markdown drops a backslash before punctuation, so each may hold one.
+	issueRefRE = regexp.MustCompile(`(?i)(#|(?:^|[^0-9a-z])gh\\?-|/(?:issues|pull|pulls|discussions)\\?/)(\d)`)
 )
 
 // reviewMarker is the hidden marker of an item. It names the finding by its
@@ -158,7 +166,8 @@ func (f *Forge) FileCommitReview(ctx context.Context, rep *CommitReview, gate in
 	return out, errors.Join(errs...)
 }
 
-// public files a finding below the bar as an issue.
+// public files a finding below the bar as an issue, unless an earlier run with
+// a lower bar kept it private, or may have.
 func (rf *reviewFiler) public(ctx context.Context, fd SecurityFinding, filed *FiledFinding) error {
 	n, err := rf.findIssue(filed.Number, kindIssue)
 	if err != nil {
@@ -168,13 +177,31 @@ func (rf *reviewFiler) public(ctx context.Context, fd SecurityFinding, filed *Fi
 		filed.Issue, filed.Existed = n, true
 		return nil
 	}
-	// An earlier run with a lower bar kept it private: do not publish it now.
 	ref, err := rf.findIssue(filed.Number, kindReference)
 	if err != nil {
 		return err
 	}
-	if ref > 0 || rf.f.store.FollowUp(rf.repo, reviewFP(rf.rep.RunID, filed.Number, kindAdvisory)) > 0 {
-		return errors.New("an earlier run filed it privately, under a lower -private-from: not published")
+	errPrivate := errors.New("not published: an earlier run filed it privately, or tried to, under a lower -private-from; run the command with that bar again")
+	if ref > 0 {
+		return errPrivate
+	}
+	for _, kind := range []string{kindIntent, kindAdvisory} {
+		if was, err := rf.stored(filed.Number, kind); err != nil {
+			return err
+		} else if was {
+			return errPrivate
+		}
+	}
+	// The store may be another host's, so the advisories themselves decide.
+	switch _, held, err := rf.findAdvisory(filed.Number); {
+	case held:
+		return errPrivate
+	case noAccess(err):
+		// Without the permission hive-lite creates no advisories either, and a
+		// repository may have no blocking findings at all: file it, and say so.
+		filed.Warning = fmt.Sprintf("the repository's security advisories cannot be listed (%v), so only the store and the public references were checked for an earlier private filing; %s", bare(err), advisoryPermission)
+	case err != nil:
+		return fmt.Errorf("not filed: the repository's security advisories cannot be listed, to see whether one holds it: %w", bare(err))
 	}
 	filed.Issue, err = rf.createIssue(ctx, filed.Number, kindIssue,
 		"security-review: "+inertLine(fd.Title, 200), rf.details(fd))
@@ -195,41 +222,28 @@ func (rf *reviewFiler) private(ctx context.Context, fd SecurityFinding, filed *F
 	if err != nil {
 		return err
 	}
-	all, err := rf.advisory()
+	ghsa, held, err := rf.findAdvisory(filed.Number)
 	if err != nil {
 		return fmt.Errorf("blocking, and not filed: the repository's security advisories cannot be listed (%w); %s", bare(err), advisoryPermission)
 	}
-	marker := reviewMarker(rf.rep.RunID, filed.Number, kindAdvisory)
-	for _, a := range all {
-		if hasMarker(a.Description, marker) && rf.wroteAdvisory(a) && ghsaRE.MatchString(a.GHSA) {
-			filed.GHSA = a.GHSA
-			break
+	filed.Existed = held && ref > 0
+	if !held {
+		made, err := rf.stored(filed.Number, kindAdvisory)
+		if err != nil {
+			return err
 		}
-	}
-	filed.Existed = filed.GHSA != "" && ref > 0
-	fp := reviewFP(rf.rep.RunID, filed.Number, kindAdvisory)
-	if filed.GHSA == "" {
-		if ref > 0 || rf.f.store.FollowUp(rf.repo, fp) > 0 {
+		if ref > 0 || made {
 			filed.Issue = ref
 			return fmt.Errorf("its advisory was created before, but is not in the list now, and no second one is made: look at the repository's advisories; %s", advisoryPermission)
 		}
-		var made advisory
-		err := rf.f.write(ctx, "", "POST", "/repos/"+rf.repo+"/security-advisories", rf.repo, map[string]any{
-			"summary":     inertLine(fd.Title, 200),
-			"description": marker + "\n" + rf.details(fd),
-			// GitHub takes the vector or a severity, not both
-			"cvss_vector_string": fd.CVSS.Vector,
-			"vulnerabilities":    []any{map[string]any{"package": map[string]any{"ecosystem": "other", "name": rf.repo}}},
-		}, &made)
-		if err != nil {
-			return fmt.Errorf("blocking, and not filed: the draft advisory was not created (%w); %s", bare(err), advisoryPermission)
+		if ghsa, err = rf.createAdvisory(ctx, fd, filed.Number); err != nil {
+			return err
 		}
-		rf.f.store.SetFollowUp(rf.repo, fp, rf.gate, rf.repo, rf.gate) // the advisory has no issue number: only that it exists counts
-		if !ghsaRE.MatchString(made.GHSA) {
-			return errors.New("the draft advisory was created, but GitHub's answer has no GHSA id: run the command again")
-		}
-		filed.GHSA = made.GHSA
 	}
+	if !ghsaRE.MatchString(ghsa) { // it goes into a public issue
+		return errors.New("the draft advisory exists, but GitHub's answer has no valid GHSA id for it: run the command again")
+	}
+	filed.GHSA = ghsa
 	if ref > 0 {
 		filed.Issue = ref
 		return nil
@@ -241,6 +255,64 @@ func (rf *reviewFiler) private(ctx context.Context, fd SecurityFinding, filed *F
 		return fmt.Errorf("its advisory exists, but the public reference to it was not created: %w", err)
 	}
 	return nil
+}
+
+// createAdvisory creates the draft advisory of finding n and returns its GHSA
+// id. The intent is stored first, and stays unless GitHub clearly refuses: an
+// answer that got lost must not let a later run publish the finding.
+func (rf *reviewFiler) createAdvisory(ctx context.Context, fd SecurityFinding, n int) (string, error) {
+	tried, err := rf.stored(n, kindIntent)
+	if err != nil {
+		return "", err
+	}
+	// The advisory has no issue number: only that the row is not 0 counts.
+	intent := reviewFP(rf.rep.RunID, n, kindIntent)
+	if err := rf.f.store.SetFollowUp(rf.repo, intent, rf.gate, rf.repo, rf.gate); err != nil {
+		return "", fmt.Errorf("blocking, and not filed: the store cannot record it: %w", err)
+	}
+	var made advisory
+	err = rf.f.write(ctx, "", "POST", "/repos/"+rf.repo+"/security-advisories", rf.repo, map[string]any{
+		"summary":     inertLine(fd.Title, 200),
+		"description": reviewMarker(rf.rep.RunID, n, kindAdvisory) + "\n" + rf.details(fd),
+		// GitHub takes the vector or a severity, not both
+		"cvss_vector_string": fd.CVSS.Vector,
+		"vulnerabilities":    []any{map[string]any{"package": map[string]any{"ecosystem": "other", "name": rf.repo}}},
+	}, &made)
+	if err != nil {
+		var he *HTTPError
+		if !errors.As(err, &he) || he.Status < 400 || he.Status >= 500 {
+			return "", fmt.Errorf("blocking, and GitHub did not confirm the draft advisory (%w): run the command again with the same -private-from; if it keeps failing, %s", bare(err), advisoryPermission)
+		}
+		if !tried { // else an earlier, unconfirmed one may still turn up
+			_ = rf.f.store.SetFollowUp(rf.repo, intent, 0, rf.repo, rf.gate) // if this fails, the finding stays private
+		}
+		return "", fmt.Errorf("blocking, and not filed: the draft advisory was not created (%w); %s", bare(err), advisoryPermission)
+	}
+	_ = rf.f.store.SetFollowUp(rf.repo, reviewFP(rf.rep.RunID, n, kindAdvisory), rf.gate, rf.repo, rf.gate) // the intent already keeps it private
+	return made.GHSA, nil
+}
+
+// stored: the store has finding n as kind.
+func (rf *reviewFiler) stored(n int, kind string) (bool, error) {
+	is, err := rf.f.store.LookupFollowUp(rf.repo, reviewFP(rf.rep.RunID, n, kind))
+	if err != nil {
+		return false, fmt.Errorf("not filed: the store cannot say whether it already is: %w", err)
+	}
+	return is > 0, nil
+}
+
+// findAdvisory looks for the advisory that holds finding n, in every state.
+func (rf *reviewFiler) findAdvisory(n int) (ghsa string, held bool, err error) {
+	all, err := rf.advisory()
+	if err != nil {
+		return "", false, err
+	}
+	for _, a := range all {
+		if hasMarker(a.Description, reviewMarker(rf.rep.RunID, n, kindAdvisory)) && rf.wroteAdvisory(a) {
+			return a.GHSA, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 func (rf *reviewFiler) createIssue(ctx context.Context, n int, kind, title, body string) (int, error) {
@@ -310,7 +382,8 @@ func (rf *reviewFiler) details(fd SecurityFinding) string {
 
 // inertText makes an agent's text harmless on the forge: an invisible space
 // breaks every mention, issue reference and HTML comment. It breaks character
-// references too, since GitHub looks for mentions after it resolves them.
+// references too, since GitHub looks for mentions after it resolves them, but
+// not other uses of "&": a finding quotes code that people copy.
 func inertText(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
@@ -318,8 +391,14 @@ func inertText(s string) string {
 		}
 		return r
 	}, s)
-	s = entityRE.ReplaceAllString(s, "&\u200b$1")
-	s = issueRefRE.ReplaceAllString(s, "#\u200b$1")
+	s = entityRE.ReplaceAllStringFunc(s, func(m string) string {
+		// "&self;" is code. "&notify;" is too, though HTML reads "&not" in it.
+		if u := html.UnescapeString(m); m[1] != '#' && (u == m || strings.HasSuffix(u, ";")) {
+			return m
+		}
+		return "&\u200b" + m[1:]
+	})
+	s = issueRefRE.ReplaceAllString(s, "$1\u200b$2")
 	return strings.NewReplacer("@", "@\u200b", "<!--", "<\u200b!--", "-->", "--\u200b>").Replace(s)
 }
 
@@ -352,6 +431,12 @@ func bare(err error) error {
 		return fmt.Errorf("github: HTTP %d", he.Status)
 	}
 	return err
+}
+
+// noAccess: GitHub refuses this App the resource, which a retry does not change.
+func noAccess(err error) bool {
+	var he *HTTPError
+	return errors.As(err, &he) && (he.Status == 403 || he.Status == 404) && !strings.Contains(strings.ToLower(he.Body), "rate limit")
 }
 
 // self is the login that hive-lite's writes carry.

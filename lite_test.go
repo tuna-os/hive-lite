@@ -87,6 +87,7 @@ type fakeGH struct {
 	checksErr                                  bool                       // reading a commit's check runs answers 502
 	advisories                                 []map[string]any           // repository security advisories, oldest first
 	advisoryListCode, advisoryPostCode         int                        // listing / creating an advisory answers this error status
+	advisoryLost                               bool                       // creating an advisory works, but answers 502
 	issueListCode                              int                        // listing issues of every state answers this error status
 }
 
@@ -292,6 +293,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case p == "/security-advisories" && r.Method == "POST":
 		in["ghsa_id"], in["state"], in["author"] = fmt.Sprintf("GHSA-aaaa-bbbb-%04d", len(f.advisories)+1), "draft", map[string]any{"login": "hive-lite[bot]"}
 		f.advisories = append(f.advisories, in)
+		if f.advisoryLost {
+			w.WriteHeader(502)
+			return
+		}
 		w.WriteHeader(201)
 		out(in)
 	case p == "/issues" && r.Method == "GET" && r.URL.Query().Get("state") == "all":

@@ -126,12 +126,24 @@ func TestReviewFileFailsClosedWithoutAdvisories(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "finding 1") || !strings.Contains(err.Error(), "repository_advisories: write") {
 			t.Errorf("%+v: error %v", c, err)
 		}
-		if len(got) != 2 || got[0].Issue != 0 || got[0].Error == "" || got[1].Issue == 0 || got[1].Error != "" {
-			t.Errorf("%+v: %+v", c, got)
+		if len(got) != 2 || got[0].Issue != 0 || got[0].Error == "" {
+			t.Fatalf("%+v: %+v", c, got)
 		}
 		r.fk.mu.Lock()
-		if is := r.filedIssues(); len(is) != 1 || is[0].Title != "security-review: med-title" {
-			t.Errorf("%+v: issues %+v", c, is)
+		is := r.filedIssues()
+		if c.list == 500 { // it may well hold the other finding: a retry can tell
+			if len(is) != 0 || got[1].Error == "" {
+				t.Errorf("%+v: published without the list: %+v", c, got[1])
+			}
+		} else if len(is) != 1 || is[0].Title != "security-review: med-title" || got[1].Issue == 0 || got[1].Error != "" {
+			t.Errorf("%+v: %+v, issues %+v", c, got[1], is)
+		}
+		if c.list == 403 || c.list == 404 {
+			if !strings.Contains(got[1].Warning, "repository_advisories: write") {
+				t.Errorf("%+v: the unread list is not reported: %+v", c, got[1])
+			}
+		} else if got[1].Warning != "" {
+			t.Errorf("%+v: warning %q", c, got[1].Warning)
 		}
 		r.fk.mu.Unlock()
 		r.noLeak(t, "hole", got[0].Error, err)
@@ -193,6 +205,83 @@ func TestReviewFileRetryCompletesAPartialRun(t *testing.T) {
 	again, err := fileReview(r, rep, "high")
 	if err != nil || again[0].GHSA != got[0].GHSA || again[0].Issue == 0 || fmt.Sprint(r.fk.writes) != "[POST /issues]" {
 		t.Errorf("%+v %v, writes %v", again, err, r.fk.writes)
+	}
+}
+
+// A finding that an advisory holds is not published under a higher bar,
+// whatever the store and the public reference say about it.
+func TestReviewFileHigherBarNeverPublishesAnAdvisory(t *testing.T) {
+	for name, c := range map[string]struct {
+		lost, forget bool // the advisory's POST answers an error; the store is emptied
+		listCode     int  // of the retry
+	}{
+		"empty store":                      {forget: true},
+		"lost answer":                      {lost: true},
+		"lost answer, empty store":         {lost: true, forget: true},
+		"lost answer, no list":             {lost: true, listCode: 403},
+		"empty store, list fails for once": {forget: true, listCode: 502},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, rep := fileRig(t, fileFinding("hole", vecHigh))
+			r.fk.archived, r.fk.advisoryLost = !c.lost, c.lost
+			if got, err := fileReview(r, rep, "high"); err == nil || len(r.fk.advisories) != 1 || got[0].Issue != 0 {
+				t.Fatalf("%+v %v", got, err)
+			}
+			r.fk.archived, r.fk.advisoryLost, r.fk.advisoryListCode, r.fk.writes = false, false, c.listCode, nil
+			if c.forget {
+				if _, err := r.a.store.db.Exec(`DELETE FROM follow_ups`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := fileReview(r, rep, "critical")
+			if err == nil || got[0].Issue != 0 || len(r.fk.writes) != 0 {
+				t.Errorf("published a finding that is tracked privately: %+v %v", got, err)
+			}
+			r.noLeak(t, "hole", err)
+			// the bar it was filed under completes it, with the same advisory
+			r.fk.advisoryListCode = 0
+			got, err = fileReview(r, rep, "high")
+			if err != nil || got[0].GHSA != "GHSA-aaaa-bbbb-0001" || got[0].Issue == 0 || fmt.Sprint(r.fk.writes) != "[POST /issues]" {
+				t.Errorf("%+v %v, writes %v", got, err, r.fk.writes)
+			}
+		})
+	}
+}
+
+// A clear refusal creates no advisory, so it does not bind the finding to the
+// bar of that run.
+func TestReviewFileRefusedAdvisoryLeavesTheBarOpen(t *testing.T) {
+	r, rep := fileRig(t, fileFinding("med", vecMedium))
+	r.fk.advisoryPostCode = 403
+	if _, err := fileReview(r, rep, "medium"); err == nil {
+		t.Fatal("the refusal is not an error")
+	}
+	if got, err := fileReview(r, rep, "high"); err != nil || got[0].Issue == 0 {
+		t.Errorf("%+v %v", got, err)
+	}
+}
+
+// Without a store that remembers it, no advisory is created and nothing is
+// published.
+func TestReviewFileBrokenStoreCreatesNothing(t *testing.T) {
+	for _, sql := range []string{
+		`DROP TABLE follow_ups`,
+		`CREATE TRIGGER full BEFORE INSERT ON follow_ups BEGIN SELECT RAISE(FAIL, 'disk full'); END`,
+	} {
+		r, rep := fileRig(t, fileFinding("hole", vecHigh))
+		if _, err := r.a.store.db.Exec(sql); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fileReview(r, rep, "high"); err == nil || len(r.fk.writes) != 0 {
+			t.Errorf("%s: %v, writes %v", sql, err, r.fk.writes)
+		}
+	}
+	r, rep := fileRig(t, fileFinding("med", vecMedium))
+	if _, err := r.a.store.db.Exec(`DROP TABLE follow_ups`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fileReview(r, rep, "high"); err == nil || len(r.fk.writes) != 0 {
+		t.Errorf("published without the store: %v, writes %v", err, r.fk.writes)
 	}
 }
 
@@ -262,7 +351,7 @@ func TestReviewFileNeutralisesAgentText(t *testing.T) {
 	f := fileFinding("med", vecMedium)
 	f.Title = "A\n@octocat <!-- x --> " + strings.Repeat("é", 500)
 	f.Location = "a\n" + reviewMarker(fileRunID, 2, kindIssue)
-	f.Description = "cc @octocat and &#64;octocat, closes #14\n" + reviewMarker(fileRunID, 2, kindIssue) + "\n```\nnever closed"
+	f.Description = "cc @octocat and &#64;octocat, closes #14, fixes GH-14, resolves https://github.com/o/r/issues/14\n" + reviewMarker(fileRunID, 2, kindIssue) + "\n```\nnever closed"
 	r, rep := fileRig(t, f, fileFinding("two", vecMedium))
 	if _, err := fileReview(r, rep, "high"); err != nil {
 		t.Fatal(err)
@@ -278,13 +367,43 @@ func TestReviewFileNeutralisesAgentText(t *testing.T) {
 	if strings.Contains(is.Title, "\n") || len([]rune(is.Title)) > 256 {
 		t.Errorf("title: %q", is.Title)
 	}
-	for _, s := range []string{"@octocat", "&#64;", "closes #14"} {
+	for _, s := range []string{"@octocat", "&#64;", "closes #14", "GH-14", "issues/14"} {
 		if strings.Contains(is.Title+is.Body, s) {
 			t.Errorf("%q survived:\n%s\n%s", s, is.Title, is.Body)
 		}
 	}
 	if strings.Count(is.Title+is.Body, "<!--") != 1 || strings.Count(is.Title+is.Body, "-->") != 1 {
 		t.Errorf("comment markers survived:\n%s", is.Body)
+	}
+}
+
+func TestInertText(t *testing.T) {
+	const z = "\u200b"
+	for in, want := range map[string]string{
+		"@octocat":                         "@" + z + "octocat",
+		"#14 o/r#14":                       "#" + z + "14 o/r#" + z + "14",
+		"GH-14, gh-15 _GH-1_":              "GH-" + z + "14, gh-" + z + "15 _GH-" + z + "1_",
+		`GH\-14`:                           `GH\-` + z + "14",
+		"https://github.com/o/r/issues/14": "https://github.com/o/r/issues/" + z + "14",
+		"[x](HTTPS://GitHub.com/o/r/Pull/14#issue-1)":     "[x](HTTPS://GitHub.com/o/r/Pull/" + z + "14#issue-1)",
+		"github.com/o/r/pulls/1 /o/r/discussions/2":       "github.com/o/r/pulls/" + z + "1 /o/r/discussions/" + z + "2",
+		`[x](https://github.com/o/r\/issues\/14)`:         `[x](https://github.com/o/r\/issues\/` + z + "14)",
+		"&#64;a &#x40;a &commat;a &num;1":                 "&" + z + "#" + z + "64;a &" + z + "#x40;a &" + z + "commat;a &" + z + "num;1",
+		"<b>&#64octocat</b>":                              "<b>&" + z + "#" + z + "64octocat</b>", // HTML needs no semicolon
+		"GH&#45;14 &#71;H-14 github.com/o/r/issues&#47;1": "GH&" + z + "#" + z + "45;14 &" + z + "#" + z + "71;H-14 github.com/o/r/issues&" + z + "#" + z + "47;1",
+	} {
+		if got := inertText(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+	// ordinary code must survive a copy and paste
+	for _, code := range []string{
+		"fn f(&self, x: &mut T) -> &'a str { a && b }", "?a=1&b=2", "let y = &self; g(&x, &notify);", "p = &buf[0]; n = a &0x1f;",
+		"high-14 utf-8 SIGH-1", "https://github.com/o/r/blob/main/src/a.rs", `import "github.com/o/r/issues"`, "# Title", "#[derive(Debug)]", "#define X",
+	} {
+		if got := inertText(code); got != code {
+			t.Errorf("code changed: %q became %q", code, got)
+		}
 	}
 }
 

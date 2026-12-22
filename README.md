@@ -306,8 +306,8 @@ hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
   recorded in that repository's `docs/security-review-gate.md`. Severity is computed again from each
   CVSS vector; the one in the file is ignored.
 - **Below the bar,** a finding becomes a public issue, `security-review: <title>`, with its details
-  and `Refs #<gate>`. It gets no label. Mentions, issue references and HTML comments in the agent's
-  text are made inert.
+  and `Refs #<gate>`. It gets no label. Mentions, issue references (`#14`, `GH-14`, issue and PR
+  URLs) and HTML comments in the agent's text are made inert with an invisible space.
 - **At or above the bar,** it becomes a draft security advisory, plus a public issue that gives only
   the GHSA id and `Refs #<gate>`. hive-lite never publishes the advisory.
 - **App permission:** blocking findings need `repository_advisories: write` ("Repository security
@@ -316,10 +316,15 @@ hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
   its number in the report.
 - **No duplicates:** each item carries a hidden marker with the run id, the finding's number and its
   kind. hive-lite looks for it in its store, then in all of its own issues and advisories, open or
-  closed. If a list cannot be read, it creates nothing. A second run with another bar does not move a
-  finding between public and private: it reports it as failed.
+  closed. If the issues cannot be listed, it creates nothing.
+- **Another bar on a second run** does not move a finding between public and private: it reports it as
+  failed. Before it publishes a finding, hive-lite checks its store and the advisories for an earlier
+  private filing, also one that GitHub never confirmed. If GitHub denies it the advisories (403 or 404),
+  it still files findings below the bar, with a `warning`: an advisory that a run on another host
+  created without its public reference would then go unnoticed. On any other error it does not publish.
 - **Output:** JSON on stdout: `{"findings": [...]}`, each with `number`, `private`, `issue`,
-  `ghsa_id`, `existed` (this run created nothing for it) and, if it failed, `error`.
+  `ghsa_id`, `existed` (this run created nothing for it), `warning` (filed, but a check could not be
+  made) and, if it failed, `error`.
 - **The gate issue is not changed,** and the approval stays pending. Advisory mode
   (`autonomy_mode = "advisory"`) refuses the command.
 
