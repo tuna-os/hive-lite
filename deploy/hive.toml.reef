@@ -120,7 +120,7 @@ auth     = "anthropic-oauth"
 
 [sandbox]
 engine  = "podman"
-image   = "localhost/hive-lite-runner:poc"
+image   = "ghcr.io/tuna-os/hive-lite-runner@sha256:2d027d07a85b9172dd152924355ed2c3626656c4e4a4615ebcad2776d96502c8"   # deploy/IMAGES.md
 network = "pasta:--map-host-loopback,169.254.1.2"
 memory_mb = 4096
 cpus      = 2   # tuna-os/hive#378: a session never takes more than 2 cores
