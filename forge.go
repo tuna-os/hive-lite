@@ -150,6 +150,9 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 	reason := "ok"
 	if err != nil {
 		reason = err.Error()
+		if strings.HasSuffix(path, "/security-advisories") {
+			reason = bare(err).Error() // GitHub's answer may quote an undisclosed finding
+		}
 	}
 	f.store.Audit(runID, method, path, repo, "ALLOW", reason)
 	return err

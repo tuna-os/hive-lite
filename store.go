@@ -731,16 +731,27 @@ func (s *Store) Pauses() []string {
 
 // FollowUp returns the issue number already filed for (repo, fp), or 0.
 func (s *Store) FollowUp(repo, fp string) int {
-	var n int
-	_ = s.db.QueryRow(`SELECT issue FROM follow_ups WHERE repo = ? AND fp = ?`, strings.ToLower(repo), fp).Scan(&n)
+	n, _ := s.LookupFollowUp(repo, fp)
 	return n
 }
 
+// LookupFollowUp is FollowUp for a caller that must tell "not filed" from "the
+// store cannot say".
+func (s *Store) LookupFollowUp(repo, fp string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT issue FROM follow_ups WHERE repo = ? AND fp = ?`, strings.ToLower(repo), fp).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return n, err
+}
+
 // SetFollowUp records a filed follow-up issue so retries do not duplicate it.
-func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue int) {
-	_, _ = s.db.Exec(`INSERT INTO follow_ups (repo, fp, issue, source_repo, source_issue, at) VALUES (?, ?, ?, ?, ?, ?)
+func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue int) error {
+	_, err := s.db.Exec(`INSERT INTO follow_ups (repo, fp, issue, source_repo, source_issue, at) VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(repo, fp) DO UPDATE SET issue = excluded.issue, source_repo = excluded.source_repo, source_issue = excluded.source_issue, at = excluded.at`,
 		strings.ToLower(repo), fp, issue, srcRepo, srcIssue, time.Now().Unix())
+	return err
 }
 
 // CommentMark is hive-lite's own marked comment on an item: the living status

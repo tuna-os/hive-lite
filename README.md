@@ -288,9 +288,51 @@ hive-lite review -config ~/.config/hive-lite/<instance>/hive.toml \
   and severity from the vector.
 - **Approval** always reads `pending`: it stays with the maintainer.
 - **Keep it private:** findings may be unfixed vulnerabilities. A copy goes to
-  `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only, and nothing goes to the
-  forge. If that copy cannot be saved, the report is still printed and the command fails. Filing the findings as issues, and the blocking ones through a private advisory, is not
-  built yet.
+  `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only, and `review` sends nothing
+  to the forge. If that copy cannot be saved, the report is still printed and the command fails.
+
+### Filing the findings
+
+`hive-lite review-file` files the findings of a saved report in the report's own repository. It runs
+no agent, so running it again files the same findings and creates only what is missing. For
+tuna-os/tuna-remote#14:
+
+```
+hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
+  -report review.json -gate 14 -private-from <low|medium|high|critical>
+```
+
+- **`-private-from` is the repository's blocking bar.** It has no default and must match the bar
+  recorded in that repository's `docs/security-review-gate.md`. Severity is computed again from each
+  CVSS vector; the one in the file is ignored.
+- **Below the bar,** a finding becomes a public issue, `security-review: <title>`, with its details
+  and `Refs #<gate>`. It gets no label. Mentions, issue references (`#14`, `GH-14`, issue and PR
+  URLs) and HTML comments in the agent's text are made inert with an invisible space.
+- **At or above the bar,** it becomes a draft security advisory, plus a public issue that gives only
+  the GHSA id and `Refs #<gate>`. hive-lite never publishes the advisory.
+- **App permission:** blocking findings need `repository_advisories: write` ("Repository security
+  advisories: Read and write"). If advisories cannot be listed or created, nothing about that finding
+  is published. The other findings are still filed, and the command fails and names the finding by
+  its number in the report.
+- **No duplicates:** each item carries a hidden marker with the run id, the finding's number and its
+  kind. hive-lite looks for it in its store, then in all of its own issues and advisories, open or
+  closed. If the issues cannot be listed, it creates nothing.
+- **Another bar on a second run** does not move a finding between public and private: it reports it as
+  failed. Before it publishes a finding, hive-lite checks its store and the advisories for an earlier
+  private filing, also one that GitHub never confirmed. If it may not see draft advisories, it still
+  files findings below the bar, with a `warning`: a draft that a run on another host created without
+  its public reference would then go unnoticed. If the list fails in any way but a 403 or 404, it does
+  not publish.
+- **Whether it can see drafts** does not follow from the list: for a public repository, GitHub answers
+  200 to everyone, with the published advisories only. hive-lite reads the permissions that GitHub
+  names when it issues the App's token, and needs `repository_advisories` there (`read` is enough to
+  see drafts). GitHub does not name them for a plain token (`token_env`), so there every finding filed
+  below the bar has the `warning`.
+- **Output:** JSON on stdout: `{"findings": [...]}`, each with `number`, `private`, `issue`,
+  `ghsa_id`, `existed` (this run created nothing for it), `warning` (filed, but a check could not be
+  made) and, if it failed, `error`.
+- **The gate issue is not changed,** and the approval stays pending. Advisory mode
+  (`autonomy_mode = "advisory"`) refuses the command.
 
 ## Footprint of agent runs
 
