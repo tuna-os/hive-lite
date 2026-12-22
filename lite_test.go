@@ -7099,6 +7099,34 @@ func TestJobLogBoundsHighVolumeAnnotations(t *testing.T) {
 	}
 }
 
+// GitHub returns annotations in the order they were made, so a failure can come
+// after many warnings. It must still survive the cut, which is from the end.
+func TestJobLogKeepsFailureListedAfterWarnings(t *testing.T) {
+	var anns strings.Builder
+	anns.WriteByte('[')
+	for i := 0; i < 25; i++ {
+		fmt.Fprintf(&anns, `{"annotation_level":"warning","title":"warning %02d","message":"%s"},`,
+			i, strings.Repeat("w", 900))
+	}
+	anns.WriteString(`{"annotation_level":"failure","title":"first","message":"cannot find -lxkbcommon"},`)
+	anns.WriteString(`{"annotation_level":"failure","title":"second","message":"exit code 1"}]`)
+
+	for _, logOK := range []bool{true, false} {
+		f := jobLogForge(t, anns.String(), logOK)
+		for _, budget := range []int{2500, 4000} { // RunReport's and failLogs'
+			got := f.JobLog(context.Background(), "o/r", 7, budget)
+			if len(got) > budget {
+				t.Errorf("log %v, budget %d: got %d bytes", logOK, budget, len(got))
+			}
+			// The order within a level is the API's.
+			want := "Annotations:\n[failure] first cannot find -lxkbcommon\n[failure] second exit code 1\n[warning] warning 00 "
+			if !strings.HasPrefix(got, want) {
+				t.Errorf("log %v, budget %d: failures are not first:\n%s", logOK, budget, got)
+			}
+		}
+	}
+}
+
 func TestFailLogsPreserveAnnotationsWithinBudget(t *testing.T) {
 	var log strings.Builder
 	log.WriteString("emerge cosmic-files failed\n")

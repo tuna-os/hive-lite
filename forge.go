@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -588,19 +589,29 @@ func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int
 	return f.JobLog(ctx, repo, c.ID, n)
 }
 
-// JobLog is a job's annotations followed by the last n bytes of its log, cut
-// before the post-job cleanup steps, which say nothing about a failure. A
-// long log is cut to its failure lines plus a tail.
+// JobLog is a job's annotations, failures first, followed by its log, cut
+// before the post-job cleanup steps, which say nothing about a failure. n is
+// the budget in bytes for the annotations and the log together: annotations
+// that do not fit are cut from the end, and a long log is cut to its failure
+// lines plus a tail.
 func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string {
-	var anns []struct {
+	type annotation struct {
 		Level   string `json:"annotation_level"`
 		Title   string `json:"title"`
 		Message string `json:"message"`
 		Path    string `json:"path"`
 		Line    int    `json:"start_line"`
 	}
+	var anns []annotation
 	var out strings.Builder
 	if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/check-runs/%d/annotations?per_page=100", repo, id), nil, &anns) == nil {
+		rank := func(a annotation) int {
+			if a.Level == "failure" {
+				return 0
+			}
+			return 1
+		}
+		slices.SortStableFunc(anns, func(a, b annotation) int { return rank(a) - rank(b) })
 		for _, a := range anns {
 			if a.Level == "notice" {
 				continue
