@@ -330,6 +330,12 @@ unless `roles.triager` or `roles.scanner` names others.
 **Triage** (`[intake] triage = true`) takes an open issue that has no stage
 label. It also takes issues marked `stage/040-covered-by-pr` once no open PR
 refers to them, and issues marked `stage/045-needs-decision` after they change.
+By default any open PR that refers to the issue counts, however old. With
+`[intake] covered_stale_days = 3`, a PR counts only if it closes the issue
+(by a closing keyword in its description) or is hive-lite's own PR for it, does
+not conflict with its base, and has had a commit or a person's comment or review
+in the last 3 days. The check only reads: it does not take over, comment on or
+close the stale PR.
 The agent reads the issue against a checkout of the default branch and returns
 one of four verdicts:
 

@@ -1100,8 +1100,12 @@ func (f *Forge) OpenIssues(ctx context.Context, repo string, pages int) ([]Issue
 	return out, nil
 }
 
-// OpenPRCovers says whether an open pull request refers to the issue.
+// OpenPRCovers says whether an open pull request refers to the issue. With
+// intake.covered_stale_days set, only a live one counts (livePRCovers).
 func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, error) {
+	if d := f.cfg.Intake.CoveredStaleDays; d > 0 {
+		return f.livePRCovers(ctx, repo, n, time.Now().AddDate(0, 0, -d))
+	}
 	var ev []struct {
 		Event  string `json:"event"`
 		Source struct {
@@ -1120,6 +1124,147 @@ func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, err
 		}
 	}
 	return false, nil
+}
+
+// livePRCovers says whether a live open PR works the issue: one that closes
+// it, or hive-lite's own PR for it, that does not conflict with its base and
+// has had a commit or a person's comment since cutoff. A PR that only mentions
+// the issue does not count. It only reads.
+func (f *Forge) livePRCovers(ctx context.Context, repo string, n int, cutoff time.Time) (bool, error) {
+	type ref struct {
+		repo string
+		n    int
+	}
+	var refs []ref
+	owner, _, _ := strings.Cut(repo, "/")
+	var own []PRState
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100&head=%s", repo, url.QueryEscape(owner+":"+branchFor(n))), nil, &own); err != nil {
+		return false, err
+	}
+	for _, p := range own {
+		if p.Head.Ref == branchFor(n) && p.Head.Repo != nil && strings.EqualFold(p.Head.Repo.FullName, repo) {
+			refs = append(refs, ref{repo, p.Number})
+		}
+	}
+	type event struct {
+		Event  string `json:"event"`
+		Source struct {
+			Issue *struct {
+				Number      int       `json:"number"`
+				State       string    `json:"state"`
+				Body        string    `json:"body"`
+				PullRequest *struct{} `json:"pull_request"`
+				Repository  struct {
+					FullName string `json:"full_name"`
+				} `json:"repository"`
+			} `json:"issue"`
+		} `json:"source"`
+	}
+	evs, err := allPages[event](ctx, f.gh, fmt.Sprintf("/repos/%s/issues/%d/timeline", repo, n))
+	if err != nil {
+		return false, err
+	}
+	for _, e := range slices.Backward(evs) { // the newest is the likeliest to be live
+		p := e.Source.Issue
+		if e.Event != "cross-referenced" || p == nil || p.PullRequest == nil || p.State != "open" {
+			continue
+		}
+		r := ref{p.Repository.FullName, p.Number}
+		if r.repo == "" || strings.EqualFold(r.repo, repo) {
+			r.repo = repo
+		}
+		if closesIssue(p.Body, r.repo, repo, n) && !slices.Contains(refs, r) {
+			refs = append(refs, r)
+		}
+	}
+	var firstErr error
+	for _, r := range refs {
+		live, err := f.livePR(ctx, r.repo, r.n, cutoff)
+		if live {
+			return true, nil
+		}
+		if err != nil && !isNotFound(err) && firstErr == nil { // not found: a PR in a repo hive-lite cannot read
+			firstErr = err
+		}
+	}
+	return false, firstErr
+}
+
+// livePR: the PR does not conflict with its base, and its head commit or a
+// person's comment or review on it is newer than cutoff.
+func (f *Forge) livePR(ctx context.Context, repo string, n int, cutoff time.Time) (bool, error) {
+	p, err := f.GetPR(ctx, repo, n)
+	if err != nil || p.MergeableState == "dirty" {
+		return false, err
+	}
+	active, err := f.activeSince(ctx, repo, p, cutoff)
+	if active && p.MergeableState == "unknown" {
+		// This read makes GitHub compute it: the caller asks again later.
+		return false, fmt.Errorf("%w: %s#%d: GitHub has not computed yet whether it conflicts", errInfra, repo, n)
+	}
+	return active, err
+}
+
+func (f *Forge) activeSince(ctx context.Context, repo string, p *PRState, cutoff time.Time) (bool, error) {
+	var c struct {
+		Commit struct {
+			Committer struct {
+				Date time.Time `json:"date"`
+			} `json:"committer"`
+		} `json:"commit"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s", repo, p.Head.SHA), nil, &c); err != nil {
+		return false, err
+	}
+	if c.Commit.Committer.Date.After(cutoff) {
+		return true, nil
+	}
+	byPerson := func(u User, body string) bool {
+		return !strings.HasSuffix(u.Login, "[bot]") && !agentSigRE.MatchString(body)
+	}
+	for _, kind := range []string{"issues", "pulls"} { // the conversation, then comments on lines
+		cs, err := allPages[Comment](ctx, f.gh, fmt.Sprintf("/repos/%s/%s/%d/comments", repo, kind, p.Number))
+		if err != nil {
+			return false, err
+		}
+		for _, c := range cs {
+			if c.CreatedAt.After(cutoff) && byPerson(c.User, c.Body) {
+				return true, nil
+			}
+		}
+	}
+	rs, err := allPages[Review](ctx, f.gh, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, p.Number))
+	for _, r := range rs {
+		if r.SubmittedAt.After(cutoff) && byPerson(r.User, r.Body) {
+			return true, nil
+		}
+	}
+	return false, err
+}
+
+// closesIssue: body, of a PR in prRepo, has a closing keyword for repo#n, in
+// any form GitHub links: "#n" (in the same repo), "owner/repo#n" or the URL.
+func closesIssue(body, prRepo, repo string, n int) bool {
+	if prRepo == repo && closingRE(n).MatchString(body) {
+		return true
+	}
+	q := regexp.QuoteMeta(repo)
+	return regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:` + q + `#|https://github\.com/` + q + `/issues/)` + strconv.Itoa(n) + `\b`).MatchString(body)
+}
+
+// allPages reads every page of a list.
+func allPages[T any](ctx context.Context, gh *GH, path string) ([]T, error) {
+	var all []T
+	for page := 1; ; page++ {
+		var pg []T
+		if err := gh.Do(ctx, "GET", fmt.Sprintf("%s?per_page=100&page=%d", path, page), nil, &pg); err != nil {
+			return nil, err
+		}
+		all = append(all, pg...)
+		if len(pg) < 100 {
+			return all, nil
+		}
+	}
 }
 
 func (f *Forge) CreateIssue(ctx context.Context, runID, repo, title, body string, labels []string) (int, error) {
