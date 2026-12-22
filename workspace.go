@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -404,11 +406,55 @@ func (w *Worktree) Head(ctx context.Context) string {
 	return strings.TrimSpace(s)
 }
 
-// state is the worktree's commit and every difference from it, .crux
-// (hive-lite's prompt files) aside. Two equal states: nothing changed.
+// state is the worktree's commit and a hash of the path, mode and content of
+// everything in it, .crux (hive-lite's prompt files) aside. Two equal states:
+// nothing changed. It does not ask git status, which trusts the index and the
+// config: an agent on engine local can write both, and so hide an edit.
 func (w *Worktree) state(ctx context.Context) (string, error) {
-	out, err := w.g.run(ctx, w.Dir, "status", "--porcelain", "--untracked-files=all", "--ignored", "--", ".", ":(exclude).crux")
-	return w.Head(ctx) + "\n" + out, err
+	h := sha256.New()
+	err := filepath.WalkDir(w.Dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		if p == filepath.Join(w.Dir, ".crux") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(w.Dir, p)
+		if err != nil {
+			return err
+		}
+		var content string
+		switch {
+		case fi.Mode()&fs.ModeSymlink != 0:
+			content, err = os.Readlink(p)
+		case fi.Mode().IsRegular(): // opening a pipe would wait for a writer
+			content, err = fileHash(p)
+		}
+		fmt.Fprintf(h, "%q %v %q\n", rel, fi.Mode(), content)
+		return err
+	})
+	return fmt.Sprintf("%s %x", w.Head(ctx), h.Sum(nil)), err
+}
+
+func fileHash(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	return fmt.Sprintf("%x", h.Sum(nil)), err
 }
 
 // stage adds the agent's change. An agent's own state (pip --user under

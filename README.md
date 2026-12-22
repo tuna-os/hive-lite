@@ -250,22 +250,29 @@ hive-lite review -config ~/.config/hive-lite/<instance>/hive.toml \
 - **The repository** must be in `forge.repos` or a peer's.
 - **Who reviews:** any agent in `[agents]`, with a role or without one, whose family is known and not
   excluded. `anthropic` counts as claude and `google` as gemini; a family name that hive-lite does
-  not know is refused, since a misspelt one would exclude nobody. The agent's model must be known
-  too, from `model`, a `*_MODEL` variable in `env` (`HIVE_LITE_MODEL` for a CLI that reads none), or
-  `--model` in `cmd`. When no agent qualifies, the error says for each one what is missing. When
-  one fails, the next one that qualifies is asked.
+  not know is refused, since a misspelt one would exclude nobody. When no agent qualifies, the error
+  says for each one what is missing. When one fails, the next one that qualifies is asked, `fallback`
+  agents last.
+- **Family and model** come from the agent's settings. The family is `family`, or the one its model
+  names (`claude-sonnet-5.5`); the agent's name alone does not count. An agent whose settings name two
+  families, such as `family = "openai"` with `COPILOT_MODEL = "claude-sonnet-5.5"`, is refused. The
+  recorded model is `model`; for a `process` agent it is `HIVE_LITE_MODEL` in `env`, else the one
+  model that its `*_MODEL` variables and `--model` in `cmd` agree on. If they differ, set
+  `HIVE_LITE_MODEL`.
 - **Read-only:** in a container the checkout is a read-only mount. With engine `local` it only has
-  its write permissions removed. In both cases an answer from an agent that changed the checkout
-  is dropped.
+  its write permissions removed. In both cases hive-lite compares the commit and every file's path,
+  mode and content before and after each run, and drops the review if they differ.
 - **The report** names the commit, agent, model, family and excluded families. It has a result for
   every checklist item (`pass`, `fail`, `not_applicable`, `not_checked`, `maintainer`) and the
   findings: title, severity, CVSS v3.1 score and vector, enforcement point, location, suggested
-  milestone. A checklist's task boxes (`- [ ]`) are its items; one the agent skips shows as
-  `not_checked`. hive-lite computes score and severity from the vector.
+  milestone. A checklist's task boxes (`- [ ]`) are its items, each with its wrapped lines and the
+  text indented under it. Boxes in code blocks and HTML comments do not count, and a block that is
+  never closed is refused. An item the agent skips shows as `not_checked`. hive-lite computes score
+  and severity from the vector.
 - **Approval** always reads `pending`: it stays with the maintainer.
 - **Keep it private:** findings may be unfixed vulnerabilities. A copy goes to
   `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only, and nothing goes to the
-  forge. Filing the findings as issues, and the blocking ones through a private advisory, is not
+  forge. If that copy cannot be saved, the report is still printed and the command fails. Filing the findings as issues, and the blocking ones through a private advisory, is not
   built yet.
 
 ## Footprint of agent runs

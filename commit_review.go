@@ -137,6 +137,32 @@ var familyNames = map[string]string{
 	"openai": "openai", "gpt": "openai", "codex": "openai",
 	"meta": "meta", "llama": "meta", "muse": "meta",
 	"amazon": "amazon", "nova": "amazon",
+	"xai": "xai", "grok": "xai",
+}
+
+// familyREs find a family in a model's name. Google, Amazon and Meta are not
+// in it: their platforms serve other vendors' models too.
+var familyREs = []struct {
+	family string
+	re     *regexp.Regexp
+}{
+	{"claude", regexp.MustCompile(`(?i)claude|anthropic|opus|sonnet|haiku|fable`)},
+	{"gemini", regexp.MustCompile(`(?i)gemini|gemma`)},
+	{"openai", regexp.MustCompile(`(?i)openai|codex|gpt|\bo[1-9]\b`)},
+	{"meta", regexp.MustCompile(`(?i)(?:^|[^o])llama|muse`)}, // not ollama
+	{"amazon", regexp.MustCompile(`(?i)\b(?:nova|ergo)`)},
+	{"xai", regexp.MustCompile(`(?i)grok`)},
+}
+
+// namedFamilies are the families whose models the texts name.
+func namedFamilies(texts ...string) []string {
+	var out []string
+	for _, f := range familyREs {
+		if slices.ContainsFunc(texts, f.re.MatchString) {
+			out = append(out, f.family)
+		}
+	}
+	return out
 }
 
 func canonicalFamily(s string) string {
@@ -144,29 +170,79 @@ func canonicalFamily(s string) string {
 	if f := familyNames[s]; f != "" {
 		return f
 	}
+	if named := namedFamilies(s); len(named) == 1 { // "claude-code", "sonnet"
+		return named[0]
+	}
 	return s
 }
 
-// agentModel is the model an agent runs, for the record: its model setting,
-// else a *_MODEL variable of its env (copilot, kiro, or HIVE_LITE_MODEL for a
-// CLI that reads none), else --model in its command. "" when the config does
-// not say.
-func agentModel(a *Agent) string {
-	if a.Model != "" {
-		return a.Model
+// cmdModelRE finds the model a command names, also inside a shell string;
+// cmdFamilyRE finds every option or variable that may choose one.
+var (
+	cmdModelRE  = regexp.MustCompile(`(?:^|\s)--model[=\s]+["']?([^-\s"';|&][^\s"';|&]*)`)
+	cmdFamilyRE = regexp.MustCompile(`(?i)(?:^|[^\w-])(?:[\w-]*model|-m|--provider)[=\s]+["']*([^\s"']+)`)
+)
+
+// reviewerFamilies are the families an agent may be of, for a review-only
+// run. One: that is its family. None: unknown, as an agent's name or CLI alone
+// does not tell which model it runs. Several: its settings contradict each
+// other, say a family kept after the model was changed.
+func reviewerFamilies(a *Agent) []string {
+	texts := []string{a.Model, a.Provider}
+	for k, v := range a.Env {
+		if strings.Contains(strings.ToUpper(k), "MODEL") {
+			texts = append(texts, v)
+		}
 	}
+	for _, m := range cmdFamilyRE.FindAllStringSubmatch(strings.Join(a.Cmd, " "), -1) {
+		texts = append(texts, m[1])
+	}
+	out := namedFamilies(texts...)
+	if a.Family == "" && len(out) == 0 {
+		return nil
+	}
+	if f := canonicalFamily(agentFamily(a)); f != "" && !slices.Contains(out, f) {
+		out = append(out, f)
+	}
+	return out
+}
+
+// agentModels are the models an agent's settings say it runs, for the
+// record. The model setting decides for a backend that passes it to its CLI
+// (all but process), then HIVE_LITE_MODEL, which exists to say it. Otherwise
+// it is every *_MODEL variable (copilot, kiro) and --model of the command.
+func agentModels(a *Agent) []string {
+	if a.Model != "" && a.Backend != "process" {
+		return []string{a.Model}
+	}
+	if m := a.Env["HIVE_LITE_MODEL"]; m != "" {
+		return []string{m}
+	}
+	var out []string
+	add := func(m string) {
+		if m != "" && !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	add(a.Model)
 	for _, k := range slices.Sorted(maps.Keys(a.Env)) {
-		if strings.HasSuffix(k, "_MODEL") && a.Env[k] != "" {
-			return a.Env[k]
+		if strings.HasSuffix(k, "_MODEL") {
+			add(a.Env[k])
 		}
 	}
-	for i, arg := range a.Cmd {
-		if m, ok := strings.CutPrefix(arg, "--model="); ok {
-			return m
+	for _, m := range cmdModelRE.FindAllStringSubmatch(strings.Join(a.Cmd, " "), -1) {
+		if !strings.Contains(m[1], "$") { // a variable: its value is above
+			add(m[1])
 		}
-		if arg == "--model" && i+1 < len(a.Cmd) {
-			return a.Cmd[i+1]
-		}
+	}
+	return out
+}
+
+// agentModel is the one model an agent's settings name; "" when they name
+// none, or several and so leave open which one runs.
+func agentModel(a *Agent) string {
+	if m := agentModels(a); len(m) == 1 {
+		return m[0]
 	}
 	return ""
 }
@@ -205,11 +281,12 @@ func (r *Roles) excludedFamilies(names []string) ([]string, error) {
 
 // independentAgents are the configured agents, in the order to try them,
 // that can run now and are known to be outside the excluded families. An
-// agent needs no role for it; those with one come first. With none left, the
-// error says what is missing for each.
+// agent needs no role for it. Fallback agents come last, but do come: here one
+// failed run must not end the review while another agent qualifies. With none
+// left, the error says what is missing for each.
 func (r *Roles) independentAgents(excluded []string) ([]string, error) {
 	c := r.cfg.Roles
-	var names, ok, why []string
+	var names, ok, spare, why []string
 	for _, n := range slices.Concat(c.Reviewer, c.Decider, c.Worker, c.Triager, c.Scanner, slices.Sorted(maps.Keys(r.cfg.Agents))) {
 		if !slices.Contains(names, n) {
 			names = append(names, n)
@@ -218,15 +295,18 @@ func (r *Roles) independentAgents(excluded []string) ([]string, error) {
 	cooling := r.Cooling()
 	for _, n := range names {
 		a := r.cfg.Agents[n]
-		fam := canonicalFamily(agentFamily(a))
+		fams := reviewerFamilies(a)
+		fam := strings.Join(fams, " and ")
 		until, cools := cooling[n]
 		ready, missing := r.cfg.ready(a)
 		err := r.cfg.validateAgent(n)
 		switch {
-		case fam == "":
+		case len(fams) == 0:
 			why = append(why, fmt.Sprintf("%s: its model family is unknown: set agents.%s.family", n, n))
-		case slices.Contains(excluded, fam):
+		case len(fams) == 1 && slices.Contains(excluded, fam):
 			why = append(why, fmt.Sprintf("%s: family %s is excluded", n, fam))
+		case len(fams) > 1:
+			why = append(why, fmt.Sprintf("%s: its settings contradict each other: they name the families %s: make agents.%s.family and its model settings agree", n, fam, n))
 		case err != nil:
 			why = append(why, err.Error())
 		case agentModel(a) == "":
@@ -234,23 +314,30 @@ func (r *Roles) independentAgents(excluded []string) ([]string, error) {
 			if a.Backend == "process" { // which takes no model setting
 				set = "env.HIVE_LITE_MODEL"
 			}
-			why = append(why, fmt.Sprintf("%s: its model is unknown: set agents.%s.%s", n, n, set))
+			var several string
+			if m := agentModels(a); len(m) > 1 {
+				several = " (its settings name " + strings.Join(m, ", ") + ")"
+			}
+			why = append(why, fmt.Sprintf("%s: its model is unknown%s: set agents.%s.%s", n, several, n, set))
 		case !ready:
 			why = append(why, fmt.Sprintf("%s (%s): %s", n, fam, missing))
 		case cools:
 			why = append(why, fmt.Sprintf("%s (%s): resting until %s", n, fam, until.UTC().Format(time.RFC3339)))
+		case a.Fallback:
+			spare = append(spare, n)
 		default:
 			ok = append(ok, n)
 		}
 	}
-	if len(ok) == 0 {
+	if len(ok)+len(spare) == 0 {
 		return nil, fmt.Errorf("no agent can do this review: it needs a configured, ready agent outside the excluded families (%s)\n- %s",
 			strings.Join(excluded, ", "), strings.Join(why, "\n- "))
 	}
-	return r.order("commit-review", ok), nil
+	return slices.Concat(r.order("commit-review", ok), r.order("commit-review", spare)), nil
 }
 
-// ReviewCommit runs one review-only run.
+// ReviewCommit runs one review-only run. A report that comes with an error is
+// complete; only its copy on disk is missing.
 func (r *Roles) ReviewCommit(ctx context.Context, q CommitReviewRequest) (*CommitReview, error) {
 	repo, managed := r.cfg.managedRepo(q.Repo)
 	if !managed {
@@ -277,6 +364,10 @@ func (r *Roles) ReviewCommit(ctx context.Context, q CommitReviewRequest) (*Commi
 	if err != nil {
 		return nil, err
 	}
+	items, err := checklistItems(list)
+	if err != nil {
+		return nil, fmt.Errorf("checklist %s: %w", q.Checklist, err)
+	}
 	if err := makeReadOnly(wt.Dir); err != nil {
 		return nil, fmt.Errorf("make the checkout read-only: %w", err)
 	}
@@ -288,7 +379,6 @@ func (r *Roles) ReviewCommit(ctx context.Context, q CommitReviewRequest) (*Commi
 	if err != nil {
 		return nil, err
 	}
-	items := checklistItems(list)
 	prompt := r.commitReviewPrompt(repo, sha, q.Checklist, list, items)
 	var errs []string
 	for _, name := range order {
@@ -317,10 +407,13 @@ func (r *Roles) ReviewCommit(ctx context.Context, q CommitReviewRequest) (*Commi
 			continue
 		}
 		rep.Repo, rep.Commit, rep.ChecklistPath, rep.ExcludedFamilies = repo, sha, q.Checklist, excluded
-		rep.Agent, rep.Model, rep.Family = name, agentModel(a), canonicalFamily(agentFamily(a))
+		rep.Agent, rep.Model, rep.Family = name, agentModel(a), reviewerFamilies(a)[0]
 		rep.RunID, rep.ReviewedAt = runID, time.Now().UTC()
 		log.Printf("%s: security review of %s by %s (%s, %s): %d findings", repo, short(sha), name, rep.Model, rep.Family, len(rep.Findings))
-		return rep, r.saveCommitReview(rep)
+		if err := r.saveCommitReview(rep); err != nil {
+			return rep, fmt.Errorf("the review is done, but its copy was not saved: %w", err)
+		}
+		return rep, nil
 	}
 	return nil, fmt.Errorf("no independent agent finished the review: %s", strings.Join(errs, "; "))
 }
@@ -382,29 +475,112 @@ func readChecklist(dir, path string) (string, error) {
 	return string(b), nil
 }
 
-var checkboxRE = regexp.MustCompile(`(?m)^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]+(\S.*?)[ \t\r]*$`)
+var (
+	checkboxRE = regexp.MustCompile(`^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]+(\S.*)$`)
+	// fenceRE opens a code block, also one that is a list item's first line.
+	fenceRE = regexp.MustCompile("^[ \\t]*(?:(?:[-*+]|\\d+[.)])[ \\t]+)*(`{3,}|~{3,})([^`]*)$")
+	// blockRE starts a block, so the line does not continue a paragraph: a
+	// heading, a quote, a list item or a rule.
+	blockRE = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|>|(?:[-*+]|\d+[.)])(?:\s|$)|(?:[-*_][ \t]*){3,}$)`)
+)
 
 // checklistItems are the task-list boxes of a Markdown checklist, numbered
 // C1, C2, ...; none when it has no boxes, and the reviewer numbers the items.
-func checklistItems(md string) []ChecklistResult {
-	var out []ChecklistResult
-	for i, m := range checkboxRE.FindAllStringSubmatch(md, -1) {
-		out = append(out, ChecklistResult{ID: fmt.Sprintf("C%d", i+1), Item: m[1]})
+// An item's text is all of it: wrapped lines, and paragraphs and plain bullets
+// indented under it. Code blocks and HTML comments hold no items. One that is
+// never closed is refused: it would drop the items below it without a word.
+func checklistItems(md string) ([]ChecklistResult, error) {
+	type item struct{ n, indent int }
+	var (
+		out     []ChecklistResult
+		open    []item // the item the line is in, after those it is nested in
+		para    bool   // the line before is text of the innermost open item
+		fence   string // the marker of the code block the line is in
+		comment bool   // the line is in an HTML comment
+		since   int    // where that block or comment began
+	)
+	for i, line := range strings.Split(md, "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		text := strings.TrimLeft(line, " \t")
+		wasPara := para
+		para = false
+		if fence != "" {
+			if len(text) >= len(fence) && strings.Trim(text, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if !comment && strings.HasPrefix(text, "<!--") {
+			comment, since = true, i+1
+		}
+		if comment {
+			comment = !strings.Contains(line, "-->")
+			continue
+		}
+		if m := fenceRE.FindStringSubmatch(line); m != nil {
+			fence, since = m[1], i+1
+			continue
+		}
+		if text == "" {
+			continue
+		}
+		box := checkboxRE.FindStringSubmatch(line)
+		if !wasPara || blockRE.MatchString(text) { // else it continues the paragraph, however it is indented
+			indent := indentOf(line)
+			for len(open) > 0 && indent <= open[len(open)-1].indent {
+				open = open[:len(open)-1]
+			}
+			if box != nil {
+				open = append(open, item{len(out), indent})
+				out = append(out, ChecklistResult{ID: fmt.Sprintf("C%d", len(out)+1), Item: box[1]})
+				para = true
+				continue
+			}
+		}
+		if len(open) > 0 {
+			it := &out[open[len(open)-1].n]
+			it.Item += " " + text
+			para = true
+		}
 	}
-	return out
+	if fence != "" || comment {
+		return nil, fmt.Errorf("the code block or comment that starts on line %d is never closed", since)
+	}
+	return out, nil
+}
+
+// indentOf is the column a line's text starts at, with tab stops of 4.
+func indentOf(line string) int {
+	n := 0
+	for _, c := range line {
+		switch c {
+		case ' ':
+			n++
+		case '\t':
+			n += 4 - n%4
+		default:
+			return n
+		}
+	}
+	return n
 }
 
 // parseCommitReview reads an answer that fits commitReviewSchema. Each item
 // of the file gets its result under the file's own words; one the agent left
-// out is reported as not checked. Only known fields are kept, so an approval
-// the agent wrote goes nowhere.
+// out is reported as not checked. Only the fields the agent is asked for are
+// read: an approval it wrote goes nowhere, and a score beside the vector is
+// neither used nor an error.
 func parseCommitReview(answer json.RawMessage, items []ChecklistResult) (*CommitReview, error) {
 	var ans struct {
 		Summary   string            `json:"summary"`
 		Checklist []ChecklistResult `json:"checklist"`
 		Findings  []struct {
-			SecurityFinding
-			Vector string `json:"cvss_vector"`
+			Title            string `json:"title"`
+			Vector           string `json:"cvss_vector"`
+			EnforcementPoint string `json:"enforcement_point"`
+			Location         string `json:"location"`
+			TargetMilestone  string `json:"target_milestone"`
+			Description      string `json:"description"`
 		} `json:"findings"`
 	}
 	if err := json.Unmarshal(answer, &ans); err != nil {
@@ -437,8 +613,9 @@ func parseCommitReview(answer json.RawMessage, items []ChecklistResult) (*Commit
 		if err != nil {
 			return nil, fmt.Errorf("finding %d: %w", i+1, err)
 		}
-		f := a.SecurityFinding
-		f.CVSS.Score, f.CVSS.Vector, f.Severity = score, a.Vector, cvssSeverity(score)
+		f := SecurityFinding{Title: a.Title, Severity: cvssSeverity(score), EnforcementPoint: a.EnforcementPoint,
+			Location: a.Location, TargetMilestone: a.TargetMilestone, Description: a.Description}
+		f.CVSS.Score, f.CVSS.Vector = score, a.Vector
 		rep.Findings = append(rep.Findings, f)
 	}
 	return rep, nil

@@ -115,8 +115,9 @@ func TestCommitReviewByAnIndependentFamily(t *testing.T) {
 }
 
 func TestCommitReviewWithoutAnIndependentAgent(t *testing.T) {
-	r, sha, prompts := reviewRig(t, answerReview, "agy:gemini", "mystery:", "nomodel:meta", "nokey:openai", "resting:amazon")
+	r, sha, prompts := reviewRig(t, answerReview, "agy:gemini", "mystery:", "nomodel:meta", "twomodels:meta", "nokey:openai", "resting:amazon")
 	delete(r.a.cfg.Agents["nomodel"].Env, "X_MODEL")
+	r.a.cfg.Agents["twomodels"].Env["Y_MODEL"] = "other"
 	r.a.cfg.Agents["nokey"].HomeFiles = []string{"/nonexistent/login:.login"}
 	r.a.roles.cool = map[string]time.Time{"resting": time.Now().Add(time.Hour)}
 	_, err := r.a.roles.ReviewCommit(context.Background(), reviewReq(sha, "claude", "gemini"))
@@ -125,6 +126,7 @@ func TestCommitReviewWithoutAnIndependentAgent(t *testing.T) {
 	}
 	for _, s := range []string{"outside the excluded families (claude, gemini)", "fake: family claude is excluded", "agy: family gemini is excluded",
 		"mystery: its model family is unknown: set agents.mystery.family", "nomodel: its model is unknown: set agents.nomodel.env.HIVE_LITE_MODEL",
+		"twomodels: its model is unknown (its settings name twomodels-model, other): set agents.twomodels.env.HIVE_LITE_MODEL",
 		"nokey (openai): not set up: /nonexistent/login is missing", "resting (amazon): resting until"} {
 		if !strings.Contains(err.Error(), s) {
 			t.Errorf("the error does not say %q:\n%v", s, err)
@@ -135,8 +137,78 @@ func TestCommitReviewWithoutAnIndependentAgent(t *testing.T) {
 	}
 }
 
+// The family an operator wrote, or the one an agent's name suggests, does not
+// count against a model setting that says otherwise: such an agent could be
+// the author's own family.
+func TestCommitReviewRefusesAContradictedFamily(t *testing.T) {
+	script := []string{"sh", "-c", "cat >/dev/null; " + answerReview}
+	for name, c := range map[string]struct {
+		a    Agent
+		want string
+	}{
+		"guessed from the name":   {Agent{Name: "codex-lane", Env: map[string]string{"COPILOT_MODEL": "claude-sonnet-5.5"}}, "families claude and openai"},
+		"explicit, model moved":   {Agent{Name: "lane", Family: "openai", Env: map[string]string{"COPILOT_MODEL": "claude-sonnet-5.5"}}, "families claude and openai"},
+		"model alias":             {Agent{Name: "lane", Family: "openai", Env: map[string]string{"KIRO_MODEL": "Opus"}}, "families claude and openai"},
+		"a second, smaller model": {Agent{Name: "lane", Family: "openai", Env: map[string]string{"HIVE_LITE_MODEL": "gpt-6", "FAST_MODEL": "haiku"}}, "families claude and openai"},
+		"model setting":           {Agent{Name: "lane", Family: "openai", Model: "claude-opus-5-5"}, "families claude and openai"},
+		"model in a shell string": {Agent{Name: "lane", Family: "gemini", Env: map[string]string{"HIVE_LITE_MODEL": "x"},
+			Cmd: []string{"sh", "-c", "agy --model 'claude-sonnet-5-5'"}}, "families claude and gemini"},
+		"provider in the command": {Agent{Name: "lane", Family: "gemini", Env: map[string]string{"HIVE_LITE_MODEL": "x"},
+			Cmd: []string{"jcode-run", "--provider", "claude"}}, "families claude and gemini"},
+		"not the excluded family":       {Agent{Name: "lane", Family: "openai", Env: map[string]string{"COPILOT_MODEL": "gemini-4"}}, "families gemini and openai"},
+		"unset family, model excluded":  {Agent{Name: "lane", Env: map[string]string{"COPILOT_MODEL": "claude-sonnet-5.5"}}, "lane: family claude is excluded"},
+		"family by another name":        {Agent{Name: "lane", Family: "claude-code", Env: map[string]string{"X_MODEL": "x"}}, "lane: family claude is excluded"},
+		"only the name suggests openai": {Agent{Name: "codex-lane", Env: map[string]string{"COPILOT_MODEL": "auto"}}, "codex-lane: its model family is unknown"},
+	} {
+		r, sha, _ := reviewRig(t, answerReview)
+		a := c.a
+		a.Backend = "process"
+		env := map[string]string{"REVIEW_JSON": goodReview}
+		for k, v := range a.Env {
+			env[k] = v
+		}
+		a.Env = env
+		if a.Cmd == nil {
+			a.Cmd = script
+		}
+		r.a.cfg.Agents[a.Name] = &a
+		rep, err := r.a.roles.ReviewCommit(context.Background(), reviewReq(sha, "claude"))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %+v %v, want %q", name, rep, err, c.want)
+		}
+	}
+}
+
+// The agents the shipped configs and docs describe still have one family.
+func TestReviewerFamilies(t *testing.T) {
+	for want, agents := range map[string][]Agent{
+		"[claude]": {
+			{Name: "claude", Backend: "claude", Model: "claude-sonnet-5-5", Provider: "anthropic"},
+			{Name: "kiro-seat-1", Family: "claude", Env: map[string]string{"KIRO_MODEL": "claude-sonnet-5.5"}},
+			{Name: "agy", Cmd: []string{"sh", "-c", "agy --model claude-sonnet-5-5-medium"}},
+			{Name: "bedrock", Family: "claude", Cmd: []string{"x", "--provider", "amazon-bedrock", "--model=claude-opus-5-5"}},
+		},
+		"[openai]": {
+			{Name: "copilot-luna", Family: "openai", Env: map[string]string{"COPILOT_MODEL": "gpt-6-luna"}},
+			{Name: "lane", Env: map[string]string{"COPILOT_MODEL": "o4-mini"}},
+			{Name: "lane", Family: "openai", Env: map[string]string{"COPILOT_MODEL": "auto"}},
+		},
+		"[gemini]": {{Name: "jcode-gemini", Family: "gemini", Cmd: []string{"jcode-run", "--provider", "gemini"}}},
+		"[meta]":   {{Name: "muse-spark", Provider: "meta", Cmd: []string{"muse", "--model", "muse-spark"}}},
+		"[qwen]":   {{Name: "local", Family: "qwen", Env: map[string]string{"X_MODEL": "ollama/qwen4"}}},
+		"[]":       {{Name: "opencode", Cmd: []string{"opencode", "-m", "opencode/big-pickle"}}},
+	} {
+		for _, a := range agents {
+			if got := fmt.Sprint(reviewerFamilies(&a)); got != want {
+				t.Errorf("%+v: %s, want %s", a, got, want)
+			}
+		}
+	}
+}
+
 func TestCommitReviewRequestIsChecked(t *testing.T) {
 	r, sha, prompts := reviewRig(t, answerReview, "luna:openai")
+	unclosed := r.pushToMain(t, "open.md", "- [ ] one\n```\n- [ ] two\n")
 	for name, c := range map[string]struct {
 		edit func(*CommitReviewRequest)
 		want string
@@ -148,6 +220,7 @@ func TestCommitReviewRequestIsChecked(t *testing.T) {
 		"nothing excluded":  {func(q *CommitReviewRequest) { q.Exclude = nil }, "at least one model family"},
 		"misspelt family":   {func(q *CommitReviewRequest) { q.Exclude = []string{"cluade"} }, `"cluade"`},
 		"absent checklist":  {func(q *CommitReviewRequest) { q.Checklist = "nope.md" }, "checklist nope.md"},
+		"unclosed block":    {func(q *CommitReviewRequest) { q.SHA, q.Checklist = unclosed, "open.md" }, "checklist open.md: the code block or comment that starts on line 2"},
 		"checklist outside": {func(q *CommitReviewRequest) { q.Checklist = "../../../hive.db" }, "checklist"},
 	} {
 		q := reviewReq(sha, "claude")
@@ -192,9 +265,15 @@ rm -f gate.md 2>/dev/null && echo "WROTE gate.md" >> "$PROMPT_LOG"
 // other agent reviews the changed tree.
 func TestCommitReviewOfAChangedTreeIsRefused(t *testing.T) {
 	for name, change := range map[string]string{
-		"edit":   "chmod u+w README.md; echo x >> README.md\n",
-		"new":    "chmod u+w .; echo x > new.txt\n",
-		"commit": "git -c user.name=x -c user.email=x@x commit -q --allow-empty -m x\n",
+		"edit": "chmod u+w README.md; echo x >> README.md\n",
+		"new":  "chmod u+w .; echo x > new.txt\n",
+		"mode": "chmod u+w README.md\n",
+		"link": "chmod u+w . README.md; mv README.md .crux/x; ln -s .crux/x README.md\n",
+		// the agent can write the index and the config git status trusts
+		"assume unchanged":           "git update-index --assume-unchanged README.md; chmod u+w README.md; echo x >> README.md\n",
+		"skip worktree":              "git update-index --skip-worktree README.md; chmod u+w README.md; echo x >> README.md\n",
+		"hidden, and the run failed": "git update-index --assume-unchanged README.md; chmod u+w README.md; echo x >> README.md; exit 3\n",
+		"commit":                     "git -c user.name=x -c user.email=x@x commit -q --allow-empty -m x\n",
 	} {
 		r, sha, _ := reviewRig(t, change+answerReview, "luna:openai", "muse:meta")
 		_, err := r.a.roles.ReviewCommit(context.Background(), reviewReq(sha, "claude"))
@@ -224,10 +303,58 @@ func TestCommitReviewTriesTheNextIndependentAgent(t *testing.T) {
 	}
 }
 
+// A fallback agent waits for the others, but a failed run of theirs does not
+// end the review while it qualifies.
+func TestCommitReviewTriesFallbackAgentsLast(t *testing.T) {
+	r, sha, _ := reviewRig(t, `[ "$AGENT" = muse ] && exit 3`+"\n"+answerReview, "luna:openai", "muse:meta")
+	r.a.cfg.Agents["luna"].Fallback = true
+	rep, err := r.a.roles.ReviewCommit(context.Background(), reviewReq(sha, "claude"))
+	if err != nil || rep.Agent != "luna" {
+		t.Fatalf("%+v %v", rep, err)
+	}
+	if runs, _ := r.a.store.Runs(5); len(runs) != 2 || runs[0].Agent == runs[1].Agent {
+		t.Errorf("runs: %+v, want muse, then luna", runs)
+	}
+}
+
+func TestChecklistItems(t *testing.T) {
+	for name, c := range map[string]struct {
+		md   string
+		want []string
+	}{
+		"wrapped":             {"- [ ] first half\n      second half\n- [x] next\n", []string{"first half second half", "next"}},
+		"wrapped, unindented": {"- [ ] first half\nsecond half\n\nNot an item.\n", []string{"first half second half"}},
+		"wrapped, CRLF":       {"1. [ ] first half\r\n   second half\r\n2. [ ] next\r\n", []string{"first half second half", "next"}},
+		"text under it":       {"- [ ] Every input is checked:\n  - RPC\n  - files\n\n  Also the clipboard.\n\nNot an item.\n", []string{"Every input is checked: - RPC - files Also the clipboard."}},
+		"nested boxes":        {"- [ ] outer\n\t- [ ] inner\n\t  wrapped\n\n  outer again\n", []string{"outer outer again", "inner wrapped"}},
+		"what ends an item":   {"- [ ] one\n## Heading\n- [ ] two\n- a plain bullet\n  of its own\n- [ ] three\n---\n", []string{"one", "two", "three"}},
+		"code block":          {"- [ ] one\n\n```md\n- [ ] sample\n```\n~~~~\n~~~\n- [ ] sample\n~~~~\n- [ ] two\n", []string{"one", "two"}},
+		"code in an item":     {"- [ ] run this:\n  ```\n  - [ ] sample\n  ```\n  and read the log\n- ```\n  - [ ] sample\n  ```\n- [ ] two\n", []string{"run this: and read the log", "two"}},
+		"code span":           {"- [ ] one\n```not a block```\n- [ ] two\n", []string{"one ```not a block```", "two"}},
+		"comment":             {"<!-- copy this:\n- [ ] sample\n-->\n- [ ] one\n<!-- short -->\n- [ ] two\n", []string{"one", "two"}},
+		"no boxes":            {"- plain\n", nil},
+	} {
+		items, err := checklistItems(c.md)
+		var got []string
+		for i, it := range items {
+			got = append(got, it.Item)
+			if it.ID != fmt.Sprintf("C%d", i+1) {
+				t.Errorf("%s: item %d has id %s", name, i+1, it.ID)
+			}
+		}
+		if err != nil || fmt.Sprintf("%q", got) != fmt.Sprintf("%q", c.want) {
+			t.Errorf("%s: %q %v, want %q", name, got, err, c.want)
+		}
+	}
+	if _, err := checklistItems("- [ ] one\n\n<!-- later\n- [ ] two\n"); err == nil || !strings.Contains(err.Error(), "line 3") {
+		t.Errorf("an unclosed comment: %v", err)
+	}
+}
+
 func TestParseCommitReview(t *testing.T) {
-	items := checklistItems(reviewChecklist)
-	if len(items) != 3 {
-		t.Fatalf("items: %+v", items)
+	items, err := checklistItems(reviewChecklist)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("items: %+v %v", items, err)
 	}
 	edit := func(old, new string) string { return strings.Replace(goodReview, old, new, 1) }
 	for name, c := range map[string]struct{ answer, want string }{
@@ -245,6 +372,14 @@ func TestParseCommitReview(t *testing.T) {
 	rep, err := parseCommitReview(json.RawMessage(goodReview), nil)
 	if err != nil || len(rep.Checklist) != 2 || rep.Checklist[1].Item != "reworded by the agent" {
 		t.Errorf("%+v %v", rep, err)
+	}
+	// a score or severity the agent adds beside the vector, of whatever type,
+	// neither counts nor costs the review
+	for _, extra := range []string{`"cvss":9.8`, `"cvss":{"score":1,"vector":"x"}`, `"cvss":"9.8"`, `"severity":1`, `"severity":"low"`} {
+		rep, err = parseCommitReview(json.RawMessage(edit(`"title"`, extra+`,"title"`)), items)
+		if err != nil || rep.Findings[0].Severity != "critical" || rep.Findings[0].CVSS.Score != 9.8 || !strings.HasPrefix(rep.Findings[0].CVSS.Vector, "CVSS:3.1/") {
+			t.Errorf("%s: %+v %v", extra, rep, err)
+		}
 	}
 	// no findings is a result, and serialises as a list
 	rep, err = parseCommitReview(json.RawMessage(`{"summary":"clean","checklist":[{"id":"C1","item":"x","result":"pass","notes":"y"}],"findings":[]}`), items)
@@ -359,6 +494,47 @@ func TestCmdReviewBesideTheDaemon(t *testing.T) {
 	}
 	defer daemon.Close()
 	t.Setenv("REVIEW_KEY", "real-key")
+	path := reviewConfig(t, r, prompts, filepath.Join(t.TempDir(), "data"), up.URL, daemon.Addr().String())
+	var out bytes.Buffer
+	if err := cmdReview(path, reviewReq(sha, "claude", "gemini"), &out); err != nil {
+		t.Fatal(err)
+	}
+	var rep CommitReview
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil || rep.Family != "openai" || rep.Model != "gpt-x" || len(rep.Findings) != 1 {
+		t.Errorf("%v\n%s", err, out.String())
+	}
+	if b, _ := os.ReadFile(prompts); !strings.Contains(string(b), "MODELS key=real-key") {
+		t.Errorf("the run's model traffic did not get through:\n%s", tail(string(b), 300))
+	}
+}
+
+// A finished review whose copy cannot be saved is still printed, and the
+// command still fails.
+func TestCmdReviewPrintsAReportItCannotSave(t *testing.T) {
+	r, sha, prompts := reviewRig(t, answerReview, "luna:openai")
+	t.Setenv("REVIEW_KEY", "real-key")
+	data := filepath.Join(t.TempDir(), "data")
+	if err := os.MkdirAll(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(data, "reviews"), nil, 0o600); err != nil { // a file where the directory goes
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err := cmdReview(reviewConfig(t, r, prompts, data, "http://127.0.0.1:1", "127.0.0.1:0"), reviewReq(sha, "claude"), &out)
+	if err == nil || !strings.Contains(err.Error(), "its copy was not saved") {
+		t.Errorf("error: %v", err)
+	}
+	var rep CommitReview
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil || rep.Commit != sha || len(rep.Findings) != 1 {
+		t.Errorf("%v\n%s", err, out.String())
+	}
+}
+
+// reviewConfig writes a config for cmdReview: r's forge, a claude agent, and
+// r's agent luna behind the provider at upstream.
+func reviewConfig(t *testing.T, r *rig, prompts, data, upstream, listen string) string {
+	t.Helper()
 	cfg := fmt.Sprintf(`
 data_dir = %q
 [forge]
@@ -383,23 +559,13 @@ key_env = "REVIEW_KEY"
 engine = "local"
 [proxy]
 listen = %q
-`, filepath.Join(t.TempDir(), "data"), r.a.cfg.Forge.BaseURL, r.a.cfg.Forge.GitURL, `["`+r.a.cfg.Agents["luna"].Cmd[0]+`"]`,
-		prompts, strings.ReplaceAll(goodReview, "\n", ""), up.URL, daemon.Addr().String())
+`, data, r.a.cfg.Forge.BaseURL, r.a.cfg.Forge.GitURL, `["`+r.a.cfg.Agents["luna"].Cmd[0]+`"]`,
+		prompts, strings.ReplaceAll(goodReview, "\n", ""), upstream, listen)
 	path := filepath.Join(t.TempDir(), "hive.toml")
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
-	if err := cmdReview(path, reviewReq(sha, "claude", "gemini"), &out); err != nil {
-		t.Fatal(err)
-	}
-	var rep CommitReview
-	if err := json.Unmarshal(out.Bytes(), &rep); err != nil || rep.Family != "openai" || rep.Model != "gpt-x" || len(rep.Findings) != 1 {
-		t.Errorf("%v\n%s", err, out.String())
-	}
-	if b, _ := os.ReadFile(prompts); !strings.Contains(string(b), "MODELS key=real-key") {
-		t.Errorf("the run's model traffic did not get through:\n%s", tail(string(b), 300))
-	}
+	return path
 }
 
 func TestAgentModel(t *testing.T) {
@@ -408,10 +574,22 @@ func TestAgentModel(t *testing.T) {
 		"luna":  {Env: map[string]string{"A": "x", "COPILOT_MODEL": "luna"}},
 		"spark": {Cmd: []string{"muse", "--model", "spark"}},
 		"flash": {Cmd: []string{"agy", "--model=flash", "-p"}},
+		"mini":  {Cmd: []string{"sh", "-c", "exec agy --model 'mini' -p"}},
 		"":      {Cmd: []string{"agy", "--model"}},
+		"real":  {Backend: "process", Model: "unused", Env: map[string]string{"HIVE_LITE_MODEL": "real", "FAST_MODEL": "small"}, Cmd: []string{"x", "--model", "y"}},
+		"flag":  {Backend: "claude", Model: "flag", Env: map[string]string{"FAST_MODEL": "small"}},
+		"same":  {Env: map[string]string{"A_MODEL": "same", "B_MODEL": "same"}, Cmd: []string{"sh", "-c", `x --model "$A_MODEL"`}},
 	} {
 		if got := agentModel(&a); got != want {
 			t.Errorf("agentModel(%+v) = %q, want %q", a, got, want)
+		}
+	} // settings that disagree do not tell which model runs
+	for _, a := range []Agent{
+		{Env: map[string]string{"COPILOT_MODEL": "real", "FAST_MODEL": "small"}},
+		{Env: map[string]string{"COPILOT_MODEL": "real"}, Cmd: []string{"x", "--model", "other"}},
+	} {
+		if got := agentModel(&a); got != "" {
+			t.Errorf("agentModel(%+v) = %q, want it unknown", a, got)
 		}
 	}
 }

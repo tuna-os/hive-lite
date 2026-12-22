@@ -522,12 +522,13 @@ func cmdReview(cfgPath string, q CommitReviewRequest, out io.Writer) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	rep, err := a.roles.ReviewCommit(ctx, q)
-	if err != nil {
+	if rep == nil {
 		return err
 	}
+	// a report that could not be saved is still printed: it was a whole run
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
-	return enc.Encode(rep)
+	return errors.Join(err, enc.Encode(rep))
 }
 
 func cmdAudit(cfgPath string, n int) error {
