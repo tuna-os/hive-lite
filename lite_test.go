@@ -2728,6 +2728,51 @@ func TestMergeGateWaitsForEveryHeadCheck(t *testing.T) {
 	}
 }
 
+// A repo in required_checks_only merges past its advisory checks, never past a
+// required one; elsewhere a red check holds the merge unless the base branch
+// is red on it too.
+func TestMergeGateAdvisoryChecks(t *testing.T) {
+	done := func(name, conclusion string) CheckRun {
+		return CheckRun{Name: name, Status: "completed", Conclusion: conclusion}
+	}
+	for _, tc := range []struct {
+		name   string
+		listed bool
+		head   []CheckRun
+		base   []CheckRun
+		want   bool
+	}{
+		{name: "listed, advisory failed", listed: true, head: []CheckRun{done("test", "success"), done("lane", "failure")}, want: true},
+		{name: "listed, advisory running", listed: true, head: []CheckRun{done("test", "success"), {Name: "lane", Status: "in_progress"}}, want: true},
+		{name: "listed, required failed", listed: true, head: []CheckRun{done("test", "failure"), done("lane", "success")}},
+		{name: "listed, required running", listed: true, head: []CheckRun{{Name: "test", Status: "in_progress"}, done("lane", "success")}},
+		{name: "listed, required missing", listed: true, head: []CheckRun{done("lane", "success")}},
+		{name: "not listed, red on base too", head: []CheckRun{done("test", "success"), done("lane", "failure")}, base: []CheckRun{done("lane", "failure")}, want: true},
+		{name: "not listed, one of two red on base", head: []CheckRun{done("test", "success"), done("lane", "failure"), done("own", "failure")}, base: []CheckRun{done("lane", "failure")}},
+		{name: "not listed, required red on base too", head: []CheckRun{done("test", "failure")}, base: []CheckRun{done("test", "failure")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			if tc.listed {
+				r.a.cfg.Governor.RequiredChecksOnly = []string{"O/R"}
+			}
+			r.fk.required = []string{"test"}
+			r.a.forge.req = nil
+			r.fk.checkRuns = map[string][]CheckRun{pr.Head.SHA: tc.head, "main": tc.base}
+			b := r.bead(t, 7)
+			b.Stage, b.HeadSHA, b.ReviewSHA, b.Verdict = StMergeReady, pr.Head.SHA, pr.Head.SHA, "APPROVE"
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.a.gov.mergeGate(context.Background())
+			if pr.Merged != tc.want {
+				t.Fatalf("merged = %v, want %v (%s)", pr.Merged, tc.want, r.bead(t, 7).LastError)
+			}
+		})
+	}
+}
+
 func TestMergeGateRequiresE2EProofForLabelledPRs(t *testing.T) {
 	for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
 		for _, tc := range []struct {

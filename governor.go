@@ -1996,7 +1996,11 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if err != nil {
 				continue
 			}
-			if ci.HeadState == "failure" {
+			headState := ci.HeadState
+			if ci.State == "success" && g.cfg.requiredChecksOnly(repo) {
+				headState = "success" // the repo's other checks are advisory
+			}
+			if headState == "failure" {
 				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
 				if len(names) > 0 {
 					if g.handleRefusedCheckNames(ctx, b, p, names) {
@@ -2005,10 +2009,11 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					}
 					b.Stage, b.LastError, b.BackoffUntil = StPROpen, refusedCIMark(p.Head.SHA, names), 0
 					_ = g.store.Save(b)
+					continue
 				}
-				continue
+				headState = "success" // the base branch fails the same checks
 			}
-			if ci.State != "success" || ci.HeadState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
+			if ci.State != "success" || headState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
 			}
 			if hasLabel(p.Labels, "needs-e2e") || hasLabel(p.Labels, "e2e-proof-required") {
