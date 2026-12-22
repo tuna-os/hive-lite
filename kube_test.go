@@ -19,7 +19,7 @@ import (
 // session gets the CPU and memory limits, with small requests, on a pinned
 // node.
 func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
-	data, cache := "/var/home/me/.local/share/hive-lite/reef", "/home/me/.cache/hive-lite/build"
+	data, cache := t.TempDir(), "/home/me/.cache/hive-lite/build"
 	var c Config
 	c.DataDir = data
 	c.Sandbox.Engine, c.Sandbox.Image, c.Sandbox.CacheDir = "kube", "runner:x", cache
@@ -48,6 +48,7 @@ func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 	}
 	want := map[string]kubejob.VolumeMount{
 		sandboxHome:                 {Claim: "reef-data", MountPath: sandboxHome, SubPath: "homes/r1"},
+		"/tmp":                      {Claim: "reef-data", MountPath: "/tmp", SubPath: "homes/r1/.tmp"},
 		filepath.Join(cache, "o-r"): {Claim: "hive-lite-cache", MountPath: filepath.Join(cache, "o-r"), SubPath: "o-r"},
 	}
 	for _, v := range o.ExtraVolumes {

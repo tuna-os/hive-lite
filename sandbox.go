@@ -393,6 +393,12 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 			return nil, fmt.Errorf("the run's HOME %s is not under data_dir", l.home)
 		}
 		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: sandboxHome, SubPath: rel})
+		// Its own /tmp beside it, as with podman: agents build there, and 34 GB
+		// per session went into the container layer on the node's system disk.
+		if err := os.MkdirAll(filepath.Join(l.home, ".tmp"), 0o700); err != nil {
+			return nil, err
+		}
+		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: "/tmp", SubPath: filepath.Join(rel, ".tmp")})
 	}
 	if gd := gitCommonDir(spec.Workspace); gd != "" {
 		if err := mount(gd, true); err != nil {
