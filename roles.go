@@ -471,7 +471,7 @@ type Roles struct {
 
 	coolMu     sync.Mutex
 	cool       map[string]time.Time
-	used       map[string]time.Time     // when each agent last started a run
+	used       map[string]time.Time     // when each agent last started or ended a run
 	probed     map[string]time.Time     // when each cooled agent was last probed
 	broken     map[string]int           // backend failures in a row, per agent
 	limitPause map[string]time.Duration // the last pause after a limit that named no reset
@@ -538,6 +538,26 @@ func (r *Roles) order(role string, names []string) []string {
 	defer r.coolMu.Unlock()
 	sort.SliceStable(main, func(i, j int) bool { return r.used[main[i]].Before(r.used[main[j]]) })
 	return main
+}
+
+// workerOrder is order for one item's worker round: an agent whose latest
+// worker run on the item hit the run timeout or the watchdog goes after the
+// others, or the same agent would take the same approach round after round. It
+// still runs when none of the others can. A worker role in roles.in_order
+// keeps the listed order here too: that order is the maintainer's explicit
+// choice.
+func (r *Roles) workerOrder(b *Bead) ([]string, error) {
+	names := r.order("worker", r.cfg.Roles.Worker)
+	if slices.Contains(r.cfg.Roles.InOrder, "worker") {
+		return names, nil
+	}
+	last, err := r.lastWorkerRuns(b)
+	if err != nil {
+		return nil, err
+	}
+	hitLimit := func(n string) bool { return last[n].Status == api.StepTimeout || last[n].Watchdog }
+	sort.SliceStable(names, func(i, j int) bool { return !hitLimit(names[i]) && hitLimit(names[j]) })
+	return names, nil
 }
 
 // AgentState is one agent as the status page shows it.
@@ -806,21 +826,27 @@ func (r *Roles) tryStep(ctx context.Context, b *Bead, role string, a *Agent, dir
 	return res, runID, true
 }
 
+// noteUsed marks the agent as in use now, for order.
+func (r *Roles) noteUsed(name string) {
+	r.coolMu.Lock()
+	defer r.coolMu.Unlock()
+	if r.used == nil {
+		r.used = map[string]time.Time{}
+	}
+	r.used[name] = time.Now()
+}
+
 func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
 	retries := 0 // the worker's product is the worktree; a rerun for JSON alone wastes a run
 	if role != "worker" {
 		retries = 1
 	}
 	run := &Run{ID: newRunID(), Bead: b.ID, Role: role, Agent: a.Name}
-	r.coolMu.Lock()
-	if r.used == nil {
-		r.used = map[string]time.Time{}
-	}
-	r.used[a.Name] = time.Now()
-	r.coolMu.Unlock()
+	r.noteUsed(a.Name)
 	if err := r.store.StartRun(run); err != nil {
 		return StepResult{Err: err}, run.ID
 	}
+	defer r.noteUsed(a.Name) // a long run must not look like a long rest
 	res := r.sb.Run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries)
 	run.Cost, run.Status = res.Cost, res.Status
 	run.TokIn, run.TokOut = res.Usage.InputTokens, res.Usage.OutputTokens
@@ -907,10 +933,14 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	if len(others) > 0 {
 		schema = bundleWorkerSchema
 	}
+	order, err := r.workerOrder(b)
+	if err != nil {
+		return err
+	}
 	var errs []string
 	limited := true
 	capacityBlocked := false
-	for _, name := range r.order("worker", r.cfg.Roles.Worker) {
+	for _, name := range order {
 		a := r.cfg.Agents[name]
 		if r.cooling(name) {
 			continue
@@ -1204,22 +1234,31 @@ func (r *Roles) verify(ctx context.Context, repo, dir string) error {
 	return err
 }
 
+// lastWorkerRuns is each agent's latest worker run on the item.
+func (r *Roles) lastWorkerRuns(b *Bead) (map[string]ItemRun, error) {
+	runs, err := r.store.ItemRuns(b.ID)
+	if err != nil {
+		return nil, err
+	}
+	last := map[string]ItemRun{}
+	for _, run := range runs {
+		if run.Role == "worker" {
+			last[run.Agent] = run
+		}
+	}
+	return last, nil
+}
+
 // workerTimedOut: some agent's latest worker run on the item hit the run
 // timeout. LastError cannot tell: the next agent's answer in the same round
 // replaces it.
 func (r *Roles) workerTimedOut(b *Bead) (bool, error) {
-	runs, err := r.store.ItemRuns(b.ID)
+	last, err := r.lastWorkerRuns(b)
 	if err != nil {
 		return false, err
 	}
-	last := map[string]string{}
-	for _, run := range runs {
-		if run.Role == "worker" {
-			last[run.Agent] = run.Status
-		}
-	}
-	for _, status := range last {
-		if status == api.StepTimeout {
+	for _, run := range last {
+		if run.Status == api.StepTimeout {
 			return true, nil
 		}
 	}

@@ -1456,6 +1456,99 @@ func TestWorkerTimeoutRetryUsesDifferentAgentAndSmallerSlice(t *testing.T) {
 	}
 }
 
+// The agent whose last worker run on an item hit the run timeout or the
+// watchdog goes after the item's other ready agents, although its long run
+// makes it the least recently started (gtk-office-suite#1345: 9 timeouts of
+// one agent in 6 hours, 2026-12-22). It still runs when no other agent can.
+func TestWorkerRunLimitPutsAgentLastForThatItem(t *testing.T) {
+	for _, tc := range []struct {
+		name, lastError string
+		limit           func(r *rig, fake *Agent)
+	}{
+		{"timeout", api.StepTimeout, func(r *rig, _ *Agent) { r.a.cfg.Governor.RunTimeoutSec = 1 }},
+		{"watchdog", "watchdog: no model traffic", func(r *rig, fake *Agent) {
+			r.a.cfg.Governor.IdleTimeoutSec = 1
+			r.a.roles.sb.idlePoll = 10 * time.Millisecond
+			r.a.cfg.Providers = map[string]*Provider{"p": {Name: "p"}}
+			fake.Provider = "p" // only a proxied agent has a watchdog
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			ro := r.a.roles
+			fake := r.a.cfg.Agents["fake"]
+			other := *fake
+			other.Name, other.Env, other.MaxParallel = "other", maps.Clone(fake.Env), 1
+			r.a.cfg.Agents["other"] = &other
+			r.a.cfg.Roles.Worker = []string{"fake", "other"}
+			fake.Env["WORKER_TIMEOUT_MARKER"], fake.Env["WORKER_TIMEOUT_SECONDS"] = filepath.Join(t.TempDir(), "once"), "3"
+			tc.limit(r, fake)
+			r.fk.issues[4] = &Issue{Number: 4, Title: "x", Body: "make a change", Labels: []Label{{"hive/actionable"}}}
+
+			// round runs the item's next round; fake started an hour ago,
+			// other minutes ago and, when busy, is still on another item.
+			round := func(busy bool) {
+				t.Helper()
+				if busy {
+					release, ok := ro.tryAcquireAgentSlot(&other)
+					if !ok {
+						t.Fatal("other has no free slot")
+					}
+					defer release()
+				}
+				ro.coolMu.Lock()
+				ro.used = map[string]time.Time{"fake": time.Now().Add(-time.Hour), "other": time.Now().Add(-5 * time.Minute)}
+				ro.coolMu.Unlock()
+				r.clearBackoff(t)
+				r.tick(t)
+				r.fk.syncHeads(t, r.remote, "failure")
+			}
+			round(true) // fake hits the limit
+			if b := r.bead(t, 4); !strings.Contains(b.LastError, tc.lastError) {
+				t.Fatalf("first round: %q, want %q", b.LastError, tc.lastError)
+			}
+			round(false) // the retry: other opens the PR
+			round(false) // a fix round: other again
+			round(true)  // only fake can run
+
+			runs, err := r.a.store.ItemRuns(beadID("o/r", 4))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, run := range runs {
+				got = append(got, run.Agent)
+			}
+			if want := []string{"fake", "other", "other", "fake"}; !slices.Equal(got, want) {
+				t.Fatalf("agents = %q, want %q", got, want)
+			}
+			// fake's last run succeeded: least recently used first again
+			ro.used = map[string]time.Time{"fake": time.Now().Add(-time.Hour), "other": time.Now()}
+			if got, err := ro.workerOrder(r.bead(t, 4)); err != nil || !slices.Equal(got, []string{"fake", "other"}) {
+				t.Fatalf("order after fake succeeded = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// A run counts as use until it ends: a long one must not leave its agent
+// looking the least recently used.
+func TestAgentUsedStampedWhenRunEnds(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_SLEEP=1", "WORKER_FAIL=boom")
+	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	runs, err := r.a.store.Runs(10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs = %+v, %v; want one", runs, err)
+	}
+	r.a.roles.coolMu.Lock()
+	used := r.a.roles.used["fake"]
+	r.a.roles.coolMu.Unlock()
+	if used.Unix() < runs[0].Started+1 {
+		t.Fatalf("last used at %d, but the 1s run started at %d", used.Unix(), runs[0].Started)
+	}
+}
+
 // A fix round learns of an earlier timeout too, also when another agent
 // finished the round after it and LastError no longer names it
 // (tuta-unofficial-sdk#109: ten 1h runs of the same agent, 2026-12-21).

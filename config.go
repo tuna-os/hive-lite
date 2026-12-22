@@ -131,7 +131,8 @@ type Config struct {
 		Scanner []string `toml:"scanner"`
 		// InOrder names roles that try their agents in the order listed,
 		// the next one only while the earlier ones cool down or are not set
-		// up, instead of spreading work least recently used first.
+		// up, instead of spreading work least recently used first. A worker
+		// that hit a run limit on an item keeps its place here too.
 		InOrder []string `toml:"in_order"`
 	} `toml:"roles"`
 

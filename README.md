@@ -170,6 +170,7 @@ does, so retries and backoffs in one stage still count as stuck.
 **Inference.** A role lists agents; hive-lite tries them least recently used
 first, so work spreads across every source instead of draining the first.
 - **Usage limits:** an agent that hits one rests until the limit resets, read from the CLI's message ("Resets in 26h23m47s", "limit reached|<unix time>"); otherwise it rests 30 minutes. The item waits without losing a try.
+- **Run limits:** a worker whose last run on an item hit the run timeout or the idle watchdog goes after the item's other ready workers, until a later run of its own on the item ends otherwise. It still runs when no other worker can. A role in `[roles] in_order` keeps its listed order regardless.
 - **Not set up:** an agent whose provider key is not set in the daemon, or whose `home_files` are missing, is skipped and shown as "not set up".
 - **Fallbacks:** a `fallback = true` agent (a free tier) runs only when no other agent of the role can.
 - **The status page** lists every agent with its state and when it was last used.
