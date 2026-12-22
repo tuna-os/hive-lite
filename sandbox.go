@@ -52,6 +52,9 @@ type StepResult struct {
 	Cost   float64
 	Usage  api.StepUsage
 	Idle   bool // killed by the idle watchdog
+	// Footprint: the memory and CPU the run used (footprint.go); Samples is 0
+	// when none was recorded.
+	Footprint Footprint
 	// NotStarted: the cluster never started the session's container
 	// (waiting_for_node, job_never_started, job_start_stalled), so the run
 	// says nothing about the agent.
@@ -155,7 +158,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	}
 	step, err := agentstep.Run(ctx, host, req)
 	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load(), NotStarted: l.notStarted != nil}
-	res.Usage = step.Usage
+	res.Usage, res.Footprint = step.Usage, l.foot
 	// Prefer the backend's own cost figure (claude reports it, cache
 	// included); else estimate from the price table, cache reads at 10%
 	// and cache writes at 125% of the input price.
@@ -238,6 +241,7 @@ type watchLauncher struct {
 	idleKill         atomic.Bool
 	idleKillInFlight atomic.Int64
 	notStarted       error // why the last launch's container never started
+	foot             Footprint
 }
 
 func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
@@ -269,6 +273,11 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 				}
 			}
 		}()
+	}
+	if l.sampled(spec.Command) {
+		command, done := l.sample(spec.Command)
+		defer done()
+		spec.Command = command
 	}
 	if l.s.cfg.Sandbox.Engine == "podman" {
 		spec.ReadOnly = true

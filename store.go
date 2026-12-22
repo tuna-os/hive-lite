@@ -93,6 +93,17 @@ CREATE TABLE IF NOT EXISTS runs (
     posted TEXT NOT NULL DEFAULT ''  -- the full text of the ruling the run made (GitHub shows only the latest, in short)
 );
 
+-- What a run's sandbox used (footprint.go); no row when nothing was sampled.
+CREATE TABLE IF NOT EXISTS run_footprints (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    peak_rss_mib REAL NOT NULL,
+    median_rss_mib REAL NOT NULL,
+    cpu_sec REAL NOT NULL,           -- 0: not measured
+    peak_cpu_pct REAL NOT NULL,      -- of one core
+    samples INTEGER NOT NULL,
+    wall_sec REAL NOT NULL           -- between the first and the last sample
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
