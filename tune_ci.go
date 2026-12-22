@@ -16,7 +16,8 @@ import (
 // runners short. Those runners are one pool for the whole organization. Once
 // it is full, another open PR adds waiting time and conflicts, not merges. So
 // while jobs wait too long, the repo that puts the most jobs on the pool gets
-// fewer PR slots; they come back one at a time when the queue is short. A cap
+// fewer PR slots; they come back, a fifth of the cap at a time, when the wait
+// is under half the limit. A cap
 // never goes above what max_open_prs and max_open_prs_repo say, and open PRs
 // go on as before: only new ones wait.
 
@@ -29,6 +30,12 @@ const (
 	ciMinJobs     = 8                // fewer jobs than this say nothing about the pool
 	ciFloor       = 2                // PR slots a repo always keeps (or its cap, if lower)
 )
+
+// ciLeast is the number of PR slots a repo keeps however long the queue is: a
+// third of its configured cap, at least ciFloor. On 2026-12-22 tuna-desktop
+// went from 25 to 2 while 52 items waited, and the queue stayed as long: most
+// of its jobs came from PRs that hive-lite had not opened.
+func ciLeast(most int) int { return min(most, max(ciFloor, most/3)) }
 
 // ciLoad is what one repo asks of the hosted pool now.
 type ciLoad struct {
@@ -106,7 +113,7 @@ func (g *Governor) openPRCap(repo string) int {
 	g.tuneCI.mu.Lock()
 	defer g.tuneCI.mu.Unlock()
 	if c, ok := g.tuneCI.caps[strings.ToLower(repo)]; ok {
-		return min(n, c)
+		return min(n, max(c, ciLeast(n)))
 	}
 	return n
 }
@@ -193,20 +200,22 @@ func (t *ciTuner) apply(now time.Time, loads []ciLoad) {
 			most := t.cfg.openPRCap(l.Repo)
 			cur := most
 			if c, ok := t.caps[k]; ok {
-				cur = min(cur, c)
+				cur = min(cur, max(c, ciLeast(most)))
 			}
 			// Slots nobody uses are no load: cut from what is in use.
-			next := max(min(ciFloor, most), min(cur, t.inUse[k])*4/5)
+			next := max(ciLeast(most), min(cur, t.inUse[k])*4/5)
 			if l.Jobs == 0 || next >= cur {
 				continue
 			}
 			t.move(now, l.Repo, cur, next, fmt.Sprintf("CI jobs wait %.0f min, and this repo has the most (%d)", wait, l.Jobs))
 			break
 		}
-	case wait < t.high/3:
+	case wait < t.high/2:
 		for _, r := range t.cfg.Forge.Repos {
 			if c, ok := t.caps[strings.ToLower(r)]; ok {
-				t.move(now, r, c, c+1, fmt.Sprintf("CI jobs wait %.0f min", wait))
+				most := t.cfg.openPRCap(r)
+				c = max(c, ciLeast(most))
+				t.move(now, r, c, min(most, c+max(1, most/5)), fmt.Sprintf("CI jobs wait %.0f min", wait))
 			}
 		}
 	}
