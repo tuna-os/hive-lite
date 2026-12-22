@@ -150,6 +150,7 @@ func (w *Worktree) Reset(ctx context.Context) {
 	_, _ = w.g.run(ctx, w.Dir, "clean", "-qfdx")
 	if w.mergeParent != "" { // the next agent starts from the same half-done merge
 		_, _ = w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
+		w.mergeWords(ctx)
 	}
 }
 
@@ -172,15 +173,84 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	}
 	w.mergeParent = tip
 	_, mergeErr := w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
+	resolved := w.mergeWords(ctx)
 	out, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U")
 	if err != nil {
 		return nil, err
 	}
 	w.Conflicts = strings.Fields(out)
-	if mergeErr != nil && len(w.Conflicts) == 0 {
+	if mergeErr != nil && len(w.Conflicts) == 0 && resolved == 0 {
 		return nil, fmt.Errorf("merge %s: %w", branch, mergeErr)
 	}
 	return w.Conflicts, nil
+}
+
+// mergeWords retries each conflicted Markdown file word by word and stages the
+// ones that then merge cleanly. Git merges by line, and a table row is one
+// line: two PRs that add evidence to the same row of tuna-desktop's parity
+// ledger always conflicted, though they changed different sentences. Where
+// both sides changed the same words, the file keeps its conflict.
+func (w *Worktree) mergeWords(ctx context.Context) (resolved int) {
+	out, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U")
+	if err != nil {
+		return 0
+	}
+	for _, f := range strings.Fields(out) {
+		if strings.HasSuffix(f, ".md") && w.mergeFileWords(ctx, f) {
+			resolved++
+		}
+	}
+	return resolved
+}
+
+func (w *Worktree) mergeFileWords(ctx context.Context, file string) bool {
+	tmp, err := os.MkdirTemp("", "hive-lite-words-")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(tmp)
+	var sides []string // ours, base, theirs
+	for _, stage := range []string{"2", "1", "3"} {
+		text, err := w.g.run(ctx, w.Dir, "show", ":"+stage+":"+file)
+		if err != nil || strings.Contains(text, wordsEOL) {
+			return false // a side added or deleted the file
+		}
+		p := filepath.Join(tmp, stage)
+		if err := os.WriteFile(p, []byte(splitWords(text)), 0o600); err != nil {
+			return false
+		}
+		sides = append(sides, p)
+	}
+	// exits with the number of conflicts, and writes the result to ours
+	if _, err := w.g.run(ctx, tmp, append([]string{"merge-file", "-q"}, sides...)...); err != nil {
+		return false
+	}
+	merged, err := os.ReadFile(sides[0])
+	if err != nil {
+		return false
+	}
+	path := filepath.Join(w.Dir, file)
+	if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	if err := os.WriteFile(path, []byte(joinWords(string(merged))), 0o644); err != nil {
+		return false
+	}
+	_, err = w.g.run(ctx, w.Dir, "add", "--", file)
+	return err == nil
+}
+
+// wordsEOL stands for a line's end in a file split into one word per line.
+const wordsEOL = "\x01"
+
+func splitWords(s string) string {
+	s = strings.ReplaceAll(s, "\n", " "+wordsEOL+" ")
+	return strings.ReplaceAll(s, " ", "\n") + "\n"
+}
+
+func joinWords(s string) string {
+	s = strings.ReplaceAll(strings.TrimSuffix(s, "\n"), "\n", " ")
+	return strings.ReplaceAll(s, " "+wordsEOL+" ", "\n")
 }
 
 // conflictMarkers lists the given files that still hold conflict markers.

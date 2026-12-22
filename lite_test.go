@@ -2343,6 +2343,57 @@ func TestConflictRoundMergesBaseIn(t *testing.T) {
 	}
 }
 
+func TestConflictInOneTableRowMergesByWord(t *testing.T) {
+	const row = "| P-1 | Tiling works | pass | cargo:one | The first proof covers tiling. The last proof covers closing. | none |\n"
+	const head = "# Ledger\n\n| ID | What | Status | Tests | Notes | Owner |\n|---|---|---|---|---|---|\n"
+	edit := func(old, new string) string { return head + strings.Replace(row, old, new, 1) }
+	for _, c := range []struct{ name, ours, theirs, want string }{
+		{"different sentences", edit("covers tiling.", "covers tiling. Ours adds this."), edit("cargo:one", "cargo:one, cargo:two"),
+			head + strings.Replace(strings.Replace(row, "covers tiling.", "covers tiling. Ours adds this.", 1), "cargo:one", "cargo:one, cargo:two", 1)},
+		{"the same words", edit("| pass |", "| partial |"), edit("| pass |", "| fail |"), ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			ctx := context.Background()
+			dir := filepath.Join(t.TempDir(), "c")
+			sh(t, "", "git", "clone", "-q", r.remote, dir)
+			commit := func(branch, text string) {
+				if err := os.WriteFile(filepath.Join(dir, "LEDGER.md"), []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				sh(t, dir, "git", "add", "-A")
+				sh(t, dir, "git", "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", branch)
+				sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/"+branch)
+			}
+			sh(t, dir, "git", "checkout", "-q", "main")
+			commit("main", head+row)
+			sh(t, dir, "git", "checkout", "-q", "-b", "pr")
+			commit("pr", c.ours)
+			sh(t, dir, "git", "checkout", "-q", "main")
+			commit("main", c.theirs)
+			wt, err := r.a.roles.git.Checkout(ctx, "o/r", "pr", "words")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wt.Remove()
+			conflicts, err := wt.MergeIn(ctx, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := os.ReadFile(filepath.Join(wt.Dir, "LEDGER.md"))
+			if c.want == "" {
+				if len(conflicts) != 1 || !strings.Contains(string(got), "<<<<<<<") {
+					t.Fatalf("a real conflict must stay: %v\n%s", conflicts, got)
+				}
+				return
+			}
+			if len(conflicts) != 0 || string(got) != c.want {
+				t.Fatalf("conflicts %v\n got %q\nwant %q", conflicts, got, c.want)
+			}
+		})
+	}
+}
+
 func TestCleanConflictRoundNeedsNoAgent(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
