@@ -342,7 +342,8 @@ What the control plane and the worker can and cannot do (rule within this):
   and never MERGE over a check that measures what the PR changes and failed.
 - CI failures that the PR's diff cannot cause (flaky tests, outages, failures already on the
   base) cannot be fixed by the worker. If the change is sound, say so; MERGE needs green CI, so
-  DIRECT a minimal, reversible fix only when one is really in this repo's code.
+  RUN the failed check again when a re-run can turn it green, and DIRECT a minimal, reversible
+  fix only when one is really in this repo's code.
 
 Rule exactly one way:
 - DIRECT: the work goes ahead under your ruling, in "direction", which binds the worker. Pick
@@ -350,6 +351,11 @@ Rule exactly one way:
   means, or say what to do about a blocker (for example: gate the part that needs hardware behind
   a test skip and say so in the PR). An agent that "made no change" usually did not know what
   was wanted or judged the task too big: tell it. Be concrete enough to act on in one run.
+  A direction asks for a change to files. When the worker reports that the head already holds
+  what was asked for (your last ruling included) and only a red check the diff cannot cause is
+  left, there is nothing to tell it: rule RUN to re-run that check ("workflow":
+  ".tekton/<file>.yaml" for a Pipelines-as-Code check, "rerun": true for an Actions run), not DIRECT.
+  Once the worker made no change under a DIRECT, hive-lite refuses another DIRECT on that PR head.
 - MERGE: there is an open PR, you have read its diff, and you would merge it now as the
   maintainer: for example the repo reports no CI and the change is sound, or the reviewer's
   remaining objections are not worth another round. Never with failing or pending CI.
@@ -393,8 +399,8 @@ Rule exactly one way:
   "owner" only when the step left is one of these, and nothing else:
 ` + ownerSteps + `  Everything else you rule yourself, or, when it needs a person's hands but not his, "operator":
   cluster or host access, applying manifests, creating an internal service's Secret in-cluster,
-  re-running checks, a live test in a VM or across
-  two hosts, an existing login, a private security fix through its advisory, an admin merge.
+  a live test in a VM or across two hosts, an existing login, a private security fix through its advisory, an admin merge.
+  Re-running a check is no person's step: rule RUN.
   When the step left is one of (a)-(g), ESCALATE it to him: a draft or "proposed" answer in the
   repo still chooses for him. When the open PR does not need that step, never hold the PR for it:
   rule on the PR now (a RUN, a MERGE), and the step gets its own issue later.
@@ -1501,6 +1507,11 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			res.Err = errors.New("DIRECT without a direction")
 			infra = false
 		}
+		if res.Err == nil && d.Decision == "DIRECT" && refuseDirect(b, pr) {
+			res.Err = errors.New(directRefused)
+			infra = false
+			prompt += rejectedNote(directRefused)
+		}
 		if res.Err == nil && d.Decision == "RUN" {
 			why := checkRun(d.Run, wt.Dir, base, pr, r.cfg.Governor.AllowPublish, r.cfg.PaC())
 			if b.RunsTotal >= maxRunAttempts {
@@ -2381,6 +2392,10 @@ func rejectedNote(lastErr string) string {
 	}
 	if i := strings.Index(lastErr, "wait refused: "); i >= 0 {
 		return "\nYour last ruling was a WAIT_UNTIL that hive-lite refused: " + lastErr[i+len("wait refused: "):] + ".\n"
+	}
+	if strings.Contains(lastErr, directRefused) {
+		return "\nA DIRECT ruling was refused by hive-lite: the worker already made no change under the last one at this head, and another DIRECT here will be refused again. " +
+			"If only a red check the diff cannot cause is left, rule RUN to re-run it (\"workflow\": \".tekton/<file>.yaml\" for a Pipelines-as-Code check, \"rerun\": true for an Actions run); else rule MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE.\n"
 	}
 	if i := strings.Index(lastErr, "re-run of "); i >= 0 && strings.Contains(lastErr, " was refused by GitHub: ") {
 		return "\nYour last ruling was a RUN that re-runs a workflow, and GitHub refused it (that run cannot be re-run): " + trunc(lastErr[i:], 600) +
