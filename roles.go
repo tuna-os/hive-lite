@@ -379,7 +379,9 @@ Rule exactly one way:
   run finishes you get its conclusion, jobs, failed-job log tails and artifact names, and rule
   again. At most 2 RUNs that fail for the change's own reasons or repeat an identical spec
   count in a row; a distinct green or infrastructure-ended RUN refreshes that budget. An item
-  may have at most 6 RUNs total as a loop guard. Prefer RUN to ESCALATE
+  may have at most 6 RUNs total as a loop guard. A dispatch without inputs may be answered
+  by a run of the last 3 hours, and the result then says which commit it is of; the same RUN
+  once more starts a new one. Prefer RUN to ESCALATE
   whenever a run is all that is missing and RUNs remain. A dispatched run never
   satisfies a PR's required check: GitHub gates the merge on the PR's own run. When that run
   failed or was cancelled for a reason the diff cannot cause, give "rerun": true (with

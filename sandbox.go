@@ -402,6 +402,9 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 	if k.Node != "" {
 		o.NodeSelector = map[string]string{"kubernetes.io/hostname": k.Node}
 	}
+	for _, key := range k.Tolerate {
+		o.Tolerations = append(o.Tolerations, kubejob.Toleration{Key: key, Operator: "Exists"})
+	}
 	mount := func(path string, ro bool) error {
 		for _, cl := range []struct{ claim, root string }{{k.Claim, c.DataDir}, {k.CacheClaim, c.Sandbox.CacheDir}} {
 			if cl.claim == "" || cl.root == "" {
@@ -421,6 +424,12 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 			return nil, fmt.Errorf("the run's HOME %s is not under data_dir", l.home)
 		}
 		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: sandboxHome, SubPath: rel})
+		// Its own /tmp beside it, as with podman: agents build there, and 34 GB
+		// per session went into the container layer on the node's system disk.
+		if err := os.MkdirAll(filepath.Join(l.home, ".tmp"), 0o700); err != nil {
+			return nil, err
+		}
+		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: "/tmp", SubPath: filepath.Join(rel, ".tmp")})
 	}
 	if l.readOnly {
 		rel, err := filepath.Rel(c.DataDir, spec.Workspace)

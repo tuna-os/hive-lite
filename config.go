@@ -81,7 +81,8 @@ type Config struct {
 		OperatorProject string `toml:"operator_project"`
 		// AllowPublish: a RUN may dispatch a run that publishes (the maintainer,
 		// 2026-12-18: "hive-lite can publish without my approval"). Off by
-		// default: RUN then refuses any run that publishes.
+		// default: RUN then refuses any run that publishes. The dispatch of
+		// an E2E workflow (e2e_proof.go) keeps the same rule.
 		AllowPublish bool `toml:"allow_publish"`
 		// AllowWorkflows: agents may change .github/workflows/ (the maintainer,
 		// 2026-12-18), behind the workflow safety check (workflows.go). Off by
@@ -163,6 +164,11 @@ type Config struct {
 		Decisions []string `toml:"decisions"`
 	} `toml:"intake"`
 
+	// E2EProof: "owner/name" -> the required check that wants the URL of a
+	// green end-to-end run in the PR's description (e2e_proof.go). Off for a
+	// repo that is not listed.
+	E2EProof map[string]*E2EProof `toml:"e2e_proof"`
+
 	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
 	// only, the one whose roster holds hive-lite's own source repo.
 	Plumber struct {
@@ -213,6 +219,8 @@ type Config struct {
 			Node           string `toml:"node"`            // nodeSelector kubernetes.io/hostname (the claims are node-local)
 			ServiceAccount string `toml:"service_account"` // for the session pods (none: the namespace default)
 			PriorityClass  string `toml:"priority_class"`  // for the session pods; must exist (none: the cluster default)
+			// Tolerate lists taint keys the session pods accept, for a node that keeps other pods off.
+			Tolerate []string `toml:"tolerate"`
 		} `toml:"kube"`
 	} `toml:"sandbox"`
 
@@ -581,6 +589,14 @@ func (c *Config) validate() error {
 			return fmt.Errorf("governor.bundle_max_repo: %q = %d: want \"owner/name\" = 0 to %d (0 or 1: off)", r, n, bundleMost)
 		}
 	}
+	for r, p := range c.E2EProof {
+		if strings.Count(r, "/") != 1 {
+			return fmt.Errorf("e2e_proof: %q: want \"owner/name\"", r)
+		}
+		if err := p.validate(); err != nil {
+			return fmt.Errorf("e2e_proof.%q: %w", r, err)
+		}
+	}
 	for n, a := range c.Agents {
 		if a.MaxParallel < 0 {
 			return fmt.Errorf("agents.%s.max_parallel %d: must be >= 0 (0 means unlimited)", n, a.MaxParallel)
@@ -682,6 +698,16 @@ func (c *Config) bundleCap(repo string) int {
 // requiredChecksOnly reports whether repo's non-required checks are advisory.
 func (c *Config) requiredChecksOnly(repo string) bool {
 	return slices.ContainsFunc(c.Governor.RequiredChecksOnly, func(r string) bool { return strings.EqualFold(r, repo) })
+}
+
+// e2eProof is repo's proof gate, or nil.
+func (c *Config) e2eProof(repo string) *E2EProof {
+	for r, p := range c.E2EProof {
+		if strings.EqualFold(r, repo) {
+			return p
+		}
+	}
+	return nil
 }
 
 // queueCap is how many not-yet-started issues repo admits: max_queued, or
