@@ -155,7 +155,17 @@ esac`}
 // The security review blocks like the normal review: its REQUEST_CHANGES
 // is the verdict, though the normal reviewer approved.
 func TestWorkflowSecurityReviewBlocks(t *testing.T) {
-	r := withDecider(newRig(t, "auto-merge", `SECURITY_JSON={"verdict":"REQUEST_CHANGES","summary":"timeout removed"}`))
+	for name, answer := range map[string]string{
+		"request changes":        `{"verdict":"REQUEST_CHANGES","summary":"timeout removed"}`,
+		"approve with a blocker": `{"verdict":"APPROVE","summary":"timeout removed","needs":"proof"}`,
+	} {
+		t.Run(name, func(t *testing.T) { securityReviewBlocks(t, answer) })
+	}
+}
+
+func securityReviewBlocks(t *testing.T, answer string) {
+	t.Helper()
+	r := withDecider(newRig(t, "auto-merge"))
 	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat)
 case "$p" in
@@ -163,7 +173,7 @@ case "$p" in
 *"You are the independent reviewer"*) echo '{"verdict":"APPROVE","summary":"looks right"}' ;;
 *) mkdir -p .github/workflows; printf 'name: X\non: [push]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n' > .github/workflows/x.yml; echo '{"summary":"Added a workflow."}' ;;
 esac`}
-	r.a.cfg.Agents["fake"].Env["SECURITY_JSON"] = `{"verdict":"REQUEST_CHANGES","summary":"timeout removed"}`
+	r.a.cfg.Agents["fake"].Env["SECURITY_JSON"] = answer
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")

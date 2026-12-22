@@ -2272,10 +2272,17 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	}
 }
 
-// A database that lacks only the newest beads column is rebuilt with it.
-func TestStoreMigratesMalformedNoChange(t *testing.T) {
+// A database that lacks only the newest beads columns is rebuilt with them.
+func TestStoreMigratesNewestColumns(t *testing.T) {
+	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped"} {
+		t.Run(last, func(t *testing.T) { migratesFrom(t, last) })
+	}
+}
+
+// migratesFrom opens a database whose beads table ends at the column before last.
+func migratesFrom(t *testing.T, last string) {
 	path := filepath.Join(t.TempDir(), "hive.db")
-	i := strings.Index(schema, ",  -- merged-and-still-open")
+	i := strings.Index(schema, last)
 	j := strings.Index(schema[i:], "\n);")
 	db, err := sql.Open("sqlite", "file:"+path)
 	if err != nil {
@@ -2297,6 +2304,13 @@ func TestStoreMigratesMalformedNoChange(t *testing.T) {
 	b, err := st.Bead("o/r#1")
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
+	}
+	b.ReviewNeeds = "x"
+	if err := st.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" {
+		t.Fatalf("review_needs not kept: %+v %v", b, err)
 	}
 }
 

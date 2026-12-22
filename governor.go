@@ -814,13 +814,18 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 						b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
 						return g.park(ctx, b, is, pr, "CI failed again through the cluster (cancelled or timed out) after hive-lite re-ran "+strings.Join(names, ", ")+" on this head")
 					}
-				} else if g.retestPaC(ctx, b, pr, names) {
+				} else if g.retestPaC(ctx, b, pr, names, "ended by the cluster") {
 					return candidate{}, false
 				}
 			}
 			return ciFix(ci.Failed)
 		}
 		return candidate{}, false
+	}
+	if n := neededAt(b, pr.Head.SHA); n != nil {
+		if c, ok, review := g.supplyNeeds(ctx, b, is, pr, n); !review {
+			return c, ok
+		}
 	}
 	if b.ReviewSHA != pr.Head.SHA {
 		b.Stage = StPROpen
@@ -1049,7 +1054,7 @@ func pacInfraOnly(failed []CheckRun, prefix string) []string {
 
 // retestPaC posts "/retest <pipeline>" for each name on the PR and marks the
 // head as re-run, so a second failure there is not re-run again.
-func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []string) bool {
+func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []string, why string) bool {
 	for _, n := range names {
 		if err := g.forge.Comment(ctx, "", b.Repo, pr.Number, "/retest "+n); err != nil {
 			log.Printf("%s: /retest %s on #%d: %v", b.ID, n, pr.Number, err)
@@ -1057,7 +1062,7 @@ func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []
 		}
 	}
 	b.CIHandledSHA = rerunMark(pr.Head.SHA)
-	log.Printf("%s: PR #%d: Pipelines-as-Code %s ended by the cluster: posted /retest", b.ID, pr.Number, strings.Join(names, ", "))
+	log.Printf("%s: PR #%d: Pipelines-as-Code %s: %s: posted /retest", b.ID, pr.Number, strings.Join(names, ", "), why)
 	return true
 }
 
@@ -2149,7 +2154,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if len(gs.findings) > 0 && !gs.quorum(n) {
 				b.LastError = "workflow safety check: " + strings.Join(gs.findings, "; ")
-				b.Stage, b.Verdict, b.VerdictBody = StPROpen, "REQUEST_CHANGES", wfFindingsBody(gs.findings)
+				b.Stage, b.Verdict, b.VerdictBody, b.ReviewNeeds = StPROpen, "REQUEST_CHANGES", wfFindingsBody(gs.findings), ""
 				_ = g.store.Save(b)
 				continue // never merged past the workflow gate
 			}
