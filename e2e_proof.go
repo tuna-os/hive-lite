@@ -89,6 +89,22 @@ func (p *E2EProof) markedOverProof(b *Bead, sha string) bool {
 	return len(names) > 0 && !slices.ContainsFunc(names, func(n string) bool { return n != p.Check })
 }
 
+// unsettled: the proof check runs again, or its result cannot be read (without
+// the branch rules CIState reports no checks).
+func (p *E2EProof) unsettled(ci CI) bool {
+	found := false
+	for _, c := range ci.Checks {
+		if c.Name != p.Check {
+			continue
+		}
+		if c.Status != "completed" || c.Conclusion == "pending" { // pending: a commit status
+			return true
+		}
+		found = true
+	}
+	return !found
+}
+
 // forgeRefused: GitHub answered no (a missing permission, a bad request), and
 // asking again changes nothing. An outage, a timeout and a rate limit pass.
 func forgeRefused(err error) bool {
@@ -157,10 +173,26 @@ func (g *Governor) e2eProof(ctx context.Context, b *Bead, pr *PRState) proofStat
 		return failed("reading CI", err)
 	}
 	if !g.proofHolds(ctx, p, b.Repo, pr, ci) {
-		if p.markedOverProof(b, pr.Head.SHA) && !slices.Contains(failedCheckNames(ci.HeadFailures), p.Check) {
-			return proofRunning // the mark is out of date: the check runs again, passed, or cannot be read
+		marked := p.markedOverProof(b, pr.Head.SHA)
+		switch {
+		case !marked && !awaitsProof(b, pr.Head.SHA):
+			return proofNone
+		case p.unsettled(ci) && (marked || ci.State != "failure"):
+			return proofRunning
+		case !marked || slices.Contains(failedCheckNames(ci.HeadFailures), p.Check):
+			return proofNone
 		}
-		return proofNone
+		// The check's newest run passed. If an older one that failed is still
+		// on the head, GitHub may have refused the merge over that one
+		// (refusedCheckRuns), and trying again would meet the same refusal.
+		old, _, err := g.refusedCheckRuns(ctx, b.Repo, pr.Head.SHA, []string{p.Check})
+		if err != nil {
+			return failed("reading the check's runs", err)
+		}
+		if len(old) > 0 {
+			return proofNone
+		}
+		return proofRunning // the mark is out of date
 	}
 	runs, err := g.forge.RunsAt(ctx, b.Repo, p.Workflow, pr.Head.SHA)
 	if err != nil {
@@ -208,13 +240,16 @@ func (g *Governor) e2eProof(ctx context.Context, b *Bead, pr *PRState) proofStat
 	pr.Body = body
 	log.Printf("%s: PR #%d: %q is all that holds it: added the green run at %s to the description", b.ID, pr.Number, p.Check, short(pr.Head.SHA))
 	b.BackoffUntil = max(b.BackoffUntil, time.Now().Add(proofSettle).Unix())
-	dropRefusedMark(b, pr.Head.SHA)
+	if len(refusedChecks(b, pr.Head.SHA)) > 0 || awaitsProof(b, pr.Head.SHA) {
+		b.LastError = "" // the merge gate looks at the check afresh
+	}
 	return proofAdded
 }
 
 // awaitProof reports whether the PR waits for a run of the E2E workflow at its
 // head instead of getting a fix round, which would move the head and start
 // that run over. It dispatches a missing run where the repo's config allows.
+// The PR stays in StPROpen for the whole wait, so the stall sweep bounds it.
 func (g *Governor) awaitProof(ctx context.Context, b *Bead, pr *PRState, st proofState) bool {
 	switch st {
 	case proofRunning:
@@ -238,7 +273,9 @@ func (g *Governor) awaitProof(ctx context.Context, b *Bead, pr *PRState, st proo
 		return false
 	}
 	b.Stage = StPROpen
-	dropRefusedMark(b, pr.Head.SHA)
+	if len(refusedChecks(b, pr.Head.SHA)) > 0 {
+		b.LastError = proofWaitMark(pr.Head.SHA)
+	}
 	return true
 }
 
@@ -280,10 +317,10 @@ func (g *Governor) dispatchProof(ctx context.Context, repo string, pr *PRState, 
 	return "", g.forge.Dispatch(ctx, "", repo, spec)
 }
 
-// dropRefusedMark takes off the merge gate's order for a CI fix round at sha:
-// it would outlive the proof check's failure.
-func dropRefusedMark(b *Bead, sha string) {
-	if len(refusedChecks(b, sha)) > 0 {
-		b.LastError = ""
-	}
-}
+// proofWaitMark replaces the merge gate's order for a CI fix round at sha while
+// the PR waits. It keeps step from sending the PR back to the merge gate, which
+// would only give the order again: each trip there and back is a new stage, and
+// the stall sweep would never see how long the PR has waited.
+func proofWaitMark(sha string) string { return "waiting for the E2E proof @" + sha }
+
+func awaitsProof(b *Bead, sha string) bool { return b.LastError == proofWaitMark(sha) }

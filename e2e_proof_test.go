@@ -428,7 +428,7 @@ func TestE2EProofLineClearsTheRefusedCheckMark(t *testing.T) {
 	if b := r.bead(t, 8); len(refusedChecks(b, pr.Head.SHA)) > 0 || roleRuns(t, r, "worker") != 1 {
 		t.Fatalf("no wait for the run in progress: %+v", b)
 	}
-	r.tick(t) // marked again
+	r.tick(t) // still waiting
 	r.fk.runs[0] = e2eRun(pr.Head.SHA, "completed", "success")
 	r.tick(t)
 	if b := r.bead(t, 8); !strings.Contains(pr.Body, greenURL) || len(refusedChecks(b, pr.Head.SHA)) > 0 {
@@ -439,6 +439,134 @@ func TestE2EProofLineClearsTheRefusedCheckMark(t *testing.T) {
 	r.tick(t)
 	if !pr.Merged || roleRuns(t, r, "worker") != 1 {
 		t.Fatalf("not merged without a fix round: %+v", r.bead(t, 8))
+	}
+}
+
+// elapse makes the item's time in its stage d longer.
+func (r *rig) elapse(t *testing.T, d time.Duration) {
+	t.Helper()
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = stage_since - ?`, int64(d.Seconds())); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The edit runs the gate again and leaves its failed run on the head beside
+// the new green one. GitHub may count the failed one (escape-hatch#487): then
+// the merge is tried once and the PR gets the usual fix round, not the same
+// refusal again and again.
+func TestE2EProofMergeRefusedOverTheOldGateRun(t *testing.T) {
+	for name, tc := range map[string]struct {
+		old      string // how the old run ended
+		required []string
+	}{
+		"rules name the gate":      {"failure", []string{"test", proofCheck}},
+		"no rule names the gate":   {"failure", []string{"test"}},
+		"the old run is cancelled": {"cancelled", []string{"test", proofCheck}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := proofRig(t, tc.old)
+			r.fk.required = tc.required
+			r.fk.mergeRefuse = proofCheck
+			r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "completed", "success")}
+			for range 4 {
+				r.tick(t)
+			}
+			if !strings.Contains(pr.Body, greenURL) {
+				t.Fatalf("no line: %q", pr.Body)
+			}
+			passBesideOldRun(r, pr)
+			for range 16 {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if n := r.wrote("PUT /pulls/"); n != 1 {
+				t.Fatalf("%d merge attempts, want 1: %+v", n, r.bead(t, 8))
+			}
+			if n := roleRuns(t, r, "worker"); n != 2 {
+				t.Fatalf("%d worker runs, want one fix round", n)
+			}
+		})
+	}
+}
+
+// passBesideOldRun: the gate ran again and passed; its old run stays.
+func passBesideOldRun(r *rig, pr *fakePR) {
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	r.fk.checkRuns[pr.Head.SHA] = append(r.fk.checkRuns[pr.Head.SHA],
+		CheckRun{ID: 3, Name: proofCheck, Status: "completed", Conclusion: "success"})
+}
+
+// A gate the branch rules do not name stops the PR at the merge gate. Waiting
+// there for the E2E workflow is one stay in one stage, so the stall sweep ends
+// a wait that nothing else does.
+func TestE2EProofWaitIsBounded(t *testing.T) {
+	for name, set := range map[string]func(r *rig, pr *fakePR){
+		"a run that never ends": func(r *rig, pr *fakePR) {
+			r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "waiting", "")}
+		},
+		"a dispatch that never gets through": func(r *rig, _ *fakePR) {
+			r.a.cfg.E2EProof["O/r"].Dispatch = true
+			r.fk.dispatchCode = 502
+		},
+		"an edit that never gets through": func(r *rig, pr *fakePR) {
+			r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "completed", "success")}
+			r.fk.patchPRErr = true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := proofRig(t, "failure")
+			r.fk.required = []string{"test"}
+			set(r, pr)
+			for range 10 {
+				r.tick(t)
+				r.clearBackoff(t)
+				r.elapse(t, 2*time.Hour)
+			}
+			b := r.bead(t, 8)
+			if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "stalled in "+StPROpen) {
+				t.Fatalf("still waiting after 20h: %+v", b)
+			}
+			if n := roleRuns(t, r, "worker"); n != 1 {
+				t.Fatalf("%d worker runs, want no fix round", n)
+			}
+		})
+	}
+}
+
+// The wait at the merge gate ends as soon as there is something else to do.
+func TestE2EProofWaitEnds(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change  func(r *rig, pr *fakePR)
+		workers int
+		merged  bool
+	}{
+		"the gate passes beside its old run": {passBesideOldRun, 1, true},
+		"the E2E run fails": {func(r *rig, pr *fakePR) {
+			r.fk.runs[0] = e2eRun(pr.Head.SHA, "completed", "failure")
+		}, 2, false},
+		"a person asks for changes": {func(_ *rig, pr *fakePR) {
+			pr.reviews = append(pr.reviews, Review{ID: 99, State: "CHANGES_REQUESTED", Body: "please rename it", User: User{"james"}, AuthorAssociation: "OWNER"})
+		}, 2, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := proofRig(t, "failure")
+			r.fk.required = []string{"test"}
+			r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "in_progress", "")}
+			for range 6 {
+				r.tick(t)
+			}
+			if b := r.bead(t, 8); b.Stage != StPROpen || roleRuns(t, r, "worker") != 1 {
+				t.Fatalf("not waiting: %+v", b)
+			}
+			tc.change(r, pr)
+			for range 3 {
+				r.tick(t)
+			}
+			if n := roleRuns(t, r, "worker"); n != tc.workers || pr.Merged != tc.merged {
+				t.Fatalf("%d worker runs, merged %v, want %d and %v: %+v", n, pr.Merged, tc.workers, tc.merged, r.bead(t, 8))
+			}
+		})
 	}
 }
 

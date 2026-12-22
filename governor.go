@@ -825,6 +825,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		b.Stage = StPROpen
 		return candidate{}, false
 	}
+	if awaitsProof(b, pr.Head.SHA) {
+		if g.awaitProof(ctx, b, pr, proof) {
+			return candidate{}, false
+		}
+		b.LastError = "" // the wait is over: the merge gate looks again
+	}
 	b.Stage = StMergeReady
 	return candidate{}, false
 }

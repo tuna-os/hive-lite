@@ -225,7 +225,8 @@ dispatch = false           # true: start the workflow on a head that has no run 
 
 - **When:** that check is all that holds the PR (a check that fails on the base branch too does not count), and GitHub's API lists a successful run of the workflow at exactly the PR's head. A URL in a comment or from an agent is never used. A line that names any other run, such as one from an older head, is replaced.
 - **The check must run again when the description is edited** (`pull_request: types: [..., edited]`), and the App needs to read Actions (and write them, for `dispatch`).
-- **Meanwhile:** while a run at the head is in progress, the PR waits instead of getting a fix round. The same goes for a GitHub outage.
+- **Meanwhile:** while a run at the head is in progress, the PR waits instead of getting a fix round. The same goes for a GitHub outage. A wait of more than 6 hours goes to the decider (or a person), like any other stalled PR.
+- **An old failed run of the check** stays on the head beside the one that passed after the edit. If GitHub refuses the merge over it, the PR takes the usual path for red CI after that one attempt.
 - **`dispatch = true`:** a head with no run gets one, once, without inputs (`workflow_dispatch`; not on a fork's branch). hive-lite reads the workflow at the PR's head first and holds it to the publish rule of a RUN: unless `governor.allow_publish` is set, a workflow with a publish input (no input is sent, so its default would apply) or with steps that publish is not started. Nor is one on a PR that changes `.github/workflows` or `.github/actions`, whatever `allow_publish` says: nobody has reviewed that change yet.
 - **Otherwise** (the run failed, the workflow may not be started, or the check fails with the right line in place) the PR takes the usual path for red CI.
 
