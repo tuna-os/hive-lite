@@ -30,9 +30,10 @@ type Governor struct {
 	mu   sync.Mutex
 	jobs map[string]*Job // bead id -> running job
 
-	tune      *tuner // nil unless [tune] is on; used only by Tick
-	tuned     int    // the tuner's limit on agents at once (under mu)
-	unslotted int    // items this tick that found every slot taken (under mu)
+	tune      *tuner   // nil unless [tune] is on; used only by Tick
+	tuneCI    *ciTuner // nil unless [tune].open_prs is on
+	tuned     int      // the tuner's limit on agents at once (under mu)
+	unslotted int      // items this tick that found every slot taken (under mu)
 
 	triedLeft map[string]bool // left PRs already tried this start (stale.go)
 
@@ -52,7 +53,7 @@ type Job struct {
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
 		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{},
-		tune: newTuner(cfg, store)}
+		tune: newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
 	if g.tune != nil {
 		g.tuned = g.tune.limit
 	}
@@ -157,6 +158,9 @@ func (g *Governor) Tick(ctx context.Context) {
 			dispatched++
 		}
 	}
+	if g.tuneCI != nil {
+		g.tuneCI.run(ctx, g.forge, time.Now())
+	}
 	if g.tune != nil {
 		g.mu.Lock()
 		running, waiting := len(g.jobs), g.unslotted
@@ -246,8 +250,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		}
 	}
 	load := "idle"
+	g.tuneCI.used(repo, len(prs)-parked-sleeping)
 	switch {
-	case len(prs)-parked-sleeping >= g.cfg.openPRCap(repo):
+	case len(prs)-parked-sleeping >= g.openPRCap(repo):
 		load = "drain"
 	case len(prs) > 0:
 		load = "busy"

@@ -73,7 +73,7 @@ func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
 // than leftInFlight carried-on PRs are open there and the repo is under its
 // PR cap.
 func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[int]*PRState) {
-	if len(ours) >= g.cfg.openPRCap(repo) {
+	if len(ours) >= g.openPRCap(repo) {
 		return
 	}
 	busy, err := g.store.Beads("repo = ? AND author_agent LIKE 'adopted:%' AND stage IN (?, ?, ?)", repo, StPROpen, StFixing, StMergeReady)

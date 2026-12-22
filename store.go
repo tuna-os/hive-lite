@@ -123,6 +123,11 @@ CREATE TABLE IF NOT EXISTS tune_events (
     slots INTEGER NOT NULL,          -- the limit applied: lower under host pressure
     why TEXT NOT NULL
 );
+-- PR caps the CI tuner holds below the configured ones (tune_ci.go).
+CREATE TABLE IF NOT EXISTS tune_caps (
+    repo TEXT PRIMARY KEY,
+    cap INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tune_samples (
     at INTEGER NOT NULL,             -- the end of the hour
     slots INTEGER NOT NULL,
