@@ -451,10 +451,24 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			g.store.ForgetConflicts(b.ID)
 			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
+			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			if g.deciderOn() {
 				return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 			}
 			needsHuman = false
+		} else if strings.HasPrefix(b.DecideWhy, unansweredWhy) && g.deciderOn() {
+			// The retry below did not get its ruling yet (a usage limit, a restart).
+			if time.Now().Unix() < b.BackoffUntil {
+				return candidate{}, false
+			}
+			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+		} else if g.operatorRetryDue(b, is) {
+			// No operator came: the decider rules again on today's state. The
+			// label stays until it does, and escalating again adds no comment.
+			b.DecideWhy = unansweredWhy + "; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act. The earlier reason:\n" + trunc(b.LastError, 3000)
+			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0, 0
+			g.store.ForgetConflicts(b.ID)
+			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 		} else if pr != nil && quorumParked(b.LastError) && g.unparkForQuorum(ctx, b, is, pr) {
 			needsHuman = false
 		} else if !gateParked(b.LastError) || pr == nil {
@@ -1453,7 +1467,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		// re-ruling on a person's reply to an escalation and escalating
 		// again continues that escalation: no new comment, no new ping
 		// (about 14 items re-pinged in 3 minutes on 2026-12-20)
-		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy)
+		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
 		b.DecideWhy = ""
 		wasEscalated := b.Escalated
 		g.escalateWith(ctx, b, d.who(), "the decider escalated: "+d.Rationale, formatFollowUps(filed), continuing)
@@ -1586,6 +1600,43 @@ func escalationLog(who string) string {
 
 // answeredWhy starts the decider's reason when a person replied to an escalation.
 const answeredWhy = "the maintainer answered on the issue after it was escalated"
+
+// unansweredWhy starts the decider's reason when nobody answered in time.
+const unansweredWhy = "no operator answered the escalation"
+
+// operatorRetryMark remembers how often an unanswered item was ruled on again.
+const operatorRetryMark = "operator-retry"
+
+// An item parked for an operator is ruled on again after a day without an
+// answer, then after two, four and at most seven days. Hive-lite must run
+// without anyone at the desk (the maintainer, 2026-12-22), and what blocked an
+// item often clears by itself.
+const (
+	operatorRetryAfter = 24 * time.Hour
+	operatorRetryMax   = 7 * 24 * time.Hour
+)
+
+// operatorRetryDue reports, once per wait, that an operator's item went
+// unanswered long enough. The owner's items wait for the owner, and so does an
+// item that a person parked by hand.
+func (g *Governor) operatorRetryDue(b *Bead, is *Issue) bool {
+	if !g.deciderOn() || g.running(b.ID) || b.LastError == parkedByLabel || b.DecideWhy != "" ||
+		hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) || !hasLabel(is.Labels, g.cfg.Labels.Operator) {
+		return false
+	}
+	m := g.store.CommentMark(b.Repo, b.Issue, operatorRetryMark)
+	n, _ := strconv.Atoi(m.Key)
+	wait := operatorRetryMax
+	if n < 3 {
+		wait = operatorRetryAfter << n
+	}
+	if g.store.InStageFor(b.ID) < wait || time.Since(time.Unix(m.At, 0)) < wait {
+		return false
+	}
+	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{At: time.Now().Unix(), Key: strconv.Itoa(n + 1)})
+	log.Printf("%s: no operator answered in %s: the decider rules again", b.ID, wait)
+	return true
+}
 
 const (
 	statusMarker     = "<!-- hive-lite:status -->"

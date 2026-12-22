@@ -1,0 +1,6 @@
+[Unit]
+Description=hive-lite watchdog: restart what stopped, message the maintainer when it stays broken
+[Service]
+Type=oneshot
+TimeoutStartSec=120
+ExecStart=%h/.local/share/hive-lite/watchdog.sh
