@@ -59,7 +59,6 @@ type WorkflowRun struct {
 	HeadSHA    string `json:"head_sha"`
 	CreatedAt  string `json:"created_at"`
 	RunAttempt int    `json:"run_attempt"`
-	HeadSHA    string `json:"head_sha"`
 }
 
 var (
