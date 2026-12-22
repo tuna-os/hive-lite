@@ -895,8 +895,9 @@ func evidenceRejections(lastErr string) int {
 }
 
 // evidenceRejected: the ruling failed only because its evidence did not
-// check out, GitHub refused the re-run it asked for, or it was a DIRECT the
-// worker already had nothing to do under (not an outage, not a bad ruling of another kind).
+// check out, GitHub refused the re-run it asked for, it was a DIRECT the
+// worker already had nothing to do under, or a RUN that waits on a PR's head
+// for a run nothing starts (not an outage, not a bad ruling of another kind).
 func evidenceRejected(err error) bool {
 	if errors.Is(err, errInfra) {
 		return false
@@ -905,7 +906,7 @@ func evidenceRejected(err error) bool {
 		return true
 	}
 	m := err.Error()
-	return strings.Contains(m, directRefused) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+	return strings.Contains(m, directRefused) || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
 }
 
 func waitRejected(err error) bool {

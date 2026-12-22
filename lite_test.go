@@ -81,6 +81,8 @@ type fakeGH struct {
 	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
 	updated                                    map[string]bool            // heads that are update-branch merge commits
 	removeLabelFailures                        int                        // DELETE label requests that should fail
+	repoErr, runsErr                           bool                       // reading the repository / a workflow's runs answers 403
+	noRuns                                     bool                       // a workflow's runs answer 404: GitHub has never run it
 }
 
 func newFake() *fakeGH {
@@ -151,6 +153,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		out(map[string]string{"login": login})
+	case f.repoErr && p == "" || f.runsErr && strings.HasPrefix(p, "/actions/workflows/") && seg[len(seg)-1] == "runs":
+		w.Header().Set("X-RateLimit-Remaining", "4000") // an error, not a rate limit
+		http.Error(w, `{"message":"try again"}`, 403)
+	case f.noRuns && strings.HasPrefix(p, "/actions/workflows/") && seg[len(seg)-1] == "runs":
+		http.Error(w, `{"message":"Not Found"}`, 404)
 	case p == "" && r.Method == "GET":
 		out(map[string]any{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo), "private": false})
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
@@ -8684,6 +8691,7 @@ func noChangeAfterDirect(t *testing.T, workerEnv ...string) *rig {
 	t.Helper()
 	r := withDecider(newRig(t, "auto-merge"))
 	r.pushToMain(t, ".tekton/lint.yaml", "kind: PipelineRun\nmetadata:\n  name: tunaos-lint\nspec: {}")
+	r.pushToMain(t, ".github/workflows/ci.yml", "on:\n  pull_request:\n  push:\n    branches: [main]\njobs: {}")
 	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "pac-old")
@@ -8796,6 +8804,183 @@ func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
 			t.Fatalf("no way left to start CI again: %+v", b)
 		}
 	})
+}
+
+// hive-lite#256: two gtk-office-suite PRs whose red check was a
+// Pipelines-as-Code one were parked by a RUN that waited for ci.yml on the
+// PR's head, where its run had finished and only a push starts another: 26
+// hours of waiting for nothing. Such a wait is refused, at no ruling.
+func TestWaitForARunThatNothingStartsIsRefused(t *testing.T) {
+	wait := func(ref string) string {
+		return fmt.Sprintf(`{"decision":"RUN","run":{"workflow":"ci.yml","ref":%q,"dispatch":false},"rationale":"Wait for CI.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`, ref)
+	}
+	old := time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+	rule := func(t *testing.T, ref, status string) *rig {
+		t.Helper()
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: status, Event: "pull_request", RunAttempt: 1, CreatedAt: old}}
+		if status == "completed" {
+			r.fk.runs[0].Conclusion = "success"
+		}
+		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = wait(ref)
+		r.clearBackoff(t)
+		r.tick(t)
+		return r
+	}
+	t.Run("finished on the PR head: refused", func(t *testing.T) {
+		r := rule(t, "hive-lite/8", "completed")
+		b := r.bead(t, 8)
+		if b.Plumb != "" || b.Decisions != 1 || b.RunsUsed != 0 || b.RunsTotal != 0 || b.Escalated || b.DecideWhy == "" {
+			t.Fatalf("parked on a run that nothing starts, or the refusal cost a ruling: %+v", b)
+		}
+		note := rejectedNote(b.LastError)
+		for _, want := range []string{"no run of ci.yml is in progress", "only with a new push", `"rerun": true`, ".tekton/"} {
+			if !strings.Contains(note, want) {
+				t.Errorf("the decider is not told %q: %q", want, note)
+			}
+		}
+		for i := 1; i < maxDeciderRejections; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		if b := r.bead(t, 8); !b.Escalated || b.Decisions != 1 {
+			t.Fatalf("the refusals are not bounded: %+v", b)
+		}
+	})
+	t.Run("in progress on the PR head: waits and reports it", func(t *testing.T) {
+		r := rule(t, "hive-lite/8", "in_progress")
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 8)
+		if !strings.Contains(b.Plumb, `"run_id":42`) || b.RunsUsed != 1 {
+			t.Fatalf("not waiting for the run in progress: %+v", b)
+		}
+		r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "failure"
+		b.BackoffUntil = 0
+		if _, ok := r.a.gov.followRun(context.Background(), b, r.fk.issues[8], nil); !ok || !strings.Contains(b.DecideWhy, "run 42") || !strings.Contains(b.DecideWhy, "finished: failure") {
+			t.Fatalf("the run's result did not reach the decider: %+v", b)
+		}
+	})
+	t.Run("the default branch: waits for the next one", func(t *testing.T) {
+		if b := rule(t, "main", "completed").bead(t, 8); b.Plumb == "" || b.LastError != "waiting for a run of ci.yml" || strings.Contains(b.Plumb, "run_id") {
+			t.Fatalf("a wait for the next run on main was refused, or took the finished one: %+v", b)
+		}
+	})
+	// The run was created 20 minutes before the ruling and ends before the
+	// first look at it: by then only its id tells it from an older one.
+	for _, ref := range []string{"hive-lite/8", "main"} {
+		t.Run("ends before the first look on "+ref+": reported", func(t *testing.T) {
+			r := rule(t, ref, "in_progress")
+			r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "failure"
+			b := r.bead(t, 8)
+			b.BackoffUntil = 0
+			if _, ok := r.a.gov.followRun(context.Background(), b, r.fk.issues[8], nil); !ok || !strings.Contains(b.DecideWhy, "run 42") || !strings.Contains(b.DecideWhy, "finished: failure") {
+				t.Fatalf("the result of the run waited for is lost: %+v", b)
+			}
+		})
+	}
+	t.Run("never run on the PR head: refused", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.fk.noRuns = true
+		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = wait("hive-lite/8")
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); b.Plumb != "" || b.Decisions != 1 || !strings.Contains(b.LastError, noRunToWait) {
+			t.Fatalf("a wait for a workflow GitHub never ran: %+v", b)
+		}
+	})
+	t.Run("the lookup fails: an outage, ruled on again", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "in_progress", Event: "pull_request", RunAttempt: 1, CreatedAt: old}}
+		r.fk.runsErr = true
+		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = wait("hive-lite/8")
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); b.Plumb != "" || b.Decisions != 1 || b.RunsTotal != 0 || b.Escalated || b.DecideWhy == "" {
+			t.Fatalf("waiting without knowing for which run, or the outage cost a ruling: %+v", b)
+		}
+		r.fk.runsErr = false
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); !strings.Contains(b.Plumb, `"run_id":42`) {
+			t.Fatalf("not waiting for the run once the lookup works: %+v", b)
+		}
+	})
+}
+
+// A wait on a PR's head that is already parked, or whose run ended before
+// the first look, goes back after plumbStart; only the default branch, where
+// a schedule or a merge starts the next run, is worth plumbWait.
+func TestWaitOnAPRHeadEndsEarly(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	old := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "success", Event: "pull_request", CreatedAt: old}}
+	for _, tc := range []struct {
+		ref  string
+		age  time.Duration
+		done bool
+	}{
+		{"hive-lite/7", plumbStart - time.Minute, false},
+		{"hive-lite/7", plumbStart + time.Minute, true},
+		{"main", plumbStart + time.Minute, false},
+		{"main", plumbWait - time.Minute, false},
+		{"main", plumbWait + time.Minute, true},
+	} {
+		p, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: "ci.yml", Ref: tc.ref}, Since: time.Now().Add(-tc.age).Unix()})
+		b := &Bead{ID: beadID("o/r", 7), Repo: "o/r", Issue: 7, Stage: StNeedsHuman, RunsUsed: 1, Plumb: string(p)}
+		_, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil)
+		if done != tc.done || (b.Plumb == "") != tc.done {
+			t.Errorf("%s after %s: done %v, want %v: %+v", tc.ref, tc.age, done, tc.done, b)
+		}
+		if done && (b.RunsUsed != 1 || !strings.Contains(b.DecideWhy, "no run of ci.yml")) {
+			t.Errorf("%s after %s: budget refreshed or no reason given: %+v", tc.ref, tc.age, b)
+		}
+	}
+}
+
+// A failed lookup of the default branch must not turn a wait on a PR's head
+// into one on the default branch, nor the other way round: the PR says which
+// it is, and without one the next poll asks again.
+func TestWaitOnAPRHeadEndsEarlyWhenTheLookupFails(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := func(head, base string) *PRState {
+		p := &PRState{}
+		p.Number, p.Head.Ref, p.Base.Ref = 9, head, base
+		return p
+	}
+	parked := func(ref string) *Bead {
+		p, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: "ci.yml", Ref: ref}, Since: time.Now().Add(-plumbStart - time.Minute).Unix()})
+		return &Bead{ID: beadID("o/r", 7), Repo: "o/r", Issue: 7, Stage: StNeedsHuman, RunsUsed: 1, Plumb: string(p)}
+	}
+	for _, tc := range []struct {
+		name, ref string
+		pr        *PRState
+		done      bool
+	}{
+		{"the PR's head", "hive-lite/7", pr("hive-lite/7", "main"), true},
+		{"the default branch", "main", pr("hive-lite/7", "main"), false},
+		{"a fork's branch named like the base", "main", pr("main", "main"), false},
+	} {
+		r.fk.repoErr = true
+		b := parked(tc.ref)
+		if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, tc.pr); done != tc.done || (b.Plumb == "") != tc.done {
+			t.Errorf("%s: done %v, want %v: %+v", tc.name, done, tc.done, b)
+		}
+	}
+	b := parked("hive-lite/7")
+	if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil); done {
+		t.Fatalf("no PR and no default branch, yet the wait ended: %+v", b)
+	}
+	r.fk.repoErr, b.BackoffUntil = false, 0
+	if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil); !done {
+		t.Fatalf("the next poll did not end the wait: %+v", b)
+	}
+	// GitHub answers 404 for a workflow it never ran: no run, not an outage
+	r.fk.noRuns = true
+	b = parked("hive-lite/7")
+	if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil); !done {
+		t.Fatalf("still waiting for a workflow GitHub never ran: %+v", b)
+	}
 }
 
 // RUN and WAIT_UNTIL use no ruling, and neither does checking a worker's
