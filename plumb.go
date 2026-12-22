@@ -59,6 +59,7 @@ type WorkflowRun struct {
 	HeadSHA    string `json:"head_sha"`
 	CreatedAt  string `json:"created_at"`
 	RunAttempt int    `json:"run_attempt"`
+	HeadSHA    string `json:"head_sha"`
 }
 
 var (
@@ -123,6 +124,16 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, p
 		}
 		return ""
 	}
+	return checkDispatch(*spec, src, func(name string) string {
+		b, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", name))
+		return string(b)
+	}, allowPublish)
+}
+
+// checkDispatch refuses a workflow_dispatch of src that the file does not take
+// or, without allowPublish, one that would publish. local reads a workflow in
+// the same directory that src may call ("": there is none).
+func checkDispatch(spec RunSpec, src []byte, local func(name string) string, allowPublish bool) string {
 	if !dispatchRE.Match(src) {
 		return fmt.Sprintf("%s has no workflow_dispatch trigger", spec.Workflow)
 	}
@@ -157,9 +168,7 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, p
 		// whose steps publish anyway
 		all := string(src)
 		for _, m := range localUsesRE.FindAllStringSubmatch(all, -1) {
-			if b, err := os.ReadFile(filepath.Join(dir, ".github", "workflows", m[1])); err == nil {
-				all += "\n" + string(b)
-			}
+			all += "\n" + local(m[1])
 		}
 		if publishStepRE.MatchString(all) {
 			return fmt.Sprintf("%s publishes and has no input to turn that off (a publishing run needs a person)", spec.Workflow)

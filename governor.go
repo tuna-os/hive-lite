@@ -385,6 +385,12 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 // step derives one bead's stage from the forge and its own record.
 func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
 	gc := g.cfg.Governor
+	// Before all else, so that a parked PR and one whose RUN is the E2E run get
+	// their line too. Only the wait that comes with it moves the item.
+	proof := g.e2eProof(ctx, b, pr)
+	if proof == proofAdded {
+		return candidate{}, false
+	}
 	if b.Plumb != "" {
 		return g.followRun(ctx, b, is, pr) // a RUN in flight: nothing else moves it
 	}
@@ -721,6 +727,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return fix(&Feedback{Why: "conflict"})
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
+		if g.awaitProof(ctx, b, pr, proof) {
+			return candidate{}, false
+		}
 		return ciFix(g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names))
 	}
 	if b.DirectionPending {
@@ -769,6 +778,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false
 	case "failure":
 		if b.CIHandledSHA != pr.Head.SHA {
+			if g.awaitProof(ctx, b, pr, proof) {
+				return candidate{}, false
+			}
 			// a required check red only because a leg was cancelled needs a
 			// re-run of the failed jobs, once per head, not a fix round
 			if ids := g.forge.CancelledOnly(ctx, b.Repo, ci.Failed); len(ids) > 0 {
@@ -826,6 +838,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if rerunTried(b, pr.Head.SHA) && !ci.Idle {
 		b.Stage = StPROpen
 		return candidate{}, false
+	}
+	if awaitsProof(b, pr.Head.SHA) {
+		if g.awaitProof(ctx, b, pr, proof) {
+			return candidate{}, false
+		}
+		b.LastError = "" // the wait is over: the merge gate looks again
 	}
 	b.Stage = StMergeReady
 	return candidate{}, false
