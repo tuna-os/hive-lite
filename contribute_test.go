@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -72,10 +74,13 @@ func dial(t *testing.T, url, token string) (*websocket.Conn, wsMsg) {
 	return c, next(t, c)
 }
 
+// next returns the next message that is not a ping, within 30 seconds. The
+// deadline is set once: the server pings every contribHeartbeat, also 30
+// seconds, so a deadline set again after each ping would let the wait run on.
 func next(t *testing.T, c *websocket.Conn) wsMsg {
 	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
 	for {
-		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 		var m wsMsg
 		if err := c.ReadJSON(&m); err != nil {
 			t.Fatalf("read: %v", err)
@@ -83,6 +88,50 @@ func next(t *testing.T, c *websocket.Conn) wsMsg {
 		if m.Type != "ping" {
 			return m
 		}
+	}
+}
+
+// deadlineConn records each read deadline set on a client connection.
+type deadlineConn struct {
+	net.Conn
+	waits []time.Duration
+}
+
+func (d *deadlineConn) SetReadDeadline(at time.Time) error {
+	d.waits = append(d.waits, time.Until(at))
+	return d.Conn.SetReadDeadline(at)
+}
+
+// next allows 30 seconds in all: a ping on the way does not start it again.
+func TestContributeNextDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.WriteJSON(wsMsg{Type: "ping"})
+		_ = c.WriteJSON(wsMsg{Type: "auth_ok"})
+		_, _, _ = c.ReadMessage() // hold the connection until the client goes
+	}))
+	t.Cleanup(srv.Close)
+	var rec *deadlineConn
+	d := websocket.Dialer{NetDial: func(network, addr string) (net.Conn, error) {
+		nc, err := net.Dial(network, addr)
+		rec = &deadlineConn{Conn: nc}
+		return rec, err
+	}}
+	c, _, err := d.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	rec.waits = nil // drop what the handshake set
+	if m := next(t, c); m.Type != "auth_ok" {
+		t.Fatalf("want auth_ok, got %+v", m)
+	}
+	if len(rec.waits) != 1 || rec.waits[0] <= 25*time.Second || rec.waits[0] > 30*time.Second {
+		t.Fatalf("read deadlines %v, want one of 30s", rec.waits)
 	}
 }
 
@@ -563,5 +612,198 @@ func TestRegisterURLFromConfig(t *testing.T) {
 	c.Contribute.PublicURL = "https://hive.example.org/"
 	if got := registerURL(&c); got != "https://hive.example.org/api/contribute/register" {
 		t.Errorf("set: %q", got)
+	}
+}
+
+// A conflict round on a contributor's PR counts toward the conflict-round cap
+// only once the author pushed for it: a task that failed, was declined, expired
+// or never reached the relay left the head as it was, and counting it parked
+// the PR as not converging with no round behind it (hive-lite#87).
+func TestContributorConflictRoundCountsOnlyWhenPushed(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "trusted", "tok-a")
+	b := cr.ready(t, 7)
+	head := strings.TrimSpace(sh(t, cr.remote, "git", "rev-parse", "main"))
+	pr := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "fix: the thing", Body: "Closes #7"}, State: "open"}}
+	pr.Head.SHA, pr.Head.Ref, pr.Base.Ref = head, "fix-7", "main"
+	pr.Head.Repo = &struct {
+		FullName string `json:"full_name"`
+	}{"alice/r"}
+	cr.fk.prs[55] = pr
+	cr.fk.conflict = true
+	max := cr.a.cfg.Governor.MaxRetries
+	b.PR, b.HeadSHA, b.AuthorAgent, b.ConflictRounds = 55, head, "contributor:alice", max-1
+	if err := cr.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',55)`)
+	a, _ := dial(t, cr.url, "tok-a")
+	// conflict is the merge gate finding that the current head conflicts
+	conflict := func() {
+		t.Helper()
+		b := cr.bead(t, 7)
+		b.Stage, b.Retries, b.BackoffUntil, b.LastError = StPROpen, 0, 0, conflictMark(pr.Head.SHA)
+		if err := cr.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		cr.tick(t)
+	}
+	ended := func(want string) {
+		t.Helper()
+		for i := 0; i < 100 && cr.a.store.Leased("o/r#7"); i++ {
+			time.Sleep(20 * time.Millisecond)
+		}
+		var state string
+		_ = cr.a.store.db.QueryRow(`SELECT state FROM contrib_tasks ORDER BY rowid DESC LIMIT 1`).Scan(&state)
+		if state != want {
+			t.Fatalf("task state %q, want %q", state, want)
+		}
+	}
+	assigned := func() wsMsg {
+		t.Helper()
+		m := next(t, a)
+		if m.Type != "task_assign" || m.Kind != "fix-pr" || m.FixPRs[0].ConflictDetail == "" {
+			t.Fatalf("want a conflict round, got %+v", m)
+		}
+		return m
+	}
+	for _, end := range []string{"task_failed", "task_declined"} {
+		conflict()
+		m := assigned()
+		if n := cr.bead(t, 7).ConflictRounds; n != max-1 {
+			t.Fatalf("conflict rounds = %d on dispatch, want %d", n, max-1)
+		}
+		if n := cr.bead(t, 7).Retries; n != 0 {
+			t.Fatalf("a conflict round spent %d of the author's fix rounds", n)
+		}
+		_ = a.WriteJSON(wsMsg{Type: end, TaskID: m.TaskID, TaskGen: 1, Reason: "no"})
+		ended(strings.TrimPrefix(end, "task_"))
+	}
+	// the last round is pushed: it counts, once
+	conflict()
+	m := assigned()
+	work := filepath.Join(t.TempDir(), "w")
+	sh(t, filepath.Dir(work), "git", "clone", "-q", cr.remote, work)
+	sh(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "--allow-empty", "-m", "merge main")
+	sh(t, work, "git", "push", "-q", "origin", "HEAD:refs/pull/55/head")
+	pushed := strings.TrimSpace(sh(t, work, "git", "rev-parse", "HEAD"))
+	cr.fk.mu.Lock()
+	pr.Head.SHA = pushed
+	cr.fk.checks[pushed] = "pending"
+	cr.fk.mu.Unlock()
+	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: m.TaskID, TaskGen: 1})
+	ended("done")
+	for i := 0; i < 2; i++ {
+		cr.clearBackoff(t)
+		cr.tick(t)
+		if n := cr.bead(t, 7).ConflictRounds; n != max {
+			t.Fatalf("conflict rounds = %d after the push, want %d", n, max)
+		}
+	}
+	conflict()
+	if b := cr.bead(t, 7); !strings.Contains(b.LastError+b.DecideWhy, "conflict rounds did not converge") {
+		t.Fatalf("not parked at the cap: %+v", b)
+	}
+}
+
+// An author whose conflict rounds all end without a push leaves the head
+// approved and green, so the merge gate zeroes Retries and hands out the same
+// round again. Those rounds must run out too (hive-lite#87).
+func TestContributorConflictRoundsWithoutAPushAreBounded(t *testing.T) {
+	cr := newContribRig(t)
+	max := 4 // one round for each way a task ends
+	cr.a.cfg.Governor.MaxRetries = max
+	pr := approvedPR(t, cr.rig)
+	cr.fk.conflict = true
+	head := pr.Head.SHA
+	cr.contributor(t, "alice", "trusted", "tok-a")
+	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',?)`, pr.Number)
+	a, _ := dial(t, cr.url, "tok-a")
+	busy := func() bool {
+		cr.h.mu.Lock()
+		defer cr.h.mu.Unlock()
+		for _, s := range cr.h.sessions {
+			if s.cur() != nil {
+				return true
+			}
+		}
+		return false
+	}
+	assigned := func() wsMsg {
+		t.Helper()
+		for i := 0; i < 6 && !cr.a.store.Leased("o/r#7"); i++ {
+			cr.clearBackoff(t)
+			cr.tick(t) // the merge gate finds the conflict, then the round goes out
+		}
+		if !cr.a.store.Leased("o/r#7") {
+			t.Fatalf("no conflict round went out: %+v", cr.bead(t, 7))
+		}
+		for {
+			if m := next(t, a); m.Type == "task_assign" {
+				if m.Kind != "fix-pr" || m.FixPRs[0].ConflictDetail == "" {
+					t.Fatalf("want a conflict round, got %+v", m)
+				}
+				return m
+			}
+		}
+	}
+	for _, end := range []string{"task_failed", "task_declined", "task_complete", "expired"} {
+		m := assigned()
+		if end == "expired" {
+			_, _ = cr.a.store.db.Exec(`UPDATE contrib_tasks SET progress_at = ?`, time.Now().Add(-leaseIdle-time.Minute).Unix())
+			cr.h.expire()
+		} else {
+			_ = a.WriteJSON(wsMsg{Type: end, TaskID: m.TaskID, TaskGen: 1, Reason: "no"})
+		}
+		for i := 0; i < 100 && (cr.a.store.Leased("o/r#7") || busy()); i++ {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	for i := 0; i < 6 && !cr.bead(t, 7).Escalated; i++ {
+		cr.clearBackoff(t)
+		cr.tick(t)
+	}
+	b := cr.bead(t, 7)
+	if b.Stage != StNeedsHuman || !b.Escalated {
+		t.Fatalf("conflict rounds without a push never parked: %+v", b)
+	}
+	if pr.Head.SHA != head || b.ConflictRounds != 0 {
+		t.Fatalf("head %s (was %s), %d pushed rounds counted", short(pr.Head.SHA), short(head), b.ConflictRounds)
+	}
+	for _, want := range []string{fmt.Sprintf("%d conflict rounds", max), "without a push", "last head " + short(head)} {
+		if !strings.Contains(b.LastError, want) {
+			t.Fatalf("park reason lacks %q: %s", want, b.LastError)
+		}
+	}
+	// once adopted, hive-lite's worker owes none of the author's rounds
+	_, _ = cr.a.store.db.Exec(`UPDATE contrib_prs SET adopted = 1`)
+	if n := cr.a.store.ConflictUnpushed("o/r#7", pr.Number, head); n != 0 {
+		t.Fatalf("%d of the author's rounds count against the adopted PR", n)
+	}
+	_, _ = cr.a.store.db.Exec(`UPDATE contrib_prs SET adopted = 0`)
+	// a person re-opens it: the author gets a fresh budget
+	cr.fk.mu.Lock()
+	cr.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+	cr.fk.mu.Unlock()
+	assigned()
+}
+
+// A store from before conflict_head gains the column when it opens.
+func TestContribTasksGainsConflictHead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	s, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE contrib_tasks DROP COLUMN conflict_head`); err != nil {
+		t.Fatal(err)
+	}
+	s.db.Close()
+	if s, err = openStore(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.db.Close()
+	if _, err := s.db.Exec(`SELECT conflict_head FROM contrib_tasks`); err != nil {
+		t.Fatal(err)
 	}
 }

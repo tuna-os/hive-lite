@@ -33,6 +33,7 @@ type GH struct {
 	mu   sync.Mutex
 	tok  string
 	exp  time.Time
+	perm map[string]string // what tok grants; nil when GitHub did not say
 	key  *rsa.PrivateKey
 	tags map[string]etagEntry
 
@@ -190,14 +191,27 @@ func (g *GH) Token(ctx context.Context) (string, error) {
 		return "", &HTTPError{resp.StatusCode, trunc(string(b), 300)}
 	}
 	var out struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
+		Token       string            `json:"token"`
+		ExpiresAt   time.Time         `json:"expires_at"`
+		Permissions map[string]string `json:"permissions"`
 	}
 	if err := json.Unmarshal(b, &out); err != nil {
 		return "", err
 	}
-	g.tok, g.exp = out.Token, out.ExpiresAt
+	g.tok, g.exp, g.perm = out.Token, out.ExpiresAt, out.Permissions
 	return g.tok, nil
+}
+
+// permission is the access ("read", "write") that the App's current token has
+// to name, or "" for none. known is false when that cannot be told: a plain
+// token, or an answer without its permissions.
+func (g *GH) permission(name string) (access string, known bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.key == nil || g.perm == nil {
+		return "", false
+	}
+	return g.perm[name], true
 }
 
 // Do performs one request. GETs go through the ETag cache. out may be nil.
@@ -428,14 +442,103 @@ func urlPathEscape(s string) string { return url.PathEscape(s) }
 
 var failureMarkRE = regexp.MustCompile(`FAILURE|error:|Error:|FAILED:|fatal:|Command failed|exit code|^FAILED |--- FAIL|error\[|ERR!`)
 
+// testCauseRE matches the lines test runners say with why a test failed, which
+// failureMarkRE misses (#254).
+var testCauseRE = regexp.MustCompile(strings.Join([]string{
+	// GLib: a failed g_assert, a fatal g_error
+	`ERROR:\S+:\d+:`, `Bail out!`, `ERROR \*\*:`,
+	// Rust
+	`\bpanicked at `,
+}, "|"))
+
+// testFailRE matches the lines that only say that, or how many, tests failed.
+// A pattern must not match a runner's lines on skipped, passed and expected
+// failures, nor a count of zero.
+var testFailRE = regexp.MustCompile(strings.Join([]string{
+	// meson: "13/300 suite / x  FAIL  0.31s  killed by signal 6", and its summary
+	`^\s*\d+/\d+ .*\s(?:FAIL|TIMEOUT|ERROR|INTERRUPT|UNEXPECTEDPASS)\s+\d[\d.]*s\b`,
+	`^\s*(?:Fail|Timeout|Unexpected Pass):\s+[1-9]`,
+	// TAP
+	`^\s*not ok\b`,
+	// Rust: libtest, then nextest's "FAIL [   0.103s] x" or "SIGABRT [ …"
+	`^test .* \.\.\. FAILED`, `^test result: FAILED`,
+	`^\s*(?:TRY \d+ )?(?:FAIL|TIMEOUT|ABORT|SIG[A-Z]+)\s+\[\s*\d`,
+}, "|"))
+
+// tapExpectedRE matches the directive of a TAP "not ok" that is no failure.
+var tapExpectedRE = regexp.MustCompile(`(?i)^\s*not ok\b.*# *(?:TODO|SKIP)\b`)
+
+var ansiColorRE = regexp.MustCompile(`\x1b\[[\d;]*m`)
+
+// plainLine is a log line without its prefix (stripTS) and its colors.
+func plainLine(l string) string { return ansiColorRE.ReplaceAllString(stripTS(l), "") }
+
+// marksFailure reports whether a log line says that something failed.
+func marksFailure(l string) bool {
+	l = plainLine(l)
+	return marksCause(l) || testFailRE.MatchString(l) && !tapExpectedRE.MatchString(l)
+}
+
+// marksCause reports whether a plain log line says what failed, not only that
+// a test did.
+func marksCause(l string) bool { return failureMarkRE.MatchString(l) || testCauseRE.MatchString(l) }
+
+var (
+	// skipLineRE matches a line that reports one skipped test: "SKIP: x: …",
+	// meson's "13/300 suite / x  SKIP  0.01s", TAP's "ok 3 # SKIP …", or exit
+	// code 77, with which a test tells automake and meson that it was skipped.
+	skipLineRE = regexp.MustCompile(strings.Join([]string{
+		`^[\s\[(*-]*(?:SKIP(?:PED)?|[Ss]kip(?:ped)?)(?:[\s:\])]|$)`,
+		`^\s*\d+/\d+ .*\sSKIP\s+\d[\d.]*s\b`,
+		`(?i)^\s*(?:not )?ok\b.*# *SKIP\b`,
+		`(?i)\bexit (?:code|status) 77\b`,
+	}, "|"))
+	// skipReportRE matches the line that heads or closes a list of skipped
+	// tests: "10 skipped test(s), all explained".
+	skipReportRE = regexp.MustCompile(`(?i)\bskipped tests?\b|\btests? skipped\b`)
+	// listItemRE matches a line of such a list: indented or bulleted.
+	listItemRE = regexp.MustCompile(`^(?:\s+|[*-] )\S`)
+)
+
+// showsFailure reports whether a check's text says what failed. The reasons in
+// a list of skipped tests often name an error ("exit code 77", "Error: no
+// display"): they do not count (#267).
+func showsFailure(text string) bool {
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		lines[i] = plainLine(l)
+	}
+	skip := make([]bool, len(lines))
+	for i, l := range lines {
+		// "error: 2 skipped tests without a reason" is a failure itself
+		if !skipReportRE.MatchString(l) || marksCause(l) {
+			continue
+		}
+		for j := i + 1; j < len(lines) && listItemRE.MatchString(lines[j]); j++ {
+			skip[j] = true
+		}
+		for j := i - 1; j >= 0 && listItemRE.MatchString(lines[j]); j-- {
+			skip[j] = true
+		}
+	}
+	for i, l := range lines {
+		if !skip[i] && !skipLineRE.MatchString(l) && marksCause(l) {
+			return true
+		}
+	}
+	return false
+}
+
+// logPrefixRE matches what stripTS drops.
+var logPrefixRE = regexp.MustCompile(`^(?:\[pod/[^\]\s]+\] )?(?:\d{4}-\d\d-\d\dT[\d:.]+Z ?)?`)
+
+// stripTS drops what is put before every line of a log: the timestamp of an
+// Actions job log, the "[pod/<pod>/<container>] " of kubectl logs --prefix.
+func stripTS(l string) string { return l[len(logPrefixRE.FindString(l)):] }
+
 // failureBlocks marks in blk the error blocks build tools print in full:
 // Gradle's "* What went wrong:" through the next "* Try:", and pytest's
 // "short test summary info" through its closing rule. At most 40 lines each.
-var logTimeRE = regexp.MustCompile(`^\d{4}-\d\d-\d\dT[\d:.]+Z ?`)
-
-// stripTS drops the timestamp Actions job logs put before every line.
-func stripTS(l string) string { return logTimeRE.ReplaceAllString(l, "") }
-
 func failureBlocks(lines []string, blk []bool) {
 	for i := 0; i < len(lines); i++ {
 		t := strings.TrimSpace(stripTS(lines[i]))
@@ -463,7 +566,8 @@ func failureBlocks(lines []string, blk []bool) {
 // tools' error blocks (Gradle "What went wrong", pytest short summary), the
 // lines matching failure markers with two lines of context each (merged,
 // deduplicated), then a shorter tail. Build tools print long cleanups after
-// the failure, so the tail alone often misses the cause.
+// the failure, so the tail alone often misses the cause. Without any of these
+// lines the tail gets the whole budget.
 func failureExcerpt(log string, budget int) string {
 	if len(log) <= budget {
 		return log
@@ -475,7 +579,7 @@ func failureExcerpt(log string, budget int) string {
 	blk := make([]bool, len(lines))
 	failureBlocks(lines, blk)
 	for i, l := range lines {
-		if failureMarkRE.MatchString(stripTS(l)) {
+		if marksFailure(l) {
 			for j := max(0, i-2); j <= min(len(lines)-1, i+2); j++ {
 				keep[j] = true
 			}
@@ -533,7 +637,7 @@ func failureExcerpt(log string, budget int) string {
 		b.WriteString(l + "\n")
 	}
 	if b.Len() == 0 {
-		return tl
+		return tail(log, max(0, budget-len("…")))
 	}
 	return b.String() + "…\n" + strings.TrimPrefix(tl, "…")
 }

@@ -254,6 +254,10 @@ func (p *Plumber) Digest(since time.Time) string {
 	stores := append([]string{filepath.Join(p.cfg.DataDir, "hive.db")}, p.cfg.Plumber.Stores...)
 	var stuck, parked []string
 	for _, path := range stores {
+		if _, err := os.Stat(path); err != nil {
+			log.Printf("plumber: a store is not readable, its items are not looked at: %v", err)
+			continue
+		}
 		db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(5000)")
 		if err != nil {
 			continue

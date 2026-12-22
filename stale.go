@@ -73,7 +73,7 @@ func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
 // than leftInFlight carried-on PRs are open there and the repo is under its
 // PR cap.
 func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[int]*PRState) {
-	if len(ours) >= g.cfg.openPRCap(repo) {
+	if len(ours) >= g.openPRCap(repo) {
 		return
 	}
 	busy, err := g.store.Beads("repo = ? AND author_agent LIKE 'adopted:%' AND stage IN (?, ?, ?)", repo, StPROpen, StFixing, StMergeReady)
@@ -120,7 +120,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 		ours[issue] = np // this tick's pipeline sees the continuation, not a vanished PR
 		_ = g.forge.AddLabel(ctx, "", repo, issue, g.cfg.Labels.Actionable)
 		b.PR, b.HeadSHA, b.AuthorAgent, b.Stage = np.Number, np.Head.SHA, "adopted:"+p.User.Login, StPROpen
-		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA = 0, false, "", "", ""
+		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA, b.MalformedNoChange = 0, false, "", "", "", 0
 		if err := g.store.Save(b); err != nil {
 			log.Printf("%s: save: %v", b.ID, err)
 		}

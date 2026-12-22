@@ -188,3 +188,75 @@ func TestReEscalationAfterAnAnswerDoesNotPingAgain(t *testing.T) {
 		t.Fatalf("new mentions: %d, was %d", m, mentions)
 	}
 }
+
+// Nobody at the desk: an item parked for an operator is ruled on again after a
+// day, then after two, without a new comment. The owner's items stay put.
+func TestUnansweredOperatorItemIsRuledOnAgain(t *testing.T) {
+	setup := func(t *testing.T, label func(*Config) string) (*rig, func() int, func(time.Duration)) {
+		r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", `DECISION_JSON={"decision":"ESCALATE","rationale":"The runner is still offline."}`))
+		r.a.cfg.Governor.Maintainer = "boss"
+		l := label(r.a.cfg)
+		r.fk.issues[7] = &Issue{Number: 7, Title: "Run it", Body: "x", Labels: []Label{{"hive/actionable"}, {l}}}
+		b, err := r.a.store.Ensure("o/r", 7, "Run it", "u")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Stage, b.Escalated, b.Decisions, b.LastError = StNeedsHuman, true, r.a.cfg.Governor.MaxDecisions, "the decider escalated: the runner is offline"
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		rulings := func() (n int) {
+			if err := r.a.store.db.QueryRow(`SELECT count(*) FROM runs WHERE role = 'decider'`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		age := func(d time.Duration) { // since it was parked, and since the last retry
+			at := time.Now().Add(-d).Unix()
+			r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, at)
+			r.a.store.db.Exec(`UPDATE comment_marks SET at = ? WHERE marker = ?`, at, operatorRetryMark)
+		}
+		return r, rulings, age
+	}
+	t.Run("operator", func(t *testing.T) {
+		r, rulings, age := setup(t, func(c *Config) string { return c.Labels.Operator })
+		for _, s := range []struct {
+			age  time.Duration
+			want int
+		}{{23 * time.Hour, 0}, {25 * time.Hour, 1}, {47 * time.Hour, 1}, {49 * time.Hour, 2}} {
+			age(s.age)
+			r.clearBackoff(t)
+			r.tick(t)
+			r.tick(t) // a second tick must not rule once more
+			if n := rulings(); n != s.want {
+				t.Fatalf("after %s: %d rulings, want %d", s.age, n, s.want)
+			}
+			if b := r.bead(t, 7); !b.Escalated || b.Stage != StNeedsHuman {
+				t.Fatalf("after %s: not parked: %+v", s.age, b)
+			}
+		}
+		if n := strings.Count(comments(r, 7), escalationMarker); n > 1 {
+			t.Fatalf("%d escalation comments:\n%s", n, comments(r, 7))
+		}
+	})
+	t.Run("the ruling did not come through", func(t *testing.T) {
+		r, rulings, _ := setup(t, func(c *Config) string { return c.Labels.Operator })
+		b := r.bead(t, 7)
+		b.DecideWhy = unansweredWhy + "; the decider hit a usage limit"
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.tick(t)
+		if n := rulings(); n != 1 {
+			t.Fatalf("%d rulings, want 1", n)
+		}
+	})
+	t.Run("owner", func(t *testing.T) {
+		r, rulings, age := setup(t, func(c *Config) string { return c.Labels.NeedsHuman })
+		age(30 * 24 * time.Hour)
+		r.tick(t)
+		if n := rulings(); n != 0 {
+			t.Fatalf("the owner's item was ruled on %d times", n)
+		}
+	})
+}

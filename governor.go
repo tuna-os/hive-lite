@@ -30,6 +30,11 @@ type Governor struct {
 	mu   sync.Mutex
 	jobs map[string]*Job // bead id -> running job
 
+	tune      *tuner   // nil unless [tune] is on; used only by Tick
+	tuneCI    *ciTuner // nil unless [tune].open_prs is on
+	tuned     int      // the tuner's limit on agents at once (under mu)
+	unslotted int      // items this tick that found every slot taken (under mu)
+
 	triedLeft map[string]bool // left PRs already tried this start (stale.go)
 
 	lastTick, tickTook time.Time
@@ -46,8 +51,21 @@ type Job struct {
 }
 
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
-	return &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
-		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}}
+	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
+		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{},
+		tune: newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
+	if g.tune != nil {
+		g.tuned = g.tune.limit
+	}
+	return g
+}
+
+// maxParallel is how many agents may run at once now. The caller holds mu.
+func (g *Governor) maxParallel() int {
+	if g.tune != nil {
+		return g.tuned
+	}
+	return g.cfg.Governor.MaxParallel
 }
 
 func (g *Governor) Loop(ctx context.Context) {
@@ -128,6 +146,9 @@ func (g *Governor) Tick(ctx context.Context) {
 	rank(cands, since)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
 	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
+	g.mu.Lock()
+	g.unslotted = 0
+	g.mu.Unlock()
 	dispatched := 0
 	for _, c := range cands {
 		if overBudget {
@@ -136,6 +157,18 @@ func (g *Governor) Tick(ctx context.Context) {
 		if g.dispatch(ctx, c, cands...) {
 			dispatched++
 		}
+	}
+	if g.tuneCI != nil {
+		g.tuneCI.run(ctx, g.forge, time.Now())
+	}
+	if g.tune != nil {
+		g.mu.Lock()
+		running, waiting := len(g.jobs), g.unslotted
+		g.mu.Unlock()
+		g.tune.tick(time.Now(), running, waiting)
+		g.mu.Lock()
+		g.tuned = g.tune.limit
+		g.mu.Unlock()
 	}
 	g.mergeGate(ctx)
 	g.mu.Lock()
@@ -217,8 +250,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		}
 	}
 	load := "idle"
+	g.tuneCI.used(repo, len(prs)-parked-sleeping)
 	switch {
-	case len(prs)-parked-sleeping >= g.cfg.openPRCap(repo):
+	case len(prs)-parked-sleeping >= g.openPRCap(repo):
 		load = "drain"
 	case len(prs) > 0:
 		load = "busy"
@@ -339,7 +373,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		if p.Merged {
-			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
+			b.Stage, b.WaitUntil, b.WaitThen, b.ConflictRounds = StMerged, 0, "", 0
 		} else if p.State == "closed" || p.Head.SHA == "" {
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
 		}
@@ -351,6 +385,12 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 // step derives one bead's stage from the forge and its own record.
 func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
 	gc := g.cfg.Governor
+	// Before all else, so that a parked PR and one whose RUN is the E2E run get
+	// their line too. Only the wait that comes with it moves the item.
+	proof := g.e2eProof(ctx, b, pr)
+	if proof == proofAdded {
+		return candidate{}, false
+	}
 	if b.Plumb != "" {
 		return g.followRun(ctx, b, is, pr) // a RUN in flight: nothing else moves it
 	}
@@ -413,13 +453,28 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// its stage, so without a fresh start a re-escalation would
 			// find the same comment "after it was queued" and loop.
 			_ = g.store.RestartStage(b.ID)
-			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, 0, 0, 0
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
+			g.store.ForgetConflicts(b.ID)
 			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
+			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			if g.deciderOn() {
 				return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 			}
 			needsHuman = false
+		} else if strings.HasPrefix(b.DecideWhy, unansweredWhy) && g.deciderOn() {
+			// The retry below did not get its ruling yet (a usage limit, a restart).
+			if time.Now().Unix() < b.BackoffUntil {
+				return candidate{}, false
+			}
+			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+		} else if g.operatorRetryDue(b, is) {
+			// No operator came: the decider rules again on today's state. The
+			// label stays until it does, and escalating again adds no comment.
+			b.DecideWhy = unansweredWhy + "; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act. The earlier reason:\n" + trunc(b.LastError, 3000)
+			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0, 0
+			g.store.ForgetConflicts(b.ID)
+			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 		} else if pr != nil && quorumParked(b.LastError) && g.unparkForQuorum(ctx, b, is, pr) {
 			needsHuman = false
 		} else if !gateParked(b.LastError) || pr == nil {
@@ -448,7 +503,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			return g.park(ctx, b, is, pr, why)
 		}
 	}
-	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) {
+	// A person who takes the label off an item at the conflict cap starts it
+	// again (below) with a new round budget, which a ruling cannot give it.
+	capRetry := b.Escalated && !needsHuman && strings.Contains(b.LastError, parkConflictCap)
+	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) && !capRetry {
 		// parked for a human before the decider existed (or by an older
 		// build): the decider takes it now
 		b.DecideWhy = "it was parked for a human: " + b.LastError
@@ -469,7 +527,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
-				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed = 0, false, "", 0, 0, "", 0
+				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
 				b.Stage, needsHuman = StPROpen, false
 				g.status(ctx, "", b, fmt.Sprintf(
 					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why), "")
@@ -479,7 +537,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
-		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed = 0, false, "", 0, 0, 0
+		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0, 0
+		b.MergedOpenRounds = 0 // a person said go on: a multi-part issue gets its phases again
+		g.store.ForgetConflicts(b.ID)
 		b.Direction, b.DirectionPending = "", false
 		if assigned(is, g.cfg.Governor.Maintainer) {
 			g.queue(ctx, b, "", false)
@@ -543,6 +603,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// GitHub closed the issue: done, not "start over"
 			if p, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil && p.Merged {
 				b.Stage = StMerged
+
+				b.ConflictRounds = 0
 				return candidate{}, false
 			}
 		}
@@ -550,12 +612,13 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.Stage = StActionable // PR gone (closed/deleted branch): start over
 			b.PR, b.HeadSHA = 0, ""
 		}
-		// "No change" is the agent saying it does not know what is wanted or
-		// thinks it cannot be done: a ruling helps; a blind retry rarely does.
+		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
+		// "No change" normally needs a ruling, but a PR-description-shaped
+		// response gets one bounded retry before it can reach the decider.
 		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
 			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports the issue is already satisfied on the default branch and made no change: "+b.LastError)
 		}
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
 			if b.Direction != "" {
 				// already ruled on, and the worker still has nothing to do: a
 				// further ruling would only loop; only a person can go on
@@ -566,7 +629,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				return g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError)
 			}
 		}
-		if b.Retries >= gc.MaxRetries {
+		if b.Retries >= gc.MaxRetries && !malformedReport {
 			return g.park(ctx, b, is, pr, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError)
 		}
 		if load == "drain" {
@@ -579,10 +642,13 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if g.roles.headLags(b.ID, pr.Head.SHA) {
 		return candidate{}, false // GitHub has not caught up with our push yet
 	}
+	if g.contrib != nil && g.store.ConflictPushed(b.ID, pr.Number, pr.Head.SHA) {
+		b.ConflictRounds++
+	}
 	if pr.Head.SHA != b.HeadSHA {
 		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
 		if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
-			b.LastError = "" // an earlier no-change or review failure does not carry over to a new head
+			b.LastError, b.MalformedNoChange = "", 0 // an earlier no-change or review failure does not carry over to a new head
 		}
 	}
 	if b.Stage == StActionable || b.Stage == StClaimed {
@@ -592,19 +658,44 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false // in the merge queue at this head: GitHub merges it
 	}
 	fix := func(fb *Feedback) (candidate, bool) {
-		// A fix round that changed nothing says why: the decider rules on
-		// that instead of the worker being re-dispatched blindly.
-		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
-			return g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
+		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
+		directed := ""
+		if b.DirectionPending {
+			directed = directedNoChangeWhy(pr.Head.SHA) // Decide refuses another DIRECT at this head
 		}
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() {
-			why := fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
+		// A fix round that changed nothing says why: the decider rules on
+		// that instead of the worker being re-dispatched blindly. PR-body-
+		// shaped reports are the exception: they get one bounded retry.
+		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
+			return g.park(ctx, b, is, pr, alreadyDoneWhy+directed+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
+		}
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
+			why := directed + fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
 			return g.park(ctx, b, is, pr, why)
 		}
-		if b.Retries >= gc.MaxRetries {
+		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
+			// No ruling clears this cap, so none is spent on it: MERGE and
+			// DIRECT both came straight back here (tuna-desktop#2034).
+			g.escalate(ctx, b, fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(pr.Head.SHA)))
+			return candidate{}, false
+		}
+		if fb.Why == "conflict" && g.contrib != nil {
+			// the author's rounds that pushed nothing: ConflictRounds has none of them
+			if n := g.store.ConflictUnpushed(b.ID, pr.Number, pr.Head.SHA); n >= gc.MaxRetries {
+				return g.park(ctx, b, is, pr, fmt.Sprintf("%d conflict rounds went to the PR's author and ended without a push: the PR still conflicts with its base (last head %s)", n, short(pr.Head.SHA)))
+			}
+		}
+		maxTries := gc.MaxRetries
+		if fb.Why == "conflict" {
+			// ConflictRounds caps these: used-up fix rounds must not stop one,
+			// or the last fix is never reviewed. Retries still holds the rounds
+			// an outage stopped or that had nothing to merge, so it stays a bound.
+			maxTries *= 2
+		}
+		if b.Retries >= maxTries && !malformedReport {
 			why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
@@ -616,6 +707,14 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		b.Stage = StFixing
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
+	}
+	conflictRound := func(why string) (candidate, bool) {
+		log.Printf("%s: PR #%d conflicts with its base%s: conflict round", b.ID, pr.Number, why)
+		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
+			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
+		}
+		g.markConflict(b, pr.Head.SHA)
+		return fix(&Feedback{Why: "conflict"})
 	}
 	// ciFix hands a worker the checks that fail on the head only. A check that
 	// also fails on the PR's base is not the PR's to fix: that goes to the
@@ -633,7 +732,11 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if len(onBase) > 0 {
 			failed = own
 		}
-		if g.updateStale(ctx, b, pr) {
+		updated, err := g.updateStale(ctx, b, pr)
+		if errors.Is(err, errConflict) {
+			return conflictRound(", so GitHub refused to update its branch")
+		}
+		if updated {
 			return candidate{}, false
 		}
 		return fix(&Feedback{Why: "ci", Checks: failed})
@@ -642,6 +745,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return fix(&Feedback{Why: "conflict"})
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
+		if g.awaitProof(ctx, b, pr, proof) {
+			return candidate{}, false
+		}
 		return ciFix(g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names))
 	}
 	if b.DirectionPending {
@@ -653,14 +759,6 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
 	if err != nil {
 		return candidate{}, false
-	}
-	conflictRound := func(why string) (candidate, bool) {
-		log.Printf("%s: PR #%d conflicts with its base%s: conflict round", b.ID, pr.Number, why)
-		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
-			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
-		}
-		b.LastError = conflictMark(pr.Head.SHA)
-		return fix(&Feedback{Why: "conflict"})
 	}
 	// GitHub runs no pull_request workflows on a PR that conflicts with its
 	// base: nothing reports on the head and CI would read pending forever.
@@ -690,6 +788,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false
 	case "failure":
 		if b.CIHandledSHA != pr.Head.SHA {
+			if g.awaitProof(ctx, b, pr, proof) {
+				return candidate{}, false
+			}
 			// a required check red only because a leg was cancelled needs a
 			// re-run of the failed jobs, once per head, not a fix round
 			if ids := g.forge.CancelledOnly(ctx, b.Repo, ci.Failed); len(ids) > 0 {
@@ -747,6 +848,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if rerunTried(b, pr.Head.SHA) && !ci.Idle {
 		b.Stage = StPROpen
 		return candidate{}, false
+	}
+	if awaitsProof(b, pr.Head.SHA) {
+		if g.awaitProof(ctx, b, pr, proof) {
+			return candidate{}, false
+		}
+		b.LastError = "" // the wait is over: the merge gate looks again
 	}
 	b.Stage = StMergeReady
 	return candidate{}, false
@@ -830,7 +937,9 @@ func evidenceRejections(lastErr string) int {
 }
 
 // evidenceRejected: the ruling failed only because its evidence did not
-// check out, or GitHub refused the re-run it asked for (not an outage, not a bad ruling of another kind).
+// check out, GitHub refused the re-run it asked for, it was a DIRECT the
+// worker already had nothing to do under, or a RUN that waits on a PR's head
+// for a run nothing starts (not an outage, not a bad ruling of another kind).
 func evidenceRejected(err error) bool {
 	if errors.Is(err, errInfra) {
 		return false
@@ -839,7 +948,7 @@ func evidenceRejected(err error) bool {
 		return true
 	}
 	m := err.Error()
-	return strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+	return strings.Contains(m, directRefused) || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
 }
 
 func waitRejected(err error) bool {
@@ -1022,26 +1131,28 @@ const branchUpdatedMark = "branch updated onto its base: "
 // 2026-12-21 that let 9 of 42 updates go onto a head that was itself an
 // update (tuna-desktop#2181 got four in a row). None of the 9 fixed CI, and
 // each one hid the worker's "no change" from the decider.
-func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) bool {
+// The error is GitHub's refusal of the update: errConflict means the head
+// needs a conflict round, as a CI fix would leave the conflict in place.
+func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) (bool, error) {
 	if strings.HasPrefix(b.LastError, branchUpdatedMark) || pr.Base.Ref == "" ||
 		pr.Head.Repo == nil || !strings.EqualFold(pr.Head.Repo.FullName, b.Repo) {
-		return false
+		return false, nil
 	}
 	n, err := g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 	if err != nil || n == 0 {
-		return false
+		return false, nil
 	}
 	if done, err := g.forge.UpdatedOnto(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err != nil || done {
-		return false
+		return false, nil
 	}
 	if err := g.forge.UpdateBranch(ctx, b.Repo, pr.Number, pr.Head.SHA); err != nil {
 		log.Printf("%s: PR #%d is %d behind %s; update-branch: %v", b.ID, pr.Number, n, pr.Base.Ref, err)
-		return false
+		return false, err
 	}
 	b.LastError = fmt.Sprintf("%s%d commits of %s merged into %s after CI failed", branchUpdatedMark, n, pr.Base.Ref, short(pr.Head.SHA))
 	b.BackoffUntil = time.Now().Add(time.Minute).Unix() // GitHub makes the new head
 	log.Printf("%s: PR #%d: CI failed %d commits behind %s: updated the branch", b.ID, pr.Number, n, pr.Base.Ref)
-	return true
+	return true, nil
 }
 
 // rerunMark records "the failed jobs of a cancelled CI run were re-run on this
@@ -1050,6 +1161,13 @@ func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) bool {
 func rerunMark(sha string) string { return "rerun@" + sha }
 
 func rerunTried(b *Bead, sha string) bool { return b.CIHandledSHA == rerunMark(sha) }
+
+// markConflict records a conflicting head. Rounds are counted (ConflictRounds)
+// when they were pushed, or when hive-lite's worker ran and failed: a count the
+// merge gate and decider never zero.
+func (g *Governor) markConflict(b *Bead, sha string) {
+	b.LastError = conflictMark(sha)
+}
 
 func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
 
@@ -1142,7 +1260,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	}
 	b.Decisions++
 	rejectedBefore := b.LastError
-	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" {
+	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" && d.Decision != "RUN" && d.Decision != "WAIT_UNTIL" {
+		// (RUN and WAIT_UNTIL give their ruling back below)
 		b.Decisions-- // verifying a worker's "already done" claim uses no ruling unless it sends work back
 	}
 	if evidenceRejections(b.LastError) > 0 {
@@ -1261,12 +1380,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA)
 			} else if errors.Is(err, errConflict) {
-				b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
+				b.Stage = StPROpen
+				g.markConflict(b, pr.Head.SHA)
 			} else if err != nil {
 				b.Stage = StPROpen
 				return fmt.Errorf("merge: %w", err)
 			} else {
 				b.Stage = StMerged
+				b.ConflictRounds = 0
 				log.Printf("%s: decider merged guarded PR #%d on its review quorum", b.ID, pr.Number)
 			}
 			return nil
@@ -1325,7 +1446,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				g.escalate(ctx, b, fmt.Sprintf("%s: the decider ruled MERGE but GitHub still refuses it", errBaseMerged))
 				return nil
 			}
-			b.Stage, b.LastError = StPROpen, conflictMark(pr.Head.SHA)
+			b.Stage = StPROpen
+			g.markConflict(b, pr.Head.SHA)
 			log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, pr.Number)
 			return nil
 		}
@@ -1334,6 +1456,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return fmt.Errorf("merge: %w", err)
 		}
 		b.Stage = StMerged
+
+		b.ConflictRounds = 0
 		log.Printf("%s: decider merged PR #%d", b.ID, pr.Number)
 	case "CLOSE_ISSUE":
 		reason := d.CloseReason
@@ -1402,7 +1526,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		// re-ruling on a person's reply to an escalation and escalating
 		// again continues that escalation: no new comment, no new ping
 		// (about 14 items re-pinged in 3 minutes on 2026-12-20)
-		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy)
+		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
 		b.DecideWhy = ""
 		wasEscalated := b.Escalated
 		g.escalateWith(ctx, b, d.who(), "the decider escalated: "+d.Rationale, formatFollowUps(filed), continuing)
@@ -1412,7 +1536,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	default: // DIRECT
 		statusBody = body
 		unpark()
-		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError = d.Direction, "", 0, 0, ""
+		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError, b.MalformedNoChange = d.Direction, "", 0, 0, "", 0
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage, b.DirectionPending = StPROpen, true
@@ -1535,6 +1659,43 @@ func escalationLog(who string) string {
 
 // answeredWhy starts the decider's reason when a person replied to an escalation.
 const answeredWhy = "the maintainer answered on the issue after it was escalated"
+
+// unansweredWhy starts the decider's reason when nobody answered in time.
+const unansweredWhy = "no operator answered the escalation"
+
+// operatorRetryMark remembers how often an unanswered item was ruled on again.
+const operatorRetryMark = "operator-retry"
+
+// An item parked for an operator is ruled on again after a day without an
+// answer, then after two, four and at most seven days. Hive-lite must run
+// without anyone at the desk (the maintainer, 2026-12-22), and what blocked an
+// item often clears by itself.
+const (
+	operatorRetryAfter = 24 * time.Hour
+	operatorRetryMax   = 7 * 24 * time.Hour
+)
+
+// operatorRetryDue reports, once per wait, that an operator's item went
+// unanswered long enough. The owner's items wait for the owner, and so does an
+// item that a person parked by hand.
+func (g *Governor) operatorRetryDue(b *Bead, is *Issue) bool {
+	if !g.deciderOn() || g.running(b.ID) || b.LastError == parkedByLabel || b.DecideWhy != "" ||
+		hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) || !hasLabel(is.Labels, g.cfg.Labels.Operator) {
+		return false
+	}
+	m := g.store.CommentMark(b.Repo, b.Issue, operatorRetryMark)
+	n, _ := strconv.Atoi(m.Key)
+	wait := operatorRetryMax
+	if n < 3 {
+		wait = operatorRetryAfter << n
+	}
+	if g.store.InStageFor(b.ID) < wait || time.Since(time.Unix(m.At, 0)) < wait {
+		return false
+	}
+	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{At: time.Now().Unix(), Key: strconv.Itoa(n + 1)})
+	log.Printf("%s: no operator answered in %s: the decider rules again", b.ID, wait)
+	return true
+}
 
 const (
 	statusMarker     = "<!-- hive-lite:status -->"
@@ -1782,7 +1943,10 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		return false // it went into another candidate's PR this tick
 	}
 	g.mu.Lock()
-	if len(g.jobs) >= g.cfg.Governor.MaxParallel || g.jobs[c.bead.ID] != nil {
+	if full := len(g.jobs) >= g.maxParallel(); full || g.jobs[c.bead.ID] != nil {
+		if full && g.jobs[c.bead.ID] == nil {
+			g.unslotted++
+		}
 		g.mu.Unlock()
 		return false
 	}
@@ -1795,7 +1959,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				n++
 			}
 		}
-		if n >= max(1, g.cfg.Governor.MaxParallel/2) {
+		if n >= max(1, g.maxParallel()/2) {
 			g.mu.Unlock()
 			return false
 		}
@@ -1832,6 +1996,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			err = g.roles.Work(ctx, b, c.issue, c.pr, c.fb)
 		}
 		b.OwnerRole, b.Lease = "", 0
+		if err == nil && c.role == "worker" {
+			b.MalformedNoChange = 0
+		}
 		if err != nil && ctx.Err() != nil {
 			// hive-lite is shutting down (a deploy or restart) and cut the
 			// run short: not the item's fault, so it costs no try or ruling.
@@ -1928,15 +2095,22 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			if c.role == "reviewer" {
 				b.LastError = fmt.Sprintf("%s%d): %s", reviewFailMark, prevFails+1, err.Error())
 			}
-			b.Retries++
+			tries := &b.Retries
+			if c.role == "worker" && c.fb != nil && c.fb.Why == "conflict" && !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
+				tries = &b.ConflictRounds // it ran and failed; publish counts the pushed ones
+			}
+			*tries++
 			// exponential backoff: 1, 2, 4 … minutes
-			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(b.Retries-1, 6)) * time.Minute).Unix()
+			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(*tries-1, 6)) * time.Minute).Unix()
 			if b.Stage == StClaimed {
 				b.Stage = StActionable
 			} else if c.role == "reviewer" {
 				b.Stage = prevStage
 			}
 			log.Printf("%s: %s failed: %v", b.ID, c.kind(), err)
+			if c.role == "worker" {
+				g.countMalformed(ctx, b, c.kind(), err)
+			}
 		}
 		if err := g.store.Save(b); err != nil {
 			log.Printf("%s: save: %v", b.ID, err)
@@ -1947,6 +2121,27 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		g.Poke()
 	}()
 	return true
+}
+
+// countMalformed moves b.MalformedNoChange on after a worker run that failed
+// and counted as a try. Every such run leaves the "retry owed" state, so a
+// malformed report buys at most one run past max_retries.
+func (g *Governor) countMalformed(ctx context.Context, b *Bead, kind string, err error) {
+	switch {
+	case errors.Is(err, errMalformedNoChange) && b.MalformedNoChange == 0:
+		b.MalformedNoChange = 1
+	case errors.Is(err, errMalformedNoChange):
+		b.MalformedNoChange = 2
+		who := "worker"
+		if kind == "fix" {
+			who = "fix worker"
+		}
+		g.escalate(ctx, b, "the "+who+" returned a malformed no-change report after its one retry: "+b.LastError)
+	case errors.Is(err, errNoChange):
+		b.MalformedNoChange = 0 // blocked or already done: the decider takes it as usual
+	case b.MalformedNoChange == 1:
+		b.MalformedNoChange = 2 // a crash or timeout uses the retry up
+	}
 }
 
 // mergeGate merges at most one PR per repo per tick (spec §7.4).
@@ -2015,7 +2210,11 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if err != nil {
 				continue
 			}
-			if ci.HeadState == "failure" {
+			headState := ci.HeadState
+			if ci.State == "success" && g.cfg.requiredChecksOnly(repo) {
+				headState = "success" // the repo's other checks are advisory
+			}
+			if headState == "failure" {
 				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
 				if len(names) > 0 {
 					if g.handleRefusedCheckNames(ctx, b, p, names) {
@@ -2024,10 +2223,11 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					}
 					b.Stage, b.LastError, b.BackoffUntil = StPROpen, refusedCIMark(p.Head.SHA, names), 0
 					_ = g.store.Save(b)
+					continue
 				}
-				continue
+				headState = "success" // the base branch fails the same checks
 			}
-			if ci.State != "success" || ci.HeadState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
+			if ci.State != "success" || headState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
 			}
 			if hasLabel(p.Labels, "needs-e2e") || hasLabel(p.Labels, "e2e-proof-required") {
@@ -2062,7 +2262,8 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				if !strings.HasPrefix(b.LastError, errBaseMerged) {
 					b.Retries = 0
 				}
-				b.Stage, b.LastError, b.BackoffUntil = StPROpen, conflictMark(p.Head.SHA), 0
+				b.Stage, b.BackoffUntil = StPROpen, 0
+				g.markConflict(b, p.Head.SHA)
 			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
 				// handled (re-run, wait, decider park, or CI fix round)
 			} else if err != nil {
@@ -2075,6 +2276,8 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			} else {
 				log.Printf("%s: merged PR #%d", b.ID, b.PR)
 				b.Stage = StMerged
+
+				b.ConflictRounds = 0
 			}
 			_ = g.store.Save(b)
 			break // one merge per repo per tick
@@ -2350,7 +2553,8 @@ func (g *Governor) handleRefusedCheckNames(ctx context.Context, b *Bead, p *PRSt
 		g.park(ctx, b, nil, p, alreadyDoneWhy+"the worker reports this PR's head already fixes the failing CI and made no change: "+b.LastError)
 		return true
 	}
-	if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+	// a malformed report owed its corrective retry goes to a CI fix round below, not to a ruling
+	if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && b.MalformedNoChange != 1 && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 		b.BackoffUntil = 0
 		g.park(ctx, b, nil, p, "the fix round made no change (last feedback: ci): "+b.LastError)
 		return true
@@ -2404,6 +2608,10 @@ const parkNoCI = "the reviewer approved, but the repo reports no CI on this PR"
 
 // gateRecheck is how often a PR parked at the merge gate is checked again.
 var gateRecheck = 10 * time.Minute
+
+// parkConflictCap follows the round count in the reason for parking a PR that
+// used up its conflict rounds.
+const parkConflictCap = "conflict rounds did not converge"
 
 // parkNoRequired starts the reason for parking a PR whose required check
 // never reports.
@@ -2566,7 +2774,29 @@ func rank(cands []candidate, since map[string]int64) {
 // says so (already_done). That is a claim to verify, not a stuck worker.
 const (
 	alreadyDoneMark = "the agent reports the change is already present"
-	alreadyDoneWhy  = "WORKER CLAIM TO VERIFY (not evidence): verify it in the code at the PR head or the default branch, then CLOSE_ISSUE (no PR) or MERGE (green CI and review at the head), or DIRECT if the claim is wrong. "
+	alreadyDoneWhy  = "WORKER CLAIM TO VERIFY (not evidence): verify it in the code at the PR head or the default branch, then CLOSE_ISSUE (no PR), MERGE (green CI and review at the head) or RUN (only a red check the diff cannot cause is left: re-run it), or DIRECT if the claim is wrong. "
 )
 
 func alreadyDone(b *Bead) bool { return strings.Contains(b.LastError, alreadyDoneMark) }
+
+// directedNoChangeWhy starts the decider's reason when the worker made no
+// change under the decider's own DIRECT ruling, at this head. Another DIRECT
+// there only buys another round like it (hive-lite#249: 10 such rounds on 5
+// PRs whose one red check needed a re-run).
+func directedNoChangeWhy(sha string) string {
+	return "the worker made no change under the decider's DIRECT ruling (head " + sha + "): "
+}
+
+// directRefused is the error of such a DIRECT. It uses no ruling: the decider
+// is asked again, as after evidence that does not check out.
+const directRefused = "DIRECT refused: the worker already made no change under your last DIRECT ruling at this head"
+
+// refuseDirect: the bead waits for a ruling after a no-change round under a
+// DIRECT ruling, and the head is still the one that round ran on. When GitHub
+// has refused the re-run, a new commit is the way left to start CI: then
+// DIRECT stays open.
+func refuseDirect(b *Bead, pr *PRState) bool {
+	rerunRefused := evidenceRejections(b.LastError) > 0 && strings.Contains(b.LastError, errRerunRefused.Error())
+	return pr != nil && !rerunRefused &&
+		strings.HasPrefix(strings.TrimPrefix(b.DecideWhy, alreadyDoneWhy), directedNoChangeWhy(pr.Head.SHA))
+}

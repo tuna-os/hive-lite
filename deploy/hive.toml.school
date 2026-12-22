@@ -26,6 +26,7 @@ repos = [
   "tuna-os/.github",
   "tuna-os/bluefin-cli",
   "tuna-os/tuna-desktop",
+  "tuna-os/escape-hatch",
 ]
 peer_configs = ["/var/home/james/.config/hive-lite/reef/hive.toml"]
 poll_interval_sec = 120          # opt-in labels: polls are ETag 304s, free
@@ -56,8 +57,8 @@ budget_usd_daily = 25.0
 post_reviews     = "final"
 
 [roles]
-worker   = ["claude"]
-reviewer = ["claude"]
+worker   = ["claude", "copilot-luna"]
+reviewer = ["claude", "copilot-luna"]
 # Rules on the maintainer's behalf wherever work would park for a human
 # (same model as the hive-decider session). A person gets it only after
 # max_decisions rulings, or when the decider itself escalates.
@@ -77,6 +78,36 @@ provider = "anthropic"
 price_in_mtok  = 5.0
 price_out_mtok = 25.0
 
+[agents.copilot-luna]
+backend    = "process"
+family     = "openai"
+cmd        = ["sh", "-c", "exec sh \"$HIVE_LITE_HOME/copilot-agent.sh\""]
+env        = { COPILOT_MODEL = "gpt-6-luna" }
+home_files = ["~/.config/hive-lite/copilot-token:.copilot-token",
+              "~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh"]
+fallback   = true
+
+# Optional Kiro lanes, one per paid Kiro seat, through Kiro's own CLI
+# (docs/kiro-seats.md). Leave commented out until each seat's API key is in
+# its file; then uncomment, and add kiro-seat-1 and kiro-seat-2 to worker and
+# reviewer in [roles].
+#
+# [agents.kiro-seat-1]
+# backend = "process"
+# family = "claude"
+# cmd = ["sh", "-c", "exec sh \"$HIVE_LITE_HOME/kiro-agent.sh\""]
+# env = { KIRO_MODEL = "claude-sonnet-5.5" }
+# max_parallel = 1
+# home_files = ["~/.config/hive-lite/kiro-seat-1:.kiro-seat", "~/.local/share/hive-lite/kiro-agent.sh:kiro-agent.sh"]
+#
+# [agents.kiro-seat-2]
+# backend = "process"
+# family = "claude"
+# cmd = ["sh", "-c", "exec sh \"$HIVE_LITE_HOME/kiro-agent.sh\""]
+# env = { KIRO_MODEL = "claude-sonnet-5.5" }
+# max_parallel = 1
+# home_files = ["~/.config/hive-lite/kiro-seat-2:.kiro-seat", "~/.local/share/hive-lite/kiro-agent.sh:kiro-agent.sh"]
+
 [providers.anthropic]
 upstream = "https://api.anthropic.com"
 key_env  = "CLAUDE_CODE_OAUTH_TOKEN"   # the hives' existing token; daemon memory only
@@ -84,7 +115,7 @@ auth     = "anthropic-oauth"
 
 [sandbox]
 engine  = "podman"
-image   = "localhost/hive-lite-runner:poc"
+image   = "ghcr.io/tuna-os/hive-lite-runner@sha256:2d027d07a85b9172dd152924355ed2c3626656c4e4a4615ebcad2776d96502c8"   # deploy/IMAGES.md
 network = "pasta:--map-host-loopback,169.254.1.2"
 memory_mb = 4096
 cpus      = 2   # tuna-os/hive#378: a session never takes more than 2 cores
@@ -97,3 +128,11 @@ listen = "127.0.0.1:3108"
 enabled   = false
 listen    = "100.64.0.10:3111"   # karnataka's tailnet address; Spindle's proxy forwards school.tunaos.org/contribute here
 hive_name = "school"
+
+# Off until the E2E workflow's file name is confirmed in escape-hatch. Its gate must also
+# run on pull_request type `edited`, and the App needs to read Actions there.
+# [e2e_proof."tuna-os/escape-hatch"]
+# check    = "e2e-proof-gate"
+# workflow = "<E2E workflow file name in escape-hatch>"
+# prefix   = "E2E proof:"
+# dispatch = false

@@ -6,6 +6,9 @@ name: CI
 # race suite queued behind image builds and reached its 25-minute timeout.
 on:
   pull_request:
+  # The merge queue tests a PR on top of main and the PRs ahead of it: #261 and
+  # #263 each passed alone and broke the build together (2026-12-22).
+  merge_group:
   push:
     branches: [main]
   workflow_dispatch:

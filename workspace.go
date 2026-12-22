@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -129,6 +131,29 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	return w, err
 }
 
+// CheckoutCommit is Checkout of one commit by its full SHA, on a branch or
+// not: a commit no branch holds is fetched by name.
+func (g *Git) CheckoutCommit(ctx context.Context, repo, sha, name string) (*Worktree, error) {
+	mirror, err := g.mirror(ctx, repo)
+	if err != nil {
+		return nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
+	}
+	if _, err := g.run(ctx, mirror, "cat-file", "-e", sha+"^{commit}"); err != nil {
+		if _, err := g.run(ctx, mirror, "fetch", g.remote(repo), sha); err != nil {
+			return nil, fmt.Errorf("commit %s is not in %s: %w", sha, repo, err)
+		}
+	}
+	w, err := g.Checkout(ctx, repo, sha, name)
+	if err != nil {
+		return nil, err
+	}
+	if w.Base != sha { // the SHA of a tag, say
+		w.Remove()
+		return nil, fmt.Errorf("%s in %s is not a commit (it leads to %s)", sha, repo, w.Base)
+	}
+	return w, nil
+}
+
 // PRRef names a ref to check out a PR's head: its branch, or for a PR from
 // a fork (a contributor's) GitHub's refs/pull/N/head, fetched into the
 // mirror outside refs/heads so the mirror's prune leaves it alone.
@@ -186,6 +211,7 @@ func (w *Worktree) Reset(ctx context.Context) {
 	_, _ = w.g.run(ctx, w.Dir, "clean", "-qfdx")
 	if w.mergeParent != "" { // the next agent starts from the same half-done merge
 		_, _ = w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
+		w.mergeWords(ctx)
 	}
 }
 
@@ -317,15 +343,84 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	}
 	w.mergeParent = tip
 	_, mergeErr := w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
+	resolved := w.mergeWords(ctx)
 	out, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U")
 	if err != nil {
 		return nil, err
 	}
 	w.Conflicts = strings.Fields(out)
-	if mergeErr != nil && len(w.Conflicts) == 0 {
+	if mergeErr != nil && len(w.Conflicts) == 0 && resolved == 0 {
 		return nil, fmt.Errorf("merge %s: %w", branch, mergeErr)
 	}
 	return w.Conflicts, nil
+}
+
+// mergeWords retries each conflicted Markdown file word by word and stages the
+// ones that then merge cleanly. Git merges by line, and a table row is one
+// line: two PRs that add evidence to the same row of tuna-desktop's parity
+// ledger always conflicted, though they changed different sentences. Where
+// both sides changed the same words, the file keeps its conflict.
+func (w *Worktree) mergeWords(ctx context.Context) (resolved int) {
+	out, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U")
+	if err != nil {
+		return 0
+	}
+	for _, f := range strings.Fields(out) {
+		if strings.HasSuffix(f, ".md") && w.mergeFileWords(ctx, f) {
+			resolved++
+		}
+	}
+	return resolved
+}
+
+func (w *Worktree) mergeFileWords(ctx context.Context, file string) bool {
+	tmp, err := os.MkdirTemp("", "hive-lite-words-")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(tmp)
+	var sides []string // ours, base, theirs
+	for _, stage := range []string{"2", "1", "3"} {
+		text, err := w.g.run(ctx, w.Dir, "show", ":"+stage+":"+file)
+		if err != nil || strings.Contains(text, wordsEOL) {
+			return false // a side added or deleted the file
+		}
+		p := filepath.Join(tmp, stage)
+		if err := os.WriteFile(p, []byte(splitWords(text)), 0o600); err != nil {
+			return false
+		}
+		sides = append(sides, p)
+	}
+	// exits with the number of conflicts, and writes the result to ours
+	if _, err := w.g.run(ctx, tmp, append([]string{"merge-file", "-q"}, sides...)...); err != nil {
+		return false
+	}
+	merged, err := os.ReadFile(sides[0])
+	if err != nil {
+		return false
+	}
+	path := filepath.Join(w.Dir, file)
+	if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	if err := os.WriteFile(path, []byte(joinWords(string(merged))), 0o644); err != nil {
+		return false
+	}
+	_, err = w.g.run(ctx, w.Dir, "add", "--", file)
+	return err == nil
+}
+
+// wordsEOL stands for a line's end in a file split into one word per line.
+const wordsEOL = "\x01"
+
+func splitWords(s string) string {
+	s = strings.ReplaceAll(s, "\n", " "+wordsEOL+" ")
+	return strings.ReplaceAll(s, " ", "\n") + "\n"
+}
+
+func joinWords(s string) string {
+	s = strings.ReplaceAll(strings.TrimSuffix(s, "\n"), "\n", " ")
+	return strings.ReplaceAll(s, " "+wordsEOL+" ", "\n")
 }
 
 // conflictMarkers lists the given files that still hold conflict markers.
@@ -456,6 +551,57 @@ func (w *Worktree) Head(ctx context.Context) string {
 	return strings.TrimSpace(s)
 }
 
+// state is the worktree's commit and a hash of the path, mode and content of
+// everything in it, .crux (hive-lite's prompt files) aside. Two equal states:
+// nothing changed. It does not ask git status, which trusts the index and the
+// config: an agent on engine local can write both, and so hide an edit.
+func (w *Worktree) state(ctx context.Context) (string, error) {
+	h := sha256.New()
+	err := filepath.WalkDir(w.Dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		if p == filepath.Join(w.Dir, ".crux") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(w.Dir, p)
+		if err != nil {
+			return err
+		}
+		var content string
+		switch {
+		case fi.Mode()&fs.ModeSymlink != 0:
+			content, err = os.Readlink(p)
+		case fi.Mode().IsRegular(): // opening a pipe would wait for a writer
+			content, err = fileHash(p)
+		}
+		fmt.Fprintf(h, "%q %v %q\n", rel, fi.Mode(), content)
+		return err
+	})
+	return fmt.Sprintf("%s %x", w.Head(ctx), h.Sum(nil)), err
+}
+
+func fileHash(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	return fmt.Sprintf("%x", h.Sum(nil)), err
+}
+
 // stage adds the agent's change. An agent's own state (pip --user under
 // .local, muse's session store, tool caches) is never part of it: files new
 // to the repo there are dropped, while a change to what the repo already
@@ -495,6 +641,34 @@ func (w *Worktree) stage(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// makeReadOnly takes the write bits off everything in dir but .crux, where
+// the prompt and answer files go. removeTree still deletes it.
+func makeReadOnly(dir string) error {
+	crux := filepath.Join(dir, ".crux")
+	if err := os.Mkdir(crux, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == crux {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil // chmod would follow it out of the tree
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return os.Chmod(p, fi.Mode().Perm()&^0o222)
+	})
 }
 
 // removeTree deletes dir even when a tool left read-only directories in it

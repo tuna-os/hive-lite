@@ -17,6 +17,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -37,6 +38,12 @@ const usage = `hive-lite — deterministic AI software factory
   hive-lite hold    <owner/repo#N>   add the hold label to an issue or PR
   hive-lite release <owner/repo#N>   remove it
   hive-lite audit  [-tail 50]        proxy and forge-write audit log
+  hive-lite tune   [-config hive.toml]  what each limit on agents at once got done
+  hive-lite footprint [-config hive.toml]  memory and CPU of agent runs, by day and agent
+  hive-lite review -repo o/r -sha <commit> -checklist <path> -exclude claude,gemini
+                                     independent security review of a commit; JSON on stdout
+  hive-lite review-file -report <review.json> -gate <issue> -private-from low|medium|high|critical
+                                     file a saved review's findings; blocking ones go to draft advisories
   hive-lite pause  merge|close|all [why]  stop that class of write until resume
   hive-lite resume merge|close|all
 `
@@ -52,6 +59,14 @@ func main() {
 	cfgPath := fs.String("config", envDefault("HIVE_LITE_CONFIG", "hive.toml"), "config file")
 	dir := fs.String("dir", ".", "init: target directory")
 	n := fs.Int("tail", 50, "audit: rows")
+	var rq CommitReviewRequest
+	fs.StringVar(&rq.Repo, "repo", "", "review: owner/name")
+	fs.StringVar(&rq.SHA, "sha", "", "review: the full commit SHA")
+	fs.StringVar(&rq.Checklist, "checklist", "", "review: the checklist's path in the repository")
+	exclude := fs.String("exclude", "", "review: model families that wrote the code, comma-separated")
+	report := fs.String("report", "", "review-file: the saved report of a review")
+	gate := fs.Int("gate", 0, "review-file: the gate issue's number")
+	bar := fs.String("private-from", "", "review-file: the repository's blocking bar; findings of this severity or more are filed privately")
 	_ = fs.Parse(args)
 	var err error
 	switch cmd {
@@ -65,6 +80,15 @@ func main() {
 		err = cmdHold(*cfgPath, cmd == "hold", fs.Args())
 	case "audit":
 		err = cmdAudit(*cfgPath, *n)
+	case "tune":
+		err = cmdTune(*cfgPath)
+	case "footprint":
+		err = cmdFootprint(*cfgPath)
+	case "review":
+		rq.Exclude = strings.Split(*exclude, ",")
+		err = cmdReview(*cfgPath, rq, os.Stdout)
+	case "review-file":
+		err = cmdReviewFile(*cfgPath, *report, *gate, *bar, os.Stdout)
 	case "pause", "resume":
 		err = cmdPause(*cfgPath, cmd == "pause", fs.Args())
 	case "contributors":
@@ -120,10 +144,15 @@ func open(cfgPath string, withForge bool) (*app, error) {
 	return a, nil
 }
 
-func (a *app) wire() {
+// wireRoles sets up what an agent run needs, and none of the loops.
+func (a *app) wireRoles() {
 	a.proxy = newProxy(a.cfg, a.store)
 	sb := &Sandbox{cfg: a.cfg, proxy: a.proxy}
 	a.roles = &Roles{cfg: a.cfg, store: a.store, forge: a.forge, git: &Git{cfg: a.cfg, gh: a.gh}, sb: sb, cool: a.store.Cooling()}
+}
+
+func (a *app) wire() {
+	a.wireRoles()
 	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
 	a.intake = newIntake(a.cfg, a.store, a.forge, a.roles)
 	if a.contrib = newContributeHub(a.cfg, a.store, a.forge, a.gh, a.roles.git); a.contrib != nil {
@@ -154,7 +183,7 @@ func cmdRun(cfgPath string) error {
 	if a.contrib != nil && a.cfg.Contribute.Listen != "" {
 		m := http.NewServeMux()
 		a.contrib.routes(m)
-		m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
+		a.publicPages(m)
 		servers = append(servers, &http.Server{Addr: a.cfg.Contribute.Listen, Handler: m, ReadHeaderTimeout: 10 * time.Second})
 	}
 	if a.contrib != nil {
@@ -198,14 +227,17 @@ type statusView struct {
 	Intake     map[string]int    `json:"intake,omitempty"`
 	// IntakeRepos: every verdict kept, per repo (the backlog's progress).
 	IntakeRepos map[string]map[string]int `json:"intake_repos,omitempty"`
-	Jobs        []Job                     `json:"jobs"`
-	Beads       []*Bead                   `json:"beads"`
-	Runs        []Run                     `json:"runs"`
-	API         APIStats                  `json:"github_api"`
-	Pipeline    []StageCount              `json:"pipeline"`
-	DoneToday   map[string]int            `json:"done_24h"` // beads that reached merged / closed in the last 24 h
-	Held        map[string]int            `json:"held"`     // open beads of repos not worked now (held or out of the config)
-	Agents      []AgentState              `json:"agents"`
+	// Covered: the open issues parked as covered by a PR (the daemon's only).
+	Covered   *coveredCounts `json:"covered,omitempty"`
+	Jobs      []Job          `json:"jobs"`
+	Beads     []*Bead        `json:"beads"`
+	Runs      []Run          `json:"runs"`
+	API       APIStats       `json:"github_api"`
+	Pipeline  []StageCount   `json:"pipeline"`
+	DoneToday map[string]int `json:"done_24h"` // beads that reached merged / closed in the last 24 h
+	Held      map[string]int `json:"held"`     // open beads of repos not worked now (held or out of the config)
+	Agents    []AgentState   `json:"agents"`
+	Parallel  int            `json:"parallel"` // agents allowed at once now
 }
 
 // stageLabels name the pipeline stages for people.
@@ -286,6 +318,7 @@ func (a *app) status() statusView {
 		a.gov.mu.Lock()
 		v.LastTick, v.TickMS, v.TickErr = a.gov.lastTick, a.gov.tickDur.Milliseconds(), a.gov.tickErr
 		v.Load = map[string]string{}
+		v.Parallel = a.gov.maxParallel()
 		for k, l := range a.gov.load {
 			v.Load[k] = l
 		}
@@ -300,6 +333,9 @@ func (a *app) status() statusView {
 	}
 	v.Intake = a.store.TriageCounts(time.Now().Add(-24 * time.Hour))
 	v.IntakeRepos = a.store.TriageByRepo()
+	if a.intake != nil {
+		v.Covered = a.intake.coveredCounts()
+	}
 	return v
 }
 
@@ -384,6 +420,10 @@ func printStatus(v statusView) {
 			fmt.Printf("  %-32s %s\n", repo, verdictLine(v.IntakeRepos[repo]))
 		}
 	}
+	if c := v.Covered; c != nil {
+		fmt.Printf("covered by a PR: %d issues · %d with a live PR · %d skipped or held · %d with no live PR confirmed\n",
+			c.Total, c.Live, c.Held, c.Unconfirmed)
+	}
 	printPipeline(v.Pipeline, v.DoneToday)
 	for r, n := range v.Held {
 		fmt.Printf("          not counted: %s is held or out of the config (%d open items, frozen)\n", r, n)
@@ -464,6 +504,40 @@ func cmdPause(cfgPath string, pause bool, args []string) error {
 	return a.store.Pause(args[0], why)
 }
 
+// cmdReview does one review-only run in this process (commit_review.go) and
+// prints its report. It may run beside the daemon, which holds the proxy's
+// port, so it serves its own run's model traffic on a free one.
+func cmdReview(cfgPath string, q CommitReviewRequest, out io.Writer) error {
+	a, err := open(cfgPath, true)
+	if err != nil {
+		return err
+	}
+	defer a.store.Close()
+	host, _, err := net.SplitHostPort(a.cfg.Proxy.Listen)
+	if err != nil {
+		return fmt.Errorf("proxy.listen: %w", err)
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return err
+	}
+	a.cfg.Proxy.Listen = ln.Addr().String()
+	a.wireRoles()
+	srv := &http.Server{Handler: a.proxy, ReadHeaderTimeout: 10 * time.Second}
+	defer srv.Close()
+	go func() { _ = srv.Serve(ln) }()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	rep, err := a.roles.ReviewCommit(ctx, q)
+	if rep == nil {
+		return err
+	}
+	// a report that could not be saved is still printed: it was a whole run
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return errors.Join(err, enc.Encode(rep))
+}
+
 func cmdAudit(cfgPath string, n int) error {
 	a, err := open(cfgPath, false)
 	if err != nil {
@@ -501,7 +575,7 @@ func (a *app) routes() http.Handler {
 		_ = json.NewEncoder(w).Encode(a.status())
 	})
 	m.HandleFunc("POST /webhook", a.webhook)
-	m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
+	a.publicPages(m)
 	if a.contrib != nil && a.cfg.Contribute.Listen == "" {
 		a.contrib.routes(m)
 	}
@@ -510,6 +584,13 @@ func (a *app) routes() http.Handler {
 		_ = page.Execute(w, a.status())
 	})
 	return m
+}
+
+// publicPages are the read-only pages on both the status listener and the
+// public contribute listener.
+func (a *app) publicPages(m *http.ServeMux) {
+	m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
+	m.HandleFunc("GET /footprint", a.footprintJSON)
 }
 
 // itemPage shows one item's history from the store: every run, and the full

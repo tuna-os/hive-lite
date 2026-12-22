@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,8 @@ type Forge struct {
 	renamed map[string]bool     // repo -> configured under an old name (Renamed)
 
 	queue queueState // the maintainer's queue (queue.go)
+
+	pacLogged sync.Map // checks whose unreadable cluster log was logged (pac_log.go)
 }
 
 type reqEntry struct {
@@ -147,6 +150,9 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 	reason := "ok"
 	if err != nil {
 		reason = err.Error()
+		if strings.HasSuffix(path, "/security-advisories") {
+			reason = bare(err).Error() // GitHub's answer may quote an undisclosed finding
+		}
 	}
 	f.store.Audit(runID, method, path, repo, "ALLOW", reason)
 	return err
@@ -235,9 +241,15 @@ func (f *Forge) BehindBy(ctx context.Context, repo, base, head string) (int, err
 }
 
 // UpdateBranch merges the PR's base into its head on GitHub, if the head is
-// still sha. GitHub refuses (422) when the merge conflicts.
+// still sha. GitHub refuses (422) when the merge conflicts: errConflict. It
+// also answers 422 when the head moved, which says nothing about a conflict.
 func (f *Forge) UpdateBranch(ctx context.Context, repo string, pr int, sha string) error {
-	return f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, pr), repo, map[string]string{"expected_head_sha": sha}, nil)
+	err := f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, pr), repo, map[string]string{"expected_head_sha": sha}, nil)
+	var he *HTTPError
+	if errors.As(err, &he) && he.Status == 422 && strings.Contains(strings.ToLower(he.Body), "merge conflict") {
+		return fmt.Errorf("%w: %w", errConflict, err)
+	}
+	return err
 }
 
 // UpdatedOnto says whether sha is the merge commit GitHub's update-branch
@@ -561,25 +573,159 @@ func (f *Forge) IssueComments(ctx context.Context, repo string, n int) ([]Commen
 	return cs, err
 }
 
-// CheckLog returns an excerpt of an Actions job log (check run id == job id).
+// CheckLog returns what a failed Actions job (check run id == job id) tells:
+// its annotations (the ::error lines, which can be far from the log's end),
+// then the tail of its log without the trailing post-job cleanup.
 func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
+	return f.CheckLogTail(ctx, repo, c, 12000)
+}
+
+// CheckLogTail is CheckLog with the log tail cut to n bytes.
+func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int) string {
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
 		// Other check apps have no job log to fetch, but may put one in
 		// the check's text: Pipelines-as-Code writes the failing step's
-		// tail there, and its details link is often not reachable.
+		// tail there, and its details link is often not reachable. When
+		// that shows no failure (only a test runner's summary, a list of
+		// skipped tests), the cluster has the full log.
 		t := checkText(c.Output.Text, 12000)
-		if isPaCCheck(c, "", f.cfg.PaC()) && !failureMarkRE.MatchString(t) {
-			if lg := pacClusterLog(ctx, c.Output.Text); lg != "" {
-				return failureExcerpt(lg, 12000)
+		if isPaCCheck(c, "", f.cfg.PaC()) && !showsFailure(t) {
+			lg, err := pacClusterLog(ctx, c.Output.Text)
+			if err != nil {
+				f.pacLogFailed(repo, c, err)
 			}
+			if lg != "" {
+				return failureExcerpt(lg, n)
+			}
+		}
+		if len(t) > n {
+			t = t[len(t)-n:]
 		}
 		return t
 	}
-	s, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, c.ID), 8<<20)
-	if err != nil {
+	return f.JobLog(ctx, repo, c.ID, n)
+}
+
+// JobLog is a job's annotations, failures first, followed by its log, cut
+// before the post-job cleanup steps, which say nothing about a failure. n is
+// the budget in bytes for the annotations and the log together: annotations
+// that do not fit are cut from the end, and a long log is cut to its failure
+// lines plus a tail.
+func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string {
+	type annotation struct {
+		Level   string `json:"annotation_level"`
+		Title   string `json:"title"`
+		Message string `json:"message"`
+		Path    string `json:"path"`
+		Line    int    `json:"start_line"`
+	}
+	var anns []annotation
+	var out strings.Builder
+	if f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/check-runs/%d/annotations?per_page=100", repo, id), nil, &anns) == nil {
+		rank := func(a annotation) int {
+			if a.Level == "failure" {
+				return 0
+			}
+			return 1
+		}
+		slices.SortStableFunc(anns, func(a, b annotation) int { return rank(a) - rank(b) })
+		for _, a := range anns {
+			if a.Level == "notice" {
+				continue
+			}
+			fmt.Fprintf(&out, "[%s] %s", a.Level, trunc(strings.TrimSpace(a.Title+" "+a.Message), 1000))
+			if a.Path != "" && a.Path != ".github" {
+				fmt.Fprintf(&out, " (%s:%d)", a.Path, a.Line)
+			}
+			out.WriteString("\n")
+		}
+	}
+	raw, err := f.gh.Raw(ctx, fmt.Sprintf("/repos/%s/actions/jobs/%d/logs", repo, id), 8<<20)
+	if err != nil && out.Len() == 0 {
 		return ""
 	}
-	return failureExcerpt(s, 12000)
+	return boundedJobLog(out.String(), trimCleanup(raw), n)
+}
+
+func boundedJobLog(annotations, log string, budget int) string {
+	if budget <= 0 {
+		return ""
+	}
+	if annotations == "" {
+		return failureExcerpt(log, budget)
+	}
+
+	const annotationsHeader = "Annotations:\n"
+	const logHeader = "\nLog:\n"
+	fullLog := failureExcerpt(log, budget)
+	full := annotationsHeader + annotations
+	if fullLog != "" {
+		full += logHeader + fullLog
+	}
+	if len(full) <= budget {
+		return full
+	}
+	if fullLog == "" {
+		return full[:budget]
+	}
+
+	annotationBudget := (budget - len(annotationsHeader) - len(logHeader)) / 2
+	if annotationBudget <= 0 {
+		return full[:budget]
+	}
+	annotations = boundedAnnotationText(annotations, annotationBudget)
+	logBudget := budget - len(annotationsHeader) - len(annotations) - len(logHeader)
+	if logBudget <= 0 {
+		return (annotationsHeader + annotations)[:budget]
+	}
+	log = failureExcerpt(log, logBudget)
+	return annotationsHeader + annotations + logHeader + log
+}
+
+func boundedAnnotationText(annotations string, budget int) string {
+	if len(annotations) <= budget {
+		return annotations
+	}
+	const marker = "[annotations truncated]\n"
+	if budget <= len(marker) {
+		return annotations[:budget]
+	}
+	prefix := annotations[:budget-len(marker)]
+	if i := strings.LastIndexByte(prefix, '\n'); i >= 0 {
+		prefix = prefix[:i+1]
+	}
+	if prefix == "" {
+		prefix = annotations[:budget-len(marker)]
+	}
+	return prefix + marker
+}
+
+// postStepRE matches the line that opens a post step's output: "Post job
+// cleanup." or "Post Run <action>", either of them in a log group or not. An
+// action reference has a slash and no space, which build output that only
+// starts with "Post Run" does not.
+var postStepRE = regexp.MustCompile(`^(?:##\[group\])?(?:Post job cleanup\.|Post Run [^\s/]+/\S+)$`)
+
+// trimCleanup drops the post-job steps at the end of a job log, so a tail of
+// it reaches the failing step. The runner prints a header (postStepRE) for
+// every action with a post step, so the cut is at the first one after the last
+// ##[error] line: a build that prints the same words before it fails keeps its
+// error.
+func trimCleanup(log string) string {
+	lines := strings.Split(log, "\n")
+	cut := -1
+	for i, l := range lines {
+		t := strings.TrimSpace(stripTS(l))
+		if strings.HasPrefix(t, "##[error]") {
+			cut = -1
+		} else if cut < 0 && postStepRE.MatchString(t) {
+			cut = i
+		}
+	}
+	if cut >= 0 {
+		return strings.TrimRight(strings.Join(lines[:cut], "\n"), "\n")
+	}
+	return log
 }
 
 var (
@@ -867,7 +1013,7 @@ func (f *Forge) PostReview(ctx context.Context, runID, repo string, pr int, sha,
 // queue's checks pass. Callers treat it as "merging", not as a failure.
 var errQueued = errors.New("in the merge queue")
 
-// errConflict: GitHub refused the merge because the branch conflicts with its
+// errConflict: GitHub refused the merge (or the branch update) because the branch conflicts with its
 // base. Retrying cannot help; a conflict round on the worker can.
 var errConflict = errors.New("the PR has merge conflicts with its base")
 
@@ -1031,8 +1177,13 @@ func (f *Forge) OpenIssues(ctx context.Context, repo string, pages int) ([]Issue
 	return out, nil
 }
 
-// OpenPRCovers says whether an open pull request refers to the issue.
+// OpenPRCovers says whether an open pull request works the issue: a live one
+// (livePRCovers), or, with intake.covered_stale_days below 0, any that refers
+// to it.
 func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, error) {
+	if d := f.cfg.Intake.CoveredStaleDays; d > 0 {
+		return f.livePRCovers(ctx, repo, n, time.Now().AddDate(0, 0, -d))
+	}
 	var ev []struct {
 		Event  string `json:"event"`
 		Source struct {
@@ -1051,6 +1202,147 @@ func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, err
 		}
 	}
 	return false, nil
+}
+
+// livePRCovers says whether a live open PR works the issue: one that closes
+// it, or hive-lite's own PR for it, that does not conflict with its base and
+// has had a commit or a person's comment since cutoff. A PR that only mentions
+// the issue does not count. It only reads.
+func (f *Forge) livePRCovers(ctx context.Context, repo string, n int, cutoff time.Time) (bool, error) {
+	type ref struct {
+		repo string
+		n    int
+	}
+	var refs []ref
+	owner, _, _ := strings.Cut(repo, "/")
+	var own []PRState
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100&head=%s", repo, url.QueryEscape(owner+":"+branchFor(n))), nil, &own); err != nil {
+		return false, err
+	}
+	for _, p := range own {
+		if p.Head.Ref == branchFor(n) && p.Head.Repo != nil && strings.EqualFold(p.Head.Repo.FullName, repo) {
+			refs = append(refs, ref{repo, p.Number})
+		}
+	}
+	type event struct {
+		Event  string `json:"event"`
+		Source struct {
+			Issue *struct {
+				Number      int       `json:"number"`
+				State       string    `json:"state"`
+				Body        string    `json:"body"`
+				PullRequest *struct{} `json:"pull_request"`
+				Repository  struct {
+					FullName string `json:"full_name"`
+				} `json:"repository"`
+			} `json:"issue"`
+		} `json:"source"`
+	}
+	evs, err := allPages[event](ctx, f.gh, fmt.Sprintf("/repos/%s/issues/%d/timeline", repo, n))
+	if err != nil {
+		return false, err
+	}
+	for _, e := range slices.Backward(evs) { // the newest is the likeliest to be live
+		p := e.Source.Issue
+		if e.Event != "cross-referenced" || p == nil || p.PullRequest == nil || p.State != "open" {
+			continue
+		}
+		r := ref{p.Repository.FullName, p.Number}
+		if r.repo == "" || strings.EqualFold(r.repo, repo) {
+			r.repo = repo
+		}
+		if closesIssue(p.Body, r.repo, repo, n) && !slices.Contains(refs, r) {
+			refs = append(refs, r)
+		}
+	}
+	var firstErr error
+	for _, r := range refs {
+		live, err := f.livePR(ctx, r.repo, r.n, cutoff)
+		if live {
+			return true, nil
+		}
+		if err != nil && !isNotFound(err) && firstErr == nil { // not found: a PR in a repo hive-lite cannot read
+			firstErr = err
+		}
+	}
+	return false, firstErr
+}
+
+// livePR: the PR does not conflict with its base, and its head commit or a
+// person's comment or review on it is newer than cutoff.
+func (f *Forge) livePR(ctx context.Context, repo string, n int, cutoff time.Time) (bool, error) {
+	p, err := f.GetPR(ctx, repo, n)
+	if err != nil || p.MergeableState == "dirty" {
+		return false, err
+	}
+	active, err := f.activeSince(ctx, repo, p, cutoff)
+	if active && p.MergeableState == "unknown" {
+		// This read makes GitHub compute it: the caller asks again later.
+		return false, fmt.Errorf("%w: %s#%d: GitHub has not computed yet whether it conflicts", errInfra, repo, n)
+	}
+	return active, err
+}
+
+func (f *Forge) activeSince(ctx context.Context, repo string, p *PRState, cutoff time.Time) (bool, error) {
+	var c struct {
+		Commit struct {
+			Committer struct {
+				Date time.Time `json:"date"`
+			} `json:"committer"`
+		} `json:"commit"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s", repo, p.Head.SHA), nil, &c); err != nil {
+		return false, err
+	}
+	if c.Commit.Committer.Date.After(cutoff) {
+		return true, nil
+	}
+	byPerson := func(u User, body string) bool {
+		return !strings.HasSuffix(u.Login, "[bot]") && !agentSigRE.MatchString(body)
+	}
+	for _, kind := range []string{"issues", "pulls"} { // the conversation, then comments on lines
+		cs, err := allPages[Comment](ctx, f.gh, fmt.Sprintf("/repos/%s/%s/%d/comments", repo, kind, p.Number))
+		if err != nil {
+			return false, err
+		}
+		for _, c := range cs {
+			if c.CreatedAt.After(cutoff) && byPerson(c.User, c.Body) {
+				return true, nil
+			}
+		}
+	}
+	rs, err := allPages[Review](ctx, f.gh, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, p.Number))
+	for _, r := range rs {
+		if r.SubmittedAt.After(cutoff) && byPerson(r.User, r.Body) {
+			return true, nil
+		}
+	}
+	return false, err
+}
+
+// closesIssue: body, of a PR in prRepo, has a closing keyword for repo#n, in
+// any form GitHub links: "#n" (in the same repo), "owner/repo#n" or the URL.
+func closesIssue(body, prRepo, repo string, n int) bool {
+	if prRepo == repo && closingRE(n).MatchString(body) {
+		return true
+	}
+	q := regexp.QuoteMeta(repo)
+	return regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:` + q + `#|https://github\.com/` + q + `/issues/)` + strconv.Itoa(n) + `\b`).MatchString(body)
+}
+
+// allPages reads every page of a list.
+func allPages[T any](ctx context.Context, gh *GH, path string) ([]T, error) {
+	var all []T
+	for page := 1; ; page++ {
+		var pg []T
+		if err := gh.Do(ctx, "GET", fmt.Sprintf("%s?per_page=100&page=%d", path, page), nil, &pg); err != nil {
+			return nil, err
+		}
+		all = append(all, pg...)
+		if len(pg) < 100 {
+			return all, nil
+		}
+	}
 }
 
 func (f *Forge) CreateIssue(ctx context.Context, runID, repo, title, body string, labels []string) (int, error) {

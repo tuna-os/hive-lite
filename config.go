@@ -58,13 +58,18 @@ type Config struct {
 		// 3): a worker on a small issue takes up to that many related small
 		// issues, its own included, into one PR (bundle.go). Off for a repo
 		// that is not listed.
-		BundleMaxRepo  map[string]int `toml:"bundle_max_repo"`
-		MaxQueued      int            `toml:"max_queued"` // per repo: issues admitted but not yet started (default max_open_prs + 2)
-		MaxParallel    int            `toml:"max_parallel"`
-		RunTimeoutSec  int            `toml:"run_timeout_sec"`
-		IdleTimeoutSec int            `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
-		MaxRetries     int            `toml:"max_retries"`
-		MaxDecisions   int            `toml:"max_decisions"` // decider rulings per issue before a human gets it (default 3)
+		BundleMaxRepo map[string]int `toml:"bundle_max_repo"`
+		// RequiredChecksOnly lists repos ("owner/name") whose branch rules
+		// are the whole merge bar: a check they do not require is advisory
+		// and never holds a merge. In every other repo each check reported
+		// on the head must be green.
+		RequiredChecksOnly []string `toml:"required_checks_only"`
+		MaxQueued          int      `toml:"max_queued"` // per repo: issues admitted but not yet started (default max_open_prs + 2)
+		MaxParallel        int      `toml:"max_parallel"`
+		RunTimeoutSec      int      `toml:"run_timeout_sec"`
+		IdleTimeoutSec     int      `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
+		MaxRetries         int      `toml:"max_retries"`
+		MaxDecisions       int      `toml:"max_decisions"` // decider rulings per issue before a human gets it (default 3)
 		// Maintainer: the GitHub login an escalation is assigned to and
 		// @-mentions: their queue. Empty: label and comment only.
 		Maintainer string `toml:"maintainer"`
@@ -76,7 +81,8 @@ type Config struct {
 		OperatorProject string `toml:"operator_project"`
 		// AllowPublish: a RUN may dispatch a run that publishes (the maintainer,
 		// 2026-12-18: "hive-lite can publish without my approval"). Off by
-		// default: RUN then refuses any run that publishes.
+		// default: RUN then refuses any run that publishes. The dispatch of
+		// an E2E workflow (e2e_proof.go) keeps the same rule.
 		AllowPublish bool `toml:"allow_publish"`
 		// AllowWorkflows: agents may change .github/workflows/ (the maintainer,
 		// 2026-12-18), behind the workflow safety check (workflows.go). Off by
@@ -110,6 +116,9 @@ type Config struct {
 		ProbeAfter string `toml:"probe_after"`
 	} `toml:"governor"`
 
+	// Tune lets hive-lite choose max_parallel itself (tune.go). Off by default.
+	Tune TuneConfig `toml:"tune"`
+
 	// Roles name agents in fallback order.
 	Roles struct {
 		Worker   []string `toml:"worker"`
@@ -123,22 +132,27 @@ type Config struct {
 		Scanner []string `toml:"scanner"`
 		// InOrder names roles that try their agents in the order listed,
 		// the next one only while the earlier ones cool down or are not set
-		// up, instead of spreading work least recently used first.
+		// up, instead of spreading work least recently used first. A worker
+		// that hit a run limit on an item keeps its place here too.
 		InOrder []string `toml:"in_order"`
 	} `toml:"roles"`
 
 	// Intake feeds the pipeline: it triages issues nobody has staged and
 	// scans repos that are running out of work (intake.go).
 	Intake struct {
-		Triage      bool     `toml:"triage"`
-		ScanHours   int      `toml:"scan_hours"`       // per repo; 0: no scans
-		ScanBelow   int      `toml:"scan_below"`       // scan only a repo with fewer open actionable issues (default 5)
-		MaxFindings int      `toml:"max_findings"`     // issues one scan may open (default 3)
-		Parallel    int      `toml:"parallel"`         // intake runs at once (default 2)
-		Actionable  string   `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable)
-		Decision    string   `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
-		Covered     string   `toml:"covered_label"`    // re-triaged once no open PR covers it (default stage/040-covered-by-pr)
-		SkipLabels  []string `toml:"skip_labels"`
+		Triage      bool   `toml:"triage"`
+		ScanHours   int    `toml:"scan_hours"`       // per repo; 0: no scans
+		ScanBelow   int    `toml:"scan_below"`       // scan only a repo with fewer open actionable issues (default 5)
+		MaxFindings int    `toml:"max_findings"`     // issues one scan may open (default 3)
+		Parallel    int    `toml:"parallel"`         // intake runs at once (default 2)
+		Actionable  string `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable)
+		Decision    string `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
+		Covered     string `toml:"covered_label"`    // re-triaged once no live PR covers it (default stage/040-covered-by-pr)
+		// CoveredStaleDays: how many days a PR covers an issue after its last
+		// commit or human comment (forge.go, livePRCovers; default 3; below 0:
+		// any open PR that refers to the issue covers it, however old).
+		CoveredStaleDays int      `toml:"covered_stale_days"`
+		SkipLabels       []string `toml:"skip_labels"`
 		// BacklogPerTick: issues that already carry a stage label (from the
 		// full hive, or an agent) but have no hive-lite verdict, judged per
 		// intake tick, after new issues (default 2; below 0: none).
@@ -149,6 +163,11 @@ type Config struct {
 		// (an issue resting on a dropped plan is obsolete), one line each.
 		Decisions []string `toml:"decisions"`
 	} `toml:"intake"`
+
+	// E2EProof: "owner/name" -> the required check that wants the URL of a
+	// green end-to-end run in the PR's description (e2e_proof.go). Off for a
+	// repo that is not listed.
+	E2EProof map[string]*E2EProof `toml:"e2e_proof"`
 
 	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
 	// only, the one whose roster holds hive-lite's own source repo.
@@ -187,6 +206,8 @@ type Config struct {
 		// (rustup toolchains, cargo crates, per-repo target dirs). Empty: none.
 		CacheDir string  `toml:"cache_dir"`
 		CPUs     float64 `toml:"cpus"`
+		// NoFootprint stops recording each run's memory and CPU (footprint.go).
+		NoFootprint bool `toml:"no_footprint"`
 		// local engine only: run agents as this uid/gid (0 = unchanged)
 		UID uint32 `toml:"uid"`
 		GID uint32 `toml:"gid"`
@@ -198,6 +219,8 @@ type Config struct {
 			Node           string `toml:"node"`            // nodeSelector kubernetes.io/hostname (the claims are node-local)
 			ServiceAccount string `toml:"service_account"` // for the session pods (none: the namespace default)
 			PriorityClass  string `toml:"priority_class"`  // for the session pods; must exist (none: the cluster default)
+			// Tolerate lists taint keys the session pods accept, for a node that keeps other pods off.
+			Tolerate []string `toml:"tolerate"`
 		} `toml:"kube"`
 	} `toml:"sandbox"`
 
@@ -391,6 +414,7 @@ func (c *Config) defaults() {
 	if g.MaxParallel <= 0 {
 		g.MaxParallel = 2
 	}
+	c.tuneDefaults()
 	if g.RunTimeoutSec <= 0 {
 		g.RunTimeoutSec = 600
 	}
@@ -436,6 +460,9 @@ func (c *Config) defaults() {
 	}
 	if in.BacklogPerTick == 0 {
 		in.BacklogPerTick = 2
+	}
+	if in.CoveredStaleDays == 0 {
+		in.CoveredStaleDays = 3
 	}
 	if in.Actionable == "" {
 		in.Actionable = "stage/010-actionable"
@@ -511,6 +538,9 @@ func (c *Config) defaults() {
 }
 
 func (c *Config) validate() error {
+	if err := c.Tune.validate(); err != nil {
+		return err
+	}
 	if c.Forge.Type != "github" {
 		return fmt.Errorf("forge.type %q: only github is implemented", c.Forge.Type)
 	}
@@ -549,9 +579,22 @@ func (c *Config) validate() error {
 	if len(c.Roles.Worker) == 0 {
 		return fmt.Errorf("roles.worker is empty")
 	}
+	for _, r := range c.Governor.RequiredChecksOnly {
+		if strings.Count(r, "/") != 1 {
+			return fmt.Errorf("governor.required_checks_only: %q: want \"owner/name\"", r)
+		}
+	}
 	for r, n := range c.Governor.BundleMaxRepo {
 		if strings.Count(r, "/") != 1 || n < 0 || n > bundleMost {
 			return fmt.Errorf("governor.bundle_max_repo: %q = %d: want \"owner/name\" = 0 to %d (0 or 1: off)", r, n, bundleMost)
+		}
+	}
+	for r, p := range c.E2EProof {
+		if strings.Count(r, "/") != 1 {
+			return fmt.Errorf("e2e_proof: %q: want \"owner/name\"", r)
+		}
+		if err := p.validate(); err != nil {
+			return fmt.Errorf("e2e_proof.%q: %w", r, err)
 		}
 	}
 	for n, a := range c.Agents {
@@ -560,30 +603,8 @@ func (c *Config) validate() error {
 		}
 	}
 	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner) {
-		a := c.Agents[n]
-		if a == nil {
-			return fmt.Errorf("roles: unknown agent %q", n)
-		}
-		switch a.Backend {
-		case "claude", "codex":
-			if len(a.Cmd) > 0 {
-				return fmt.Errorf("agents.%s: cmd is for backend process", n)
-			}
-		case "process":
-			if len(a.Cmd) == 0 {
-				return fmt.Errorf("agents.%s: backend process needs cmd", n)
-			}
-		default:
-			return fmt.Errorf("agents.%s: backend %q: claude | codex | process", n, a.Backend)
-		}
-		if a.Provider != "" && c.Providers[a.Provider] == nil {
-			return fmt.Errorf("agents.%s: unknown provider %q", n, a.Provider)
-		}
-		for _, hf := range a.HomeFiles {
-			src, dst, ok := strings.Cut(hf, ":")
-			if !ok || src == "" || dst == "" || filepath.IsAbs(dst) || strings.HasPrefix(filepath.Clean(dst), "..") {
-				return fmt.Errorf("agents.%s: home_files %q: want \"host path:path under HOME\"", n, hf)
-			}
+		if err := c.validateAgent(n); err != nil {
+			return err
 		}
 	}
 	switch c.Sandbox.Engine {
@@ -598,6 +619,37 @@ func (c *Config) validate() error {
 	case "local":
 	default:
 		return fmt.Errorf("sandbox.engine %q: podman | kube | local", c.Sandbox.Engine)
+	}
+	return nil
+}
+
+// validateAgent checks one agent's settings. At start only the agents a role
+// names are checked; a review-only run may pick any of them.
+func (c *Config) validateAgent(n string) error {
+	a := c.Agents[n]
+	if a == nil {
+		return fmt.Errorf("roles: unknown agent %q", n)
+	}
+	switch a.Backend {
+	case "claude", "codex":
+		if len(a.Cmd) > 0 {
+			return fmt.Errorf("agents.%s: cmd is for backend process", n)
+		}
+	case "process":
+		if len(a.Cmd) == 0 {
+			return fmt.Errorf("agents.%s: backend process needs cmd", n)
+		}
+	default:
+		return fmt.Errorf("agents.%s: backend %q: claude | codex | process", n, a.Backend)
+	}
+	if a.Provider != "" && c.Providers[a.Provider] == nil {
+		return fmt.Errorf("agents.%s: unknown provider %q", n, a.Provider)
+	}
+	for _, hf := range a.HomeFiles {
+		src, dst, ok := strings.Cut(hf, ":")
+		if !ok || src == "" || dst == "" || filepath.IsAbs(dst) || strings.HasPrefix(filepath.Clean(dst), "..") {
+			return fmt.Errorf("agents.%s: home_files %q: want \"host path:path under HOME\"", n, hf)
+		}
 	}
 	return nil
 }
@@ -641,6 +693,21 @@ func (c *Config) bundleCap(repo string) int {
 		}
 	}
 	return 0
+}
+
+// requiredChecksOnly reports whether repo's non-required checks are advisory.
+func (c *Config) requiredChecksOnly(repo string) bool {
+	return slices.ContainsFunc(c.Governor.RequiredChecksOnly, func(r string) bool { return strings.EqualFold(r, repo) })
+}
+
+// e2eProof is repo's proof gate, or nil.
+func (c *Config) e2eProof(repo string) *E2EProof {
+	for r, p := range c.E2EProof {
+		if strings.EqualFold(r, repo) {
+			return p
+		}
+	}
+	return nil
 }
 
 // queueCap is how many not-yet-started issues repo admits: max_queued, or

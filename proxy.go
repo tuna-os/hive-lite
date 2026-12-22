@@ -37,6 +37,7 @@ type grant struct {
 	prov        *Provider
 	last        atomic.Int64 // unix nanos of last traffic
 	inFlight    atomic.Int64
+	starting    atomic.Bool // the agent's container does not run yet
 }
 
 func newProxy(cfg *Config, store *Store) *Proxy {
@@ -60,8 +61,18 @@ func (p *Proxy) Grant(runID, repo string, prov *Provider) (tok string, g *grant,
 	}
 }
 
+// hold stops the idle clock until started: a kube session's pod may wait
+// minutes for a node or an image, and no agent is silent in that time.
+func (g *grant) hold() { g.starting.Store(true) }
+
+// started runs the idle clock from now: the agent's container runs.
+func (g *grant) started() {
+	g.last.Store(time.Now().UnixNano())
+	g.starting.Store(false)
+}
+
 func (g *grant) idle() time.Duration {
-	if g.inFlight.Load() > 0 {
+	if g.starting.Load() || g.inFlight.Load() > 0 {
 		return 0
 	}
 	return time.Since(time.Unix(0, g.last.Load()))
@@ -112,7 +123,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny("", "", "unknown or expired run token")
 		return
 	}
-	g.last.Store(time.Now().UnixNano())
+	g.started() // whoever holds the run's token is running
 	if g.prov.Name != provName {
 		deny(g.runID, g.repo, "run is not granted provider "+provName)
 		return

@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,23 +53,25 @@ type fakeGH struct {
 	rulesErr                                   bool                      // reading the rules fails
 	force422, listPRsErr, patchPRErr, rerun403 bool                      // force422/listPRsErr/patchPRErr make the PR list / PATCH answer errors; rerun403 makes rerun-failed-jobs answer 403 "cannot be retried"
 	next                                       int
-	writes                                     []string         // every non-GET, in order
-	closed                                     map[int]string   // closed issues -> state_reason
-	mq                                         bool             // repo requires a merge queue
-	ruleset                                    string           // merges are refused with this ruleset message
-	merges                                     int              // merge attempts
-	conflict                                   bool             // merges are refused: the PR conflicts with its base
-	archived                                   bool             // creating an issue gets 403: the repo is archived
-	issuesOff                                  bool             // creating an issue gets 410: the repo has issues turned off
-	baseMoved                                  int              // the next merges are refused: "Base branch was modified"
-	headMoved                                  int              // the next merges are refused: 409 "Head branch was modified"
-	queued                                     []string         // node ids enqueued
-	timeline                                   map[int]string   // issue -> state of a PR that refers to it ("open" | "closed")
-	runs                                       []WorkflowRun    // Actions runs, newest first
-	boards                                     []string         // org project boards (ids)
-	fullName                                   string           // the repo's name on GitHub, if renamed
-	prAuthor                                   map[int]string   // PR number -> author login (default the App)
-	minted                                     []map[string]any // scoped installation tokens asked for
+	writes                                     []string                 // every non-GET, in order
+	closed                                     map[int]string           // closed issues -> state_reason
+	mq                                         bool                     // repo requires a merge queue
+	ruleset                                    string                   // merges are refused with this ruleset message
+	merges                                     int                      // merge attempts
+	conflict                                   bool                     // merges are refused: the PR conflicts with its base
+	archived                                   bool                     // creating an issue gets 403: the repo is archived
+	issuesOff                                  bool                     // creating an issue gets 410: the repo has issues turned off
+	baseMoved                                  int                      // the next merges are refused: "Base branch was modified"
+	headMoved                                  int                      // the next merges are refused: 409 "Head branch was modified"
+	queued                                     []string                 // node ids enqueued
+	timeline                                   map[int]string           // issue -> state of a PR that refers to it ("open" | "closed")
+	events                                     map[int][]map[string]any // issue -> its timeline, served in pages; replaces timeline
+	commitAt                                   map[string]time.Time     // sha -> committer date
+	runs                                       []WorkflowRun            // Actions runs, newest first
+	boards                                     []string                 // org project boards (ids)
+	fullName                                   string                   // the repo's name on GitHub, if renamed
+	prAuthor                                   map[int]string           // PR number -> author login (default the App)
+	minted                                     []map[string]any         // scoped installation tokens asked for
 	repos                                      map[string]*fakeGH
 	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
 	readyRefuse                                int                        // the next "mark ready for review" calls fail
@@ -77,8 +80,32 @@ type fakeGH struct {
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
 	behind                                     int                        // commits the base has that a PR head lacks (compare)
 	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
+	updateFail                                 *HTTPError                 // update-branch answers this error instead
 	updated                                    map[string]bool            // heads that are update-branch merge commits
 	removeLabelFailures                        int                        // DELETE label requests that should fail
+	repoErr, runsErr                           bool                       // reading the repository / a workflow's runs answers 403
+	noRuns                                     bool                       // a workflow's runs answer 404: GitHub has never run it
+	dispatchCode                               int                        // a dispatch answers this error status, and starts no run
+	checksErr                                  bool                       // reading a commit's check runs answers 502
+	advisories                                 []map[string]any           // repository security advisories, oldest first
+	advisoryListCode, advisoryPostCode         int                        // listing / creating an advisory answers this error status
+	advisoryLost                               bool                       // creating an advisory works, but answers 502
+	advisoryHidden                             bool                       // the token has no advisory permission: a public repository lists the published ones only
+	tokenPerms                                 map[string]string          // what an installation token's answer says it grants; nil leaves it out
+	issueListCode                              int                        // listing issues of every state answers this error status
+}
+
+// linked serves one page of a list as GitHub does, with the next page's URL in
+// the Link header.
+func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
+	q := r.URL.Query()
+	at, _ := strconv.Atoi(q.Get("after"))
+	end := min(at+100, len(all))
+	if end < len(all) {
+		q.Set("after", strconv.Itoa(end))
+		w.Header().Set("Link", fmt.Sprintf(`<http://%s%s?%s>; rel="next", <http://%s%s>; rel="first"`, r.Host, r.URL.Path, q.Encode(), r.Host, r.URL.Path))
+	}
+	_ = json.NewEncoder(w).Encode(append([]T{}, all[at:end]...))
 }
 
 func newFake() *fakeGH {
@@ -133,7 +160,7 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if r.Method != "GET" {
+	if r.Method != "GET" && !strings.HasSuffix(p, "/access_tokens") { // a token changes nothing on the forge
 		f.writes = append(f.writes, r.Method+" "+p)
 	}
 	seg := strings.Split(strings.Trim(p, "/"), "/")
@@ -149,8 +176,20 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		out(map[string]string{"login": login})
+	case r.URL.Path == "/app" && r.Method == "GET":
+		out(map[string]string{"slug": "hive-lite"})
+	case f.repoErr && p == "" || f.runsErr && strings.HasPrefix(p, "/actions/workflows/") && seg[len(seg)-1] == "runs":
+		w.Header().Set("X-RateLimit-Remaining", "4000") // an error, not a rate limit
+		http.Error(w, `{"message":"try again"}`, 403)
+	case f.noRuns && strings.HasPrefix(p, "/actions/workflows/") && seg[len(seg)-1] == "runs":
+		http.Error(w, `{"message":"Not Found"}`, 404)
 	case p == "" && r.Method == "GET":
 		out(map[string]any{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo), "private": false})
+	case f.dispatchCode != 0 && len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
+		w.Header().Set("X-RateLimit-Remaining", "4000")
+		http.Error(w, `{"message":"no"}`, f.dispatchCode)
+	case f.checksErr && len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
+		http.Error(w, `{"message":"bad gateway"}`, 502)
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
 		f.runs = append([]WorkflowRun{{ID: int64(500 + len(f.runs)), Status: "in_progress", Event: "workflow_dispatch",
 			HTMLURL: "https://example/run", CreatedAt: time.Now().UTC().Format(time.RFC3339)}}, f.runs...)
@@ -229,7 +268,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		http.Error(w, `{"message":"Issues has been disabled in this repository."}`, 410)
 	case p == "/issues" && r.Method == "POST":
 		f.next++
-		is := &Issue{Number: f.next, Title: in["title"].(string), Body: in["body"].(string)}
+		is := &Issue{Number: f.next, Title: in["title"].(string), Body: in["body"].(string), User: User{"hive-lite[bot]"}}
 		if ls, ok := in["labels"].([]any); ok {
 			for _, l := range ls {
 				is.Labels = append(is.Labels, Label{l.(string)})
@@ -239,11 +278,47 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		w.WriteHeader(201)
 		out(is)
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "timeline":
+		if all := f.events[num(1)]; all != nil {
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			start := min((max(page, 1)-1)*100, len(all))
+			out(all[start:min(start+100, len(all))])
+			return
+		}
 		ev := []map[string]any{}
 		if st := f.timeline[num(1)]; st != "" {
 			ev = append(ev, map[string]any{"event": "cross-referenced", "source": map[string]any{"issue": map[string]any{"state": st, "pull_request": map[string]any{}}}})
 		}
 		out(ev)
+	case p == "/security-advisories" && (r.Method == "GET" && f.advisoryListCode != 0 || r.Method == "POST" && (f.advisoryPostCode != 0 || f.advisoryHidden)):
+		w.Header().Set("X-RateLimit-Remaining", "4000") // a refusal, not a rate limit
+		b, _ := json.Marshal(in)                        // GitHub may quote what it refuses
+		w.WriteHeader(cmp.Or(map[string]int{"GET": f.advisoryListCode, "POST": f.advisoryPostCode}[r.Method], 403))
+		out(map[string]string{"message": "Resource not accessible by integration: " + string(b)})
+	case p == "/security-advisories" && r.Method == "GET":
+		seen := slices.Clone(f.advisories)
+		if f.advisoryHidden {
+			seen = slices.DeleteFunc(seen, func(a map[string]any) bool { return a["state"] != "published" })
+		}
+		linked(w, r, seen)
+	case p == "/security-advisories" && r.Method == "POST":
+		in["ghsa_id"], in["state"], in["author"] = fmt.Sprintf("GHSA-aaaa-bbbb-%04d", len(f.advisories)+1), "draft", map[string]any{"login": "hive-lite[bot]"}
+		f.advisories = append(f.advisories, in)
+		if f.advisoryLost {
+			w.WriteHeader(502)
+			return
+		}
+		w.WriteHeader(201)
+		out(in)
+	case p == "/issues" && r.Method == "GET" && r.URL.Query().Get("state") == "all":
+		if f.issueListCode != 0 {
+			w.WriteHeader(f.issueListCode)
+			return
+		}
+		all := []Issue{}
+		for _, n := range slices.Sorted(maps.Keys(f.issues)) {
+			all = append(all, *f.issues[n])
+		}
+		linked(w, r, all)
 	case p == "/issues" && r.Method == "GET":
 		l := []Issue{}
 		want := r.URL.Query().Get("labels")
@@ -383,6 +458,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case len(seg) == 2 && seg[0] == "compare" && r.Method == "GET":
 		out(map[string]any{"behind_by": f.behind, "ahead_by": 1})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
+		if f.updateFail != nil {
+			http.Error(w, f.updateFail.Body, f.updateFail.Status)
+			return
+		}
 		if f.updateRefuse {
 			http.Error(w, `{"message":"merge conflict between base and head"}`, 422)
 			return
@@ -417,7 +496,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case len(seg) == 4 && seg[0] == "app" && seg[1] == "installations" && seg[3] == "access_tokens":
 		f.minted = append(f.minted, in)
 		w.WriteHeader(http.StatusCreated)
-		out(map[string]any{"token": "ghs_scoped", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+		tok := map[string]any{"token": "ghs_scoped", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}
+		if f.tokenPerms != nil {
+			tok["permissions"] = f.tokenPerms
+		}
+		out(tok)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.baseMoved > 0:
 		f.baseMoved--
 		http.Error(w, `{"message":"Base branch was modified. Review and try the merge again."}`, 405)
@@ -446,12 +529,14 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		out(append([]Review{}, pr.reviews...))
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "comments" && r.Method == "GET":
+		out([]Comment{})
 	case len(seg) == 2 && seg[0] == "commits" && r.Method == "GET":
 		parents, msg := []map[string]string{{"sha": "a"}}, "fix: address ci feedback"
 		if f.updated[seg[1]] {
 			parents, msg = append(parents, map[string]string{"sha": "b"}), "Merge branch 'main' into hive-lite/8"
 		}
-		out(map[string]any{"sha": seg[1], "parents": parents, "commit": map[string]any{"message": msg}})
+		out(map[string]any{"sha": seg[1], "parents": parents, "commit": map[string]any{"message": msg, "committer": map[string]any{"date": f.commitAt[seg[1]]}}})
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
 		if runs, ok := f.checkRuns[seg[1]]; ok {
 			out(map[string]any{"total_count": len(runs), "check_runs": runs})
@@ -621,6 +706,7 @@ case "$p" in
    if [ -n "$RC_FIRST" ]; then n=$(cat "$RC_COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$RC_COUNT"; [ "$n" -le "$RC_FIRST" ] && { echo '{"verdict":"REQUEST_CHANGES","summary":"again"}'; exit 0; }; fi
    if [ -n "$VERDICT_JSON" ]; then echo "$VERDICT_JSON"; else echo '{"verdict":"APPROVE","summary":"looks right"}'; fi ;;
 *"Resolve the merge conflicts"*)
+   [ -n "$CONFLICT_UNRESOLVED" ] && { echo '{"summary":"Could not resolve it."}'; exit 0; }
    sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md
    echo '{"summary":"Kept both sides."}' ;;
 *) [ -n "$WORKER_TIMEOUT_MARKER" ] && [ ! -e "$WORKER_TIMEOUT_MARKER" ] && { : > "$WORKER_TIMEOUT_MARKER"; sleep "$WORKER_TIMEOUT_SECONDS"; }
@@ -683,7 +769,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	cfg.Governor.AutonomyMode = mode
 	cfg.Roles.Worker = []string{"fake"}
 	cfg.Agents = map[string]*Agent{"fake": {Cmd: []string{agent}, Env: map[string]string{
-		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"),
+		"VERDICT_JSON": os.Getenv("VERDICT_JSON"), "RC_FIRST": os.Getenv("RC_FIRST"), "RC_COUNT": os.Getenv("RC_COUNT"), "WORKER_FAIL": os.Getenv("WORKER_FAIL"), "CONFLICT_UNRESOLVED": os.Getenv("CONFLICT_UNRESOLVED"),
 		"DECISION_JSON": os.Getenv("DECISION_JSON"), "DECISION_RETRY_JSON": os.Getenv("DECISION_RETRY_JSON"), "PLUMBER_JSON": os.Getenv("PLUMBER_JSON"), "WORKER_NOCHANGE": os.Getenv("WORKER_NOCHANGE"), "WORKER_NOCHANGE_ALWAYS": os.Getenv("WORKER_NOCHANGE_ALWAYS"), "PROMPT_LOG": os.Getenv("PROMPT_LOG"), "WORKER_PARTIAL": os.Getenv("WORKER_PARTIAL"), "WORKER_SLEEP": os.Getenv("WORKER_SLEEP"),
 		"WORKER_PR_TEXT":  os.Getenv("WORKER_PR_TEXT"),
 		"WORKER_PR_TITLE": os.Getenv("WORKER_PR_TITLE"), "WORKER_PR_BODY": os.Getenv("WORKER_PR_BODY"),
@@ -1759,6 +1845,220 @@ func TestWorkerTimeoutRetryUsesDifferentAgentAndSmallerSlice(t *testing.T) {
 	}
 }
 
+// The agent whose last worker run on an item hit the run timeout or the
+// watchdog goes after the item's other ready agents, although its long run
+// makes it the least recently started (gtk-office-suite#1345: 9 timeouts of
+// one agent in 6 hours, 2026-12-22). It still runs when no other agent can.
+func TestWorkerRunLimitPutsAgentLastForThatItem(t *testing.T) {
+	for _, tc := range []struct {
+		name, lastError string
+		limit           func(r *rig, fake *Agent)
+	}{
+		{"timeout", api.StepTimeout, func(r *rig, _ *Agent) { r.a.cfg.Governor.RunTimeoutSec = 1 }},
+		{"watchdog", "watchdog: no model traffic", func(r *rig, fake *Agent) {
+			r.a.cfg.Governor.IdleTimeoutSec = 1
+			r.a.roles.sb.idlePoll = 10 * time.Millisecond
+			r.a.cfg.Providers = map[string]*Provider{"p": {Name: "p"}}
+			fake.Provider = "p" // only a proxied agent has a watchdog
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			ro := r.a.roles
+			fake := r.a.cfg.Agents["fake"]
+			other := *fake
+			other.Name, other.Env, other.MaxParallel = "other", maps.Clone(fake.Env), 1
+			r.a.cfg.Agents["other"] = &other
+			r.a.cfg.Roles.Worker = []string{"fake", "other"}
+			fake.Env["WORKER_TIMEOUT_MARKER"], fake.Env["WORKER_TIMEOUT_SECONDS"] = filepath.Join(t.TempDir(), "once"), "3"
+			tc.limit(r, fake)
+			r.fk.issues[4] = &Issue{Number: 4, Title: "x", Body: "make a change", Labels: []Label{{"hive/actionable"}}}
+
+			// round runs the item's next round; fake started an hour ago,
+			// other minutes ago and, when busy, is still on another item.
+			round := func(busy bool) {
+				t.Helper()
+				if busy {
+					release, ok := ro.tryAcquireAgentSlot(&other)
+					if !ok {
+						t.Fatal("other has no free slot")
+					}
+					defer release()
+				}
+				ro.coolMu.Lock()
+				ro.used = map[string]time.Time{"fake": time.Now().Add(-time.Hour), "other": time.Now().Add(-5 * time.Minute)}
+				ro.coolMu.Unlock()
+				r.clearBackoff(t)
+				r.tick(t)
+				r.fk.syncHeads(t, r.remote, "failure")
+			}
+			round(true) // fake hits the limit
+			if b := r.bead(t, 4); !strings.Contains(b.LastError, tc.lastError) {
+				t.Fatalf("first round: %q, want %q", b.LastError, tc.lastError)
+			}
+			round(false) // the retry: other opens the PR
+			round(false) // a fix round: other again
+			round(true)  // only fake can run
+
+			runs, err := r.a.store.ItemRuns(beadID("o/r", 4))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, run := range runs {
+				got = append(got, run.Agent)
+			}
+			if want := []string{"fake", "other", "other", "fake"}; !slices.Equal(got, want) {
+				t.Fatalf("agents = %q, want %q", got, want)
+			}
+			// fake's last run succeeded: least recently used first again
+			ro.used = map[string]time.Time{"fake": time.Now().Add(-time.Hour), "other": time.Now()}
+			if got, err := ro.workerOrder(r.bead(t, 4)); err != nil || !slices.Equal(got, []string{"fake", "other"}) {
+				t.Fatalf("order after fake succeeded = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// A run counts as use until it ends: a long one must not leave its agent
+// looking the least recently used.
+func TestAgentUsedStampedWhenRunEnds(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_SLEEP=1", "WORKER_FAIL=boom")
+	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	runs, err := r.a.store.Runs(10)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs = %+v, %v; want one", runs, err)
+	}
+	r.a.roles.coolMu.Lock()
+	used := r.a.roles.used["fake"]
+	r.a.roles.coolMu.Unlock()
+	if used.Unix() < runs[0].Started+1 {
+		t.Fatalf("last used at %d, but the 1s run started at %d", used.Unix(), runs[0].Started)
+	}
+}
+
+// A fix round learns of an earlier timeout too, also when another agent
+// finished the round after it and LastError no longer names it
+// (tuta-unofficial-sdk#109: ten 1h runs of the same agent, 2026-12-21).
+func TestFixRoundAfterWorkerTimeoutAsksForSmallerSlice(t *testing.T) {
+	const note = "previous attempt hit the run timeout"
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Roles.InOrder = []string{"worker"}
+	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Body: "make a change", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // opens the PR
+	r.fk.syncHeads(t, r.remote, "failure")
+
+	dir := t.TempDir()
+	plog := filepath.Join(dir, "prompts")
+	fake := r.a.cfg.Agents["fake"]
+	other := *fake
+	other.Name, other.Env = "other", maps.Clone(fake.Env)
+	r.a.cfg.Agents["other"] = &other
+	r.a.cfg.Roles.Worker = []string{"fake", "other"}
+	r.a.cfg.Governor.RunTimeoutSec = 1
+	fake.Env["PROMPT_LOG"] = plog
+	fake.Env["WORKER_TIMEOUT_MARKER"], fake.Env["WORKER_TIMEOUT_SECONDS"] = filepath.Join(dir, "timeout-once"), "3"
+
+	for range 3 { // fake times out and other pushes; fake pushes; fake pushes
+		r.clearBackoff(t)
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "failure")
+	}
+	runs, err := r.a.store.ItemRuns(beadID("o/r", 4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, run := range runs {
+		got = append(got, run.Agent+" "+run.Status)
+	}
+	if want := []string{"fake succeeded", "fake timeout", "other succeeded", "fake succeeded", "fake succeeded"}; !slices.Equal(got, want) {
+		t.Fatalf("runs = %q, want %q", got, want)
+	}
+	data, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompts := strings.Split(strings.TrimSuffix(string(data), "\n=====\n"), "\n=====\n")
+	if len(prompts) != 3 {
+		t.Fatalf("%d fix prompts, want 3", len(prompts))
+	}
+	for i, want := range []bool{false, true, false} {
+		if !strings.Contains(prompts[i], "### Failing CI") || strings.Contains(prompts[i], note) != want {
+			t.Errorf("fix round %d: timeout note = %v, want %v:\n%s", i+1, !want, want, prompts[i])
+		}
+	}
+	if !strings.Contains(prompts[1], "smaller slice") || !strings.Contains(prompts[1], "partial") {
+		t.Errorf("the note does not ask for a smaller partial slice:\n%s", prompts[1])
+	}
+}
+
+// A conflict round cannot be done in part: it hears of the timeout, but is not
+// told to leave conflicts for later.
+func TestConflictRoundAfterWorkerTimeout(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	b := &Bead{ID: beadID("o/r", 1), Repo: "o/r"}
+	r.a.store.Ensure("o/r", 1, "t", "u")
+	run := &Run{ID: "run1", Bead: b.ID, Role: "worker", Agent: "fake", Status: api.StepTimeout}
+	if err := errors.Join(r.a.store.StartRun(run), r.a.store.FinishRun(run)); err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.a.roles.workerPrompt(context.Background(), b, &Issue{Number: 1, Title: "t"}, &PRState{PR: PR{Number: 2}}, &Feedback{Why: "conflict", Conflicts: []string{"a.go"}}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p, "previous attempt hit the run timeout") || strings.Contains(p, "smaller slice") {
+		t.Fatalf("conflict round after a timeout:\n%s", p)
+	}
+}
+
+// Workers were told to run CI's commands until they pass, but not that a
+// silent command or a long run gets them killed.
+func TestWorkerPromptStatesRunLimits(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	var c CheckRun
+	c.Name, c.Conclusion = "mutation testing", "failure"
+	ciRound := &Feedback{Why: "ci", Checks: []CheckRun{c}}
+	for _, tc := range []struct {
+		name      string
+		run, idle int
+		want      []string
+		not       string
+	}{
+		{"deployed", 3600, 600, []string{"60 minutes in total", "under 10 minutes", "`timeout 480 "}, "seconds"},
+		{"from config", 1800, 90, []string{"30 minutes in total", "under 90 seconds", "`timeout 72 "}, "10 minutes"},
+		{"run shorter than idle", 300, 600, []string{"5 minutes in total", "under 5 minutes", "`timeout 240 "}, "10 minutes"},
+		{"watchdog off", 3600, -1, []string{"60 minutes in total", "`timeout 2880 "}, "model request"},
+	} {
+		r.a.cfg.Governor.RunTimeoutSec, r.a.cfg.Governor.IdleTimeoutSec = tc.run, tc.idle
+		for round, fb := range map[string]*Feedback{"fresh": nil, "ci": ciRound} {
+			t.Run(tc.name+"/"+round, func(t *testing.T) {
+				p, err := r.a.roles.workerPrompt(context.Background(), &Bead{ID: beadID("o/r", 1), Repo: "o/r"}, &Issue{Number: 1, Title: "t"}, &PRState{PR: PR{Number: 2}}, fb, t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, sec, ok := strings.Cut(p, "## Run limits\n")
+				sec, _, _ = strings.Cut(sec, "\n## ")
+				if !ok {
+					t.Fatalf("no run limits in the prompt:\n%s", p)
+				}
+				for _, w := range append(tc.want, "every single command", "the one failing test or mutant", "in the summary", "CI must confirm") {
+					if !strings.Contains(sec, w) {
+						t.Errorf("run limits lack %q:\n%s", w, sec)
+					}
+				}
+				if strings.Contains(sec, tc.not) {
+					t.Errorf("run limits say %q:\n%s", tc.not, sec)
+				}
+				if fb != nil && !strings.Contains(p, "cannot finish within the run limits") {
+					t.Errorf("the CI round does not refer to the run limits:\n%s", p)
+				}
+			})
+		}
+	}
+}
+
 func TestAdvisoryCommentsOnly(t *testing.T) {
 	r := newRig(t, "advisory")
 	r.fk.issues[2] = &Issue{Number: 2, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -2159,6 +2459,37 @@ func TestDeciderMergesApprovedPRWithoutCI(t *testing.T) {
 	}
 }
 
+func TestDeciderMergingGuardedPRResetsConflictRounds(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatal("worker did not open a PR")
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	b := r.bead(t, 7)
+	b.ConflictRounds = 2
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < r.a.cfg.quorumN(); i++ {
+		if err := r.a.store.AddApproval(b.ID, pr.Head.SHA, fmt.Sprintf("reviewer-%d", i), fmt.Sprintf("family-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "Approved.", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if !pr.Merged || b.Stage != StMerged {
+		t.Fatalf("guarded PR was not merged: %+v", b)
+	}
+	if b.ConflictRounds != 0 {
+		t.Fatalf("conflict rounds after merge = %d, want 0", b.ConflictRounds)
+	}
+}
+
 // The decider refuses nothing by fiat: a merge ruling on red CI is refused.
 func TestDeciderCannotMergeRedCI(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
@@ -2240,9 +2571,12 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	if err != nil || b == nil || b.Retries != 2 {
 		t.Fatalf("bead lost: %+v %v", b, err)
 	}
-	b.Stage, b.OwnerRole, b.DecideWhy = StClosed, "decider", "why"
+	b.Stage, b.OwnerRole, b.DecideWhy, b.MalformedNoChange = StClosed, "decider", "why", 2
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
+	}
+	if b, err = st.Bead("o/r#1"); err != nil || b.MalformedNoChange != 2 {
+		t.Fatalf("malformed_no_change not kept: %+v %v", b, err)
 	}
 	if err := st.StartRun(&Run{ID: "r2", Bead: b.ID, Role: "decider", Agent: "c"}); err != nil {
 		t.Fatal(err)
@@ -2250,6 +2584,34 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	runs, _ := st.Runs(10)
 	if len(runs) != 2 {
 		t.Fatalf("runs: %d", len(runs))
+	}
+}
+
+// A database that lacks only the newest beads column is rebuilt with it.
+func TestStoreMigratesMalformedNoChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hive.db")
+	i := strings.Index(schema, ",  -- merged-and-still-open")
+	j := strings.Index(schema[i:], "\n);")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(schema[:i] + schema[i+j:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO beads (id, external_ref, title, stage, updated_at, repo, issue, merged_open_rounds) VALUES ('o/r#1','u','t','010-actionable',1,'o/r',1,2)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b, err := st.Bead("o/r#1")
+	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
+		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
 }
 
@@ -2308,6 +2670,7 @@ func (r *rig) pushToMain(t *testing.T, file, line string) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "other")
 	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Dir(filepath.Join(dir, file)), 0o755)
 	f, _ := os.OpenFile(filepath.Join(dir, file), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	fmt.Fprintln(f, line)
 	f.Close()
@@ -2366,6 +2729,57 @@ func TestConflictRoundMergesBaseIn(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StMerged {
 		t.Fatalf("stage %s, last error %q", b.Stage, b.LastError)
+	}
+}
+
+func TestConflictInOneTableRowMergesByWord(t *testing.T) {
+	const row = "| P-1 | Tiling works | pass | cargo:one | The first proof covers tiling. The last proof covers closing. | none |\n"
+	const head = "# Ledger\n\n| ID | What | Status | Tests | Notes | Owner |\n|---|---|---|---|---|---|\n"
+	edit := func(old, new string) string { return head + strings.Replace(row, old, new, 1) }
+	for _, c := range []struct{ name, ours, theirs, want string }{
+		{"different sentences", edit("covers tiling.", "covers tiling. Ours adds this."), edit("cargo:one", "cargo:one, cargo:two"),
+			head + strings.Replace(strings.Replace(row, "covers tiling.", "covers tiling. Ours adds this.", 1), "cargo:one", "cargo:one, cargo:two", 1)},
+		{"the same words", edit("| pass |", "| partial |"), edit("| pass |", "| fail |"), ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			ctx := context.Background()
+			dir := filepath.Join(t.TempDir(), "c")
+			sh(t, "", "git", "clone", "-q", r.remote, dir)
+			commit := func(branch, text string) {
+				if err := os.WriteFile(filepath.Join(dir, "LEDGER.md"), []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				sh(t, dir, "git", "add", "-A")
+				sh(t, dir, "git", "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", branch)
+				sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/"+branch)
+			}
+			sh(t, dir, "git", "checkout", "-q", "main")
+			commit("main", head+row)
+			sh(t, dir, "git", "checkout", "-q", "-b", "pr")
+			commit("pr", c.ours)
+			sh(t, dir, "git", "checkout", "-q", "main")
+			commit("main", c.theirs)
+			wt, err := r.a.roles.git.Checkout(ctx, "o/r", "pr", "words")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wt.Remove()
+			conflicts, err := wt.MergeIn(ctx, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := os.ReadFile(filepath.Join(wt.Dir, "LEDGER.md"))
+			if c.want == "" {
+				if len(conflicts) != 1 || !strings.Contains(string(got), "<<<<<<<") {
+					t.Fatalf("a real conflict must stay: %v\n%s", conflicts, got)
+				}
+				return
+			}
+			if len(conflicts) != 0 || string(got) != c.want {
+				t.Fatalf("conflicts %v\n got %q\nwant %q", conflicts, got, c.want)
+			}
+		})
 	}
 }
 
@@ -2828,6 +3242,166 @@ func TestDeciderCheckEvidence(t *testing.T) {
 	}
 }
 
+// #157: a true claim about an open PR was rejected because the word "merged"
+// described something else in it. A claim that calls the cited PR open may do
+// that; one that says it is merged, or does not say whose merge it means, may not.
+func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	open := *r.fk.onlyPR()
+	open.Number, open.Merged = 204, false
+	r.fk.prs[204] = &open
+	merged := open
+	merged.Number, merged.Merged = 205, true
+	r.fk.prs[205] = &merged
+	b := r.bead(t, 7)
+	wt := &Worktree{Dir: r.remote, g: r.a.roles.git}
+	check := func(ref, claim string) error {
+		d := &Decision{Decision: "RUN", Evidence: []Evidence{{Kind: "pr", Ref: ref, Claim: claim}}}
+		return r.a.roles.checkEvidence(context.Background(), b, nil, wt, d)
+	}
+	for _, claim := range []string{
+		"Open PR that splits the RUN budget into a failure-streak count (maxRuns 2) and a per-item cap of 6 (maxRunAttempts), and resets the streak after a distinct green or cancelled run or a merged PR.",
+		"open",
+		"unmerged",
+		"#204 is not merged",
+		"#204 is not yet merged",
+		"PR #204 hasn't been merged",
+		"#204 is open and counts merged PRs",
+		"#204 is still open; it changes the merged-PR streak",
+		"Draft PR that reads the merged state from the forge",
+		"Open PR that resets the count when a PR was merged",
+		"The fix would be merged by the gate when it is green",
+		"#204 can be merged now: every check passed",
+		"#204 can't be merged until CI is green",
+		"PR #204 wasn't merged",
+		"Open PR #204 that resets the streak after a merged PR",
+		"Open PR that closes #7 once merged",
+		"Open PR that closes the item when merged",
+		"Open PR that closes #7 when it is merged",
+		"Open PR that resets after a closed or merged PR",
+		"Open PR that counts open and merged PRs",
+		"Open PR that conflicts with a merged PR",
+		"Open PR superseded by a merged PR",
+		"Open PR that needs to skip already merged PRs",
+		"Open PR that follows up on #205, which was merged yesterday",
+		"Open PR that builds on merged #205",
+		"Open PR, follow-up to merged PR #205",
+		"Open PR that reverts #205 (merged)",
+		"Open PR; #205 is already merged",
+		"Open PR; #205 and #206 are merged",
+		"Open PR that can land once #205 is merged",
+		"Open PR that is blocked until #205 is merged",
+		`Open PR that accepts a claim with the word "merged" in it`,
+		"Open PR that reverts merged PRs #205 and #206",
+	} {
+		if err := check("#204", claim); err != nil {
+			t.Errorf("true claim %q on an open PR: %v", claim, err)
+		}
+	}
+	for _, claim := range []string{ // false, or not clear, about an open PR
+		"merged",
+		"#204 is merged",
+		"Merged PR that adds X",
+		"PR #204 was merged on main",
+		"merged in #204",
+		"A merged PR that adds X",
+		"#204 is a merged PR",
+		"#204, a merged PR, adds X",
+		"#204 is one of the merged PRs",
+		"#204 and #205 are merged PRs",
+		"Fixed by a merged PR",
+		"One of the day's merged PRs, including #204",
+		"#204 (merged)",
+		"Open PR that a maintainer merged",
+		"Fixed after a merged PR (#204)",
+		"After #204 was merged, main is green",
+		"#204 closed #7 when merged",
+		"Merged PR that resets the streak after a merged PR",
+		"Merged PR that keeps the file open",
+		"#204 is not a draft: it is merged",
+		"Not merged at first, #204 is merged now",
+		"Open PR, now merged",
+		"Open PR, now a merged PR",
+		"Open PR that was merged on main",
+		"Open issue #7 was fixed by a merged PR",
+		"#204 was open and is a merged PR",
+		// Without "Open PR" at its start, a claim does not say whose merge it means.
+		"Resets the streak after a merged PR",
+		"Counts merged PRs per day",
+		"Closes #7 once merged",
+		// A conditional word after a past-tense verb tells of a merge.
+		"#204 closed #7 once merged",
+		"#204 fixed main once merged",
+		"Main went green once the PR merged",
+		"The bug stopped once it merged",
+		"The regression was fixed once this PR merged",
+		"Open PR that closed #7 once merged",
+		"Open PR; main went green once it merged",
+		"Open PR; once merged, it fixed main",
+		// Merged PRs that take in the cited one.
+		"#204 is one of several merged PRs",
+		"#204 is one of two merged PRs",
+		"#204 is one of today's merged PRs",
+		"#204 is in the list of merged PRs",
+		"#204 belongs to the merged PRs",
+		"#204 landed with the other merged PRs",
+		"Fixed by merged PRs #205 and #204",
+		"The fix shipped in the merged PRs (#205, #204)",
+		"Main is fixed by the merged PRs",
+		"The fix is in the recently merged PRs",
+		"Open PR, one of several merged PRs",
+		"Open PR that belongs to the merged PRs",
+		"Open PR that counts merged PRs, including this one",
+		"Open PR that counts merged PRs #205 and #204",
+		// Not merged at one time, merged later.
+		"#204 wasn't merged until yesterday",
+		"#204 was not merged until yesterday",
+		"#204 hadn't been merged before Monday but is now",
+		"#204 wasn't merged at first, but is now",
+		"#204 wasn't merged by hand but by the queue",
+		"#204 could not be merged until yesterday",
+		"#204 should be merged by now",
+		// The cited PR changed state after the "open".
+		"Open PR in the merged state",
+		"Open PR until yesterday; in the merged state now",
+		"Open PR until yesterday; closes #7 once merged",
+		"Draft PR turned into a merged PR",
+		"Open PR which ended up a merged PR",
+		"Open PR that has the merged label",
+		// Another PR's number does not carry the cited PR's merge.
+		"Open PR; #205 and #204 are merged",
+		"Open PR; #205 is merged and so is #204, a merged PR",
+		"Open PR that fixes #205 is merged",
+		"Open PR that fixes #7 and #205 is merged",
+		"Open PR for #205, merged yesterday",
+		"Open PR, merged in #205",
+		"Open PR that fixes #7 (now merged)",
+	} {
+		err := check("#204", claim)
+		if err == nil {
+			t.Errorf("false claim %q on an open PR was accepted", claim)
+			continue
+		}
+		if !strings.Contains(err.Error(), "the claim says merged, but it is not") {
+			t.Errorf("claim %q: rejection %v", claim, err)
+		}
+		if err := check("#205", claim); err != nil {
+			t.Errorf("claim %q on a merged PR: %v", claim, err)
+		}
+	}
+
+	// The rejection names the wording, and the note says how to rephrase it.
+	err := check("#204", "Adds a streak count to the governor. PR #204 was merged on main yesterday.")
+	if err == nil || !strings.Contains(err.Error(), `(wording "PR #204 was merged on main yesterday.")`) {
+		t.Fatalf("rejection does not name the wording: %v", err)
+	}
+	if n := rejectedNote(err.Error()); !strings.Contains(n, `begin the claim with "Open PR"`) {
+		t.Errorf("no hint on how to rephrase: %s", n)
+	}
+}
+
 // A commit status (a DCO bot, external CI) is a check the decider may cite.
 func TestDeciderCheckEvidenceCommitStatus(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
@@ -3006,6 +3580,51 @@ func TestMergeGateWaitsForEveryHeadCheck(t *testing.T) {
 			r.a.gov.mergeGate(context.Background())
 			if pr.Merged {
 				t.Fatalf("merged with %s check on the head", tc.name)
+			}
+		})
+	}
+}
+
+// A repo in required_checks_only merges past its advisory checks, never past a
+// required one; elsewhere a red check holds the merge unless the base branch
+// is red on it too.
+func TestMergeGateAdvisoryChecks(t *testing.T) {
+	done := func(name, conclusion string) CheckRun {
+		return CheckRun{Name: name, Status: "completed", Conclusion: conclusion}
+	}
+	for _, tc := range []struct {
+		name   string
+		listed bool
+		head   []CheckRun
+		base   []CheckRun
+		want   bool
+	}{
+		{name: "listed, advisory failed", listed: true, head: []CheckRun{done("test", "success"), done("lane", "failure")}, want: true},
+		{name: "listed, advisory running", listed: true, head: []CheckRun{done("test", "success"), {Name: "lane", Status: "in_progress"}}, want: true},
+		{name: "listed, required failed", listed: true, head: []CheckRun{done("test", "failure"), done("lane", "success")}},
+		{name: "listed, required running", listed: true, head: []CheckRun{{Name: "test", Status: "in_progress"}, done("lane", "success")}},
+		{name: "listed, required missing", listed: true, head: []CheckRun{done("lane", "success")}},
+		{name: "not listed, red on base too", head: []CheckRun{done("test", "success"), done("lane", "failure")}, base: []CheckRun{done("lane", "failure")}, want: true},
+		{name: "not listed, one of two red on base", head: []CheckRun{done("test", "success"), done("lane", "failure"), done("own", "failure")}, base: []CheckRun{done("lane", "failure")}},
+		{name: "not listed, required red on base too", head: []CheckRun{done("test", "failure")}, base: []CheckRun{done("test", "failure")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			if tc.listed {
+				r.a.cfg.Governor.RequiredChecksOnly = []string{"O/R"}
+			}
+			r.fk.required = []string{"test"}
+			r.a.forge.req = nil
+			r.fk.checkRuns = map[string][]CheckRun{pr.Head.SHA: tc.head, "main": tc.base}
+			b := r.bead(t, 7)
+			b.Stage, b.HeadSHA, b.ReviewSHA, b.Verdict = StMergeReady, pr.Head.SHA, pr.Head.SHA, "APPROVE"
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.a.gov.mergeGate(context.Background())
+			if pr.Merged != tc.want {
+				t.Fatalf("merged = %v, want %v (%s)", pr.Merged, tc.want, r.bead(t, 7).LastError)
 			}
 		})
 	}
@@ -3684,6 +4303,7 @@ func TestTriageMakesIssueActionable(t *testing.T) {
 	r.fk.issues[5] = &Issue{Number: 5, Title: "parser drops the last line", UpdatedAt: "t1"}
 	r.fk.issues[6] = &Issue{Number: 6, Title: "staged already", Labels: []Label{{"stage/040-covered-by-pr"}}, UpdatedAt: "t1"}
 	r.fk.timeline = map[int]string{6: "open"}
+	r.a.cfg.Intake.CoveredStaleDays = -1 // any open PR that refers to it
 	r.fk.issues[7] = &Issue{Number: 7, Title: "[Epic] everything", UpdatedAt: "t1"}
 	r.fk.issues[9] = &Issue{Number: 9, Title: "Dependency Dashboard", UpdatedAt: "t1"} // Renovate's
 	r.intake(t)
@@ -4337,6 +4957,65 @@ func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	// edited over: one comment on the issue, never a new one per event
 	if c := r.fk.comments[7]; len(c) != 1 || !strings.Contains(c[0].Body, statusMarker) || r.fk.edits < 2 {
 		t.Fatalf("want one status comment, edited: %d edits\n%s", r.fk.edits, comments(r, 7))
+	}
+}
+
+// tuna-desktop, 2026-12-22: 13 dispatches of the same full battery on main in 8
+// hours, one per item. A dispatched run answers other items too, until the
+// decider that got its result asks again.
+func TestDispatchReusesARecentRun(t *testing.T) {
+	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339) }
+	spec := RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true}
+	onPR := RunSpec{Workflow: "check.yml", Ref: "work-7", Dispatch: true}
+	inputs := RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true, Inputs: map[string]string{"publish": "false"}}
+	run := func(status, conclusion, event, sha string, age time.Duration) WorkflowRun {
+		return WorkflowRun{ID: 77, Status: status, Conclusion: conclusion, Event: event, HeadSHA: sha, CreatedAt: ago(age)}
+	}
+	for name, tc := range map[string]struct {
+		spec     RunSpec
+		run      WorkflowRun
+		lastSpec string
+		reuse    bool
+	}{
+		"in progress":             {spec, run("in_progress", "", "workflow_dispatch", "old", time.Hour), "", true},
+		"failed":                  {spec, run("completed", "failure", "workflow_dispatch", "main", time.Hour), "", true},
+		"cancelled":               {spec, run("completed", "cancelled", "workflow_dispatch", "main", time.Hour), "", false},
+		"too old":                 {spec, run("completed", "success", "workflow_dispatch", "main", 4*time.Hour), "", false},
+		"a push run":              {spec, run("completed", "success", "push", "main", time.Hour), "", false},
+		"with inputs":             {inputs, run("in_progress", "", "workflow_dispatch", "main", time.Hour), "", false},
+		"asked again":             {spec, run("completed", "failure", "workflow_dispatch", "main", time.Hour), runSpecKey(spec), false},
+		"PR head, same commit":    {onPR, run("in_progress", "", "workflow_dispatch", "work-7", time.Hour), "", true},
+		"PR head, another commit": {onPR, run("in_progress", "", "workflow_dispatch", "old", time.Hour), "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge", "WORKER_NOCHANGE=1")
+			r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			b := r.bead(t, 7)
+			b.RunsLastSpec = tc.lastSpec
+			r.fk.runs = []WorkflowRun{tc.run}
+			s := tc.spec
+			if err := r.a.gov.startRun(context.Background(), b, &Decision{Decision: "RUN", Run: &s, RunID: "test"}); err != nil {
+				t.Fatal(err)
+			}
+			started := strings.Contains(strings.Join(r.fk.writes, "\n"), "/dispatches")
+			var p plumbing
+			if err := json.Unmarshal([]byte(b.Plumb), &p); err != nil {
+				t.Fatal(err)
+			}
+			if started == tc.reuse || (p.RunID == 77) != tc.reuse || (p.Reused != "") != tc.reuse {
+				t.Fatalf("reuse %v, but started a run: %v, and wait for %+v", tc.reuse, started, p)
+			}
+			if tc.reuse && tc.run.HeadSHA == "old" && !strings.Contains(p.Reused, "commit old, while main was at main") {
+				t.Fatalf("the decider is not told that the run is of another commit: %s", p.Reused)
+			}
+			if tc.reuse && tc.run.Status == "completed" {
+				b.BackoffUntil = 0
+				if _, ok := r.a.gov.followRun(context.Background(), b, r.fk.issues[7], nil); !ok || !strings.Contains(b.DecideWhy, "No new run was started") || b.RunsLastSpec != runSpecKey(spec) {
+					t.Fatalf("the result did not go back to the decider: %+v", b)
+				}
+			}
+		})
 	}
 }
 
@@ -5211,6 +5890,168 @@ func TestDeployConfigsCapSessionCPUs(t *testing.T) {
 	}
 }
 
+// tuna-os/media-writer is the old name of tuna-os/escape-hatch, which school
+// works. Two spokes that list one repository would both work its issues.
+func TestDeployConfigsListEachRepoOnce(t *testing.T) {
+	repos := func(f string) map[string]bool {
+		t.Helper()
+		var c Config
+		if _, err := toml.DecodeFile(f, &c); err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+		set := map[string]bool{}
+		for _, r := range c.Forge.Repos {
+			set[strings.ToLower(r)] = true // GitHub names ignore case
+		}
+		if set["tuna-os/media-writer"] {
+			t.Errorf("%s lists tuna-os/media-writer, the old name of tuna-os/escape-hatch", f)
+		}
+		return set
+	}
+	reef, school := repos("deploy/hive.toml.reef"), repos("deploy/hive.toml.school")
+	if !school["tuna-os/escape-hatch"] {
+		t.Error("school does not list tuna-os/escape-hatch")
+	}
+	if reef["tuna-os/escape-hatch"] {
+		t.Error("reef lists tuna-os/escape-hatch, which school works")
+	}
+	for r := range reef {
+		if school[r] {
+			t.Errorf("both reef and school list %s", r)
+		}
+	}
+}
+
+func TestDeployConfigsCopilotFallback(t *testing.T) {
+	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
+		t.Run(f, func(t *testing.T) {
+			var c Config
+			if _, err := toml.DecodeFile(f, &c); err != nil {
+				t.Fatal(err)
+			}
+
+			copilot := c.Agents["copilot-luna"]
+			if copilot == nil {
+				t.Fatal("missing agents.copilot-luna")
+			}
+			if copilot.Backend != "process" || strings.Join(copilot.Cmd, " ") != `sh -c exec sh "$HIVE_LITE_HOME/copilot-agent.sh"` {
+				t.Errorf("copilot backend/cmd = %q/%q", copilot.Backend, copilot.Cmd)
+			}
+			if copilot.Env["COPILOT_MODEL"] != "gpt-6-luna" {
+				t.Errorf("COPILOT_MODEL = %q, want gpt-6-luna", copilot.Env["COPILOT_MODEL"])
+			}
+			// The family must be explicit: agentFamily does not read env, and
+			// the review quorum skips an agent whose family it cannot tell.
+			if copilot.Family != "openai" {
+				t.Errorf("copilot family = %q, want openai", copilot.Family)
+			}
+			if got := agentFamily(copilot); got != "openai" {
+				t.Errorf("agentFamily(copilot-luna) = %q, want openai", got)
+			}
+			wantHomeFiles := []string{
+				"~/.config/hive-lite/copilot-token:.copilot-token",
+				"~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh",
+			}
+			if strings.Join(copilot.HomeFiles, "\n") != strings.Join(wantHomeFiles, "\n") || !copilot.Fallback {
+				t.Errorf("copilot home_files/fallback = %q/%v", copilot.HomeFiles, copilot.Fallback)
+			}
+
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			for _, hf := range copilot.HomeFiles {
+				src, dst, _ := strings.Cut(hf, ":")
+				if dst == ".copilot-token" {
+					continue
+				}
+				path := expandHome(src)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("script"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ro := &Roles{cfg: &c, cool: map[string]time.Time{}}
+			for _, role := range []string{"worker", "reviewer"} {
+				names := c.Roles.Worker
+				if role == "reviewer" {
+					names = c.Roles.Reviewer
+				}
+				if !slices.Contains(names, "copilot-luna") {
+					t.Errorf("%s role does not include copilot-luna: %v", role, names)
+				}
+				for _, name := range names {
+					if name != "copilot-luna" {
+						ro.cool[name] = time.Now().Add(time.Hour)
+					}
+				}
+				if got := ro.order(role, names); len(got) != 0 {
+					t.Errorf("%s order with missing Copilot token = %v, want none", role, got)
+				}
+
+				token := expandHome("~/.config/hive-lite/copilot-token")
+				if err := os.MkdirAll(filepath.Dir(token), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(token, []byte("token"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if got := ro.order(role, names); !slices.Equal(got, []string{"copilot-luna"}) {
+					t.Errorf("%s order with main agents cooling and Copilot token present = %v, want [copilot-luna]", role, got)
+				}
+				if err := os.Remove(token); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// tuna-os/hive-lite#220: on a schema mismatch agentstep reruns the whole
+// command in the same HOME, so the script must find its token both times.
+func TestCopilotAgentRunsTwiceInOneHome(t *testing.T) {
+	const token = "stub-copilot-token"
+	home, bin := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".copilot-token"), []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stub := `#!/bin/sh
+printf '%s\n' "$COPILOT_GITHUB_TOKEN" >> "$HOME/seen-tokens"
+printf '%s\n' "$@" > "$HOME/seen-args"
+echo answer
+`
+	if err := os.WriteFile(filepath.Join(bin, "copilot"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		prompt := fmt.Sprintf("prompt %d", attempt)
+		cmd := exec.Command("sh", "deploy/copilot-agent.sh")
+		cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "HIVE_LITE_HOME=" + home, "COPILOT_MODEL=stub-model"}
+		cmd.Stdin = strings.NewReader(prompt)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("attempt %d: %v\n%s", attempt, err, out)
+		}
+		if string(out) != "answer\n" {
+			t.Errorf("attempt %d printed %q, want only copilot's answer", attempt, out)
+		}
+		if task, _ := os.ReadFile(filepath.Join(home, "task.md")); string(task) != prompt {
+			t.Errorf("attempt %d: task.md = %q, want %q", attempt, task, prompt)
+		}
+		args, _ := os.ReadFile(filepath.Join(home, "seen-args"))
+		if !slices.Contains(strings.Split(string(args), "\n"), "--secret-env-vars=COPILOT_GITHUB_TOKEN") {
+			t.Errorf("attempt %d: --secret-env-vars missing from copilot's arguments:\n%s", attempt, args)
+		}
+		if strings.Contains(string(args), token) {
+			t.Errorf("attempt %d: the token is in copilot's arguments", attempt)
+		}
+	}
+	if seen, _ := os.ReadFile(filepath.Join(home, "seen-tokens")); string(seen) != token+"\n"+token+"\n" {
+		t.Errorf("tokens copilot received = %q, want the token on both attempts", seen)
+	}
+}
+
 // James, 2026-12-19: the plumber files the symptom and its root cause as an
 // issue; another agent brings the PR through the normal pipeline, so a
 // reviewer's objection becomes a fix round instead of a discarded attempt.
@@ -5481,6 +6322,383 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) {
 		t.Fatalf("stale no-change kept: %q", b.LastError)
+	}
+}
+
+func TestMalformedNoChangeReportGetsOneRetry(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	agent := filepath.Join(t.TempDir(), "worker.sh")
+	script := `#!/bin/sh
+p=$(cat)
+printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
+case "$p" in
+*"previous response was a malformed no-change report"*)
+  echo "implemented change" >> README.md
+  echo '{"summary":"Implemented the requested change."}'
+  ;;
+*)
+  printf '%s\n' '{"summary":"## Inline reply from the notification\n\nRemoves stale retry logic."}'
+  ;;
+esac
+`
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{agent}
+
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Stage == StNeedsHuman || b.Decisions != 0 {
+		t.Fatalf("malformed report was sent to the decider: %+v", b)
+	}
+
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if pr := r.fk.onlyPR(); pr == nil || b.PR == 0 || b.Decisions != 0 {
+		t.Fatalf("corrective retry did not publish without a ruling: bead=%+v pr=%+v", b, pr)
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompts), "previous response was a malformed no-change report") {
+		t.Fatalf("retry prompt did not require a change or structured reason:\n%s", prompts)
+	}
+	if got := strings.Count(string(prompts), "=====\n"); got != 2 {
+		t.Fatalf("worker got %d prompts, want exactly one retry (2 total):\n%s", got, prompts)
+	}
+}
+
+func TestMalformedFixNoChangeGetsOneRetry(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.checks[pr.Head.SHA] = "failure"
+	baseSHA := pr.Head.SHA
+	agent := filepath.Join(t.TempDir(), "worker.sh")
+	script := `#!/bin/sh
+p=$(cat)
+printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
+case "$p" in
+*"previous response was a malformed no-change report"*)
+  echo "implemented fix" >> README.md
+  echo '{"summary":"Implemented the requested fix."}'
+  ;;
+*)
+  echo '{"summary":"Puts four real documents on trial."}'
+  ;;
+esac
+`
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{agent}
+	b := r.bead(t, 7)
+	b.BackoffUntil, b.CIHandledSHA = 0, "none"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Stage == StNeedsHuman || b.Decisions != 0 {
+		t.Fatalf("malformed fix report was sent to the decider: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Decisions != 0 || b.HeadSHA == baseSHA {
+		t.Fatalf("fix retry did not publish without a ruling: bead=%+v pr=%+v", b, r.fk.onlyPR())
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(prompts), "=====\n"); got != 3 || !strings.Contains(string(prompts), "previous response was a malformed no-change report") {
+		t.Fatalf("fix retry prompt was not bounded and explicit (got %d):\n%s", got, prompts)
+	}
+}
+
+// malformedWorker makes the fake worker leave a clean tree: it reports first,
+// and retry once its prompt holds the corrective section. The returned log
+// holds every worker prompt.
+func malformedWorker(t *testing.T, r *rig, first, retry string) (prompts func() []string) {
+	t.Helper()
+	dir := t.TempDir()
+	plog, agent := filepath.Join(dir, "prompts"), filepath.Join(dir, "worker.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+p=$(cat)
+printf '%%s\n=====\n' "$p" >> '%s'
+case "$p" in
+*"## Required correction"*) echo '{"summary":"%s"}' ;;
+*) echo '{"summary":"%s"}' ;;
+esac
+`, plog, retry, first)
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w := *r.a.cfg.Agents["fake"]
+	w.Name, w.Cmd = "malformed", []string{agent}
+	r.a.cfg.Agents["malformed"] = &w
+	r.a.cfg.Roles.Worker = []string{"malformed"}
+	return func() []string {
+		p, _ := os.ReadFile(plog)
+		all := strings.Split(string(p), "=====\n")
+		return all[:len(all)-1]
+	}
+}
+
+// A clean tree with a PR description, however it opens, is malformed. A reason
+// for making no change is not, even when it opens or ends like a PR body.
+func TestMalformedNoChangeSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name, summary string
+		want          bool
+	}{
+		{"gtk-office-suite#1395", "This PR pins LibreOffice's line breaks for the slide-3 titles in DejaVu Sans and makes three CI repairs. The repairs should let the decks render lab get past its image build and measure this deck again.", true},
+		{"gtk-office-suite#1406", "Refs #1406 (stays open for tier C).", true},
+		{"this change", "This change lets the render lab build its image.", true},
+		{"this pull request also", "This pull request also moves the font setup.", true},
+		{"closes", "Closes #12.", true},
+		{"several refs", "Refs #12, #13", true},
+		{"pins", "Pins the line breaks.", true},
+		{"heading", "## Adds a thing", true},
+		{"conventional commit", "fix(ci): build the image", true},
+		{"body with headings", "The slide-3 titles broke one word early.\n\n## What changed\n\nThe line breaks follow LibreOffice.", true},
+		{"body with a bold heading", "The slide-3 titles broke one word early.\n\n**Changes:**\n\nThe line breaks follow LibreOffice.", true},
+		{"body with bullets", "The slide-3 titles broke one word early.\n\n- Pins the line breaks.\n- Makes three CI repairs.", true},
+		{"body with a later this PR", "The slide-3 titles broke one word early.\n\nThis PR pins the line breaks.", true},
+		{"body with a trailer and this PR", "The slide-3 titles now break where LibreOffice breaks them.\n\nThis PR also pins the image.\n\nCloses #12", true},
+		{"bold this PR", "**This PR** pins the line breaks.", true},
+		{"all-bold this PR", "**This PR pins the line breaks.**", true},
+		{"this PR, then bullets", "The titles broke early.\n\nThis PR:\n\n- Updates the line breaks.\n- Fixes the image build.", true},
+		{"refs another repo", "Refs tuna-os/gtk-office-suite#1406", true},
+		{"closes in another repo", "Closes tuna-os/x#12.", true},
+		{"closes a URL", "Closes https://github.com/tuna-os/x/issues/12", true},
+		{"refs, stays open", "Refs #1406. Stays open for tier C.", true},
+		{"refs, dash, stays open", "Refs #1406 — stays open for tier C.", true},
+		{"two trailers", "Refs #12\nCloses #13", true},
+		{"body with update bullets", "The titles broke early.\n\n- Updates the line breaks.\n- Fixes the image build.", true},
+		{"body with change bullets", "The titles broke early.\n\n1. Changes the font.\n2. **Bumps** the image.", true},
+		{"changes, then bullets", "The titles broke early.\n\nChanges:\n\n- Updates the line breaks.\n- Fixes the image build.", true},
+
+		{"already implemented", "Already implemented in commit 1f7ce74 on main.", false},
+		{"no code change", "No code change: tools/render-lab/baseline-real.json still marks the deck as failing.", false},
+		{"made no changes", "The targeted workflow and release tests pass (34 tests). The advisory is open. I made no changes because upgrading a security-sensitive dependency is a maintainer's call.", false},
+		{"question", "Unclear what is wanted: A or B?", false},
+		{"question with a trailer", "Which baseline is right, A or B?\n\nRefs #12", false},
+		{"options", "The issue names two designs.\n\n- Add a flag\n- Remove the check", false},
+		{"no change, with headings", "I made no change.\n\n## Tests\n\nThe suite passes on this head.", false},
+		{"this PR needs", "This PR needs the font package from the base image first.", false},
+		{"this PR's head", "This PR's head passes the check named in the feedback.", false},
+		{"this change would", "This change would break the public API.", false},
+		{"trailer, then a reason", "Refs #12: the failing check is a runner outage.", false},
+		{"reason that ends in refs", "The CI runner lost its disk during the build. A re-run fixes it.\n\nRefs #12", false},
+		{"reason with a tests heading", "The CI runner lost its disk during the build.\n\n## Tests\n\nThe suite passes on this head.", false},
+		{"blocked", "This PR adds the lab, but the run is blocked on a runner.", false},
+		{"belongs elsewhere", "This change belongs in tuna-os/hive-crux, not in this repository.", false},
+		{"builds cleanly", "This PR builds cleanly on this head; the failing job is a runner outage.", false},
+		{"works", "This PR works as intended. The failing check lost its runner.", false},
+		{"breaks the API", "This change breaks the public API, so I left the tree as it is.", false},
+		{"lacks", "This PR lacks the font package; it is built in another repo.", false},
+		{"duplicates", "This PR duplicates #12, which covers the same files.", false},
+		{"touches only", "This PR touches only docs; the failing test is unrelated to it.", false},
+		{"lags", "This branch lags main; the failing test is fixed there.", false},
+		{"addresses", "This PR addresses every review comment; the red check is a flake.", false},
+		{"unknown verb", "This PR mirrors the one in tuna-os/hive-crux.", false},
+		{"changes only", "This PR changes only docs; the lab job reads none of them.", false},
+		{"only adds", "This PR only adds docs; the lab job reads none of them.", false},
+		{"makes no", "This PR makes no sense without the base image from tuna-os/images.", false},
+		{"updates belong", "This change: updates belong in tuna-os/hive-crux.", false},
+		{"fixes, but the check is flaky", "This PR fixes every review comment; the red check is a flake.", false},
+		{"adds, but the failure is elsewhere", "This PR adds docs; the failing test is in another package.", false},
+		{"removes, but left alone", "This change removes the public API, so I left the tree as it is.", false},
+		{"quotes the PR", "The feedback quotes the description:\n\n> This PR removes the guard.\n\nThe guard is still in place on this head.", false},
+		{"reason that ends in closes", "The CI runner lost its disk during the build. A re-run fixes it.\n\nCloses #12", false},
+		{"reason that ends in fixes", "Fixing this needs a token I do not have.\n\nFixes #12", false},
+		{"plain reason with a trailer", "The package mirror is down until Monday.\n\nCloses #12", false},
+		{"trailer with a reason in brackets", "Refs #12 (the package mirror is down until Monday).", false},
+		{"trailer that stays open for a reason", "Refs #12. Stays open because the package mirror is down.", false},
+		{"changes: none", "The CI runner lost its disk during the build.\n\n## Changes\n\nNone.", false},
+		{"what changed: nothing", "The CI runner lost its disk during the build.\n\n## What changed\n\nNothing.", false},
+		{"changes: none, plain reason", "The package mirror is down until Monday.\n\n**Changes:**\n\n- _None_", false},
+		{"changes: empty", "The package mirror is down until Monday.\n\n## Changes\n\n## Tests\n\nThe suite passes.", false},
+		{"test plan", "The CI runner lost its disk during the build.\n\n## Test plan\n\nRe-run the job.", false},
+		{"test plan, plain reason", "The package mirror is down until Monday.\n\n## Test plan\n\nBuild the image on Monday.", false},
+		{"options as changes", "The issue names two designs and does not pick one:\n\n- Adds a flag\n- Removes the check", false},
+		{"options as changes, no colon", "The issue names two designs.\n\n- Adds a flag\n- Removes the check", false},
+		{"options joined by or", "The issue leaves this open.\n\n- Adds a flag, or\n- Removes the check", false},
+		{"bullets about something else", "The nightly job does this on each run:\n\n- Removes the cache\n- Updates the image", false},
+		{"bullets with nouns", "The rest is owned by the infra team.\n\n- Updates to the image need admin rights\n- Changes in the runner pool need a token", false},
+		{"noun at line start", "The failing check is outside the diff.\n\nRemoves of the cache need admin rights.", false},
+		{"one bullet", "The package mirror is down until Monday.\n\n- Removes the cache on each run", false},
+		{"body with only a trailer", "The slide-3 titles now break where LibreOffice breaks them.\n\nThe image builds again.\n\nCloses #12", false},
+		{"opens with a noun", "Pins in the lock file need a release of tuna-os/images first.", false},
+		{"empty", "", false},
+	} {
+		if got := malformedNoChangeSummary(tc.summary); got != tc.want {
+			t.Errorf("%s: malformedNoChangeSummary(%q) = %v, want %v", tc.name, tc.summary, got, tc.want)
+		}
+	}
+}
+
+// Issue #235: a fix round that answers a clean tree with "This PR …" gets the
+// one corrective retry, not a ruling; a second such answer escalates.
+func TestMalformedFixThisPRGetsOneRetry(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "failure")
+	const report = "This PR pins the line breaks and makes three CI repairs."
+	prompts := malformedWorker(t, r, report, report)
+	for i := 0; i < 8 && len(prompts()) < 2; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Decisions != 0 {
+			t.Fatalf("a malformed report spent a ruling: %+v", b)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	p := prompts()
+	if len(p) != 2 || strings.Contains(p[0], "## Required correction") || !strings.Contains(p[1], "## Required correction") {
+		t.Fatalf("%d fix rounds, want the first and one corrective retry: %+v", len(p), r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 0 || !strings.Contains(b.LastError, "after its one retry") {
+		t.Fatalf("not escalated after the one retry: %+v", b)
+	}
+}
+
+// The retry state is hive-lite's own: a blocked answer that quotes the
+// corrective prompt's phrase still reaches the decider.
+func TestMalformedNoChangeEchoReachesDecider(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	prompts := malformedWorker(t, r, "## Adds a thing",
+		"My earlier malformed no-change report was wrong. The work is blocked: the render lab cannot run here.")
+	r.tick(t) // malformed
+	r.clearBackoff(t)
+	r.tick(t) // the retry: blocked, quoting the phrase
+	r.clearBackoff(t)
+	r.tick(t) // the decider rules on the blocker
+	if b := r.bead(t, 7); b.Decisions != 1 || b.Direction == "" {
+		t.Fatalf("blocked report did not reach the decider: %+v", b)
+	}
+	if n := len(prompts()); n != 2 {
+		t.Fatalf("%d worker runs before the ruling, want 2", n)
+	}
+	r.tick(t) // the worker acts on the ruling, a fresh start
+	if p := prompts(); len(p) != 3 || strings.Contains(p[2], "## Required correction") {
+		t.Fatalf("after the ruling the worker was treated as malformed (%d runs)", len(p))
+	}
+}
+
+// A worker that never stops returning PR descriptions gets exactly one
+// corrective retry, even when its tries are already used up.
+func TestMalformedNoChangeRetryIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retries int // tries used before the first malformed report
+	}{{"first try", 0}, {"at the retry cap", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			if tc.retries > 0 && tc.retries != r.a.cfg.Governor.MaxRetries-1 {
+				t.Fatalf("max_retries is %d: the case must start one below it", r.a.cfg.Governor.MaxRetries)
+			}
+			r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			prompts := malformedWorker(t, r, "## Adds a thing", "## Adds a thing")
+			b, err := r.a.store.Ensure("o/r", 7, "x", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Retries = tc.retries
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 6; i++ {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			p := prompts()
+			if len(p) != 2 || strings.Contains(p[0], "## Required correction") || !strings.Contains(p[1], "## Required correction") {
+				t.Fatalf("%d worker runs, want the first and one corrective retry", len(p))
+			}
+			if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 0 || !strings.Contains(b.LastError, "after its one retry") {
+				t.Fatalf("not escalated after the one retry: %+v", b)
+			}
+		})
+	}
+}
+
+// Every counted outcome of a corrective retry leaves the "retry owed" state,
+// so no failure can repeat the run past max_retries.
+func TestMalformedNoChangeStateMovesOn(t *testing.T) {
+	malformed := fmt.Errorf("%w; %w", errNoChange, errMalformedNoChange)
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	for _, tc := range []struct {
+		from, want int
+		err        error
+		escalated  bool
+	}{
+		{0, 1, malformed, false},
+		{1, 2, malformed, true},
+		{2, 2, malformed, true},
+		{1, 0, errNoChange, false},
+		{2, 0, errNoChange, false},
+		{0, 0, errors.New("crash"), false},
+		{1, 2, errors.New("crash"), false},
+		{2, 2, errors.New("crash"), false},
+	} {
+		b := &Bead{ID: "o/r#7", Repo: "o/r", Issue: 7, Stage: StActionable, MalformedNoChange: tc.from}
+		r.a.gov.countMalformed(context.Background(), b, "worker", tc.err)
+		if b.MalformedNoChange != tc.want || b.Escalated != tc.escalated {
+			t.Errorf("%d after %q: state %d escalated %v, want %d %v", tc.from, tc.err, b.MalformedNoChange, b.Escalated, tc.want, tc.escalated)
+		}
+	}
+}
+
+// A merge refused over a required check gets a CI fix round; a malformed
+// report from that round gets the corrective retry, not a ruling.
+func TestMalformedNoChangeAfterRefusedMergeGetsOneRetry(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.required = []string{"test"}
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+	r.fk.jobs = map[int64][]map[string]any{42: {{"id": 1, "name": "Recipe compliance", "conclusion": "failure"}}}
+	r.fk.mergeRefuse = "Recipe compliance"
+	approvedPR(t, r)
+	r.fk.syncHeads(t, r.remote, "unlisted-cancelled")
+	prompts := malformedWorker(t, r, "## Adds a thing", "## Adds a thing")
+	for i := 0; i < 8 && len(prompts()) < 2; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Decisions != 0 {
+			t.Fatalf("a malformed report spent a ruling: %+v", b)
+		}
+	}
+	p := prompts()
+	if len(p) != 2 || strings.Contains(p[0], "## Required correction") || !strings.Contains(p[1], "## Required correction") {
+		t.Fatalf("%d fix rounds, want the first and one corrective retry: %+v", len(p), r.bead(t, 7))
+	}
+	for i := 0; i < 3; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); len(prompts()) != 2 || b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 0 {
+		t.Fatalf("not escalated after the one retry (%d runs): %+v", len(prompts()), b)
 	}
 }
 
@@ -6247,14 +7465,14 @@ func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if len(c.Agents) != 2 || c.Agents["claude"] == nil || c.Agents["opus"] == nil {
+	if len(c.Agents) != 3 || c.Agents["claude"] == nil || c.Agents["opus"] == nil || c.Agents["copilot-luna"] == nil {
 		t.Fatalf("reef agents changed: %v", c.Agents)
 	}
 	if c.Agents["claude"].MaxParallel != 0 || c.Agents["opus"].MaxParallel != 0 {
 		t.Fatalf("reef existing agent caps changed: claude=%d opus=%d", c.Agents["claude"].MaxParallel, c.Agents["opus"].MaxParallel)
 	}
-	if strings.Join(c.Roles.Worker, ",") != "claude" ||
-		strings.Join(c.Roles.Reviewer, ",") != "claude" ||
+	if strings.Join(c.Roles.Worker, ",") != "claude,copilot-luna" ||
+		strings.Join(c.Roles.Reviewer, ",") != "claude,copilot-luna" ||
 		strings.Join(c.Roles.Decider, ",") != "opus" {
 		t.Fatalf("reef roles changed: worker=%v reviewer=%v decider=%v", c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider)
 	}
@@ -6622,6 +7840,25 @@ func TestMergedOpenFreshBudgetIsBounded(t *testing.T) {
 	}
 }
 
+// Removing the needs-human label also resets the phase count: a multi-part
+// issue a person sent on must not escalate at every later merge
+// (tuna-desktop#1548 and #596, 2026-12-22).
+func TestRetrySignalResetsMergedOpenRounds(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	b := r.bead(t, 7)
+	b.Stage, b.Escalated, b.MergedOpenRounds = StNeedsHuman, true, maxMergedOpenRounds
+	b.Decisions = r.a.cfg.Governor.MaxDecisions
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b = r.bead(t, 7); b.Escalated || b.MergedOpenRounds != 0 {
+		t.Fatalf("the retry signal left the phase count: %+v", b)
+	}
+}
+
 // The commit list in a prompt is bounded like the diff: tuna-os/hive#183's
 // decider prompt listed every commit between main and the PR's base (v4) and
 // reached 1,090,033 bytes, over the 1 MiB bound (2026-12-19).
@@ -6677,6 +7914,461 @@ func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
 	commits := dec[strings.Index(dec, "## Commits"):strings.Index(dec, "## Diff")]
 	if n := strings.Count(commits, "\n") - 4; n != 1 { // heading, two fences, blank
 		t.Fatalf("commit list covers %d commits, want only the PR's own:\n%s", n, commits)
+	}
+}
+
+// A base that keeps moving makes every merge attempt conflict again. The merge
+// gate zeroes Retries for an approved PR, so only a separate conflict-round
+// counter bounds the loop (hive-lite#87).
+func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	max := r.a.cfg.Governor.MaxRetries
+	r.fk.conflict = true
+	for i := 0; i < max+3; i++ {
+		head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+		r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+		for j := 0; j < 6 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == head; j++ {
+			r.clearBackoff(t)
+			r.tick(t) // merge gate: conflict -> conflict round pushes a new head
+			if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+				if !strings.Contains(b.LastError+b.DecideWhy, fmt.Sprintf("%d conflict rounds", max)) {
+					t.Fatalf("park reason lacks the round count: %+v", b)
+				}
+				parkedHead := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+				if !strings.Contains(b.LastError+b.DecideWhy, "last head "+short(parkedHead)) {
+					t.Fatalf("park reason lacks the last head SHA %s: %+v", short(parkedHead), b)
+				}
+				if b.ConflictRounds != max {
+					t.Fatalf("conflict rounds = %d, want %d", b.ConflictRounds, max)
+				}
+				return
+			}
+		}
+		r.fk.syncHeads(t, r.remote, "success")
+		r.tick(t) // review of the new head
+	}
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+// No ruling can clear the conflict-round cap: only a merge or a person does.
+// So a PR at the cap goes straight to a person instead of spending every
+// ruling on the same state first (hive-lite#277).
+func TestConflictCapSkipsTheDecider(t *testing.T) {
+	for name, ruling := range map[string]string{
+		"MERGE":  `DECISION_JSON={"decision":"MERGE","rationale":"The change is sound.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`,
+		"DIRECT": `DECISION_JSON={"decision":"DIRECT","rationale":"Keep going.","direction":"Finish the change.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", ruling))
+			pr := approvedPR(t, r)
+			max := r.a.cfg.Governor.MaxRetries
+			remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+			r.fk.conflict = true
+			for i := 0; i < max+8 && !r.bead(t, 7).Escalated; i++ {
+				head := remoteHead()
+				r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+				for j := 0; j < 6 && remoteHead() == head && !r.bead(t, 7).Escalated; j++ {
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+				if !r.bead(t, 7).Escalated {
+					r.fk.syncHeads(t, r.remote, "success")
+					r.tick(t) // review of the new head
+				}
+			}
+			check := func() {
+				t.Helper()
+				b := r.bead(t, 7)
+				if n := roleRuns(t, r, "decider"); n != 0 || b.Decisions != 0 {
+					t.Fatalf("%d decider runs and %d rulings at the conflict cap, want none: %+v", n, b.Decisions, b)
+				}
+				if b.Stage != StNeedsHuman || !b.Escalated || b.ConflictRounds != max || !r.a.cfg.parkedFor(r.fk.issues[7].Labels) {
+					t.Fatalf("not with a person at the conflict cap (labels %v): %+v", r.fk.issues[7].Labels, b)
+				}
+				for _, want := range []string{fmt.Sprintf("%d conflict rounds", max), "last head " + short(remoteHead())} {
+					if !strings.Contains(b.LastError, want) {
+						t.Fatalf("reason lacks %q: %+v", want, b)
+					}
+				}
+			}
+			check()
+			for i := 0; i < 3; i++ { // it stays with the person
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			check()
+
+			// The label comes off: a fresh round budget, not a ruling.
+			r.fk.mu.Lock()
+			r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+			r.fk.mu.Unlock()
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Escalated || b.Stage == StNeedsHuman || b.ConflictRounds >= max || roleRuns(t, r, "decider") != 0 {
+				t.Fatalf("removing the label did not start the PR again: %+v", b)
+			}
+		})
+	}
+}
+
+// A worker that cannot resolve the conflict pushes nothing: the head stays
+// approved and green, so the merge gate zeroes Retries and asks for the same
+// round again. Failed rounds must count too (hive-lite#87).
+func TestFailedConflictRoundsAreBounded(t *testing.T) {
+	r := newRig(t, "auto-merge", "CONFLICT_UNRESOLVED=1")
+	pr := approvedPR(t, r)
+	max := r.a.cfg.Governor.MaxRetries
+	r.fk.conflict = true
+	head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	for i := 0; i < 2*max+4; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.Stage != StNeedsHuman || !b.Escalated {
+			continue
+		}
+		if b.ConflictRounds != max {
+			t.Fatalf("conflict rounds = %d, want %d", b.ConflictRounds, max)
+		}
+		if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != head {
+			t.Fatalf("a failed round moved the head from %s to %s", short(head), short(now))
+		}
+		for _, want := range []string{fmt.Sprintf("%d conflict rounds", max), "last head " + short(head)} {
+			if !strings.Contains(b.LastError+b.DecideWhy, want) {
+				t.Fatalf("park reason lacks %q: %+v", want, b)
+			}
+		}
+		return
+	}
+	t.Fatalf("failed conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+// A conflict round is hive-lite's own upkeep for a moving base and has its own
+// budget: on a PR nobody approved yet it must not use up a round that answers
+// the reviewer (hive-lite#238). PR #192 was parked after two review rounds.
+func TestConflictRoundsSpendNoFixRounds(t *testing.T) {
+	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"still wrong"}`)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	max := r.a.cfg.Governor.MaxRetries
+	remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+	// round ticks until one round of the given kind pushed, then checks both budgets
+	round := func(kind string, retries, conflicts int) {
+		t.Helper()
+		head := remoteHead()
+		for i := 0; i < 6 && remoteHead() == head; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+				t.Fatalf("parked before %s round (want %d fix and %d conflict rounds): %+v", kind, retries, conflicts, b)
+			}
+		}
+		if remoteHead() == head {
+			t.Fatalf("no %s round pushed: %+v", kind, r.bead(t, 7))
+		}
+		if n := len(parents(t, r.remote, pr.Head.Ref)); (n == 2) != (kind == "conflict") {
+			t.Fatalf("%s round pushed a commit with %d parents", kind, n)
+		}
+		if b := r.bead(t, 7); b.Retries != retries || b.ConflictRounds != conflicts {
+			t.Fatalf("after a %s round: %d fix and %d conflict rounds counted, want %d and %d", kind, b.Retries, b.ConflictRounds, retries, conflicts)
+		}
+	}
+	for i := 1; i <= max; i++ {
+		r.fk.conflict = false
+		r.fk.syncHeads(t, r.remote, "success")
+		round("review", i, i-1)
+		// main moves: GitHub calls the new head dirty and runs no checks on it
+		r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+		r.fk.conflict = true
+		r.fk.syncHeads(t, r.remote, "")
+		round("conflict", i, i)
+	}
+	// the last fix is still reviewed; only then are the fix rounds used up
+	r.fk.conflict = false
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 4 && !r.bead(t, 7).Escalated; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	b := r.bead(t, 7)
+	if want := fmt.Sprintf("%d fix rounds did not converge (last feedback: review)", max); !b.Escalated || !strings.Contains(b.LastError, want) {
+		t.Fatalf("not parked with %q: %+v", want, b)
+	}
+}
+
+// Conflict rounds that ran and failed on a PR nobody approved spend no fix
+// round either, and still run out (hive-lite#238).
+func TestFailedConflictRoundsSpendNoFixRounds(t *testing.T) {
+	r := newRig(t, "auto-merge", "CONFLICT_UNRESOLVED=1")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	max := r.a.cfg.Governor.MaxRetries
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	r.fk.conflict = true
+	r.fk.syncHeads(t, r.remote, "")
+	for i := 1; i <= max; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.Retries != 0 || b.ConflictRounds != i || b.Escalated {
+			t.Fatalf("after failed conflict round %d: %+v", i, b)
+		}
+		// 1, 2, 4 … minutes, as for any failed round
+		if wait := time.Until(time.Unix(b.BackoffUntil, 0)); wait > time.Minute<<(i-1) || wait < time.Minute<<(i-1)-30*time.Second {
+			t.Fatalf("backoff after failed conflict round %d is %s", i, wait)
+		}
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, fmt.Sprintf("%d conflict rounds did not converge", max)) {
+		t.Fatalf("not parked at the conflict cap: %+v", b)
+	}
+}
+
+// A conflict round an outage stopped, or that found the base already merged in,
+// is in Retries, not in ConflictRounds. Used-up fix rounds do not stop a
+// conflict round, but Retries still bounds it (hive-lite#238).
+func TestConflictRoundsStayBoundedByRetries(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	r.fk.syncHeads(t, r.remote, "")
+	b := r.bead(t, 7)
+	b.Retries = 2 * r.a.cfg.Governor.MaxRetries
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || b.ConflictRounds != 0 {
+		t.Fatalf("not parked: %+v", b)
+	}
+}
+
+func TestTrimCleanupDropsPostJobLines(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	in := ts + "build\n" + ts + "::error::emerge failed\n" + ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n"
+	got := trimCleanup(in)
+	if got != ts+"build\n"+ts+"::error::emerge failed" {
+		t.Fatalf("got %q", got)
+	}
+	if trimCleanup("a\nb") != "a\nb" {
+		t.Fatal("log without cleanup must be unchanged")
+	}
+}
+
+func TestTrimCleanupKeepsEarlierMentions(t *testing.T) {
+	in := "test output: Post job cleanup is mentioned here\n::error::real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nz"
+	if got := trimCleanup(in); got != "test output: Post job cleanup is mentioned here\n::error::real failure" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestTrimCleanupKeepsEarlierExactMatch(t *testing.T) {
+	in := "build output\nPost job cleanup.\n##[error]real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\ncleanup"
+	if got := trimCleanup(in); got != "build output\nPost job cleanup.\n##[error]real failure" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// The runner may fold a cleanup section in a log group, or head it with the
+// post step's name.
+func TestTrimCleanupHeaderForms(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	cause := ts + "build\n" + ts + "##[error]Process completed with exit code 1."
+	for _, h := range []string{
+		"Post job cleanup.",
+		"##[group]Post job cleanup.",
+		"Post Run actions/checkout@v4",
+		"##[group]Post Run actions/checkout@v4",
+		"##[group]Post Run ./.github/actions/setup",
+	} {
+		if got := trimCleanup(cause + "\n" + ts + h + "\n" + ts + "[command]/usr/bin/git version\n"); got != cause {
+			t.Errorf("header %q: got %q", h, got)
+		}
+	}
+	for _, l := range []string{
+		"Post Run summary: 3 failed",
+		"Post Run hooks failed in a/b",
+		"see Post Run actions/checkout@v4",
+		"##[group]Run actions/checkout@v4",
+	} {
+		in := ts + "build\n" + ts + l + "\n" + ts + "cause"
+		if got := trimCleanup(in); got != in {
+			t.Errorf("output line %q was taken for a header: got %q", l, got)
+		}
+	}
+}
+
+// Each action with a post step (checkout, buildx, cache) prints its own
+// "Post job cleanup." header: all of them go, not only the last.
+func TestJobLogDropsEveryPostStep(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	var log strings.Builder
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&log, "%scompiling unit %d\n", ts, i)
+	}
+	log.WriteString(ts + " * ERROR: cosmic-base/cosmic-files failed (compile phase):\n")
+	log.WriteString(ts + "cannot find -lxkbcommon\n")
+	log.WriteString(ts + "##[error]Process completed with exit code 1.\n")
+	log.WriteString(ts + "Post job cleanup.\n")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&log, "%sbuildx cleanup: removing builder state and temporary files, part %d\n", ts, i)
+	}
+	log.WriteString(ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n")
+
+	f := jobLogForgeWithLog(t, `[]`, log.String(), true)
+	for _, budget := range []int{2500, 4000} { // RunReport's and failLogs'
+		got := f.JobLog(context.Background(), "o/r", 7, budget)
+		if !strings.Contains(got, "cannot find -lxkbcommon") || !strings.HasSuffix(got, "##[error]Process completed with exit code 1.") {
+			t.Errorf("budget %d: the cause is missing:\n%s", budget, got)
+		}
+		for _, noise := range []string{"Post job cleanup.", "buildx cleanup", "/usr/bin/git version", "orphan processes"} {
+			if strings.Contains(got, noise) {
+				t.Errorf("budget %d: cleanup line %q kept", budget, noise)
+			}
+		}
+	}
+}
+
+func jobLogForge(t *testing.T, annotations string, logOK bool) *Forge {
+	return jobLogForgeWithLog(t, annotations, "build\nemerge failed\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nnoise\n", logOK)
+}
+
+func jobLogForgeWithLog(t *testing.T, annotations, jobLog string, logOK bool) *Forge {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs/7/annotations"):
+			if r.URL.Query().Get("per_page") != "100" {
+				t.Errorf("annotations page size: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(annotations))
+		case strings.HasSuffix(r.URL.Path, "/actions/jobs/7/logs"):
+			if !logOK {
+				http.Error(w, "gone", 404)
+				return
+			}
+			_, _ = w.Write([]byte(jobLog))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("FAKE_TOKEN", "t")
+	cfg := &Config{}
+	cfg.Forge.BaseURL, cfg.Forge.TokenEnv = srv.URL, "FAKE_TOKEN"
+	gh, err := newGH(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Forge{gh: gh, cfg: cfg}
+}
+
+const testAnns = `[{"annotation_level":"notice","message":"fyi"},
+{"annotation_level":"failure","title":"Build","message":"emerge cosmic-files failed","path":".github","start_line":1},
+{"annotation_level":"warning","message":"slow","path":"a.go","start_line":9}]`
+
+func TestJobLogAnnotationsAndTrimmedLog(t *testing.T) {
+	f := jobLogForge(t, testAnns, true)
+	got := f.JobLog(context.Background(), "o/r", 7, 1000)
+	want := "Annotations:\n[failure] Build emerge cosmic-files failed\n[warning] slow (a.go:9)\n\nLog:\nbuild\nemerge failed"
+	if got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	c := CheckRun{ID: 7, App: &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{0, "github-actions"}}
+	if got := f.CheckLog(context.Background(), "o/r", c); got != want {
+		t.Fatalf("CheckLog got %q", got)
+	}
+}
+
+func TestJobLogAnnotationsWhenLogFails(t *testing.T) {
+	f := jobLogForge(t, testAnns, false)
+	got := f.JobLog(context.Background(), "o/r", 7, 1000)
+	if got != "Annotations:\n[failure] Build emerge cosmic-files failed\n[warning] slow (a.go:9)\n" {
+		t.Fatalf("got %q", got)
+	}
+	if got := jobLogForge(t, `[]`, false).JobLog(context.Background(), "o/r", 7, 1000); got != "" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestJobLogBoundsHighVolumeAnnotations(t *testing.T) {
+	var anns strings.Builder
+	anns.WriteByte('[')
+	for i := 0; i < 100; i++ {
+		if i > 0 {
+			anns.WriteByte(',')
+		}
+		fmt.Fprintf(&anns, `{"annotation_level":"failure","title":"failure %d","message":"%s"}`,
+			i, strings.Repeat("x", 1000))
+	}
+	anns.WriteByte(']')
+
+	f := jobLogForge(t, anns.String(), true)
+	const budget = 2500
+	got := f.JobLog(context.Background(), "o/r", 7, budget)
+	if len(got) > budget {
+		t.Fatalf("JobLog exceeded %d-byte budget: %d bytes", budget, len(got))
+	}
+	if !strings.Contains(got, "[failure] failure 0") || !strings.Contains(got, "Log:\nbuild\nemerge failed") {
+		t.Fatalf("expected useful annotations and log within budget:\n%s", got)
+	}
+}
+
+// GitHub returns annotations in the order they were made, so a failure can come
+// after many warnings. It must still survive the cut, which is from the end.
+func TestJobLogKeepsFailureListedAfterWarnings(t *testing.T) {
+	var anns strings.Builder
+	anns.WriteByte('[')
+	for i := 0; i < 25; i++ {
+		fmt.Fprintf(&anns, `{"annotation_level":"warning","title":"warning %02d","message":"%s"},`,
+			i, strings.Repeat("w", 900))
+	}
+	anns.WriteString(`{"annotation_level":"failure","title":"first","message":"cannot find -lxkbcommon"},`)
+	anns.WriteString(`{"annotation_level":"failure","title":"second","message":"exit code 1"}]`)
+
+	for _, logOK := range []bool{true, false} {
+		f := jobLogForge(t, anns.String(), logOK)
+		for _, budget := range []int{2500, 4000} { // RunReport's and failLogs'
+			got := f.JobLog(context.Background(), "o/r", 7, budget)
+			if len(got) > budget {
+				t.Errorf("log %v, budget %d: got %d bytes", logOK, budget, len(got))
+			}
+			// The order within a level is the API's.
+			want := "Annotations:\n[failure] first cannot find -lxkbcommon\n[failure] second exit code 1\n[warning] warning 00 "
+			if !strings.HasPrefix(got, want) {
+				t.Errorf("log %v, budget %d: failures are not first:\n%s", logOK, budget, got)
+			}
+		}
+	}
+}
+
+func TestFailLogsPreserveAnnotationsWithinBudget(t *testing.T) {
+	var log strings.Builder
+	log.WriteString("emerge cosmic-files failed\n")
+	for i := 0; i < 5000; i++ {
+		log.WriteString("noise\n")
+	}
+	f := jobLogForgeWithLog(t, testAnns, log.String(), true)
+	r := &Roles{forge: f}
+	app := &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{0, "github-actions"}
+	got := r.failLogs(context.Background(), "o/r", []CheckRun{
+		{ID: 7, Name: "cosmic-files", Status: "completed", Conclusion: "failure", App: app},
+	})
+	if !strings.Contains(got, "[failure] Build emerge cosmic-files failed") {
+		t.Fatalf("failed check annotations were truncated:\n%s", got)
 	}
 }
 
@@ -7304,7 +8996,7 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	}{ID: 6177391, Slug: "konflux-utah"}
 	c.Output.Summary = "failed"
 	c.Output.Text = strings.Repeat("x", 50000) + "<pre>PACMARKER-7f3 ``` boom</pre>"
-	ro := &Roles{cfg: r.a.cfg, forge: r.a.forge}
+	ro := &Roles{cfg: r.a.cfg, forge: r.a.forge, store: r.a.store}
 	p, err := ro.workerPrompt(context.Background(), &Bead{Repo: "o/r"}, &Issue{Number: 1, Title: "t"}, &PRState{PR: PR{Number: 2}}, &Feedback{Why: "ci", Checks: []CheckRun{c}}, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -7573,6 +9265,335 @@ func TestRefusedCheckRunsBelieveGitHubOverNewerTwins(t *testing.T) {
 		failed, pending, err := r.a.gov.refusedCheckRuns(ctx, "o/r", sha, []string{"Unit Tests (no display)", "e2e-proof-gate", "test"})
 		if err != nil || pending || len(failed) != 1 || failed[0].Conclusion != want {
 			t.Errorf("%s: failed %+v pending %v err %v, want one %s", sha, failed, pending, err, want)
+		}
+	}
+}
+
+// noChangeAfterDirect is a PR whose Pipelines-as-Code check failed, whose CI
+// fix round changed nothing, and whose worker then changed nothing again under
+// the decider's DIRECT ruling at the same head.
+func noChangeAfterDirect(t *testing.T, workerEnv ...string) *rig {
+	t.Helper()
+	r := withDecider(newRig(t, "auto-merge"))
+	r.pushToMain(t, ".tekton/lint.yaml", "kind: PipelineRun\nmetadata:\n  name: tunaos-lint\nspec: {}")
+	r.pushToMain(t, ".github/workflows/ci.yml", "on:\n  pull_request:\n  push:\n    branches: [main]\njobs: {}")
+	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pac-old")
+	for _, k := range workerEnv {
+		r.a.cfg.Agents["fake"].Env[k] = "1"
+	}
+	r.tick(t) // CI fix round: no change
+	r.clearBackoff(t)
+	r.tick(t) // decider: DIRECT
+	if b := r.bead(t, 8); b.Decisions != 1 || !b.DirectionPending {
+		t.Fatalf("no DIRECT ruling after the first no-change round: %+v", b)
+	}
+	r.tick(t) // the ruling's round: no change, same head
+	if b := r.bead(t, 8); b.Retries != 1 || !strings.Contains(b.LastError, errNoChange.Error()) {
+		t.Fatalf("the ruling's round did not end without a change: %+v", b)
+	}
+	return r
+}
+
+func roleRuns(t *testing.T, r *rig, role string) int {
+	t.Helper()
+	runs, err := r.a.store.Runs(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, x := range runs {
+		if x.Role == role {
+			n++
+		}
+	}
+	return n
+}
+
+// hive-lite#249: five gtk-office-suite PRs with a red Pipelines-as-Code check
+// the diff could not cause went DIRECT, no change, DIRECT, no change until an
+// operator got them. A DIRECT whose round changed nothing is not followed by
+// another at that head; the decider is asked again and RUN re-runs the check.
+func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
+	const retest = `{"decision":"RUN","run":{"workflow":".tekton/lint.yaml","dispatch":false},"rationale":"The diff cannot cause it: re-run the check.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`
+	for name, env := range map[string][]string{
+		"no change":    {"WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS"},
+		"already done": {"WORKER_ALREADY_DONE"},
+	} {
+		t.Run(name+", then RUN", func(t *testing.T) {
+			r := noChangeAfterDirect(t, env...)
+			workers := roleRuns(t, r, "worker")
+			r.clearBackoff(t)
+			r.tick(t) // decider: DIRECT again, refused
+			b := r.bead(t, 8)
+			if b.Decisions != 1 || b.DecideWhy == "" || b.Stage != StNeedsHuman || b.Escalated {
+				t.Fatalf("a second DIRECT at the same head went through: %+v", b)
+			}
+			if note := rejectedNote(b.LastError); !strings.Contains(note, "DIRECT") || !strings.Contains(note, "RUN") {
+				t.Fatalf("the decider is not told why, or what to rule instead: %q", note)
+			}
+			r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = retest
+			r.clearBackoff(t)
+			r.tick(t) // decider: RUN
+			b = r.bead(t, 8)
+			if b.LastError != "waiting for the re-run of .tekton/lint.yaml" || b.Escalated || b.Decisions != 1 || b.RunsUsed != 1 || b.RunsTotal != 1 {
+				t.Fatalf("not waiting for the re-run: %+v", b)
+			}
+			if got := comments(r, b.PR); strings.Count(got, "/retest tunaos-lint") != 1 {
+				t.Fatalf("want one /retest on the PR, got %q", got)
+			}
+			if n := roleRuns(t, r, "worker"); n != workers {
+				t.Fatalf("%d more worker runs at the same head", n-workers)
+			}
+		})
+	}
+	t.Run("only DIRECT: a person, no worker", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		workers := roleRuns(t, r, "worker")
+		for i := 0; i < 8; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		if b := r.bead(t, 8); !b.Escalated || roleRuns(t, r, "worker") != workers || roleRuns(t, r, "decider") != 1+maxDeciderRejections {
+			t.Fatalf("still looping: %d worker runs, want %d; %d decider runs; %+v", roleRuns(t, r, "worker"), workers, roleRuns(t, r, "decider"), b)
+		}
+	})
+	t.Run("a new head may be directed", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.clearBackoff(t)
+		r.tick(t) // refused at the old head
+		dir := filepath.Join(t.TempDir(), "human")
+		sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", "hive-lite/8", r.remote, dir)
+		sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-q", "--allow-empty", "-m", "push")
+		sh(t, dir, "git", "push", "-q", "origin", "hive-lite/8")
+		r.fk.syncHeads(t, r.remote, "pac-old")
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); b.Decisions != 2 || !b.DirectionPending {
+			t.Fatalf("DIRECT refused on a new head: %+v", b)
+		}
+	})
+	t.Run("GitHub refused the re-run", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.clearBackoff(t)
+		r.tick(t) // refused; the decider then tried a rerun that GitHub refuses
+		b := r.bead(t, 8)
+		b.LastError = evidenceRejectMark + "2): " + errRerunRefused.Error() + ": re-run of ci.yml was refused by GitHub: cannot be retried"
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); b.Decisions != 2 || !b.DirectionPending {
+			t.Fatalf("no way left to start CI again: %+v", b)
+		}
+	})
+}
+
+// hive-lite#256: two gtk-office-suite PRs whose red check was a
+// Pipelines-as-Code one were parked by a RUN that waited for ci.yml on the
+// PR's head, where its run had finished and only a push starts another: 26
+// hours of waiting for nothing. Such a wait is refused, at no ruling.
+func TestWaitForARunThatNothingStartsIsRefused(t *testing.T) {
+	wait := func(ref string) string {
+		return fmt.Sprintf(`{"decision":"RUN","run":{"workflow":"ci.yml","ref":%q,"dispatch":false},"rationale":"Wait for CI.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`, ref)
+	}
+	old := time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+	rule := func(t *testing.T, ref, status string) *rig {
+		t.Helper()
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: status, Event: "pull_request", RunAttempt: 1, CreatedAt: old}}
+		if status == "completed" {
+			r.fk.runs[0].Conclusion = "success"
+		}
+		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = wait(ref)
+		r.clearBackoff(t)
+		r.tick(t)
+		return r
+	}
+	t.Run("finished on the PR head: refused", func(t *testing.T) {
+		r := rule(t, "hive-lite/8", "completed")
+		b := r.bead(t, 8)
+		if b.Plumb != "" || b.Decisions != 1 || b.RunsUsed != 0 || b.RunsTotal != 0 || b.Escalated || b.DecideWhy == "" {
+			t.Fatalf("parked on a run that nothing starts, or the refusal cost a ruling: %+v", b)
+		}
+		note := rejectedNote(b.LastError)
+		for _, want := range []string{"no run of ci.yml is in progress", "only with a new push", `"rerun": true`, ".tekton/"} {
+			if !strings.Contains(note, want) {
+				t.Errorf("the decider is not told %q: %q", want, note)
+			}
+		}
+		for i := 1; i < maxDeciderRejections; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		if b := r.bead(t, 8); !b.Escalated || b.Decisions != 1 {
+			t.Fatalf("the refusals are not bounded: %+v", b)
+		}
+	})
+	t.Run("in progress on the PR head: waits and reports it", func(t *testing.T) {
+		r := rule(t, "hive-lite/8", "in_progress")
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 8)
+		if !strings.Contains(b.Plumb, `"run_id":42`) || b.RunsUsed != 1 {
+			t.Fatalf("not waiting for the run in progress: %+v", b)
+		}
+		r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "failure"
+		b.BackoffUntil = 0
+		if _, ok := r.a.gov.followRun(context.Background(), b, r.fk.issues[8], nil); !ok || !strings.Contains(b.DecideWhy, "run 42") || !strings.Contains(b.DecideWhy, "finished: failure") {
+			t.Fatalf("the run's result did not reach the decider: %+v", b)
+		}
+	})
+	t.Run("the default branch: waits for the next one", func(t *testing.T) {
+		if b := rule(t, "main", "completed").bead(t, 8); b.Plumb == "" || b.LastError != "waiting for a run of ci.yml" || strings.Contains(b.Plumb, "run_id") {
+			t.Fatalf("a wait for the next run on main was refused, or took the finished one: %+v", b)
+		}
+	})
+	// The run was created 20 minutes before the ruling and ends before the
+	// first look at it: by then only its id tells it from an older one.
+	for _, ref := range []string{"hive-lite/8", "main"} {
+		t.Run("ends before the first look on "+ref+": reported", func(t *testing.T) {
+			r := rule(t, ref, "in_progress")
+			r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "failure"
+			b := r.bead(t, 8)
+			b.BackoffUntil = 0
+			if _, ok := r.a.gov.followRun(context.Background(), b, r.fk.issues[8], nil); !ok || !strings.Contains(b.DecideWhy, "run 42") || !strings.Contains(b.DecideWhy, "finished: failure") {
+				t.Fatalf("the result of the run waited for is lost: %+v", b)
+			}
+		})
+	}
+	t.Run("never run on the PR head: refused", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.fk.noRuns = true
+		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = wait("hive-lite/8")
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); b.Plumb != "" || b.Decisions != 1 || !strings.Contains(b.LastError, noRunToWait) {
+			t.Fatalf("a wait for a workflow GitHub never ran: %+v", b)
+		}
+	})
+	t.Run("the lookup fails: an outage, ruled on again", func(t *testing.T) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "in_progress", Event: "pull_request", RunAttempt: 1, CreatedAt: old}}
+		r.fk.runsErr = true
+		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = wait("hive-lite/8")
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); b.Plumb != "" || b.Decisions != 1 || b.RunsTotal != 0 || b.Escalated || b.DecideWhy == "" {
+			t.Fatalf("waiting without knowing for which run, or the outage cost a ruling: %+v", b)
+		}
+		r.fk.runsErr = false
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); !strings.Contains(b.Plumb, `"run_id":42`) {
+			t.Fatalf("not waiting for the run once the lookup works: %+v", b)
+		}
+	})
+}
+
+// A wait on a PR's head that is already parked, or whose run ended before
+// the first look, goes back after plumbStart; only the default branch, where
+// a schedule or a merge starts the next run, is worth plumbWait.
+func TestWaitOnAPRHeadEndsEarly(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	old := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "success", Event: "pull_request", CreatedAt: old}}
+	for _, tc := range []struct {
+		ref  string
+		age  time.Duration
+		done bool
+	}{
+		{"hive-lite/7", plumbStart - time.Minute, false},
+		{"hive-lite/7", plumbStart + time.Minute, true},
+		{"main", plumbStart + time.Minute, false},
+		{"main", plumbWait - time.Minute, false},
+		{"main", plumbWait + time.Minute, true},
+	} {
+		p, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: "ci.yml", Ref: tc.ref}, Since: time.Now().Add(-tc.age).Unix()})
+		b := &Bead{ID: beadID("o/r", 7), Repo: "o/r", Issue: 7, Stage: StNeedsHuman, RunsUsed: 1, Plumb: string(p)}
+		_, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil)
+		if done != tc.done || (b.Plumb == "") != tc.done {
+			t.Errorf("%s after %s: done %v, want %v: %+v", tc.ref, tc.age, done, tc.done, b)
+		}
+		if done && (b.RunsUsed != 1 || !strings.Contains(b.DecideWhy, "no run of ci.yml")) {
+			t.Errorf("%s after %s: budget refreshed or no reason given: %+v", tc.ref, tc.age, b)
+		}
+	}
+}
+
+// A failed lookup of the default branch must not turn a wait on a PR's head
+// into one on the default branch, nor the other way round: the PR says which
+// it is, and without one the next poll asks again.
+func TestWaitOnAPRHeadEndsEarlyWhenTheLookupFails(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := func(head, base string) *PRState {
+		p := &PRState{}
+		p.Number, p.Head.Ref, p.Base.Ref = 9, head, base
+		return p
+	}
+	parked := func(ref string) *Bead {
+		p, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: "ci.yml", Ref: ref}, Since: time.Now().Add(-plumbStart - time.Minute).Unix()})
+		return &Bead{ID: beadID("o/r", 7), Repo: "o/r", Issue: 7, Stage: StNeedsHuman, RunsUsed: 1, Plumb: string(p)}
+	}
+	for _, tc := range []struct {
+		name, ref string
+		pr        *PRState
+		done      bool
+	}{
+		{"the PR's head", "hive-lite/7", pr("hive-lite/7", "main"), true},
+		{"the default branch", "main", pr("hive-lite/7", "main"), false},
+		{"a fork's branch named like the base", "main", pr("main", "main"), false},
+	} {
+		r.fk.repoErr = true
+		b := parked(tc.ref)
+		if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, tc.pr); done != tc.done || (b.Plumb == "") != tc.done {
+			t.Errorf("%s: done %v, want %v: %+v", tc.name, done, tc.done, b)
+		}
+	}
+	b := parked("hive-lite/7")
+	if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil); done {
+		t.Fatalf("no PR and no default branch, yet the wait ended: %+v", b)
+	}
+	r.fk.repoErr, b.BackoffUntil = false, 0
+	if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil); !done {
+		t.Fatalf("the next poll did not end the wait: %+v", b)
+	}
+	// GitHub answers 404 for a workflow it never ran: no run, not an outage
+	r.fk.noRuns = true
+	b = parked("hive-lite/7")
+	if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil); !done {
+		t.Fatalf("still waiting for a workflow GitHub never ran: %+v", b)
+	}
+}
+
+// RUN and WAIT_UNTIL use no ruling, and neither does checking a worker's
+// "already done" claim: together they must not hand one back.
+func TestRunOnAlreadyDoneClaimKeepsTheRulingCount(t *testing.T) {
+	r := noChangeAfterDirect(t, "WORKER_ALREADY_DONE")
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"look again","rationale":"Wait.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`,
+		time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339))
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 8); b.Stage != StWaiting || b.Decisions != 1 {
+		t.Fatalf("want waiting with 1 ruling used: %+v", b)
+	}
+}
+
+// Re-running a check is a RUN, not an operator's step, and a no-change report
+// that leaves only a red check is not answered with DIRECT (hive-lite#249).
+func TestDeciderRulesRerunChecksWithRun(t *testing.T) {
+	_, operator, ok := strings.Cut(deciderRules, `"operator":`)
+	operator, _, ok2 := strings.Cut(operator, "an admin merge")
+	if !ok || !ok2 || strings.Contains(operator, "re-running") {
+		t.Errorf("re-running checks is still an operator's step: %q", operator)
+	}
+	_, direct, _ := strings.Cut(deciderRules, "- DIRECT: ")
+	direct, _, _ = strings.Cut(direct, "- MERGE: ")
+	for _, want := range []string{"already holds", "rule RUN", `".tekton/<file>.yaml"`, `"rerun": true`, "not DIRECT"} {
+		if !strings.Contains(direct, want) {
+			t.Errorf("the DIRECT rule lacks %q:\n%s", want, direct)
 		}
 	}
 }

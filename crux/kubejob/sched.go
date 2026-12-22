@@ -58,6 +58,8 @@ type podState struct {
 	// started: image pulls happen after the sandbox is up, so a pod that has
 	// only ever waited never got a working sandbox and mount set.
 	started bool
+	// agentStarted reports that the kick container itself runs or has ended.
+	agentStarted bool
 	// detail is a stable (no pod name, no elapsed time) description of why the
 	// pod has not started: phase, PodReadyToStartContainers and the last
 	// waiting reason/message.
@@ -140,6 +142,10 @@ func (l *Launcher) watchPod(ctx context.Context, ns, job string, w *podWatch) (j
 	if err != nil || st.name == "" {
 		return jobOutcome{}, false
 	}
+	if l.Options.OnAgentStarted != nil {
+		// The caller waits for the agent, so the start watch does too.
+		st.started = st.agentStarted
+	}
 	if st.node != "" {
 		w.scheduled, w.node = true, st.node
 		if w.waiting() {
@@ -178,6 +184,9 @@ func (l *Launcher) watchStart(ctx context.Context, ns string, st podState, w *po
 		w.started, w.startSince = true, time.Time{}
 		if wasStarting {
 			l.emit(Event{Kind: EventStarted, Node: st.node})
+		}
+		if l.Options.OnAgentStarted != nil {
+			l.Options.OnAgentStarted()
 		}
 		return jobOutcome{}, false
 	}
@@ -269,6 +278,9 @@ func (l *Launcher) podState(ctx context.Context, ns, job string) (podState, erro
 	case podPhaseRunning, podPhaseSucceeded, podPhaseFailed:
 		st.started = true
 	}
+	// A pod that has ended has no start left to wait for, whatever its
+	// container statuses say (an eviction leaves none).
+	st.agentStarted = item.Status.Phase == podPhaseSucceeded || item.Status.Phase == podPhaseFailed
 	readyToStart := ""
 	for _, c := range item.Status.Conditions {
 		switch {
@@ -293,6 +305,9 @@ func (l *Launcher) podState(ctx context.Context, ns, job string) (podState, erro
 				switch key {
 				case stateRunning, stateTerminated:
 					st.started = true
+					if cs.Name == containerName {
+						st.agentStarted = true
+					}
 				case stateWaiting:
 					if waitingReason == "" {
 						waitingReason, waitingMessage = strings.TrimSpace(v.Reason), strings.TrimSpace(v.Message)

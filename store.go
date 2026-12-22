@@ -70,7 +70,9 @@ CREATE TABLE IF NOT EXISTS beads (
     runs_last_spec TEXT NOT NULL DEFAULT '',        -- last RUN's normalized spec, for repeat detection
     wait_until INTEGER NOT NULL DEFAULT 0,          -- unix time a WAIT_UNTIL ruling wakes
     wait_then TEXT NOT NULL DEFAULT '',             -- what to check when wait_until arrives
-    merged_open_rounds INTEGER NOT NULL DEFAULT 0  -- merged-and-still-open questions given a fresh ruling budget
+    conflict_rounds INTEGER NOT NULL DEFAULT 0,     -- conflict rounds since the PR was opened or a person re-opened it; only a merge or a person resets it
+    merged_open_rounds INTEGER NOT NULL DEFAULT 0,  -- merged-and-still-open questions given a fresh ruling budget
+    malformed_no_change INTEGER NOT NULL DEFAULT 0  -- a PR-description-shaped no-change report: 1 = corrective retry owed, 2 = retry used
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -91,6 +93,17 @@ CREATE TABLE IF NOT EXISTS runs (
     posted TEXT NOT NULL DEFAULT ''  -- the full text of the ruling the run made (GitHub shows only the latest, in short)
 );
 
+-- What a run's sandbox used (footprint.go); no row when nothing was sampled.
+CREATE TABLE IF NOT EXISTS run_footprints (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    peak_rss_mib REAL NOT NULL,
+    median_rss_mib REAL NOT NULL,
+    cpu_sec REAL NOT NULL,           -- 0: not measured
+    peak_cpu_pct REAL NOT NULL,      -- of one core
+    samples INTEGER NOT NULL,
+    wall_sec REAL NOT NULL           -- between the first and the last sample
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
@@ -100,6 +113,29 @@ CREATE TABLE IF NOT EXISTS audit_log (
     repo TEXT NOT NULL,
     decision TEXT NOT NULL CHECK(decision IN ('ALLOW', 'DENY')),
     reason TEXT NOT NULL
+);
+
+-- The tuner (tune.go): each change of the limit, and each hour measured.
+CREATE TABLE IF NOT EXISTS tune_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    target INTEGER NOT NULL,         -- the limit being measured
+    slots INTEGER NOT NULL,          -- the limit applied: lower under host pressure
+    why TEXT NOT NULL
+);
+-- PR caps the CI tuner holds below the configured ones (tune_ci.go).
+CREATE TABLE IF NOT EXISTS tune_caps (
+    repo TEXT PRIMARY KEY,
+    cap INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tune_samples (
+    at INTEGER NOT NULL,             -- the end of the hour
+    slots INTEGER NOT NULL,
+    busy REAL NOT NULL,              -- share of ticks with work waiting for a slot
+    running REAL NOT NULL,           -- mean agents running
+    done REAL NOT NULL,              -- worker runs that succeeded, per hour
+    merged REAL NOT NULL,            -- items merged, per hour
+    io REAL NOT NULL                 -- mean disk pressure, percent
 );
 
 -- A person's stop on one class of write (merge, close, or all); only a
@@ -199,7 +235,9 @@ type Bead struct {
 	RunsLastSpec                     string // last RUN spec, for detecting consecutive repeats
 	WaitUntil                        int64  // unix time a WAIT_UNTIL ruling wakes
 	WaitThen                         string // what to check when wait_until arrives
+	ConflictRounds                   int    // conflict rounds pushed, or that hive-lite's worker ran and failed; never zeroed by the merge gate or the decider
 	MergedOpenRounds                 int    // merged-and-open questions that got a fresh ruling budget
+	MalformedNoChange                int    // malformed no-change report: 0 = none, 1 = one corrective retry owed, 2 = retry used
 }
 
 // storePragmas are applied to every store connection. Tests add
@@ -226,7 +264,10 @@ func openStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
 	// columns added to tables an earlier build created
-	for _, c := range [][3]string{{"triage", "category", `TEXT NOT NULL DEFAULT ''`}} {
+	for _, c := range [][3]string{
+		{"triage", "category", `TEXT NOT NULL DEFAULT ''`},
+		{"contrib_tasks", "conflict_head", `TEXT NOT NULL DEFAULT ''`},
+	} {
 		var n int
 		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c[0], c[1]).Scan(&n)
 		if n == 0 {
@@ -253,7 +294,7 @@ func migrate(db *sql.DB) error {
 	}
 	var runsDDL string
 	_ = db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'`).Scan(&runsDDL)
-	if strings.Contains(ddl, "merged_open_rounds") && strings.Contains(ddl, "runs_total") && strings.Contains(ddl, "runs_last_spec") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") && strings.Contains(runsDDL, "posted") {
+	if strings.Contains(ddl, "malformed_no_change") && strings.Contains(ddl, "merged_open_rounds") && strings.Contains(ddl, "conflict_rounds") && strings.Contains(ddl, "runs_total") && strings.Contains(ddl, "runs_last_spec") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") && strings.Contains(runsDDL, "posted") {
 		return nil
 	}
 	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
@@ -330,14 +371,14 @@ func (s *Store) Close() error { return s.db.Close() }
 
 const beadCols = `id, external_ref, title, stage, COALESCE(owner_role,''), COALESCE(lease_expires_at,0), COALESCE(pr_number,0), retries, updated_at,
  repo, issue, head_sha, review_sha, verdict, verdict_body, ci_handled_sha, human_review_id, author_agent, backoff_until, last_error, escalated, posted_review_sha,
- decide_why, decisions, direction, direction_pending, plumb, runs_used, runs_total, runs_last_spec, wait_until, wait_then, merged_open_rounds`
+ decide_why, decisions, direction, direction_pending, plumb, runs_used, runs_total, runs_last_spec, wait_until, wait_then, merged_open_rounds, conflict_rounds, malformed_no_change`
 
 func scanBead(r interface{ Scan(...any) error }) (*Bead, error) {
 	b := &Bead{}
 	err := r.Scan(&b.ID, &b.Ref, &b.Title, &b.Stage, &b.OwnerRole, &b.Lease, &b.PR, &b.Retries, &b.Updated,
 		&b.Repo, &b.Issue, &b.HeadSHA, &b.ReviewSHA, &b.Verdict, &b.VerdictBody, &b.CIHandledSHA, &b.HumanReviewID,
 		&b.AuthorAgent, &b.BackoffUntil, &b.LastError, &b.Escalated, &b.PostedReviewSHA,
-		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.RunsTotal, &b.RunsLastSpec, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds)
+		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.RunsTotal, &b.RunsLastSpec, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds, &b.ConflictRounds, &b.MalformedNoChange)
 	return b, err
 }
 
@@ -464,10 +505,10 @@ func (s *Store) Save(b *Bead) error {
 	// stage_since moves only when the stage changes (SET reads the old row)
 	_, err := s.db.Exec(`UPDATE beads SET stage_since = CASE WHEN stage != ? THEN ? ELSE stage_since END, title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
-		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, runs_total=?, runs_last_spec=?, wait_until=?, wait_then=?, merged_open_rounds=? WHERE id=?`,
+		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, runs_total=?, runs_last_spec=?, wait_until=?, wait_then=?, merged_open_rounds=?, conflict_rounds=?, malformed_no_change=? WHERE id=?`,
 		b.Stage, b.Updated, b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
-		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.RunsTotal, b.RunsLastSpec, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ID)
+		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.RunsTotal, b.RunsLastSpec, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ConflictRounds, b.MalformedNoChange, b.ID)
 	return err
 }
 
@@ -690,16 +731,27 @@ func (s *Store) Pauses() []string {
 
 // FollowUp returns the issue number already filed for (repo, fp), or 0.
 func (s *Store) FollowUp(repo, fp string) int {
-	var n int
-	_ = s.db.QueryRow(`SELECT issue FROM follow_ups WHERE repo = ? AND fp = ?`, strings.ToLower(repo), fp).Scan(&n)
+	n, _ := s.LookupFollowUp(repo, fp)
 	return n
 }
 
+// LookupFollowUp is FollowUp for a caller that must tell "not filed" from "the
+// store cannot say".
+func (s *Store) LookupFollowUp(repo, fp string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT issue FROM follow_ups WHERE repo = ? AND fp = ?`, strings.ToLower(repo), fp).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return n, err
+}
+
 // SetFollowUp records a filed follow-up issue so retries do not duplicate it.
-func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue int) {
-	_, _ = s.db.Exec(`INSERT INTO follow_ups (repo, fp, issue, source_repo, source_issue, at) VALUES (?, ?, ?, ?, ?, ?)
+func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue int) error {
+	_, err := s.db.Exec(`INSERT INTO follow_ups (repo, fp, issue, source_repo, source_issue, at) VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(repo, fp) DO UPDATE SET issue = excluded.issue, source_repo = excluded.source_repo, source_issue = excluded.source_issue, at = excluded.at`,
 		strings.ToLower(repo), fp, issue, srcRepo, srcIssue, time.Now().Unix())
+	return err
 }
 
 // CommentMark is hive-lite's own marked comment on an item: the living status
@@ -742,11 +794,12 @@ func (s *Store) SetRunPosted(runID, text string) {
 type ItemRun struct {
 	Role, Agent, Status, Posted string
 	Started                     int64
+	Watchdog                    bool // the idle watchdog killed it
 }
 
 // ItemRuns lists an item's runs, oldest first.
 func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
-	rows, err := s.db.Query(`SELECT role, agent_cli, status, posted, started_at FROM runs WHERE bead_id = ? ORDER BY started_at, rowid`, bead)
+	rows, err := s.db.Query(`SELECT role, agent_cli, status, posted, started_at, detail LIKE ? FROM runs WHERE bead_id = ? ORDER BY started_at, rowid`, watchdogMark+"%", bead)
 	if err != nil {
 		return nil, err
 	}
@@ -754,7 +807,7 @@ func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
 	var out []ItemRun
 	for rows.Next() {
 		var r ItemRun
-		if err := rows.Scan(&r.Role, &r.Agent, &r.Status, &r.Posted, &r.Started); err != nil {
+		if err := rows.Scan(&r.Role, &r.Agent, &r.Status, &r.Posted, &r.Started, &r.Watchdog); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
