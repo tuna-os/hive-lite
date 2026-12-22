@@ -37,6 +37,7 @@ const usage = `hive-lite — deterministic AI software factory
   hive-lite hold    <owner/repo#N>   add the hold label to an issue or PR
   hive-lite release <owner/repo#N>   remove it
   hive-lite audit  [-tail 50]        proxy and forge-write audit log
+  hive-lite footprint [-config hive.toml]  memory and CPU of agent runs, by day and agent
   hive-lite pause  merge|close|all [why]  stop that class of write until resume
   hive-lite resume merge|close|all
 `
@@ -65,6 +66,8 @@ func main() {
 		err = cmdHold(*cfgPath, cmd == "hold", fs.Args())
 	case "audit":
 		err = cmdAudit(*cfgPath, *n)
+	case "footprint":
+		err = cmdFootprint(*cfgPath)
 	case "pause", "resume":
 		err = cmdPause(*cfgPath, cmd == "pause", fs.Args())
 	case "contributors":
@@ -154,7 +157,7 @@ func cmdRun(cfgPath string) error {
 	if a.contrib != nil && a.cfg.Contribute.Listen != "" {
 		m := http.NewServeMux()
 		a.contrib.routes(m)
-		m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
+		a.publicPages(m)
 		servers = append(servers, &http.Server{Addr: a.cfg.Contribute.Listen, Handler: m, ReadHeaderTimeout: 10 * time.Second})
 	}
 	if a.contrib != nil {
@@ -501,7 +504,7 @@ func (a *app) routes() http.Handler {
 		_ = json.NewEncoder(w).Encode(a.status())
 	})
 	m.HandleFunc("POST /webhook", a.webhook)
-	m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
+	a.publicPages(m)
 	if a.contrib != nil && a.cfg.Contribute.Listen == "" {
 		a.contrib.routes(m)
 	}
@@ -510,6 +513,13 @@ func (a *app) routes() http.Handler {
 		_ = page.Execute(w, a.status())
 	})
 	return m
+}
+
+// publicPages are the read-only pages on both the status listener and the
+// public contribute listener.
+func (a *app) publicPages(m *http.ServeMux) {
+	m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
+	m.HandleFunc("GET /footprint", a.footprintJSON)
 }
 
 // itemPage shows one item's history from the store: every run, and the full

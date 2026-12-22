@@ -762,6 +762,9 @@ func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir
 		r.limitOver(a.Name)
 	}
 	_ = r.store.FinishRun(run)
+	if err := r.store.SaveFootprint(run.ID, res.Footprint); err != nil {
+		log.Printf("run %s: footprint: %v", run.ID, err)
+	}
 	return res, run.ID
 }
 

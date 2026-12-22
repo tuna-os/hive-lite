@@ -100,6 +100,7 @@ issue labelled [labels] actionable or [intake] actionable_label
 | Merge gate | `governor.go` (`mergeGate`) | serialized, ≤1 merge per repo per tick, checks mode, CI, verdict on the exact head sha, draft, hold |
 | State store | `store.go` | SQLite WAL: the spec's `beads` / `runs` / `audit_log`, plus internal tracking columns |
 | Sandbox launcher | `sandbox.go` | **Crux off the shelf**: `crux/agentstep` runs each step over Podman by default or optional Kubernetes Jobs ([RBAC and Job template](docs/kubernetes-sessions.md)) |
+| Footprint | `footprint.go` | samples each run's memory and CPU inside its sandbox, reports them by day and agent |
 | Policy proxy | `proxy.go` | model traffic only: per-run token → real key, method/path allowlist, `audit_log`, idle-watchdog signal |
 | Roles | `roles.go` | `worker` and `reviewer`; prompts inject ≤25 bullets of `.hive/facts.md` |
 | Git broker | `workspace.go` | bare mirror per repo + fresh worktree per run; only the daemon fetches/pushes |
@@ -152,6 +153,7 @@ hive-lite run                  # control loop, proxy, status page
 hive-lite status               # mode, load, spend, beads (from the daemon, else the DB)
 hive-lite hold|release o/r#N   # the hold label
 hive-lite audit --tail 50
+hive-lite footprint            # memory and CPU of agent runs, by day and agent
 ```
 
 **Pipeline chart.** The status page (`listen`, at `/`) and `hive-lite status`
@@ -209,6 +211,35 @@ disable the jcode agents and restore the prior pi lane configuration.
 - **One bead drives.** The lead's bead takes the PR through CI, review and merge; the others show the same PR and nothing else moves them. The worker can leave an issue out (`not_done`): the PR then does not close it and it is queued again.
 - **Trouble splits it.** Where a single PR would be parked or go to the decider (`max_retries` fix rounds, no change, a guarded path in the diff), and when a person holds, parks or closes one of its issues, hive-lite closes the shared PR and queues each issue afresh. Those issues are never bundled again.
 - **Counting:** merged PRs per hour falls when issues share PRs. The log says `bundle merged: PR #N closes 3 of 3 issues (...)`, so count issues from that.
+
+## Footprint of agent runs
+
+hive-lite records what each of its own agent runs uses, so agent CLIs can be
+compared on real work (`footprint.go`). A small shell loop in the sandbox
+takes a sample at the start and every 5 seconds. A sample is the resident
+memory (`VmRSS`) summed over every process in the sandbox, and the CPU time of
+the sandbox's cgroup. When the run ends, the daemon keeps its peak and median
+memory, CPU seconds and peak CPU in `hive.db`.
+
+- **Report:** `hive-lite footprint` prints the last 21 days by UTC day and
+  agent: runs, median and p90 of peak memory, median of median memory, median
+  CPU seconds, and mean cores (CPU seconds / wall seconds). `GET /footprint`
+  serves the same as JSON on the status listener and on the public contribute
+  listener. It shows aggregates and agent names only.
+- **Reading it:** the numbers cover the whole sandbox, so builds and tests
+  count too and usually set the peak. Compare CLIs by the median memory.
+  Memory that processes share is counted once per process. A CPU figure of 0
+  means the cgroup's `cpu.stat` (cgroup v2) could not be read. The agent can
+  write the sample file, so do not use the numbers for enforcement.
+- **What is left out:** engine `local` (its `/proc` shows the whole host),
+  probes, and the `verify` command.
+- **Off switch:** `[sandbox] no_footprint = true` runs the agent's command
+  unwrapped.
+
+To cap the V8 heap of a pi lane, set it in the agent's own config:
+`env = { NODE_OPTIONS = "--max-old-space-size=<MiB>" }`. It applies to every
+Node process in that run, npm builds and tests included. `max_parallel` caps
+an agent's concurrent runs.
 
 ## Measured (karnataka, 2026-12-16)
 

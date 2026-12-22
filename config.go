@@ -192,6 +192,8 @@ type Config struct {
 		// (rustup toolchains, cargo crates, per-repo target dirs). Empty: none.
 		CacheDir string  `toml:"cache_dir"`
 		CPUs     float64 `toml:"cpus"`
+		// NoFootprint stops recording each run's memory and CPU (footprint.go).
+		NoFootprint bool `toml:"no_footprint"`
 		// local engine only: run agents as this uid/gid (0 = unchanged)
 		UID uint32 `toml:"uid"`
 		GID uint32 `toml:"gid"`
