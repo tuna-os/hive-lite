@@ -1106,8 +1106,9 @@ func (f *Forge) OpenIssues(ctx context.Context, repo string, pages int) ([]Issue
 	return out, nil
 }
 
-// OpenPRCovers says whether an open pull request refers to the issue. With
-// intake.covered_stale_days set, only a live one counts (livePRCovers).
+// OpenPRCovers says whether an open pull request works the issue: a live one
+// (livePRCovers), or, with intake.covered_stale_days below 0, any that refers
+// to it.
 func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, error) {
 	if d := f.cfg.Intake.CoveredStaleDays; d > 0 {
 		return f.livePRCovers(ctx, repo, n, time.Now().AddDate(0, 0, -d))

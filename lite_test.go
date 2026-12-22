@@ -3648,6 +3648,7 @@ func TestTriageMakesIssueActionable(t *testing.T) {
 	r.fk.issues[5] = &Issue{Number: 5, Title: "parser drops the last line", UpdatedAt: "t1"}
 	r.fk.issues[6] = &Issue{Number: 6, Title: "staged already", Labels: []Label{{"stage/040-covered-by-pr"}}, UpdatedAt: "t1"}
 	r.fk.timeline = map[int]string{6: "open"}
+	r.a.cfg.Intake.CoveredStaleDays = -1 // any open PR that refers to it
 	r.fk.issues[7] = &Issue{Number: 7, Title: "[Epic] everything", UpdatedAt: "t1"}
 	r.fk.issues[9] = &Issue{Number: 9, Title: "Dependency Dashboard", UpdatedAt: "t1"} // Renovate's
 	r.intake(t)

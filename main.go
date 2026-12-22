@@ -204,15 +204,17 @@ type statusView struct {
 	Intake     map[string]int    `json:"intake,omitempty"`
 	// IntakeRepos: every verdict kept, per repo (the backlog's progress).
 	IntakeRepos map[string]map[string]int `json:"intake_repos,omitempty"`
-	Jobs        []Job                     `json:"jobs"`
-	Beads       []*Bead                   `json:"beads"`
-	Runs        []Run                     `json:"runs"`
-	API         APIStats                  `json:"github_api"`
-	Pipeline    []StageCount              `json:"pipeline"`
-	DoneToday   map[string]int            `json:"done_24h"` // beads that reached merged / closed in the last 24 h
-	Held        map[string]int            `json:"held"`     // open beads of repos not worked now (held or out of the config)
-	Agents      []AgentState              `json:"agents"`
-	Parallel    int                       `json:"parallel"` // agents allowed at once now
+	// Covered: the open issues parked as covered by a PR (the daemon's only).
+	Covered   *coveredCounts `json:"covered,omitempty"`
+	Jobs      []Job          `json:"jobs"`
+	Beads     []*Bead        `json:"beads"`
+	Runs      []Run          `json:"runs"`
+	API       APIStats       `json:"github_api"`
+	Pipeline  []StageCount   `json:"pipeline"`
+	DoneToday map[string]int `json:"done_24h"` // beads that reached merged / closed in the last 24 h
+	Held      map[string]int `json:"held"`     // open beads of repos not worked now (held or out of the config)
+	Agents    []AgentState   `json:"agents"`
+	Parallel  int            `json:"parallel"` // agents allowed at once now
 }
 
 // stageLabels name the pipeline stages for people.
@@ -308,6 +310,9 @@ func (a *app) status() statusView {
 	}
 	v.Intake = a.store.TriageCounts(time.Now().Add(-24 * time.Hour))
 	v.IntakeRepos = a.store.TriageByRepo()
+	if a.intake != nil {
+		v.Covered = a.intake.coveredCounts()
+	}
 	return v
 }
 
@@ -391,6 +396,10 @@ func printStatus(v statusView) {
 		for _, repo := range slices.Sorted(maps.Keys(v.IntakeRepos)) {
 			fmt.Printf("  %-32s %s\n", repo, verdictLine(v.IntakeRepos[repo]))
 		}
+	}
+	if c := v.Covered; c != nil {
+		fmt.Printf("covered by a PR: %d issues · %d with a live PR · %d skipped or held · %d with no live PR confirmed\n",
+			c.Total, c.Live, c.Held, c.Unconfirmed)
 	}
 	printPipeline(v.Pipeline, v.DoneToday)
 	for r, n := range v.Held {

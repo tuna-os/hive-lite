@@ -145,10 +145,10 @@ type Config struct {
 		Parallel    int    `toml:"parallel"`         // intake runs at once (default 2)
 		Actionable  string `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable)
 		Decision    string `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
-		Covered     string `toml:"covered_label"`    // re-triaged once no open PR covers it (default stage/040-covered-by-pr)
+		Covered     string `toml:"covered_label"`    // re-triaged once no live PR covers it (default stage/040-covered-by-pr)
 		// CoveredStaleDays: how many days a PR covers an issue after its last
-		// commit or human comment (forge.go, livePRCovers). Default 0: any open
-		// PR that refers to the issue covers it, however old.
+		// commit or human comment (forge.go, livePRCovers; default 3; below 0:
+		// any open PR that refers to the issue covers it, however old).
 		CoveredStaleDays int      `toml:"covered_stale_days"`
 		SkipLabels       []string `toml:"skip_labels"`
 		// BacklogPerTick: issues that already carry a stage label (from the
@@ -451,6 +451,9 @@ func (c *Config) defaults() {
 	}
 	if in.BacklogPerTick == 0 {
 		in.BacklogPerTick = 2
+	}
+	if in.CoveredStaleDays == 0 {
+		in.CoveredStaleDays = 3
 	}
 	if in.Actionable == "" {
 		in.Actionable = "stage/010-actionable"

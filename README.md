@@ -336,14 +336,15 @@ actionable. `intake.go` adds two jobs. They run beside the governor, at most
 unless `roles.triager` or `roles.scanner` names others.
 
 **Triage** (`[intake] triage = true`) takes an open issue that has no stage
-label. It also takes issues marked `stage/040-covered-by-pr` once no open PR
-refers to them, and issues marked `stage/045-needs-decision` after they change.
-By default any open PR that refers to the issue counts, however old. With
-`[intake] covered_stale_days = 3`, a PR counts only if it closes the issue
-(by a closing keyword in its description) or is hive-lite's own PR for it, does
-not conflict with its base, and has had a commit or a person's comment or review
-in the last 3 days. The check only reads: it does not take over, comment on or
-close the stale PR.
+label. It also takes issues marked `stage/040-covered-by-pr` once no live PR
+covers them, and issues marked `stage/045-needs-decision` after they change.
+A PR is live only if it closes the issue (by a closing keyword in its
+description) or is hive-lite's own PR for it, does not conflict with its base,
+and has had a commit or a person's comment or review in the last 3 days.
+`[intake] covered_stale_days` changes the number of days (default 3); -1
+restores the old rule, under which any open PR that refers to the issue counts,
+however old. The check only reads: it does not take over, comment on or close
+the stale PR.
 The agent reads the issue against a checkout of the default branch and returns
 one of four verdicts:
 
@@ -394,7 +395,11 @@ fingerprint is kept in SQLite (`findings`) and in a marker in the issue body.
 Scans skip anything an open issue already names.
 
 `hive-lite status` shows a 24-hour count of verdicts and filed findings, and
-every verdict kept per repo, a CLOSE split by category (a)-(e).
+every verdict kept per repo, a CLOSE split by category (a)-(e). It also counts
+the open issues marked covered by a PR: how many have a live PR, how many are
+skipped or held, and how many have no live PR confirmed and wait for triage.
+`/api/status` carries these as `covered`. The count comes from the lists intake
+last fetched, so it is missing when the daemon is not running.
 
 The triage eval (`triage_eval_test.go`, `testdata/triage-eval/`) holds real
 tunaOS and tuna-desktop issues judged by hand; it runs a real agent in a
