@@ -168,23 +168,26 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, p
 // there. Like directRefused, it uses no ruling (evidenceRejected).
 const noRunToWait = "there is nothing to wait for on the PR's head: "
 
-// waitRefusal refuses a plain wait (no dispatch, no rerun) on a PR's head when
-// no run of the workflow is in progress there: only a push starts the next
-// one, and nothing pushes while the item waits (hive-lite#256). A lookup that
-// fails refuses nothing; followRun then ends the wait after plumbStart.
-func (f *Forge) waitRefusal(ctx context.Context, repo string, spec RunSpec, base string, pac pacConf) string {
-	if spec.Dispatch || spec.Rerun || spec.Ref == base || isPaC(spec.Workflow, pac.Prefix) {
-		return ""
+// runToWait is the run a plain wait (no dispatch, no rerun) waits for: the one
+// in progress on its ref, or 0 for the next one. Its id is kept from here on,
+// since a run that ends before followRun first looks is no longer told from
+// one that ended before the ruling. On a PR's head only a push starts the next
+// run, and nothing pushes while the item waits, so why refuses a wait there
+// with no run in progress (hive-lite#256).
+func (f *Forge) runToWait(ctx context.Context, repo string, spec RunSpec, base string, pac pacConf) (id int64, why string, err error) {
+	if spec.Dispatch || spec.Rerun || isPaC(spec.Workflow, pac.Prefix) {
+		return 0, "", nil
 	}
 	run, err := f.FindRun(ctx, repo, plumbing{RunSpec: spec, Since: time.Now().Unix()})
-	var he *HTTPError
-	if err != nil && !(errors.As(err, &he) && he.Status == 404) { // 404: GitHub has never run this workflow
-		return ""
+	switch {
+	case err != nil:
+		return 0, "", err
+	case run != nil && run.Status != "completed":
+		return run.ID, "", nil
+	case spec.Ref == base:
+		return 0, "", nil
 	}
-	if run != nil && run.Status != "completed" {
-		return ""
-	}
-	return noRunToWait + fmt.Sprintf(`no run of %s is in progress on %s, and a new one starts there only with a new push. To run a failed check again, give "rerun": true for an Actions run, or "workflow": ".tekton/<file>.yaml" for a Pipelines-as-Code check`, spec.Workflow, spec.Ref)
+	return 0, noRunToWait + fmt.Sprintf(`no run of %s is in progress on %s, and a new one starts there only with a new push. To run a failed check again, give "rerun": true for an Actions run, or "workflow": ".tekton/<file>.yaml" for a Pipelines-as-Code check`, spec.Workflow, spec.Ref), nil
 }
 
 func runRefRefusal(ref, base string, pr *PRState) string {
@@ -324,7 +327,8 @@ func (f *Forge) Dispatch(ctx context.Context, runID, repo string, s RunSpec) err
 }
 
 // FindRun returns the first run of the workflow on ref created at or after
-// since (a dispatched one when dispatched), or nil.
+// since (a dispatched one when dispatched), or nil. A 404 is nil too: GitHub
+// has never run this workflow.
 func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*WorkflowRun, error) {
 	q := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=30&branch=%s", repo, url.PathEscape(p.Workflow), url.QueryEscape(p.Ref))
 	if p.Dispatch {
@@ -334,6 +338,10 @@ func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*Workflow
 		Runs []WorkflowRun `json:"workflow_runs"`
 	}
 	if err := f.gh.Do(ctx, "GET", q, nil, &r); err != nil {
+		var he *HTTPError
+		if errors.As(err, &he) && he.Status == 404 {
+			return nil, nil
+		}
 		return nil, err
 	}
 	if !p.Dispatch {
@@ -471,7 +479,7 @@ var errRerunRefused = errors.New("GitHub refused the re-run")
 
 // startRun carries out a RUN ruling.
 func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
-	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix()}
+	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix(), RunID: d.waitRun}
 	if isPaC(p.Workflow, g.cfg.PaC().Prefix) {
 		return g.startPaC(ctx, b, d, p)
 	}
@@ -612,7 +620,7 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 		case p.Dispatch && age > plumbStart:
 			result = fmt.Sprintf("the dispatch of %s on %s started no run within %s.", p.Workflow, p.Ref, plumbStart)
 			failed = true
-		case !p.Dispatch && age > plumbStart && g.onPRHead(ctx, b.Repo, p.Ref):
+		case !p.Dispatch && age > plumbStart && g.onPRHead(ctx, b.Repo, p.Ref, pr):
 			result = fmt.Sprintf("no run of %s is in progress on %s and none started within %s; a new one starts there only with a new push.", p.Workflow, p.Ref, plumbStart)
 			failed = true
 		case age > plumbWait:
@@ -657,10 +665,13 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 }
 
 // onPRHead: a RUN's ref is the default branch or the PR's head (checkRun), so
-// it is the head when it is not the default branch.
-func (g *Governor) onPRHead(ctx context.Context, repo, ref string) bool {
-	base, err := g.forge.DefaultBranch(ctx, repo)
-	return err == nil && base != "" && ref != base
+// it is the head when it is not the default branch. When that lookup fails the
+// PR's own refs tell; with no PR either, followRun's next poll asks again.
+func (g *Governor) onPRHead(ctx context.Context, repo, ref string, pr *PRState) bool {
+	if base, err := g.forge.DefaultBranch(ctx, repo); err == nil && base != "" {
+		return ref != base
+	}
+	return pr != nil && ref == pr.Head.Ref && ref != pr.Base.Ref
 }
 
 // zipTexts is the text files in a zip, by name (binary files skipped).

@@ -149,6 +149,7 @@ type Decision struct {
 	Agent        string     `json:"-"`
 	RunID        string     `json:"-"`
 	waitDeadline time.Time  `json:"-"`
+	waitRun      int64      `json:"-"` // RUN: the run in progress a wait is for (runToWait)
 }
 
 type workerAnswer struct {
@@ -1560,7 +1561,10 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 				why = fmt.Sprintf("this item has had its %d RUNs in this failure streak; rule on what they showed", maxRuns)
 			}
 			if why == "" {
-				why = r.forge.waitRefusal(ctx, b.Repo, *d.Run, base, r.cfg.PaC())
+				var err error
+				if d.waitRun, why, err = r.forge.runToWait(ctx, b.Repo, *d.Run, base, r.cfg.PaC()); err != nil {
+					res.Err = fmt.Errorf("%w: looking up the run of %s to wait for: %w", errInfra, d.Run.Workflow, err)
+				}
 			}
 			if why != "" {
 				refRefusal := !isPaC(d.Run.Workflow, r.cfg.PaC().Prefix) &&
