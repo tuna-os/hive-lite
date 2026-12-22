@@ -97,6 +97,21 @@ func TestPaCCheckLogReadsTheClusterWhenTheSnippetHasNoError(t *testing.T) {
 	}
 }
 
+func TestPaCCheckLogTailKeepsEarlierFailureMarkerFromTriggeringClusterRead(t *testing.T) {
+	calls := fakeKubectl(t, "cluster-only failure")
+	text := pacSccacheText + "\nerror: build failed\n" + strings.Repeat("noise\n", 1000)
+	c := CheckRun{Name: "Pipelines as Code CI / tuna-check", Status: "completed", Conclusion: "failure"}
+	c.Output.Text = text
+
+	got := (&Forge{}).CheckLogTail(context.Background(), "o/r", c, 4000)
+	if len(got) > 4000 || !strings.HasSuffix(got, "noise\nnoise") || strings.Contains(got, "cluster-only failure") {
+		t.Fatalf("unexpected check log: %s", got)
+	}
+	if _, err := os.Stat(calls); err == nil {
+		t.Fatal("read the cluster even though the full check text has a failure marker")
+	}
+}
+
 // The decider sees the failed checks' error lines, not only their names.
 func TestDeciderPromptCarriesFailLogs(t *testing.T) {
 	cfg := &Config{}

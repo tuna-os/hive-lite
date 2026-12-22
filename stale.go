@@ -107,7 +107,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 			continue
 		}
 		b, err := g.store.Ensure(repo, issue, is.Title, is.HTMLURL)
-		if err != nil || g.running(b.ID) || (b.PR != 0 && all[b.PR] != nil) || (g.contrib != nil && g.store.Leased(b.ID)) {
+		if err != nil || g.running(b.ID) || (b.PR != 0 && all[b.PR] != nil) || (g.contrib != nil && g.store.Leased(b.ID)) || g.store.bundleState(b.ID) == "open" {
 			continue
 		}
 		days := int(now.Sub(p.UpdatedAt).Hours() / 24)
@@ -120,7 +120,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 		ours[issue] = np // this tick's pipeline sees the continuation, not a vanished PR
 		_ = g.forge.AddLabel(ctx, "", repo, issue, g.cfg.Labels.Actionable)
 		b.PR, b.HeadSHA, b.AuthorAgent, b.Stage = np.Number, np.Head.SHA, "adopted:"+p.User.Login, StPROpen
-		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA = 0, false, "", "", ""
+		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA, b.MalformedNoChange = 0, false, "", "", "", 0
 		if err := g.store.Save(b); err != nil {
 			log.Printf("%s: save: %v", b.ID, err)
 		}

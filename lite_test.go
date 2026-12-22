@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,6 +77,7 @@ type fakeGH struct {
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
 	behind                                     int                        // commits the base has that a PR head lacks (compare)
 	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
+	updated                                    map[string]bool            // heads that are update-branch merge commits
 	removeLabelFailures                        int                        // DELETE label requests that should fail
 }
 
@@ -444,6 +446,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		out(append([]Review{}, pr.reviews...))
+	case len(seg) == 2 && seg[0] == "commits" && r.Method == "GET":
+		parents, msg := []map[string]string{{"sha": "a"}}, "fix: address ci feedback"
+		if f.updated[seg[1]] {
+			parents, msg = append(parents, map[string]string{"sha": "b"}), "Merge branch 'main' into hive-lite/8"
+		}
+		out(map[string]any{"sha": seg[1], "parents": parents, "commit": map[string]any{"message": msg}})
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
 		if runs, ok := f.checkRuns[seg[1]]; ok {
 			out(map[string]any{"total_count": len(runs), "check_runs": runs})
@@ -1950,9 +1958,12 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	if err != nil || b == nil || b.Retries != 2 {
 		t.Fatalf("bead lost: %+v %v", b, err)
 	}
-	b.Stage, b.OwnerRole, b.DecideWhy = StClosed, "decider", "why"
+	b.Stage, b.OwnerRole, b.DecideWhy, b.MalformedNoChange = StClosed, "decider", "why", 2
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
+	}
+	if b, err = st.Bead("o/r#1"); err != nil || b.MalformedNoChange != 2 {
+		t.Fatalf("malformed_no_change not kept: %+v %v", b, err)
 	}
 	if err := st.StartRun(&Run{ID: "r2", Bead: b.ID, Role: "decider", Agent: "c"}); err != nil {
 		t.Fatal(err)
@@ -1960,6 +1971,34 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	runs, _ := st.Runs(10)
 	if len(runs) != 2 {
 		t.Fatalf("runs: %d", len(runs))
+	}
+}
+
+// A database that lacks only the newest beads column is rebuilt with it.
+func TestStoreMigratesMalformedNoChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hive.db")
+	i := strings.Index(schema, ",  -- merged-and-still-open")
+	j := strings.Index(schema[i:], "\n);")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(schema[:i] + schema[i+j:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO beads (id, external_ref, title, stage, updated_at, repo, issue, merged_open_rounds) VALUES ('o/r#1','u','t','010-actionable',1,'o/r',1,2)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b, err := st.Bead("o/r#1")
+	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
+		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
 }
 
@@ -4921,6 +4960,92 @@ func TestDeployConfigsCapSessionCPUs(t *testing.T) {
 	}
 }
 
+func TestDeployConfigsCopilotFallback(t *testing.T) {
+	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
+		t.Run(f, func(t *testing.T) {
+			var c Config
+			if _, err := toml.DecodeFile(f, &c); err != nil {
+				t.Fatal(err)
+			}
+
+			copilot := c.Agents["copilot-luna"]
+			if copilot == nil {
+				t.Fatal("missing agents.copilot-luna")
+			}
+			if copilot.Backend != "process" || strings.Join(copilot.Cmd, " ") != `sh -c exec sh "$HIVE_LITE_HOME/copilot-agent.sh"` {
+				t.Errorf("copilot backend/cmd = %q/%q", copilot.Backend, copilot.Cmd)
+			}
+			if copilot.Env["COPILOT_MODEL"] != "gpt-6-luna" {
+				t.Errorf("COPILOT_MODEL = %q, want gpt-6-luna", copilot.Env["COPILOT_MODEL"])
+			}
+			// The family must be explicit: agentFamily does not read env, and
+			// the review quorum skips an agent whose family it cannot tell.
+			if copilot.Family != "openai" {
+				t.Errorf("copilot family = %q, want openai", copilot.Family)
+			}
+			if got := agentFamily(copilot); got != "openai" {
+				t.Errorf("agentFamily(copilot-luna) = %q, want openai", got)
+			}
+			wantHomeFiles := []string{
+				"~/.config/hive-lite/copilot-token:.copilot-token",
+				"~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh",
+			}
+			if strings.Join(copilot.HomeFiles, "\n") != strings.Join(wantHomeFiles, "\n") || !copilot.Fallback {
+				t.Errorf("copilot home_files/fallback = %q/%v", copilot.HomeFiles, copilot.Fallback)
+			}
+
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			for _, hf := range copilot.HomeFiles {
+				src, dst, _ := strings.Cut(hf, ":")
+				if dst == ".copilot-token" {
+					continue
+				}
+				path := expandHome(src)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("script"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ro := &Roles{cfg: &c, cool: map[string]time.Time{}}
+			for _, role := range []string{"worker", "reviewer"} {
+				names := c.Roles.Worker
+				if role == "reviewer" {
+					names = c.Roles.Reviewer
+				}
+				if !slices.Contains(names, "copilot-luna") {
+					t.Errorf("%s role does not include copilot-luna: %v", role, names)
+				}
+				for _, name := range names {
+					if name != "copilot-luna" {
+						ro.cool[name] = time.Now().Add(time.Hour)
+					}
+				}
+				if got := ro.order(role, names); len(got) != 0 {
+					t.Errorf("%s order with missing Copilot token = %v, want none", role, got)
+				}
+
+				token := expandHome("~/.config/hive-lite/copilot-token")
+				if err := os.MkdirAll(filepath.Dir(token), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(token, []byte("token"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if got := ro.order(role, names); !slices.Equal(got, []string{"copilot-luna"}) {
+					t.Errorf("%s order with main agents cooling and Copilot token present = %v, want [copilot-luna]", role, got)
+				}
+				if err := os.Remove(token); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // James, 2026-12-19: the plumber files the symptom and its root cause as an
 // issue; another agent brings the PR through the normal pipeline, so a
 // reviewer's objection becomes a fix round instead of a discarded attempt.
@@ -5191,6 +5316,260 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) {
 		t.Fatalf("stale no-change kept: %q", b.LastError)
+	}
+}
+
+func TestMalformedNoChangeReportGetsOneRetry(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	agent := filepath.Join(t.TempDir(), "worker.sh")
+	script := `#!/bin/sh
+p=$(cat)
+printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
+case "$p" in
+*"previous response was a malformed no-change report"*)
+  echo "implemented change" >> README.md
+  echo '{"summary":"Implemented the requested change."}'
+  ;;
+*)
+  printf '%s\n' '{"summary":"## Inline reply from the notification\n\nRemoves stale retry logic."}'
+  ;;
+esac
+`
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{agent}
+
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Stage == StNeedsHuman || b.Decisions != 0 {
+		t.Fatalf("malformed report was sent to the decider: %+v", b)
+	}
+
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if pr := r.fk.onlyPR(); pr == nil || b.PR == 0 || b.Decisions != 0 {
+		t.Fatalf("corrective retry did not publish without a ruling: bead=%+v pr=%+v", b, pr)
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompts), "previous response was a malformed no-change report") {
+		t.Fatalf("retry prompt did not require a change or structured reason:\n%s", prompts)
+	}
+	if got := strings.Count(string(prompts), "=====\n"); got != 2 {
+		t.Fatalf("worker got %d prompts, want exactly one retry (2 total):\n%s", got, prompts)
+	}
+}
+
+func TestMalformedFixNoChangeGetsOneRetry(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.checks[pr.Head.SHA] = "failure"
+	baseSHA := pr.Head.SHA
+	agent := filepath.Join(t.TempDir(), "worker.sh")
+	script := `#!/bin/sh
+p=$(cat)
+printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
+case "$p" in
+*"previous response was a malformed no-change report"*)
+  echo "implemented fix" >> README.md
+  echo '{"summary":"Implemented the requested fix."}'
+  ;;
+*)
+  echo '{"summary":"Puts four real documents on trial."}'
+  ;;
+esac
+`
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.a.cfg.Agents["fake"].Cmd = []string{agent}
+	b := r.bead(t, 7)
+	b.BackoffUntil, b.CIHandledSHA = 0, "none"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Stage == StNeedsHuman || b.Decisions != 0 {
+		t.Fatalf("malformed fix report was sent to the decider: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	b = r.bead(t, 7)
+	if b.Decisions != 0 || b.HeadSHA == baseSHA {
+		t.Fatalf("fix retry did not publish without a ruling: bead=%+v pr=%+v", b, r.fk.onlyPR())
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(prompts), "=====\n"); got != 3 || !strings.Contains(string(prompts), "previous response was a malformed no-change report") {
+		t.Fatalf("fix retry prompt was not bounded and explicit (got %d):\n%s", got, prompts)
+	}
+}
+
+// malformedWorker makes the fake worker leave a clean tree: it reports first,
+// and retry once its prompt holds the corrective section. The returned log
+// holds every worker prompt.
+func malformedWorker(t *testing.T, r *rig, first, retry string) (prompts func() []string) {
+	t.Helper()
+	dir := t.TempDir()
+	plog, agent := filepath.Join(dir, "prompts"), filepath.Join(dir, "worker.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+p=$(cat)
+printf '%%s\n=====\n' "$p" >> '%s'
+case "$p" in
+*"## Required correction"*) echo '{"summary":"%s"}' ;;
+*) echo '{"summary":"%s"}' ;;
+esac
+`, plog, retry, first)
+	if err := os.WriteFile(agent, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w := *r.a.cfg.Agents["fake"]
+	w.Name, w.Cmd = "malformed", []string{agent}
+	r.a.cfg.Agents["malformed"] = &w
+	r.a.cfg.Roles.Worker = []string{"malformed"}
+	return func() []string {
+		p, _ := os.ReadFile(plog)
+		all := strings.Split(string(p), "=====\n")
+		return all[:len(all)-1]
+	}
+}
+
+// The retry state is hive-lite's own: a blocked answer that quotes the
+// corrective prompt's phrase still reaches the decider.
+func TestMalformedNoChangeEchoReachesDecider(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	prompts := malformedWorker(t, r, "## Adds a thing",
+		"My earlier malformed no-change report was wrong. The work is blocked: the render lab cannot run here.")
+	r.tick(t) // malformed
+	r.clearBackoff(t)
+	r.tick(t) // the retry: blocked, quoting the phrase
+	r.clearBackoff(t)
+	r.tick(t) // the decider rules on the blocker
+	if b := r.bead(t, 7); b.Decisions != 1 || b.Direction == "" {
+		t.Fatalf("blocked report did not reach the decider: %+v", b)
+	}
+	if n := len(prompts()); n != 2 {
+		t.Fatalf("%d worker runs before the ruling, want 2", n)
+	}
+	r.tick(t) // the worker acts on the ruling, a fresh start
+	if p := prompts(); len(p) != 3 || strings.Contains(p[2], "## Required correction") {
+		t.Fatalf("after the ruling the worker was treated as malformed (%d runs)", len(p))
+	}
+}
+
+// A worker that never stops returning PR descriptions gets exactly one
+// corrective retry, even when its tries are already used up.
+func TestMalformedNoChangeRetryIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retries int // tries used before the first malformed report
+	}{{"first try", 0}, {"at the retry cap", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			if tc.retries > 0 && tc.retries != r.a.cfg.Governor.MaxRetries-1 {
+				t.Fatalf("max_retries is %d: the case must start one below it", r.a.cfg.Governor.MaxRetries)
+			}
+			r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			prompts := malformedWorker(t, r, "## Adds a thing", "## Adds a thing")
+			b, err := r.a.store.Ensure("o/r", 7, "x", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Retries = tc.retries
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 6; i++ {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			p := prompts()
+			if len(p) != 2 || strings.Contains(p[0], "## Required correction") || !strings.Contains(p[1], "## Required correction") {
+				t.Fatalf("%d worker runs, want the first and one corrective retry", len(p))
+			}
+			if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 0 || !strings.Contains(b.LastError, "after its one retry") {
+				t.Fatalf("not escalated after the one retry: %+v", b)
+			}
+		})
+	}
+}
+
+// Every counted outcome of a corrective retry leaves the "retry owed" state,
+// so no failure can repeat the run past max_retries.
+func TestMalformedNoChangeStateMovesOn(t *testing.T) {
+	malformed := fmt.Errorf("%w; %w", errNoChange, errMalformedNoChange)
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	for _, tc := range []struct {
+		from, want int
+		err        error
+		escalated  bool
+	}{
+		{0, 1, malformed, false},
+		{1, 2, malformed, true},
+		{2, 2, malformed, true},
+		{1, 0, errNoChange, false},
+		{2, 0, errNoChange, false},
+		{0, 0, errors.New("crash"), false},
+		{1, 2, errors.New("crash"), false},
+		{2, 2, errors.New("crash"), false},
+	} {
+		b := &Bead{ID: "o/r#7", Repo: "o/r", Issue: 7, Stage: StActionable, MalformedNoChange: tc.from}
+		r.a.gov.countMalformed(context.Background(), b, "worker", tc.err)
+		if b.MalformedNoChange != tc.want || b.Escalated != tc.escalated {
+			t.Errorf("%d after %q: state %d escalated %v, want %d %v", tc.from, tc.err, b.MalformedNoChange, b.Escalated, tc.want, tc.escalated)
+		}
+	}
+}
+
+// A merge refused over a required check gets a CI fix round; a malformed
+// report from that round gets the corrective retry, not a ruling.
+func TestMalformedNoChangeAfterRefusedMergeGetsOneRetry(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.required = []string{"test"}
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
+	r.fk.jobs = map[int64][]map[string]any{42: {{"id": 1, "name": "Recipe compliance", "conclusion": "failure"}}}
+	r.fk.mergeRefuse = "Recipe compliance"
+	approvedPR(t, r)
+	r.fk.syncHeads(t, r.remote, "unlisted-cancelled")
+	prompts := malformedWorker(t, r, "## Adds a thing", "## Adds a thing")
+	for i := 0; i < 8 && len(prompts()) < 2; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Decisions != 0 {
+			t.Fatalf("a malformed report spent a ruling: %+v", b)
+		}
+	}
+	p := prompts()
+	if len(p) != 2 || strings.Contains(p[0], "## Required correction") || !strings.Contains(p[1], "## Required correction") {
+		t.Fatalf("%d fix rounds, want the first and one corrective retry: %+v", len(p), r.bead(t, 7))
+	}
+	for i := 0; i < 3; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); len(prompts()) != 2 || b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 0 {
+		t.Fatalf("not escalated after the one retry (%d runs): %+v", len(prompts()), b)
 	}
 }
 
@@ -5957,14 +6336,14 @@ func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if len(c.Agents) != 2 || c.Agents["claude"] == nil || c.Agents["opus"] == nil {
+	if len(c.Agents) != 3 || c.Agents["claude"] == nil || c.Agents["opus"] == nil || c.Agents["copilot-luna"] == nil {
 		t.Fatalf("reef agents changed: %v", c.Agents)
 	}
 	if c.Agents["claude"].MaxParallel != 0 || c.Agents["opus"].MaxParallel != 0 {
 		t.Fatalf("reef existing agent caps changed: claude=%d opus=%d", c.Agents["claude"].MaxParallel, c.Agents["opus"].MaxParallel)
 	}
-	if strings.Join(c.Roles.Worker, ",") != "claude" ||
-		strings.Join(c.Roles.Reviewer, ",") != "claude" ||
+	if strings.Join(c.Roles.Worker, ",") != "claude,copilot-luna" ||
+		strings.Join(c.Roles.Reviewer, ",") != "claude,copilot-luna" ||
 		strings.Join(c.Roles.Decider, ",") != "opus" {
 		t.Fatalf("reef roles changed: worker=%v reviewer=%v decider=%v", c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider)
 	}
@@ -6455,6 +6834,200 @@ func TestFailedConflictRoundsAreBounded(t *testing.T) {
 		return
 	}
 	t.Fatalf("failed conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+func TestTrimCleanupDropsPostJobLines(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	in := ts + "build\n" + ts + "::error::emerge failed\n" + ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n"
+	got := trimCleanup(in)
+	if got != ts+"build\n"+ts+"::error::emerge failed" {
+		t.Fatalf("got %q", got)
+	}
+	if trimCleanup("a\nb") != "a\nb" {
+		t.Fatal("log without cleanup must be unchanged")
+	}
+}
+
+func TestTrimCleanupKeepsEarlierMentions(t *testing.T) {
+	in := "test output: Post job cleanup is mentioned here\n::error::real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nz"
+	if got := trimCleanup(in); got != "test output: Post job cleanup is mentioned here\n::error::real failure" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestTrimCleanupKeepsEarlierExactMatch(t *testing.T) {
+	in := "build output\nPost job cleanup.\n##[error]real failure\n2026-01-01T00:00:00.0000000Z Post job cleanup.\ncleanup"
+	if got := trimCleanup(in); got != "build output\nPost job cleanup.\n##[error]real failure" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// The runner may fold a cleanup section in a log group, or head it with the
+// post step's name.
+func TestTrimCleanupHeaderForms(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	cause := ts + "build\n" + ts + "##[error]Process completed with exit code 1."
+	for _, h := range []string{
+		"Post job cleanup.",
+		"##[group]Post job cleanup.",
+		"Post Run actions/checkout@v4",
+		"##[group]Post Run actions/checkout@v4",
+		"##[group]Post Run ./.github/actions/setup",
+	} {
+		if got := trimCleanup(cause + "\n" + ts + h + "\n" + ts + "[command]/usr/bin/git version\n"); got != cause {
+			t.Errorf("header %q: got %q", h, got)
+		}
+	}
+	for _, l := range []string{
+		"Post Run summary: 3 failed",
+		"Post Run hooks failed in a/b",
+		"see Post Run actions/checkout@v4",
+		"##[group]Run actions/checkout@v4",
+	} {
+		in := ts + "build\n" + ts + l + "\n" + ts + "cause"
+		if got := trimCleanup(in); got != in {
+			t.Errorf("output line %q was taken for a header: got %q", l, got)
+		}
+	}
+}
+
+// Each action with a post step (checkout, buildx, cache) prints its own
+// "Post job cleanup." header: all of them go, not only the last.
+func TestJobLogDropsEveryPostStep(t *testing.T) {
+	ts := "2026-01-01T00:00:00.0000000Z "
+	var log strings.Builder
+	for i := 0; i < 300; i++ {
+		fmt.Fprintf(&log, "%scompiling unit %d\n", ts, i)
+	}
+	log.WriteString(ts + " * ERROR: cosmic-base/cosmic-files failed (compile phase):\n")
+	log.WriteString(ts + "cannot find -lxkbcommon\n")
+	log.WriteString(ts + "##[error]Process completed with exit code 1.\n")
+	log.WriteString(ts + "Post job cleanup.\n")
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&log, "%sbuildx cleanup: removing builder state and temporary files, part %d\n", ts, i)
+	}
+	log.WriteString(ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n")
+
+	f := jobLogForgeWithLog(t, `[]`, log.String(), true)
+	for _, budget := range []int{2500, 4000} { // RunReport's and failLogs'
+		got := f.JobLog(context.Background(), "o/r", 7, budget)
+		if !strings.Contains(got, "cannot find -lxkbcommon") || !strings.HasSuffix(got, "##[error]Process completed with exit code 1.") {
+			t.Errorf("budget %d: the cause is missing:\n%s", budget, got)
+		}
+		for _, noise := range []string{"Post job cleanup.", "buildx cleanup", "/usr/bin/git version", "orphan processes"} {
+			if strings.Contains(got, noise) {
+				t.Errorf("budget %d: cleanup line %q kept", budget, noise)
+			}
+		}
+	}
+}
+
+func jobLogForge(t *testing.T, annotations string, logOK bool) *Forge {
+	return jobLogForgeWithLog(t, annotations, "build\nemerge failed\n2026-01-01T00:00:00.0000000Z Post job cleanup.\nnoise\n", logOK)
+}
+
+func jobLogForgeWithLog(t *testing.T, annotations, jobLog string, logOK bool) *Forge {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/check-runs/7/annotations"):
+			if r.URL.Query().Get("per_page") != "100" {
+				t.Errorf("annotations page size: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(annotations))
+		case strings.HasSuffix(r.URL.Path, "/actions/jobs/7/logs"):
+			if !logOK {
+				http.Error(w, "gone", 404)
+				return
+			}
+			_, _ = w.Write([]byte(jobLog))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("FAKE_TOKEN", "t")
+	cfg := &Config{}
+	cfg.Forge.BaseURL, cfg.Forge.TokenEnv = srv.URL, "FAKE_TOKEN"
+	gh, err := newGH(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Forge{gh: gh, cfg: cfg}
+}
+
+const testAnns = `[{"annotation_level":"notice","message":"fyi"},
+{"annotation_level":"failure","title":"Build","message":"emerge cosmic-files failed","path":".github","start_line":1},
+{"annotation_level":"warning","message":"slow","path":"a.go","start_line":9}]`
+
+func TestJobLogAnnotationsAndTrimmedLog(t *testing.T) {
+	f := jobLogForge(t, testAnns, true)
+	got := f.JobLog(context.Background(), "o/r", 7, 1000)
+	want := "Annotations:\n[failure] Build emerge cosmic-files failed\n[warning] slow (a.go:9)\n\nLog:\nbuild\nemerge failed"
+	if got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+	c := CheckRun{ID: 7, App: &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{0, "github-actions"}}
+	if got := f.CheckLog(context.Background(), "o/r", c); got != want {
+		t.Fatalf("CheckLog got %q", got)
+	}
+}
+
+func TestJobLogAnnotationsWhenLogFails(t *testing.T) {
+	f := jobLogForge(t, testAnns, false)
+	got := f.JobLog(context.Background(), "o/r", 7, 1000)
+	if got != "Annotations:\n[failure] Build emerge cosmic-files failed\n[warning] slow (a.go:9)\n" {
+		t.Fatalf("got %q", got)
+	}
+	if got := jobLogForge(t, `[]`, false).JobLog(context.Background(), "o/r", 7, 1000); got != "" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestJobLogBoundsHighVolumeAnnotations(t *testing.T) {
+	var anns strings.Builder
+	anns.WriteByte('[')
+	for i := 0; i < 100; i++ {
+		if i > 0 {
+			anns.WriteByte(',')
+		}
+		fmt.Fprintf(&anns, `{"annotation_level":"failure","title":"failure %d","message":"%s"}`,
+			i, strings.Repeat("x", 1000))
+	}
+	anns.WriteByte(']')
+
+	f := jobLogForge(t, anns.String(), true)
+	const budget = 2500
+	got := f.JobLog(context.Background(), "o/r", 7, budget)
+	if len(got) > budget {
+		t.Fatalf("JobLog exceeded %d-byte budget: %d bytes", budget, len(got))
+	}
+	if !strings.Contains(got, "[failure] failure 0") || !strings.Contains(got, "Log:\nbuild\nemerge failed") {
+		t.Fatalf("expected useful annotations and log within budget:\n%s", got)
+	}
+}
+
+func TestFailLogsPreserveAnnotationsWithinBudget(t *testing.T) {
+	var log strings.Builder
+	log.WriteString("emerge cosmic-files failed\n")
+	for i := 0; i < 5000; i++ {
+		log.WriteString("noise\n")
+	}
+	f := jobLogForgeWithLog(t, testAnns, log.String(), true)
+	r := &Roles{forge: f}
+	app := &struct {
+		ID   int64  `json:"id"`
+		Slug string `json:"slug"`
+	}{0, "github-actions"}
+	got := r.failLogs(context.Background(), "o/r", []CheckRun{
+		{ID: 7, Name: "cosmic-files", Status: "completed", Conclusion: "failure", App: app},
+	})
+	if !strings.Contains(got, "[failure] Build emerge cosmic-files failed") {
+		t.Fatalf("failed check annotations were truncated:\n%s", got)
+	}
 }
 
 func TestFailureExcerptKeepsEarlyError(t *testing.T) {

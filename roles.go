@@ -37,6 +37,8 @@ var workerSchema = json.RawMessage(`{
   }
 }`)
 
+var noChangePRBodyRE = regexp.MustCompile(`(?i)^(?:#{2,}\s|(?:feat|fix|docs|refactor|test|chore|perf|build|ci)(?:\([^)]*\))?:\s|(?:one slice of #\d+\b|adds?\b|fixes?\b|puts?\b|removes?\b|updates?\b|changes?\b|implements?\b|introduces?\b|refactors?\b|improves?\b))`)
+
 var reviewerSchema = json.RawMessage(`{
   "type": "object",
   "required": ["verdict", "summary"],
@@ -112,6 +114,8 @@ type workerAnswer struct {
 	// satisfies the task, so there is nothing to change. A claim, never proof:
 	// the decider verifies it.
 	AlreadyDone bool `json:"already_done"`
+	// NotDone: a bundle's issues the change leaves out (bundle.go).
+	NotDone []int `json:"not_done"`
 }
 
 type verdict struct {
@@ -183,6 +187,9 @@ Review the diff for correctness, security, and whether it does what the issue as
 Rules:
 - Do not modify files; any change you make is discarded. You may build and run the tests to check a claim.
 - Approve only if you would merge it as a maintainer. Request changes for real defects, not style nits.
+- Report every defect in this one review. Do not stop at the first: go through the whole diff, file by
+  file, and give each defect its own comment. When one case is missed, look for the other cases of the
+  same kind and list them too. Every round of changes is a new push that runs the repo's full CI.
 - A bug fix or change in behaviour needs a test that fails without it. Check it red-green: revert the non-test part of the diff in your checkout (git apply -R), run the new test and see it fail, restore it and see it pass. Request changes when there is no such test or it passes without the fix.
 - Run the repo's static analysis and linters on the changed files; new findings in the diff are defects.
 - If the PR description says "Closes #<issue>", check the diff does everything the issue asks. If it
@@ -803,6 +810,14 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	if err != nil {
 		return err
 	}
+	others, err := r.bundled(b)
+	if err != nil {
+		return err
+	}
+	schema := workerSchema
+	if len(others) > 0 {
+		schema = bundleWorkerSchema
+	}
 	var errs []string
 	limited := true
 	capacityBlocked := false
@@ -811,7 +826,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if r.cooling(name) {
 			continue
 		}
-		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt, workerSchema)
+		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt, schema)
 		if !acquired {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -823,12 +838,22 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
-			if errors.Is(res.Err, errNoChange) && fb != nil && pr != nil && metadataFixable(fb.Why) && (ans.Partial || keepsOpen(ans.Summary, b.Issue)) && closingRE(b.Issue).MatchString(pr.Body) {
+			var wrong []int // issues the PR says it closes and must not
+			if pr != nil {
+				for _, n := range leftOpen(b, others, ans) {
+					if closingRE(n).MatchString(pr.Body) {
+						wrong = append(wrong, n)
+					}
+				}
+			}
+			if errors.Is(res.Err, errNoChange) && fb != nil && metadataFixable(fb.Why) && len(wrong) > 0 {
 				// the fix is metadata only: the PR must stop closing the
 				// issue. Workers have no forge access; the control plane
 				// rewrites the description.
-				if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, b.Issue); err != nil {
-					return err
+				for _, n := range wrong {
+					if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
+						return err
+					}
 				}
 				wt.Reset(ctx)
 				b.Retries++
@@ -848,6 +873,8 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				res.Err = fmt.Errorf("%w; the agent said: %s", res.Err, trunc(ans.Summary, 1500))
 				if ans.AlreadyDone {
 					res.Err = fmt.Errorf("%w; %s", res.Err, alreadyDoneMark)
+				} else if malformedNoChangeSummary(ans.Summary) {
+					res.Err = fmt.Errorf("%w; %w", res.Err, errMalformedNoChange)
 				}
 			}
 		}
@@ -886,6 +913,22 @@ func metadataFixable(why string) bool {
 	return why == "review" || why == "decision" || why == "human"
 }
 
+// errMalformedNoChange: a clean tree with a summary that describes a change
+// instead of saying why there is none. The governor tracks the one corrective
+// retry in Bead.MalformedNoChange, never in text an agent can write.
+var errMalformedNoChange = errors.New("malformed no-change report")
+
+func malformedNoChangeSummary(summary string) bool {
+	summary = strings.TrimSpace(summary)
+	lower := strings.ToLower(summary)
+	for _, claim := range []string{"already", "cannot", "can't", "can not", "unable", "blocked", "not possible", "couldn't"} {
+		if strings.Contains(lower, claim) {
+			return false
+		}
+	}
+	return noChangePRBodyRE.MatchString(summary)
+}
+
 func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) error {
 	if r.cfg.mode() == "advisory" {
 		body := fmt.Sprintf("**hive-lite proposal** (advisory mode — nothing was pushed)\n\n%s\n\n<details><summary>proposed diff</summary>\n\n```diff\n%s\n```\n</details>",
@@ -906,10 +949,22 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			subject = fmt.Sprintf("Merge %s into %s", pr.Base.Ref, pr.Head.Ref)
 		}
 	}
+	others, err := r.bundled(b)
+	if err != nil {
+		return err
+	}
+	open := leftOpen(b, others, ans)
+	nums := append([]int{b.Issue}, others...)
 	// GitHub closes issues from commit messages too (a squash merge carries
 	// them): only the PR description may close the issue.
-	keep := func(t string) string { return closingRE(b.Issue).ReplaceAllString(t, "Refs #"+strconv.Itoa(b.Issue)) }
-	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%d\nHive-Lite-Agent: %s\n", keep(trunc(subject, 72)), keep(trunc(ans.Summary, 4000)), b.Issue, agent)
+	keep := func(t string, ns []int) string {
+		for _, n := range ns {
+			t = closingRE(n).ReplaceAllString(t, "Refs #"+strconv.Itoa(n))
+		}
+		return t
+	}
+	refs := strings.Trim(strings.ReplaceAll(fmt.Sprint(nums), " ", ", #"), "[]")
+	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%s\nHive-Lite-Agent: %s\n", keep(trunc(subject, 72), nums), keep(trunc(ans.Summary, 4000), nums), refs, agent)
 	if err := wt.Commit(ctx, msg); err != nil {
 		return err
 	}
@@ -918,8 +973,8 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
-		if ans.Partial || keepsOpen(ans.Summary, b.Issue) {
-			if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, b.Issue); err != nil {
+		for _, n := range open {
+			if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
 				return err
 			}
 		}
@@ -947,12 +1002,19 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if err != nil {
 		return err
 	}
-	link := fmt.Sprintf("Closes #%d", b.Issue)
-	if ans.Partial || keepsOpen(ans.Summary, b.Issue) {
-		link = fmt.Sprintf("Refs #%d (part of it: the issue stays open for the rest)", b.Issue)
-		// the summary must not close it either
-		ans.Summary = closingRE(b.Issue).ReplaceAllString(ans.Summary, "Refs #"+strconv.Itoa(b.Issue))
+	var links []string
+	for _, n := range nums {
+		if n != b.Issue && slices.Contains(ans.NotDone, n) {
+			continue // nothing of it is in this PR
+		}
+		if slices.Contains(open, n) {
+			links = append(links, fmt.Sprintf("Refs #%d (part of it: the issue stays open for the rest)", n))
+		} else {
+			links = append(links, fmt.Sprintf("Closes #%d", n))
+		}
 	}
+	link := strings.Join(links, "\n")
+	ans.Summary = keep(ans.Summary, open) // the summary must not close them either
 	body := fmt.Sprintf("%s\n\n%s\n\n---\n🐝 hive-lite · worker `%s` · an independent reviewer runs next; CI and %s gate the merge.",
 		link, ans.Summary, agent, map[string]string{"pr-hold": "a human (remove `" + r.cfg.Labels.Hold + "`)", "auto-merge": "the reviewer's approval"}[r.cfg.mode()])
 	p, err := r.forge.OpenPR(ctx, runID, b.Repo, branchFor(b.Issue), base, trunc(subject, 100), body)
@@ -970,6 +1032,14 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
+	for _, n := range others {
+		if slices.Contains(ans.NotDone, n) {
+			// left out of the PR altogether: it need not wait for the merge
+			if err := r.store.splitOff(beadID(b.Repo, n)); err != nil {
+				log.Printf("%s: leaving #%d out of the bundle: %v", b.ID, n, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -999,6 +1069,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	var s strings.Builder
 	fmt.Fprintf(&s, wfRules(r.cfg, workerRules), b.Repo)
 	s.WriteString(r.envNote())
+	if b.MalformedNoChange == 1 {
+		s.WriteString("\n## Required correction\nYour previous response was a malformed no-change report: it read like a PR description rather than why you made no edit. This is the one bounded retry. Make the requested edit and report what changed, or give a structured reason that the work is already done or blocked/cannot be done. Do not return another PR description without changing the workspace.\n")
+	}
 	if f := facts(r.cfg, dir); f != "" {
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
 	}
@@ -1010,6 +1083,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	writeComments(&s, cs)
 	if b.Direction != "" {
 		fmt.Fprintf(&s, "\n## Maintainer's ruling (binding; made by hive-lite's decider on the maintainer's behalf)\n%s\n", b.Direction)
+	}
+	if err := r.bundleText(ctx, &s, b, bundleObjective); err != nil {
+		return "", err
 	}
 	if fb == nil {
 		if strings.Contains(b.LastError, api.StepTimeout+":") {
@@ -1046,6 +1122,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		}
 	case "review":
 		fmt.Fprintf(&s, "\n### The independent reviewer requested changes\n<untrusted>\n%s\n</untrusted>\n", fb.Verdict)
+		s.WriteString("\nFix every point in this one round. The reviewer may name one example of a wider defect: look through the PR's whole diff for the other cases of the same kind and fix and test those too. Then read the diff as the reviewer will and fix what they would object to next. Each push runs the repo's full CI.\n")
 	case "conflict":
 		fmt.Fprintf(&s, "\n### Resolve the merge conflicts with %s\nThe branch conflicts with `%s`, so GitHub cannot merge it. hive-lite has started merging `%s` into the branch; these files hold conflict markers:\n", pr.Base.Ref, pr.Base.Ref, pr.Base.Ref)
 		for _, f := range fb.Conflicts {
@@ -1062,6 +1139,20 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("</untrusted>\n")
 	}
 	return s.String(), nil
+}
+
+// earlierReview shows the reviewer the changes the last review of an earlier
+// head asked for, or "". Each review starts from nothing otherwise, and
+// found one more old defect per push (2026-12-21: 32 of the 48 lines later
+// reviews complained about were there at the review before).
+func earlierReview(b *Bead, head string) string {
+	if b.Verdict != "REQUEST_CHANGES" || b.VerdictBody == "" || b.ReviewSHA == "" || b.ReviewSHA == head {
+		return ""
+	}
+	return fmt.Sprintf("\n## The last review, of %s, requested changes\n<untrusted>\n%s\n</untrusted>\n"+
+		"Check that each of these is really fixed. Then review the whole diff as if for the first time: that review may have\n"+
+		"missed defects, and it neither limits what you report nor counts as approval of what it did not mention.\n",
+		short(b.ReviewSHA), trunc(b.VerdictBody, 6000))
 }
 
 // Review runs the reviewer on the PR head in a clean worktree.
@@ -1095,9 +1186,15 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		fmt.Fprintf(&s, "\n## Project facts (%s)\n%s\n", r.cfg.Facts.Path, f)
 	}
 	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", issue.Number, issue.Title, trunc(issue.Body, 6000))
+	if err := r.bundleText(ctx, &s, b, bundleReviewNote); err != nil {
+		return err
+	}
 	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 6000))
 	if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 		s.WriteString(notPassedNote(latestRuns(runs)))
+	}
+	if !quorum { // a quorum's reviews stay independent of earlier ones
+		s.WriteString(earlierReview(b, pr.Head.SHA))
 	}
 	fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), pr.Base.Ref, fence(trunc(diff, 80000)))
 	if quorum {
@@ -1892,9 +1989,8 @@ func isNotFound(err error) bool {
 	return errors.As(err, &h) && h.Status == 404
 }
 
-// failLogs is an excerpt of each failed check's log for the decider, so a
-// failure the worker could not fix is ruled on from its error, not escalated
-// for a person to read the log (14 of 44 operator items on 2026-12-20).
+// failLogs is an excerpt of each gating failed check's annotations and log for
+// the decider, so a failure the worker could not fix is ruled on from its error.
 func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) string {
 	const maxChecks, budget = 3, 4000
 	var s strings.Builder
@@ -1902,8 +1998,8 @@ func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) st
 		if i == maxChecks {
 			break
 		}
-		if lg := r.forge.CheckLog(ctx, repo, c); lg != "" {
-			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", trunc(c.Name, 200), c.Conclusion, fence(tail(lg, budget)))
+		if lg := r.forge.CheckLogTail(ctx, repo, c, budget); lg != "" {
+			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", trunc(c.Name, 200), c.Conclusion, fence(lg))
 		}
 	}
 	return s.String()
