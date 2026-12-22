@@ -56,6 +56,11 @@ type TuneConfig struct {
 	// at which the limit is cut. The host's figure, also inside a container.
 	IOHigh  float64 `toml:"io_pressure_high"`
 	MemHigh float64 `toml:"memory_pressure_high"`
+	// OpenPRs lowers a repo's PR cap while CI jobs wait longer than
+	// CIWaitHigh minutes (median) for a GitHub runner (tune_ci.go). It works
+	// with or without Enabled.
+	OpenPRs    bool    `toml:"open_prs"`
+	CIWaitHigh float64 `toml:"ci_wait_high_min"`
 }
 
 func (c *Config) tuneDefaults() {
@@ -75,9 +80,15 @@ func (c *Config) tuneDefaults() {
 	if t.MemHigh == 0 {
 		t.MemHigh = 10
 	}
+	if t.CIWaitHigh == 0 {
+		t.CIWaitHigh = 15
+	}
 }
 
 func (t *TuneConfig) validate() error {
+	if t.OpenPRs && !(t.CIWaitHigh > 0) {
+		return fmt.Errorf("[tune].ci_wait_high_min %v: must be above 0", t.CIWaitHigh)
+	}
 	if !t.Enabled {
 		return nil
 	}
