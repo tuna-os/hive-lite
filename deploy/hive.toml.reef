@@ -28,7 +28,6 @@ repos = [
   "tuna-os/tuna-mail",
   "tuna-os/proton-unofficial-sdk",
   "tuna-os/tuta-unofficial-sdk",
-  "tuna-os/media-writer",
   "tuna-os/ohio",
 ]
 peer_configs = ["/var/home/james/.config/hive-lite/school/hive.toml"]

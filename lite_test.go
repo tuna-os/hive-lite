@@ -5515,6 +5515,38 @@ func TestDeployConfigsCapSessionCPUs(t *testing.T) {
 	}
 }
 
+// tuna-os/media-writer is the old name of tuna-os/escape-hatch, which school
+// works. Two spokes that list one repository would both work its issues.
+func TestDeployConfigsListEachRepoOnce(t *testing.T) {
+	repos := func(f string) map[string]bool {
+		t.Helper()
+		var c Config
+		if _, err := toml.DecodeFile(f, &c); err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+		set := map[string]bool{}
+		for _, r := range c.Forge.Repos {
+			set[strings.ToLower(r)] = true // GitHub names ignore case
+		}
+		if set["tuna-os/media-writer"] {
+			t.Errorf("%s lists tuna-os/media-writer, the old name of tuna-os/escape-hatch", f)
+		}
+		return set
+	}
+	reef, school := repos("deploy/hive.toml.reef"), repos("deploy/hive.toml.school")
+	if !school["tuna-os/escape-hatch"] {
+		t.Error("school does not list tuna-os/escape-hatch")
+	}
+	if reef["tuna-os/escape-hatch"] {
+		t.Error("reef lists tuna-os/escape-hatch, which school works")
+	}
+	for r := range reef {
+		if school[r] {
+			t.Errorf("both reef and school list %s", r)
+		}
+	}
+}
+
 func TestDeployConfigsCopilotFallback(t *testing.T) {
 	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
 		t.Run(f, func(t *testing.T) {

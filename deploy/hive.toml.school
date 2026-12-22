@@ -26,6 +26,7 @@ repos = [
   "tuna-os/.github",
   "tuna-os/bluefin-cli",
   "tuna-os/tuna-desktop",
+  "tuna-os/escape-hatch",
 ]
 peer_configs = ["/var/home/james/.config/hive-lite/reef/hive.toml"]
 poll_interval_sec = 120          # opt-in labels: polls are ETag 304s, free
@@ -127,3 +128,11 @@ listen = "127.0.0.1:3108"
 enabled   = false
 listen    = "100.64.0.10:3111"   # karnataka's tailnet address; Spindle's proxy forwards school.tunaos.org/contribute here
 hive_name = "school"
+
+# Off until the E2E workflow's file name is confirmed in escape-hatch. Its gate must also
+# run on pull_request type `edited`, and the App needs to read Actions there.
+# [e2e_proof."tuna-os/escape-hatch"]
+# check    = "e2e-proof-gate"
+# workflow = "<E2E workflow file name in escape-hatch>"
+# prefix   = "E2E proof:"
+# dispatch = false
