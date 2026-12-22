@@ -70,12 +70,30 @@ func TestCITunerFloorThenNextRepo(t *testing.T) {
 		ct.used("o/small", min(3, g.openPRCap("o/small")))
 		ct.apply(tuneT0.Add(time.Duration(i)*time.Hour), ciWaits(60))
 	}
-	if b, s := g.openPRCap("o/Big"), g.openPRCap("o/small"); b != ciFloor || s != ciFloor {
-		t.Fatalf("caps %d and %d, want both at the floor %d", b, s, ciFloor)
+	if b, s := g.openPRCap("o/Big"), g.openPRCap("o/small"); b != 8 || s != ciFloor {
+		t.Fatalf("caps %d and %d, want a third of 25 and the floor %d", b, s, ciFloor)
 	}
 	ct.cfg.Governor.MaxOpenPRsRepo["o/small"] = 1 // lower than the floor: it stays the most
 	if g.openPRCap("o/small") != 1 {
 		t.Fatal("the floor raised a configured cap")
+	}
+}
+
+// 2026-12-22: tuna-desktop sat at 2 of 25 for hours, and one slot per half hour
+// would have taken it most of a day to come back.
+func TestCITunerRecoversFromAnOldDeepCut(t *testing.T) {
+	ct := testCITuner(t)
+	ct.store.setTuneCap("o/big", 2)
+	ct = newCITuner(ct.cfg, ct.store)
+	g := &Governor{cfg: ct.cfg, tuneCI: ct}
+	if got := g.openPRCap("o/Big"); got != 8 {
+		t.Fatalf("cap %d after a restart, want at least a third of 25", got)
+	}
+	for i := 1; i <= 4; i++ {
+		ct.apply(tuneT0.Add(time.Duration(i)*ciChangeEvery), ciWaits(6)) // under half of 15
+	}
+	if got := g.openPRCap("o/Big"); got != 25 {
+		t.Fatalf("cap %d two hours into a short queue, want 25", got)
 	}
 }
 
