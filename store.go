@@ -115,6 +115,24 @@ CREATE TABLE IF NOT EXISTS audit_log (
     reason TEXT NOT NULL
 );
 
+-- The tuner (tune.go): each change of the limit, and each hour measured.
+CREATE TABLE IF NOT EXISTS tune_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    target INTEGER NOT NULL,         -- the limit being measured
+    slots INTEGER NOT NULL,          -- the limit applied: lower under host pressure
+    why TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tune_samples (
+    at INTEGER NOT NULL,             -- the end of the hour
+    slots INTEGER NOT NULL,
+    busy REAL NOT NULL,              -- share of ticks with work waiting for a slot
+    running REAL NOT NULL,           -- mean agents running
+    done REAL NOT NULL,              -- worker runs that succeeded, per hour
+    merged REAL NOT NULL,            -- items merged, per hour
+    io REAL NOT NULL                 -- mean disk pressure, percent
+);
+
 -- A person's stop on one class of write (merge, close, or all); only a
 -- person lifts it, so a restart never does.
 CREATE TABLE IF NOT EXISTS pauses (

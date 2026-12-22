@@ -37,6 +37,7 @@ const usage = `hive-lite — deterministic AI software factory
   hive-lite hold    <owner/repo#N>   add the hold label to an issue or PR
   hive-lite release <owner/repo#N>   remove it
   hive-lite audit  [-tail 50]        proxy and forge-write audit log
+  hive-lite tune   [-config hive.toml]  what each limit on agents at once got done
   hive-lite footprint [-config hive.toml]  memory and CPU of agent runs, by day and agent
   hive-lite pause  merge|close|all [why]  stop that class of write until resume
   hive-lite resume merge|close|all
@@ -66,6 +67,8 @@ func main() {
 		err = cmdHold(*cfgPath, cmd == "hold", fs.Args())
 	case "audit":
 		err = cmdAudit(*cfgPath, *n)
+	case "tune":
+		err = cmdTune(*cfgPath)
 	case "footprint":
 		err = cmdFootprint(*cfgPath)
 	case "pause", "resume":
@@ -209,6 +212,7 @@ type statusView struct {
 	DoneToday   map[string]int            `json:"done_24h"` // beads that reached merged / closed in the last 24 h
 	Held        map[string]int            `json:"held"`     // open beads of repos not worked now (held or out of the config)
 	Agents      []AgentState              `json:"agents"`
+	Parallel    int                       `json:"parallel"` // agents allowed at once now
 }
 
 // stageLabels name the pipeline stages for people.
@@ -289,6 +293,7 @@ func (a *app) status() statusView {
 		a.gov.mu.Lock()
 		v.LastTick, v.TickMS, v.TickErr = a.gov.lastTick, a.gov.tickDur.Milliseconds(), a.gov.tickErr
 		v.Load = map[string]string{}
+		v.Parallel = a.gov.maxParallel()
 		for k, l := range a.gov.load {
 			v.Load[k] = l
 		}

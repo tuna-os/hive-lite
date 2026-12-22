@@ -100,6 +100,7 @@ issue labelled [labels] actionable or [intake] actionable_label
 | Merge gate | `governor.go` (`mergeGate`) | serialized, ≤1 merge per repo per tick, checks mode, CI, verdict on the exact head sha, draft, hold |
 | State store | `store.go` | SQLite WAL: the spec's `beads` / `runs` / `audit_log`, plus internal tracking columns |
 | Sandbox launcher | `sandbox.go` | **Crux off the shelf**: `crux/agentstep` runs each step over Podman by default or optional Kubernetes Jobs ([RBAC and Job template](docs/kubernetes-sessions.md)) |
+| Tuner | `tune.go` | off by default: finds how many agents at once finish the most work, and cuts the number when the host is under pressure |
 | Footprint | `footprint.go` | samples each run's memory and CPU inside its sandbox, reports them by day and agent |
 | Policy proxy | `proxy.go` | model traffic only: per-run token → real key, method/path allowlist, `audit_log`, idle-watchdog signal |
 | Roles | `roles.go` | `worker` and `reviewer`; prompts inject ≤25 bullets of `.hive/facts.md` |
@@ -153,6 +154,7 @@ hive-lite run                  # control loop, proxy, status page
 hive-lite status               # mode, load, spend, beads (from the daemon, else the DB)
 hive-lite hold|release o/r#N   # the hold label
 hive-lite audit --tail 50
+hive-lite tune                 # what each limit on agents at once got done
 hive-lite footprint            # memory and CPU of agent runs, by day and agent
 ```
 
@@ -171,6 +173,10 @@ first, so work spreads across every source instead of draining the first.
 - **Not set up:** an agent whose provider key is not set in the daemon, or whose `home_files` are missing, is skipped and shown as "not set up".
 - **Fallbacks:** a `fallback = true` agent (a free tier) runs only when no other agent of the role can.
 - **The status page** lists every agent with its state and when it was last used.
+- **Agents at once, tuned (`[tune]`):** with `enabled = true`, hive-lite moves `max_parallel` itself between `min_parallel` and `max_parallel` of that section (default: half of `[governor].max_parallel`, and that number).
+  - It holds a limit for an hour and counts the worker runs that succeeded. After 6 hours in which work waited for a slot, it compares that limit with the ones `step` (2) above and below. A higher limit must finish 5% more, and by more than the noise between hours, or the lower one wins. Samples older than 7 days are dropped, so it checks again as the work and the host change.
+  - When the host's disk pressure (`io_pressure_high`, 60%) or memory pressure (`memory_pressure_high`, 10%) is high, it cuts the limit by a quarter at once, at most every 10 minutes, and gives it back in steps once the host has been calm for 15 minutes. The figures are "some avg60" of `/proc/pressure`.
+  - It keeps its choice over a restart. PR caps and per-agent caps are not touched. `hive-lite tune` prints the results per limit; each change is logged with its reason.
 - **Per-agent concurrency:** `agents.<name>.max_parallel` limits simultaneous runs of an agent; it defaults to unlimited (`0`). When a worker is at its cap, hive-lite tries the next available worker; the limit also applies across roles and probes.
 
 Two kinds of agent:
