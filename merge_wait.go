@@ -91,7 +91,7 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 			mw.Tries, mw.Err = 0, "" // the reviews of another head
 		}
 	}
-	unproven := fmt.Sprintf("PR #%d is **not ready to merge yet**: its head %s needs CI and a review.", pr.Number, short(sha))
+	unproven := fmt.Sprintf("PR #%d is **not ready to merge yet**: its head %s needs a review, and green CI if the repo has CI.", pr.Number, short(sha))
 	if mw.Noted != sha {
 		// Before anything below can return: what the escalation says is about
 		// a head the PR no longer has.
@@ -112,7 +112,7 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 		return wait(time.Minute) // the owner is merging it, or GitHub does not say
 	}
 	b.PR, b.HeadSHA = pr.Number, sha
-	refreshing := fmt.Sprintf("PR #%d is **not ready to merge yet**: hive-lite is merging `%s` into it, and the new head then needs CI and a review.", pr.Number, pr.Base.Ref)
+	refreshing := fmt.Sprintf("PR #%d is **not ready to merge yet**: hive-lite is merging `%s` into it, and the new head then needs a review, and green CI if the repo has CI.", pr.Number, pr.Base.Ref)
 	stuck := func(why string) (candidate, bool) {
 		g.noteMergeWait(ctx, b, mw, fmt.Sprintf("hive-lite **could not keep PR #%d mergeable** (head %s): %s", pr.Number, short(sha), why))
 		return wait(gateRecheck) // it may clear: a re-run, a push, a moved base
@@ -187,15 +187,23 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 		return stuck(notUpdated)
 	}
 
-	// The escalation calls a head ready only while its CI passes and its review
-	// approves it. A head that was ready is looked at again: its checks may run
-	// again and fail.
+	// The escalation calls a head ready only while its CI (if the repo has any)
+	// passes and its review approves it. A head that was ready is looked at
+	// again: its checks may run again and fail.
 	ci, err := g.forge.CIState(ctx, b.Repo, sha)
 	if err != nil {
 		return wait(time.Minute)
 	}
 	if ci.State == "none" && b.ReviewSHA != sha && now.Sub(time.Unix(mw.Since, 0)) < noCIGrace {
-		ci.State = "pending" // the checks of a new head register a little after the push
+		// The checks of a new head register a little after the push. Where the
+		// repo has no CI there is nothing to wait for.
+		had, err := g.hadChecks(ctx, b, pr)
+		if err != nil {
+			return wait(time.Minute)
+		}
+		if had {
+			ci.State = "pending"
+		}
 	}
 	if ci.State != "pending" {
 		mw.Pending = 0
@@ -231,6 +239,23 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 		g.noteMergeWait(ctx, b, mw, ready)
 	}
 	return wait(gateRecheck)
+}
+
+// hadChecks says whether checks are to be expected on a new head of the PR: its
+// last reviewed head had some. That head has the same change, so path filters
+// and pull_request triggers chose the same checks for it; the base branch can
+// have checks that no PR gets. Only without a reviewed head does the base tell.
+func (g *Governor) hadChecks(ctx context.Context, b *Bead, pr *PRState) (bool, error) {
+	ref := b.ReviewSHA
+	if ref == "" {
+		ref = pr.Base.Ref
+	}
+	runs, err := g.forge.CheckRuns(ctx, b.Repo, ref)
+	if err != nil || len(runs) > 0 {
+		return len(runs) > 0, err
+	}
+	sts, err := g.forge.CommitStatuses(ctx, b.Repo, ref)
+	return len(sts) > 0, err
 }
 
 // noteMergeWait puts the PR's state into the escalation comment. It edits the

@@ -74,6 +74,10 @@ func branchUpdates(r *rig) int {
 	return strings.Count(strings.Join(r.fk.writes, "\n"), "PUT /pulls/")
 }
 
+// These tests look at the forge, the runs and the database only, never at a
+// name that merge_wait.go defines: so they also compile, and fail on the
+// missing upkeep, against the code from before it.
+
 // A PR that waits only for the owner's merge was frozen: main moved on, and it
 // conflicted by the time he looked (hive-lite#306; PRs #112 and #178).
 func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
@@ -280,16 +284,13 @@ func TestOwnerMergeWaitKeepsItsDoneProbe(t *testing.T) {
 	stillParked(t, r)
 	wantComment(t, r, "could not keep PR")
 	wantComment(t, r, "`o/r#42` is merged")
-	if b := r.bead(t, 7); b.MergeWait == "" || !mergeOnly(b.parkedWhy()) {
-		t.Fatalf("the PR's upkeep ended: %+v", b)
-	}
 	edits := r.fk.edits
 	r.look(t)
 	if r.fk.edits != edits {
 		t.Fatal("an unchanged state was written again")
 	}
 	r.setConflict(false)
-	r.look(t)
+	r.look(t) // the correction did not end the upkeep
 	wantComment(t, r, "**ready to merge**")
 	wantComment(t, r, "`o/r#42` is merged")
 }
@@ -514,13 +515,98 @@ func TestOwnerMergeWaitTakesBackReady(t *testing.T) {
 	t.Run("a review that failed on the last head", func(t *testing.T) {
 		r, pr := ready(t)
 		push(t, r, pr, "success")
-		b := r.bead(t, 7)
-		b.MergeWait = strings.Replace(b.MergeWait, `{`, `{"err":"review failed (9): timeout","tries":9,`, 1)
-		if err := r.a.store.Save(b); err != nil {
+		if _, err := r.a.store.db.Exec(`UPDATE beads SET merge_wait = json_set(merge_wait, '$.err', 'review failed (9): timeout', '$.tries', 9)`); err != nil {
 			t.Fatal(err)
 		}
 		r.look(t)
 		r.look(t)
 		wantComment(t, r, "**ready to merge** at "+short(pr.Head.SHA))
 	})
+}
+
+// A head without checks is reviewed at once where the repo has no CI. Where it
+// has CI, they may only not have registered yet, and the review waits for them.
+func TestOwnerMergeWaitWithoutChecks(t *testing.T) {
+	// newHead runs a conflict round; no check reports on the head it makes.
+	newHead := func(t *testing.T, r *rig, pr *fakePR) {
+		t.Helper()
+		old := pr.Head.SHA
+		r.pushToMain(t, "README.md", "a line from main")
+		r.setConflict(true)
+		r.look(t)
+		r.setConflict(false)
+		r.fk.syncHeads(t, r.remote, "none")
+		if pr.Head.SHA == old {
+			t.Fatalf("no conflict round: %+v", r.bead(t, 7))
+		}
+	}
+	reviewed := func(t *testing.T, r *rig, want int, why string) {
+		t.Helper()
+		if n := roleRuns(t, r, "reviewer"); n != want {
+			t.Fatalf("%s: %d review runs, want %d\n%s", why, n, want, comments(r, 7))
+		}
+		stillParked(t, r)
+	}
+	t.Run("no CI", func(t *testing.T) {
+		r, pr := ownerMergeRig(t)
+		reviews := roleRuns(t, r, "reviewer")
+		// The base's checks (a deploy, say) are not the PR's.
+		r.setPR(func() { r.fk.checks[pr.Head.SHA] = "none"; r.fk.checks["main"] = "success" })
+		newHead(t, r, pr)
+		r.look(t)
+		reviewed(t, r, reviews+2, "the first look at a head of a repo with no CI")
+		r.look(t)
+		wantComment(t, r, "**ready to merge** at "+short(pr.Head.SHA))
+	})
+	t.Run("CI reports commit statuses only", func(t *testing.T) {
+		r, pr := ownerMergeRig(t)
+		reviews := roleRuns(t, r, "reviewer")
+		r.setPR(func() {
+			r.fk.checks[pr.Head.SHA] = "none"
+			r.fk.statuses = map[string][]commitStatus{pr.Head.SHA: {{Context: "ci/x", State: "success"}}}
+		})
+		newHead(t, r, pr)
+		r.look(t)
+		reviewed(t, r, reviews, "the statuses may still come")
+	})
+	t.Run("CI has not registered", func(t *testing.T) {
+		r, pr := ownerMergeRig(t)
+		reviews := roleRuns(t, r, "reviewer")
+		newHead(t, r, pr)
+		r.look(t)
+		r.look(t)
+		reviewed(t, r, reviews, "the checks may still come")
+		wantComment(t, r, "not ready to merge yet")
+		r.fk.syncHeads(t, r.remote, "success")
+		r.look(t)
+		reviewed(t, r, reviews+2, "the checks came and passed")
+	})
+	t.Run("CI never registers", func(t *testing.T) {
+		r, pr := ownerMergeRig(t)
+		reviews := roleRuns(t, r, "reviewer")
+		newHead(t, r, pr)
+		r.look(t)
+		reviewed(t, r, reviews, "the checks may still come")
+		if _, err := r.a.store.db.Exec(`UPDATE beads SET merge_wait = json_set(merge_wait, '$.since', ?)`, time.Now().Add(-noCIGrace-time.Minute).Unix()); err != nil {
+			t.Fatal(err)
+		}
+		r.look(t)
+		reviewed(t, r, reviews+2, "the grace period is over")
+	})
+	// Without a reviewed head to compare with, the base branch tells.
+	for state, want := range map[string]int{"none": 2, "success": 0} {
+		t.Run("no head was reviewed, base checks "+state, func(t *testing.T) {
+			r, pr := ownerMergeRig(t)
+			reviews := roleRuns(t, r, "reviewer")
+			newHead(t, r, pr)
+			r.setPR(func() { r.fk.checks["main"] = state })
+			b := r.bead(t, 7)
+			b.ReviewSHA, b.Verdict = "", ""
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.look(t)
+			reviewed(t, r, reviews+want, "the first look")
+		})
+	}
 }
