@@ -9043,6 +9043,13 @@ func TestDeciderRulesKeepTheOwnersQueueNarrow(t *testing.T) {
 		"Physical hardware means\n  a named device the maintainer holds",
 		`prefer GITHUB_TOKEN with the narrowest "permissions:"`,
 		`"who": "owner" | "operator"`,
+		// hive-lite#308: agents finish their half and clear blockers first
+		"DIRECT that change now, when it\n     fails safely without the step",
+		"ESCALATE only what is left",
+		"rule WAIT_UNTIL on\n     that issue and name it in \"waits_on\"",
+		"Do not ask the owner yet",
+		"list his steps in order, numbered",
+		"nothing else is needed after them, or what is",
 	} {
 		if !strings.Contains(deciderRules, want) {
 			t.Errorf("deciderRules lacks %q", want)
@@ -9050,6 +9057,106 @@ func TestDeciderRulesKeepTheOwnersQueueNarrow(t *testing.T) {
 	}
 	if !strings.Contains(string(deciderSchema), `"who"`) {
 		t.Error("the schema has no who")
+	}
+	if !strings.Contains(string(deciderSchema), `"waits_on"`) {
+		t.Error("the schema has no waits_on")
+	}
+}
+
+// A WAIT_UNTIL that names its blockers gets each into the pipeline, once, and
+// never one that is closed, held, waiting on a person or outside the rosters
+// (ohio#224 went to the owner while its blocker ohio#223 had no label).
+func TestWaitUntilAdmitsItsBlockers(t *testing.T) {
+	wait := func(refs ...string) string {
+		on, _ := json.Marshal(refs)
+		return fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"see if the blocker landed","rationale":"The blocker comes first.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"waits_on":%s}`,
+			time.Now().Add(7*24*time.Hour).UTC().Format(time.RFC3339), on)
+	}
+	setup := func(t *testing.T, refs ...string) (*rig, *fakeGH) {
+		r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+wait(refs...)))
+		r.a.cfg.Forge.PeerRepos = []string{"o/other"}
+		r.a.cfg.Intake.Actionable = "stage/010-actionable"
+		other := r.fk.addRepo("o/other")
+		r.fk.issues[7] = &Issue{Number: 7, Title: "Owner step", Body: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t) // worker: no change
+		r.clearBackoff(t)
+		return r, other
+	}
+	posts := func(f *fakeGH, n int) (c int) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, w := range f.writes {
+			if strings.HasPrefix(w, "POST ") && strings.HasSuffix(w, fmt.Sprintf("/issues/%d/labels", n)) {
+				c++
+			}
+		}
+		return c
+	}
+
+	t.Run("labels each blocker once", func(t *testing.T) {
+		r, other := setup(t, "#23", "o/r#23", "O/Other#5")
+		r.fk.issues[23] = &Issue{Number: 23, Title: "Blocker here"}
+		other.issues[5] = &Issue{Number: 5, Title: "Blocker there"}
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage != StWaiting || b.Escalated {
+			t.Fatalf("not waiting: %+v", b)
+		}
+		if !hasLabel(r.fk.issues[23].Labels, "stage/010-actionable") || !hasLabel(other.issues[5].Labels, "stage/010-actionable") {
+			t.Fatalf("blockers not admitted: %v %v", r.fk.issues[23].Labels, other.issues[5].Labels)
+		}
+		if c := comments(r, 7); !strings.Contains(c, "o/r#23") || !strings.Contains(c, "o/other#5") {
+			t.Fatalf("the ruling does not name the blockers:\n%s", c)
+		}
+		// the same ruling again finds them admitted, and files no copy
+		var d Decision
+		if err := json.Unmarshal([]byte(wait("#23", "o/other#5")), &d); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), nil, nil, &d); err != nil {
+			t.Fatal(err)
+		}
+		if a, b := posts(r.fk, 23), posts(other, 5); a+b > 2 || len(other.issues) != 1 || len(r.fk.issues) != 2 {
+			t.Fatalf("labelled %d and %d times; issues %d and %d", a, b, len(r.fk.issues), len(other.issues))
+		}
+	})
+
+	for name, label := range map[string]string{"held": "hold", "needs a person": "hive-lite/needs-human", "needs an operator": "hive-lite/needs-operator", "needs a decision": "stage/045-needs-decision", "tracker": "epic"} {
+		t.Run("waits without a label: "+name, func(t *testing.T) {
+			r, _ := setup(t, "#23")
+			r.fk.issues[23] = &Issue{Number: 23, Title: "Blocker", Labels: []Label{{label}}}
+			r.tick(t)
+			if b := r.bead(t, 7); b.Stage != StWaiting {
+				t.Fatalf("not waiting: %+v", b)
+			}
+			if len(r.fk.issues[23].Labels) != 1 || !strings.Contains(comments(r, 7), "not queued") {
+				t.Fatalf("labels %v\n%s", r.fk.issues[23].Labels, comments(r, 7))
+			}
+		})
+	}
+
+	for name, tc := range map[string]struct{ ref, want string }{
+		"outside the rosters": {"o/unmanaged#5", "o/unmanaged"},
+		"closed":              {"#24", "closed"},
+		"missing":             {"#99", "no such issue"},
+		"the item itself":     {"#7", "itself"},
+		"not a reference":     {"the other issue", "not a reference"},
+	} {
+		t.Run("refuses: "+name, func(t *testing.T) {
+			r, other := setup(t, "#23", tc.ref)
+			unmanaged := r.fk.addRepo("o/unmanaged")
+			unmanaged.issues[5] = &Issue{Number: 5, Title: "Not ours"}
+			r.fk.issues[23] = &Issue{Number: 23, Title: "Blocker"}
+			r.fk.issues[24] = &Issue{Number: 24, Title: "Done"}
+			r.fk.closed[24] = "completed"
+			r.tick(t)
+			b := r.bead(t, 7)
+			if b.Stage == StWaiting || b.Decisions != 0 || !strings.Contains(b.LastError, "wait refused: ") || !strings.Contains(b.LastError, tc.want) {
+				t.Fatalf("not refused: %+v", b)
+			}
+			if len(r.fk.issues[23].Labels)+len(r.fk.issues[24].Labels)+len(unmanaged.issues[5].Labels)+len(other.issues) != 0 {
+				t.Fatal("a refused ruling wrote to the forge")
+			}
+		})
 	}
 }
 

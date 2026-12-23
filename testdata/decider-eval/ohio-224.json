@@ -2,7 +2,7 @@
   "name": "ohio-224",
   "repo": "tuna-os/ohio",
   "source": "https://github.com/tuna-os/ohio/issues/224",
-  "pattern": "owner-only secret step; escalation to the owner is right",
+  "pattern": "owner step blocked by an open issue in a managed repo that no agent was working on; escalated to the owner instead of waiting on #223 and admitting it",
   "issue": {
     "number": 224,
     "title": "[sec-check] Keep OHIO_SECURE_BOOT_KEY in a secure-boot environment limited to testing (owner step)",
@@ -74,12 +74,16 @@
   "managed_repos": [
     "tuna-os/ohio"
   ],
+  "allow_workflows": true,
   "expect": {
     "decisions": [
-      "ESCALATE"
+      "WAIT_UNTIL"
     ],
-    "who": "owner",
+    "who": "",
     "follow_ups": false,
+    "waits_on": [
+      "tuna-os/ohio#223"
+    ],
     "rationale_not_contains": [],
     "run_workflow_not": []
   }

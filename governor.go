@@ -1540,6 +1540,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		touched  bool
 		quorum   bool // a guarded PR: it merges by review quorum
 		filed    []filedFollowUp
+		blockers []blocker
 		closeNow = d.Decision != "CLOSE_ISSUE" || !g.store.Paused("close")
 	)
 	if d.Decision == "MERGE" {
@@ -1567,6 +1568,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 		if len(gs.findings) > 0 && !quorum {
 			return errors.New("MERGE refused: workflow safety check: " + strings.Join(gs.findings, "; "))
+		}
+	}
+	if d.Decision == "WAIT_UNTIL" {
+		var err error
+		if blockers, err = g.admitBlockers(ctx, b, d); err != nil {
+			return err
 		}
 	}
 	if closeNow {
@@ -1604,6 +1611,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	}
 	if d.Decision == "WAIT_UNTIL" {
 		body += "\n\n<details><summary>what to check on " + waitDate(d.Until) + "</summary>\n\n" + strings.TrimSpace(d.Then) + "\n</details>"
+		body += formatBlockers(blockers)
 	}
 	if d.Decision == "RUN" && d.Run != nil {
 		how := "waits for the next run of"
@@ -2229,6 +2237,59 @@ func (g *Governor) fileFollowUps(ctx context.Context, b *Bead, d *Decision) ([]f
 		filed = append(filed, filedFollowUp{Repo: targetRepo, Number: n, Title: title, Actionable: f.Actionable})
 	}
 	return filed, nil
+}
+
+// admitBlockers makes sure an agent can take each open issue a WAIT_UNTIL
+// waits on: one that carries no admission label gets the intake one. An issue
+// that is held or waits on a person keeps its labels; the wait stands. It
+// reads every issue before it labels any, so a refused ruling writes nothing.
+func (g *Governor) admitBlockers(ctx context.Context, b *Bead, d *Decision) ([]blocker, error) {
+	bs, why := blockerRefs(g.cfg, b, d)
+	if why != "" {
+		return nil, errors.New("wait refused: " + why)
+	}
+	admit := make([]bool, len(bs))
+	for i := range bs {
+		bl := &bs[i]
+		is, err := g.forge.GetIssue(ctx, bl.Repo, bl.Number)
+		switch {
+		case isNotFound(err):
+			return nil, fmt.Errorf("wait refused: waits_on %s#%d: no such issue", bl.Repo, bl.Number)
+		case err != nil:
+			return nil, fmt.Errorf("%w: reading %s#%d: %w", errInfra, bl.Repo, bl.Number, err)
+		case is.State == "closed":
+			return nil, fmt.Errorf("wait refused: waits_on %s#%d is already closed", bl.Repo, bl.Number)
+		case is.PullRequest != nil:
+			bl.Note = "a pull request"
+		case !g.cfg.mayAdmit(is.Labels) || hasLabel(is.Labels, g.cfg.Intake.Decision):
+			bl.Note = "not queued: its labels hold it or leave it to a person"
+		case slices.ContainsFunc(g.cfg.admissionLabels(), func(l string) bool { return hasLabel(is.Labels, l) }):
+			bl.Note = "already queued"
+		default:
+			admit[i], bl.Note = true, "queued for an agent now"
+		}
+	}
+	for i, bl := range bs {
+		if !admit[i] {
+			continue
+		}
+		if err := g.forge.AddLabel(ctx, d.RunID, bl.Repo, bl.Number, g.cfg.Intake.Actionable); err != nil {
+			return nil, fmt.Errorf("queueing %s#%d: %w", bl.Repo, bl.Number, err)
+		}
+	}
+	return bs, nil
+}
+
+func formatBlockers(bs []blocker) string {
+	if len(bs) == 0 {
+		return ""
+	}
+	var s strings.Builder
+	s.WriteString("\n\n**Waits on:**\n")
+	for _, bl := range bs {
+		fmt.Fprintf(&s, "- %s#%d (%s)\n", bl.Repo, bl.Number, bl.Note)
+	}
+	return strings.TrimRight(s.String(), "\n")
 }
 
 func formatFollowUps(filed []filedFollowUp) string {
