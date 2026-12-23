@@ -1043,9 +1043,12 @@ func TestE2EProofQueuedPRLeavesTheQueueBeforeItsLineIsAdded(t *testing.T) {
 
 func TestE2EProofQueuedPRStaysInTheQueue(t *testing.T) {
 	for name, change := range map[string]func(r *rig, pr *fakePR){
-		"the gate passes":           func(*rig, *fakePR) {},
-		"the rules cannot be read":  func(r *rig, _ *fakePR) { r.fk.rulesErr, r.a.forge.req = true, nil },
-		"the checks cannot be read": func(r *rig, _ *fakePR) { r.fk.checksErr = true },
+		"the gate passes": func(*rig, *fakePR) {},
+		"the gate passes, but the rules cannot be read":    func(r *rig, _ *fakePR) { r.fk.rulesErr, r.a.forge.req = true, nil },
+		"no entry or label, and the checks cannot be read": func(r *rig, _ *fakePR) { r.a.cfg.E2EProof, r.fk.checksErr = nil, true },
+		"only required checks count, and none can be read": func(r *rig, _ *fakePR) {
+			r.a.cfg.Governor.RequiredChecksOnly, r.fk.checksErr = []string{"o/r"}, true
+		},
 		"only required checks count": func(r *rig, pr *fakePR) {
 			r.a.cfg.Governor.RequiredChecksOnly = []string{"o/r"}
 			replaceGate(r, pr, nil)
@@ -1070,6 +1073,133 @@ func TestE2EProofQueuedPRStaysInTheQueue(t *testing.T) {
 			r.tick(t)
 			if r.fk.inQueue[pr.Number] {
 				t.Fatal("not asked again")
+			}
+		})
+	}
+}
+
+func TestE2EProofQueuedPRLeavesTheQueueWhenItsGateCannotBeRead(t *testing.T) {
+	noChecks := func(r *rig) { r.fk.checksErr = true }
+	noRules := func(r *rig) { r.fk.rulesErr, r.a.forge.req = true, nil }
+	for name, tc := range map[string]struct {
+		gate   *CheckRun
+		label  bool // the label asks for the gate, not the config
+		unread func(*rig)
+	}{
+		"the checks":                           {gateRun("completed", "success"), false, noChecks},
+		"the checks, asked for by a label":     {gateRun("completed", "success"), true, noChecks},
+		"the rules, red gate":                  {gateRun("completed", "failure"), false, noRules},
+		"the rules, no gate":                   {nil, false, noRules},
+		"the rules, no gate, label asks":       {nil, true, noRules},
+		"the rules, red gate, label asks":      {gateRun("completed", "failure"), true, noRules},
+		"the rules, running gate, label asks":  {gateRun("in_progress", ""), true, noRules},
+		"the rules, running gate, config asks": {gateRun("in_progress", ""), false, noRules},
+	} {
+		for _, byPerson := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, by a person: %v", name, byPerson), func(t *testing.T) {
+				r, pr := queuedProofRig(t, []string{"test"})
+				r.a.cfg.E2EProof["O/r"].Check = proofGateName
+				if tc.label {
+					r.a.cfg.E2EProof = nil
+					pr.Labels = append(pr.Labels, Label{Name: "needs-e2e"})
+				}
+				replaceGate(r, pr, tc.gate)
+				if byPerson {
+					b := r.bead(t, 8)
+					b.Stage, b.LastError = StPROpen, ""
+					if err := r.a.store.Save(b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				tc.unread(r)
+				r.tick(t)
+				if r.fk.inQueue[pr.Number] {
+					t.Fatalf("still in the queue, though nothing shows that the gate passed: %+v", r.bead(t, 8))
+				}
+				for range 3 {
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+				if len(r.fk.queued) != 1 || roleRuns(t, r, "worker") != 1 {
+					t.Fatalf("queued %v, %d worker runs", r.fk.queued, roleRuns(t, r, "worker"))
+				}
+				r.fk.checksErr, r.fk.rulesErr = false, false
+				replaceGate(r, pr, gateRun("completed", "success"))
+				for i := 0; i < 6 && len(r.fk.queued) == 1; i++ {
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+				if len(r.fk.queued) != 2 {
+					t.Fatalf("not enqueued again once the gate was seen to pass: %+v", r.bead(t, 8))
+				}
+			})
+		}
+	}
+}
+
+// A person's enqueue leaves no mark on the item, so every step has to ask GitHub before it edits or waits.
+func TestE2EProofQueuedByAPersonLeavesTheQueueBeforeAnythingElse(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set    func(t *testing.T, r *rig, b *Bead)
+		edited bool
+	}{
+		"in the pipeline": {func(*testing.T, *rig, *Bead) {}, true},
+		"parked for a person": {func(_ *testing.T, r *rig, b *Bead) {
+			b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, "3 fix rounds did not converge (last feedback: ci)"
+			r.fk.issues[8].Labels = append(r.fk.issues[8].Labels, Label{r.a.cfg.Labels.NeedsHuman})
+		}, true},
+		"waiting for a date": {func(_ *testing.T, _ *rig, b *Bead) {
+			b.Stage, b.WaitUntil, b.WaitThen = StWaiting, time.Now().Add(time.Hour).Unix(), "look again"
+		}, true},
+		"while a run is on": {func(_ *testing.T, r *rig, b *Bead) {
+			g := r.a.gov
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.jobs[b.ID] = &Job{Bead: b.ID, Role: "reviewer", Started: time.Now()}
+		}, false},
+		"on hold": {func(_ *testing.T, r *rig, _ *Bead) {
+			r.fk.issues[8].Labels = append(r.fk.issues[8].Labels, Label{r.a.cfg.Labels.Hold})
+		}, false},
+		"no longer labelled actionable": {func(_ *testing.T, r *rig, _ *Bead) { r.fk.issues[8].Labels = nil }, false},
+		"GitHub refuses to dequeue it":  {func(_ *testing.T, r *rig, _ *Bead) { r.fk.dequeueErr = true }, false},
+		"the queue itself is not known": {func(_ *testing.T, r *rig, _ *Bead) { r.fk.queueErr = true }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := proofRig(t, "failure")
+			setRules(r, []string{"test"})
+			r.fk.mq = true
+			r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "completed", "success")}
+			b := r.bead(t, 8)
+			b.Stage, b.PR, b.HeadSHA = StPROpen, pr.Number, pr.Head.SHA
+			tc.set(t, r, b)
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.fk.inQueue[pr.Number] = true
+			if name == "while a run is on" {
+				if _, err := r.a.gov.reconcile(t.Context(), "o/r"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				r.tick(t)
+			}
+			refused := r.fk.dequeueErr || r.fk.queueErr
+			if r.fk.inQueue[pr.Number] != refused {
+				t.Fatalf("in the queue: %v: %+v", r.fk.inQueue[pr.Number], r.bead(t, 8))
+			}
+			if got := strings.Contains(pr.Body, greenURL); got != tc.edited {
+				t.Fatalf("line written: %v, want %v", got, tc.edited)
+			}
+			if now := r.bead(t, 8); now.Stage != b.Stage || now.LastError != b.LastError || now.Escalated != b.Escalated {
+				t.Fatalf("left its place: %+v", now)
+			}
+			if !refused {
+				return
+			}
+			r.fk.dequeueErr, r.fk.queueErr = false, false
+			r.tick(t)
+			if r.fk.inQueue[pr.Number] || !strings.Contains(pr.Body, greenURL) {
+				t.Fatalf("not asked again: in the queue %v, body %q", r.fk.inQueue[pr.Number], pr.Body)
 			}
 		})
 	}

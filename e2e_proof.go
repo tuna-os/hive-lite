@@ -119,25 +119,50 @@ func (g *Governor) mayQueue(repo string, pr *PRState, ci CI) bool {
 	return !g.unproven(repo, ci) && !labelUnproven(pr.Labels, ci)
 }
 
-// leaveQueue takes a queued PR out of the merge queue when its proof gate has not passed, and says whether it did.
-func (g *Governor) leaveQueue(ctx context.Context, b *Bead, pr *PRState) bool {
-	if g.cfg.mode() == "advisory" {
-		return false
-	}
+// queueable reads the PR's checks for mayQueue. Unreadable checks prove nothing: a gate that the config or a label
+// asks for then counts as not passed.
+func (g *Governor) queueable(ctx context.Context, b *Bead, pr *PRState) bool {
 	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
-	if err != nil || ci.State == "pending" && len(ci.Checks) == 0 { // the second: the branch rules could not be read
-		return false
+	if err != nil {
+		ci = CI{}
 	}
-	if g.mayQueue(b.Repo, pr, ci) {
-		return false
-	}
+	return g.cfg.mode() == "advisory" || g.mayQueue(b.Repo, pr, ci)
+}
+
+// leaveQueue takes the PR out of the merge queue and says whether it did. An item that did not wait on the queue,
+// such as one parked for a person, keeps its stage and reason.
+func (g *Governor) leaveQueue(ctx context.Context, b *Bead, pr *PRState) bool {
 	if err := g.forge.Dequeue(ctx, b.Repo, pr.Number); err != nil {
 		log.Printf("%s: PR #%d is in the merge queue without a passing E2E proof gate; taking it out: %v", b.ID, pr.Number, err)
 		return false
 	}
-	log.Printf("%s: PR #%d taken out of the merge queue: its E2E proof gate has not passed at %s", b.ID, pr.Number, short(pr.Head.SHA))
-	b.Stage, b.LastError = StPROpen, ""
+	log.Printf("%s: PR #%d taken out of the merge queue: nothing shows that its E2E proof gate passed at %s", b.ID, pr.Number, short(pr.Head.SHA))
+	if b.Stage == StMergeReady {
+		b.Stage = StPROpen
+	}
+	if strings.HasPrefix(b.LastError, queuedPrefix) {
+		b.LastError = ""
+	}
 	return true
+}
+
+// keepUnprovenOut takes an unproven PR out of the merge queue, whoever put it there, and says whether the caller may
+// go on. It may not while GitHub could still merge the PR. It asks GitHub each time: a person's enqueue leaves no mark.
+func (g *Governor) keepUnprovenOut(ctx context.Context, b *Bead, pr *PRState) bool {
+	if g.queueable(ctx, b, pr) {
+		return true
+	}
+	in, open, head, err := g.forge.QueueState(ctx, b.Repo, pr.Number)
+	switch {
+	case err != nil:
+		log.Printf("%s: is PR #%d in the merge queue without a passing E2E proof gate: %v", b.ID, pr.Number, err)
+		return false
+	case !in:
+		return open
+	case head != pr.Head.SHA: // the PR as listed is old: the next tick judges the new head
+		return false
+	}
+	return g.leaveQueue(ctx, b, pr)
 }
 
 func (g *Governor) parkUnproven(ctx context.Context, b *Bead, pr *PRState, ci CI) {

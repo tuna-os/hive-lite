@@ -28,7 +28,7 @@ func (g *Governor) inMergeQueue(ctx context.Context, b *Bead, pr *PRState) bool 
 		return !open
 	}
 	if head == pr.Head.SHA {
-		if g.leaveQueue(ctx, b, pr) {
+		if !g.queueable(ctx, b, pr) && g.leaveQueue(ctx, b, pr) {
 			return false
 		}
 		b.Stage = StMergeReady
@@ -114,13 +114,16 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
 			if err != nil {
-				continue
+				ci = CI{}
 			}
 			if !g.mayQueue(repo, p, ci) {
 				if in := g.inMergeQueue(ctx, b, p); in || b.Stage != StMergeReady {
 					_ = g.store.Save(b)
 					continue
 				}
+			}
+			if err != nil {
+				continue
 			}
 			headState := ci.HeadState
 			if ci.State == "success" && g.cfg.requiredChecksOnly(repo) {

@@ -77,9 +77,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 }
 
 // leaveQueueUnproven comes first: the step may edit the description or wait while the queue merges the PR.
-func (s *itemStep) leaveQueueUnproven(context.Context) *outcome {
-	if b := s.b; s.pr != nil && b.Stage == StMergeReady && strings.HasPrefix(b.LastError, "in merge queue @"+s.pr.Head.SHA+" ") {
-		s.inQueue()
+func (s *itemStep) leaveQueueUnproven(ctx context.Context) *outcome {
+	if s.pr != nil && !s.g.keepUnprovenOut(ctx, s.b, s.pr) {
+		return rest()
 	}
 	return nil
 }

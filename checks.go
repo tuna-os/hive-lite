@@ -158,7 +158,9 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 	ci := CI{State: "none"}
 	required, err := f.RequiredChecks(ctx, repo)
 	if err != nil {
-		return CI{State: "pending", HeadState: "pending"}, nil
+		// What reported is still known, and an E2E proof gate among it counts.
+		_, checks := allHeadCheckState(nil, runs.CheckRuns, st.Statuses)
+		return CI{State: "pending", HeadState: "pending", Checks: checks, HeadFailures: failedHeadChecks(checks)}, nil
 	}
 	headState, headChecks := allHeadCheckState(required, runs.CheckRuns, st.Statuses)
 	if len(required) > 0 {
