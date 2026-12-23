@@ -139,6 +139,42 @@ class Notifications(unittest.TestCase):
     def test_empty_method_is_still_a_notification(self):
         self.assertIsNone(hive_mcp.handle({"jsonrpc": "2.0", "method": ""}))
 
+    # Text json.loads() accepts, or fails on with something other than a
+    # ValueError, though it is no JSON this server can take or echo back.
+    UNPARSABLE = (
+        *(b'{"jsonrpc": "2.0", "id": %s, "method": "tools/call", '
+          b'"params": {"name": "hive_status"}}' % n
+          for n in (b"NaN", b"Infinity", b"-Infinity", b"1e999", b"-1e999")),
+        b'{"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"a": [NaN]}}',
+        b'{"jsonrpc": "2.0", "method": "ping", "params": [1e999]}',
+        b"[" * 200000,
+        b'"\xff"')
+
+    def test_unparsable_text_is_a_parse_error(self):
+        for text in self.UNPARSABLE:
+            with self.subTest(text=text[:80]):
+                r = hive_mcp.handle_text(text)
+                self.assertEqual((r["id"], r["error"]["code"]), (None, -32700))
+
+    def test_finite_numbers_still_parse(self):
+        for mid in (0, -7, 1.5, 1e300):
+            with self.subTest(mid=mid):
+                r = hive_mcp.handle_text(json.dumps(
+                    {"jsonrpc": "2.0", "id": mid, "method": "ping"}))
+                self.assertEqual(r, {"jsonrpc": "2.0", "id": mid, "result": {}})
+
+    def test_stdio_survives_unparsable_text(self):
+        script = os.path.join(os.path.dirname(__file__), "..", "hive_mcp.py")
+        lines = b"\n".join((*self.UNPARSABLE, json.dumps(self.UNKNOWN).encode(), b""))
+        # Strict UTF-8 stdin, as under a UTF-8 locale; C/POSIX hides bad bytes.
+        p = subprocess.run([sys.executable, script], input=lines, timeout=30,
+                           capture_output=True,
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8:strict"})
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        replies = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual([(r["id"], r["error"]["code"]) for r in replies],
+                         [(None, -32700)] * len(self.UNPARSABLE) + [(7, -32601)])
+
     def test_stdio(self):
         script = os.path.join(os.path.dirname(__file__), "..", "hive_mcp.py")
         lines = "{not json\n" + "".join(json.dumps(m) + "\n" for m in (

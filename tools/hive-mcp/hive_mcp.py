@@ -17,7 +17,7 @@ Registration tokens are read from 0600 JSON files, never argv/logged:
 One identity, one client: do not run the relay container (or a second
 copy of this server) with the same registration token at the same time.
 """
-import hmac, json, os, re, sys, threading, urllib.error, urllib.parse, urllib.request
+import hmac, json, math, os, re, sys, threading, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -311,12 +311,22 @@ def handle(msg, manager=MANAGER):
             "error": {"code": -32601, "message": "method not found"}}
 
 
+def finite(literal):
+    """The float for a JSON number. Refuses NaN and Infinity, which are not
+    JSON, and numbers such as 1e999 that a float can only hold as Infinity."""
+    n = float(literal)
+    if not math.isfinite(n):
+        raise ValueError(f"{literal} is not a finite number")
+    return n
+
+
 def handle_text(text):
-    """handle() for one undecoded message; text that is not JSON gets the
-    JSON-RPC parse error, so it cannot stop the server."""
+    """handle() for one undecoded message; text that is not JSON, or nests too
+    deeply to parse, gets the JSON-RPC parse error, so it cannot stop the
+    server."""
     try:
-        msg = json.loads(text)
-    except ValueError:
+        msg = json.loads(text, parse_float=finite, parse_constant=finite)
+    except (ValueError, RecursionError):
         return {"jsonrpc": "2.0", "id": None,
                 "error": {"code": -32700, "message": "parse error"}}
     return handle(msg)
@@ -373,7 +383,7 @@ if __name__ == "__main__":
         Handler.token = http_token(os.environ)
         HTTPServer((os.environ.get("BIND", "127.0.0.1"),
                     int(os.environ.get("PORT", "8793"))), Handler).serve_forever()
-    for line in sys.stdin:
+    for line in sys.stdin.buffer:  # bytes: bad UTF-8 is a parse error, not a crash
         if line.strip():
             resp = handle_text(line)
             if resp:
