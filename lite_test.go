@@ -7922,6 +7922,143 @@ func TestFailedConflictRoundsAreBounded(t *testing.T) {
 	t.Fatalf("failed conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
+// A conflict worker that changes nothing says why. The decider rules on that
+// after the one round; the worker is not sent again at the same head
+// (hive-lite#293: 21 dispatches for one PR in six hours).
+func TestConflictNoChangeParksForDecider(t *testing.T) {
+	const escalate = `DECISION_JSON={"decision":"ESCALATE","who":"operator","rationale":"A person must pick a side."}`
+	for name, tc := range map[string]struct {
+		approved bool
+		script   string // what the conflict worker does before it reports
+	}{
+		"approved, merge left untouched":  {true, ""},
+		"no checks, merge left untouched": {false, ""},
+		"approved, merge aborted":         {true, "git merge --abort"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r := withDecider(newRig(t, "auto-merge", escalate, "PROMPT_LOG="+plog))
+			var pr *fakePR
+			if tc.approved {
+				pr = approvedPR(t, r)
+			} else {
+				r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+				r.tick(t)
+				pr = r.fk.onlyPR()
+			}
+			conflictWorker(t, r, tc.script, "I made no change: both sides rewrote the line, A or B?")
+			head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+			r.pushToMain(t, "README.md", "a conflicting line on main")
+			r.fk.conflict = true
+			if !tc.approved {
+				r.fk.syncHeads(t, r.remote, "")
+			}
+			before := roleRuns(t, r, "worker")
+			for i := 0; i < 6 && r.bead(t, 7).ConflictRounds == 0; i++ {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if b := r.bead(t, 7); b.ConflictRounds != 1 || b.Retries != 0 || b.Decisions != 0 || !strings.Contains(b.LastError, "A or B?") {
+				t.Fatalf("after the no-change conflict round: %+v", b)
+			}
+			for i := 0; i < 5; i++ {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			b := r.bead(t, 7)
+			if n := roleRuns(t, r, "worker") - before; n != 1 || b.ConflictRounds != 1 {
+				t.Fatalf("%d conflict workers at one head, want 1: %+v", n, b)
+			}
+			if n := roleRuns(t, r, "decider"); n != 1 || b.Stage != StNeedsHuman {
+				t.Fatalf("%d decider runs, want 1: %+v", n, b)
+			}
+			p, _ := os.ReadFile(plog)
+			if !strings.Contains(string(p), "(last feedback: conflict)") || !strings.Contains(string(p), "A or B?") {
+				t.Fatalf("the decider did not get the worker's reason:\n%s", p)
+			}
+			if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != head {
+				t.Fatalf("the head moved from %s to %s", short(head), short(now))
+			}
+		})
+	}
+}
+
+// A malformed report from a conflict round still gets its one corrective retry
+// before anything else, and spends no ruling.
+func TestMalformedConflictNoChangeGetsOneRetry(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	approvedPR(t, r)
+	prompts := malformedWorker(t, r, "## Adds a thing", "## Adds a thing")
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	r.fk.conflict = true
+	for i := 0; i < 8; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	p := prompts()
+	if len(p) != 2 || strings.Contains(p[0], "## Required correction") || !strings.Contains(p[1], "## Required correction") || !strings.Contains(p[1], "Resolve the merge conflicts") {
+		t.Fatalf("%d conflict rounds, want the first and one corrective retry: %+v", len(p), r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); !b.Escalated || b.Decisions != 0 || b.ConflictRounds != 2 || !strings.Contains(b.LastError, "after its one retry") {
+		t.Fatalf("not escalated after the one retry: %+v", b)
+	}
+}
+
+// The last conflict round of the budget goes to a person even when it changed
+// nothing: no ruling clears the cap. The worker's reason goes along.
+func TestConflictNoChangeAtTheCapSkipsTheDecider(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	approvedPR(t, r)
+	conflictWorker(t, r, "", "I made no change: A or B?")
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	r.fk.conflict = true
+	max := r.a.cfg.Governor.MaxRetries
+	b := r.bead(t, 7)
+	b.ConflictRounds = max - 1
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	b = r.bead(t, 7)
+	if !b.Escalated || b.ConflictRounds != max || roleRuns(t, r, "decider") != 0 {
+		t.Fatalf("not with a person at the conflict cap: %+v", b)
+	}
+	for _, want := range []string{fmt.Sprintf("%d conflict rounds", max), "A or B?"} {
+		if !strings.Contains(b.LastError, want) {
+			t.Fatalf("reason lacks %q: %+v", want, b)
+		}
+	}
+}
+
+// A worker that tried and left markers did change something: that is a failed
+// round, which is retried, not a no-change report for the decider.
+func TestPartlyResolvedConflictIsRetried(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	approvedPR(t, r)
+	conflictWorker(t, r, "echo half >> README.md", "Kept both sides.")
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	r.fk.conflict = true
+	for i := 0; i < 10 && !r.bead(t, 7).Escalated; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); !b.Escalated || b.ConflictRounds != r.a.cfg.Governor.MaxRetries || roleRuns(t, r, "decider") != 0 {
+		t.Fatalf("failed rounds did not run to the cap: %+v", b)
+	}
+}
+
+// conflictWorker replaces the worker by one that runs script and reports summary.
+func conflictWorker(t *testing.T, r *rig, script, summary string) {
+	t.Helper()
+	w := *r.a.cfg.Agents["fake"]
+	w.Name, w.Cmd = "conflict", []string{"sh", "-c", "cat >/dev/null\n" + script + "\necho '{\"summary\":\"" + summary + "\"}'"}
+	r.a.cfg.Agents["conflict"] = &w
+	r.a.cfg.Roles.Worker = []string{"conflict"}
+}
+
 // A conflict round is hive-lite's own upkeep for a moving base and has its own
 // budget: on a PR nobody approved yet it must not use up a round that answers
 // the reviewer (hive-lite#238). PR #192 was parked after two review rounds.
