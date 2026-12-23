@@ -713,6 +713,15 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 				"state": state, "isInMergeQueue": f.inQueue[n], "headRefOid": f.prs[n].Head.SHA}}}})
 			return
 		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "markPullRequestReadyForReview") {
+			for _, pr := range f.prs {
+				if pr.NodeID == in["variables"].(map[string]any)["id"] {
+					pr.Draft = false
+				}
+			}
+			out(map[string]any{"data": map[string]any{"markPullRequestReadyForReview": map[string]any{"pullRequest": map[string]any{"isDraft": false}}}})
+			return
+		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" {
 			v := in["variables"].(map[string]any)
 			f.queued = append(f.queued, v["id"].(string)+"@"+v["sha"].(string))
