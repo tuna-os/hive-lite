@@ -994,24 +994,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 					return candidate{}, false
 				}
 			}
-			if neverRan(ci.Failed, g.cfg.PaC()) {
-				// a PaC run that timed out before any step started tested
-				// nothing: re-run it, no RUN and no fix round
-				acted, why := g.retestInfra(ctx, b, pr, ci.Failed)
-				if acted {
-					b.Stage = StPROpen
-					return candidate{}, false
-				}
-				if why != "" {
-					b.CIHandledSHA = pr.Head.SHA // reported once; not again for this head
-					return g.park(ctx, b, is, pr, why)
-				}
-			} else if names := pacInfraOnly(ci.Failed, g.cfg.PaC().Prefix); len(names) > 0 {
-				// a Pipelines-as-Code check cancelled or timed out by the
-				// cluster (a k3s restart, a Kueue eviction, a full quota) tested
-				// nothing: /retest it once per head, spending no fix round and
-				// no RUN. 24 items got no-change fix rounds for exactly this on
-				// 2026-12-20, and most then escalated.
+			// a Pipelines-as-Code check cancelled or timed out by the
+			// cluster (a k3s restart, a Kueue eviction, a full quota) tested
+			// nothing: /retest it once per head, spending no fix round and
+			// no RUN. 24 items got no-change fix rounds for exactly this on
+			// 2026-12-20, and most then escalated.
+			if names := pacInfraOnly(ci.Failed, g.cfg.PaC().Prefix); len(names) > 0 {
 				if rerunTried(b, pr.Head.SHA) {
 					if g.deciderOn() && b.Decisions < gc.MaxDecisions {
 						b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head

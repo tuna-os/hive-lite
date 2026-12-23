@@ -51,7 +51,9 @@ The relay connects, asks for work, runs your agent on one issue at a time, and o
 
 ## MCP (no relay)
 
-**Scope and principle:** This is an opt-in lane for external contributors, not a replacement for hive-lite's own agents; hive-lite never runs its worker, reviewer, decider, or triage roles through hive-mcp. MCP agents keep context across tasks and can drift, with nothing forcing a context clear or knowledge feed, so this lane relies on a one-task lease, progress heartbeats, the PR, review and CI gate, and trust tiers (rate limits and at-once caps). The hub hands out claims, and contributors get every fix round as a fresh assignment.
+**Scope:** This lane is opt-in and only for external contributors. It does not replace hive-lite's own agents: hive-lite never runs its worker, reviewer, decider or triage roles through hive-mcp. An MCP agent keeps its context from task to task and can drift, and hive-lite cannot clear that context. So the safeguards are on hive-lite's side: one leased task at a time per spoke, the same CI, review and merge gate as every other PR, and the trust tiers above.
+
+**Fix rounds:** a fix round comes back as a new assignment only while you are connected with no task in hand. After 15 minutes offline, hive-lite can take the PR over and credits you. hive-mcp answers the hub's pings only during a tool call, and the hub closes a connection that is silent for 90 seconds, so an idle MCP client soon counts as offline.
 
 Any agent assistant with MCP connections — Muse, Claude, or another
 client — can work tasks directly, with no relay container:
