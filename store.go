@@ -268,6 +268,9 @@ func openStore(path string) (*Store, error) {
 	if _, err := db.Exec(bundleSchema); err != nil {
 		return nil, fmt.Errorf("store: bundles: %w", err)
 	}
+	if _, err := db.Exec(securitySchema); err != nil {
+		return nil, fmt.Errorf("store: security scans: %w", err)
+	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
@@ -760,6 +763,15 @@ func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue
 		ON CONFLICT(repo, fp) DO UPDATE SET issue = excluded.issue, source_repo = excluded.source_repo, source_issue = excluded.source_issue, at = excluded.at`,
 		strings.ToLower(repo), fp, issue, srcRepo, srcIssue, time.Now().Unix())
 	return err
+}
+
+// SecurityIssue: hive-lite filed the issue for a finding of a security review
+// or scan. The rows of an advisory hold no number of an issue it filed.
+func (s *Store) SecurityIssue(repo string, issue int) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM follow_ups WHERE repo = ? AND issue = ? AND (fp LIKE 'security-review:%:'||? OR fp LIKE 'security-review:%:'||?)`,
+		strings.ToLower(repo), issue, kindIssue, kindReference).Scan(&n)
+	return n > 0, err
 }
 
 // CommentMark is hive-lite's own marked comment on an item: the living status

@@ -135,6 +135,9 @@ type Config struct {
 		// Empty: the worker's agents.
 		Triager []string `toml:"triager"`
 		Scanner []string `toml:"scanner"`
+		// Security runs the scheduled security scans (security_scan.go).
+		// Empty: the reviewer's agents.
+		Security []string `toml:"security"`
 		// InOrder names roles that try their agents in the order listed,
 		// the next one only while the earlier ones cool down or are not set
 		// up, instead of spreading work least recently used first. A worker
@@ -167,6 +170,13 @@ type Config struct {
 		// Decisions: the maintainer's project-wide decisions triage weighs
 		// (an issue resting on a dropped plan is obsolete), one line each.
 		Decisions []string `toml:"decisions"`
+		// The scheduled security scan (security_scan.go). Off unless
+		// security_scan_hours is above 0, and then only for security_repos.
+		SecurityScanHours   int      `toml:"security_scan_hours"`   // between two scans of a repo; 0: off
+		SecurityRepos       []string `toml:"security_repos"`        // the repos scanned, each also in forge.repos
+		SecurityPrivateFrom string   `toml:"security_private_from"` // the blocking bar, no default: low | medium | high | critical
+		SecurityFullDays    int      `toml:"security_full_days"`    // between two scans of the whole tree (default 30)
+		SecurityMaxFindings int      `toml:"security_max_findings"` // new findings one scan may file (default 5)
 	} `toml:"intake"`
 
 	// E2EProof: "owner/name" -> the required check that wants the URL of a
@@ -456,7 +466,16 @@ func (c *Config) defaults() {
 	if len(c.Roles.Scanner) == 0 {
 		c.Roles.Scanner = c.Roles.Worker
 	}
+	if len(c.Roles.Security) == 0 && c.Intake.SecurityScanHours > 0 {
+		c.Roles.Security = c.Roles.Reviewer
+	}
 	in := &c.Intake
+	if in.SecurityFullDays <= 0 {
+		in.SecurityFullDays = 30
+	}
+	if in.SecurityMaxFindings <= 0 {
+		in.SecurityMaxFindings = 5
+	}
 	if in.ScanBelow <= 0 {
 		in.ScanBelow = 5
 	}
@@ -620,10 +639,13 @@ func (c *Config) validate() error {
 			return fmt.Errorf("agents.%s.max_parallel %d: must be >= 0 (0 means unlimited)", n, a.MaxParallel)
 		}
 	}
-	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner) {
+	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner, c.Roles.Security) {
 		if err := c.validateAgent(n); err != nil {
 			return err
 		}
+	}
+	if err := c.validateSecurityScan(); err != nil {
+		return err
 	}
 	switch c.Sandbox.Engine {
 	case "podman":
