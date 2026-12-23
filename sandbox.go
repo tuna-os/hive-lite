@@ -60,7 +60,10 @@ type StepResult struct {
 	// (waiting_for_node, job_never_started, job_start_stalled), so the run
 	// says nothing about the agent.
 	NotStarted bool
-	Err        error
+	// Limited: the vendor's last answer to the run, through the proxy, was a
+	// 429. Unlike the transcript, no text the agent read can feign it.
+	Limited bool
+	Err     error
 }
 
 // watchdogMark starts the error, and so the stored detail, of a run the idle
@@ -224,6 +227,7 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	step, err := agentstep.Run(ctx, host, req)
 	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load(), NotStarted: l.notStarted != nil}
 	res.Usage, res.Footprint = step.Usage, l.foot
+	res.Limited = g != nil && g.limited.Load()
 	// Prefer the backend's own cost figure (claude reports it, cache
 	// included); else estimate from the price table, cache reads at 10%
 	// and cache writes at 125% of the input price.

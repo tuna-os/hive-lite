@@ -379,13 +379,16 @@ no_training = true   # your word: a paid account with training on inputs off
 - **Which agents:** hive-lite refuses to start with a listed agent that does not go straight to its
   vendor through the proxy: `claude` on `api.anthropic.com`, or `codex` on `api.openai.com`. So no
   reseller, no `process` harness, and no `env` or `home_files` (they can redirect the CLI). Google's models are allowed by policy, but need a backend that hive-lite does not have yet.
-- **No substitute:** if no listed agent can run, the advisory waits. No other agent gets it.
+- **No substitute:** if no listed agent can run, the advisory waits. No other agent gets it. Only a 429
+  from the vendor counts as a usage limit here, not what the agent printed: that may quote the report.
 - **What it does:** every 10 minutes it looks for advisories in the states triage and draft. An agent
   gets the report and a read-only checkout of the default branch, and answers `reproduced`, `refuted`
   or `inconclusive`, with evidence. hive-lite adds that to the advisory's description. When it was
   reproduced, it also sets the CVSS v3.1 vector and the affected and patched versions; the note keeps
-  the values they replace. Each advisory is triaged once. Three tries without a result, an hour apart,
-  leave it to a person.
+  the values they replace. Each advisory is triaged once. The
+  heading has a random mark, by which hive-lite finds its result again when GitHub's answer to the
+  write was lost; a report that imitates the heading does not count. Three tries without a result, an
+  hour apart, leave it to a person.
 - **When you edit, close or publish meanwhile:** a result is written only if the advisory is still open
   and its text, severity and versions are still what the agent got; otherwise it is dropped, and the
   new text is triaged in the next try. GitHub has no conditional update for advisories, so a change in
@@ -397,8 +400,9 @@ no_training = true   # your word: a paid account with training on inputs off
 - **Where the text goes:** into the advisory, and to the listed agents' vendors. The prompt, transcript
   and HOME of a run are deleted when it ends (or at the next start, if it was killed), and it does not
   get the shared build cache. While it runs, only hive-lite's own user can read them on the host, also
-  when `data_dir` itself is open to others. `hive.db` keeps the GHSA id, the state and the number of tries, until the
-  advisory is published or closed. The log and the status page give neither text nor id, and the
+  when `data_dir` itself is open to others. `hive.db` keeps the GHSA id, the state,
+  the number of tries and, while a write is not settled, the random mark in that result's heading,
+  until the advisory is published or closed. The log and the status page give neither text nor id, and the
   plumber's digest skips those log lines. Keep `data_dir` at mode 0700, as hive-lite creates it: that is
   what keeps `hive.db`, and so the ids, from other users.
 - **What waits for you:** `hive-lite status`, on the host, lists the open advisories and their state.

@@ -54,6 +54,7 @@ type privateRig struct {
 	mu       sync.Mutex
 	upstream []string
 	during   func() // called while the agent runs
+	code     int    // the vendor's answer, if not 200
 }
 
 func (r *privateRig) read(t *testing.T, name string) string {
@@ -75,6 +76,9 @@ func newPrivateRig(t *testing.T) *privateRig {
 		r.mu.Unlock()
 		if r.during != nil {
 			r.during()
+		}
+		if r.code != 0 {
+			w.WriteHeader(r.code)
 		}
 	}))
 	t.Cleanup(up.Close)
@@ -262,6 +266,39 @@ func TestPrivateRunFailsClosed(t *testing.T) {
 			t.Errorf("%s", r.logs)
 		}
 	})
+}
+
+// Only the vendor's own answer says that a private run hit a usage limit. An
+// agent that fails while it quotes a report about, say, a rate limit has used up
+// a try: else that report would run for ever, and rest the agent for all work.
+func TestPrivateRunLimitIsTheVendorsWord(t *testing.T) {
+	const quoted = `{"type":"result","subtype":"error","is_error":true,"result":"canary-report: the rate limit can be bypassed, usage limit reached, resets in 5d"}`
+	for name, tc := range map[string]struct {
+		result string
+		code   int
+		state  string
+		tries  int
+	}{
+		"the report's words": {quoted, 0, advRetry, 1},
+		"another error":      {quoted, 500, advRetry, 1},
+		"the vendor's limit": {`{"type":"result","subtype":"error","is_error":true,"result":"no"}`, 429, advWaiting, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newPrivateRig(t)
+			r.code = tc.code
+			if err := os.WriteFile(filepath.Join(r.log, "result"), []byte(tc.result), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			r.t.Tick(context.Background())
+			if st := r.state(t); st.State != tc.state || st.Tries != tc.tries {
+				t.Errorf("%+v\n%s", st, r.logs)
+			}
+			if got := r.a.roles.cooling("allowed"); got != (tc.state == advWaiting) {
+				t.Errorf("the agent rests: %v", got)
+			}
+			r.contained(t)
+		})
+	}
 }
 
 // A model vendor also searches, fetches URLs and calls MCP servers when asked:

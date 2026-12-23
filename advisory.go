@@ -14,6 +14,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,7 +87,8 @@ const (
 	advisoryMaxTries = 3
 	advisoryPutTries = 5 // looks at an advisory after a write, 30 seconds in all
 
-	// advisoryNote starts the heading of a result in an advisory.
+	// advisoryNote starts the heading of a result in an advisory. It proves
+	// nothing: a report may have it too. The mark after it does.
 	advisoryNote = "### hive-lite triage: "
 
 	// advisoryRunsDir, under data_dir, holds all a private run writes; the
@@ -100,14 +102,15 @@ const (
 	advisoryLog = "advisory triage: "
 )
 
-// The states of an advisory in the store, which holds nothing else about it.
+// The states of an advisory in the store, which holds nothing of its text.
 const (
 	advTriaged = "triaged"
 	advWaiting = "waiting" // no allowed agent can run
 	advRetry   = "retry"   // a try failed; the next one comes later
 	advFailed  = "failed"  // every try failed: a person's turn
 	// advUnsure: a result was being written, and may be in an advisory that is
-	// public by now. Kept until the listing shows what came of it.
+	// public by now. Kept, with the result's mark, until the listing shows what
+	// came of it.
 	advUnsure = "unsure"
 )
 
@@ -314,7 +317,7 @@ func (t *AdvisoryTriage) repo(ctx context.Context, repo string) error {
 		if err != nil {
 			return err
 		}
-		if st.State == advUnsure && strings.Contains(a.Description, advisoryNote) {
+		if st.State == advUnsure && strings.Contains(a.Description, st.Mark) {
 			if !a.open() {
 				continue // hive-lite status shows it until a person removed the result
 			}
@@ -433,10 +436,12 @@ func (t *AdvisoryTriage) triage(ctx context.Context, repo, ghsa string, st Advis
 			log.Printf(advisoryLog+"%s: agent %s: %v", repo, name, err)
 			continue
 		}
-		if err := t.store.SetAdvisory(repo, ghsa, advUnsure, st.Tries+1); err != nil { // the daemon may be killed in it
+		// made only now, so neither the report nor the agent can have it
+		mark := rand.Text()
+		if err := t.store.ExpectResult(repo, ghsa, mark, st.Tries+1); err != nil { // the daemon may be killed in it
 			return err
 		}
-		if err := t.write(ctx, repo, a, wt.Base, ag, v); errors.Is(err, errUnsure) {
+		if err := t.write(ctx, repo, a, wt.Base, ag, v, mark); errors.Is(err, errUnsure) {
 			log.Printf(advisoryLog+"%s: NEEDS A PERSON NOW: %v (see hive-lite status)", repo, err)
 			return nil // stays advUnsure
 		} else if err != nil {
@@ -513,9 +518,10 @@ var (
 
 // write puts the result into the advisory, if that is still open and still
 // says what the agent was asked about. Severity and versions change only when
-// the defect was reproduced, and the note keeps what they replaced. The state
-// is never sent.
-func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisoryReport, sha string, ag *Agent, v *advisoryVerdict) error {
+// the defect was reproduced, and the note keeps what they replaced. mark is
+// in its heading, and tells this result from any other text. The state is
+// never sent.
+func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisoryReport, sha string, ag *Agent, v *advisoryVerdict, mark string) error {
 	now, err := t.read(ctx, repo, asked.GHSA)
 	if err != nil {
 		return err
@@ -532,8 +538,8 @@ func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisory
 	}
 	in := map[string]any{}
 	var s strings.Builder
-	fmt.Fprintf(&s, "\n\n---\n\n"+advisoryNote+"%s\n\nAn agent (%s, model %s) checked this report at commit %s. A person must confirm it.\n",
-		v.Result, ag.Name, dash(agentModel(ag)), sha)
+	fmt.Fprintf(&s, "\n\n---\n\n"+advisoryNote+"%s (result %s)\n\nAn agent (%s, model %s) checked this report at commit %s. A person must confirm it.\n",
+		v.Result, mark, ag.Name, dash(agentModel(ag)), sha)
 	if v.Result == "reproduced" {
 		vulns := make([]advisoryVuln, 0, len(v.Vulns))
 		for _, x := range v.Vulns {
@@ -569,16 +575,16 @@ func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisory
 	if room < 200 {
 		return errors.New("the advisory's description has no room for the result")
 	}
-	note := s.String() + cutRunes(inertText(v.Evidence), room, "\n\n(cut here)")
-	in["description"] = now.Description + note
-	return t.put(ctx, repo, now, note, in)
+	in["description"] = now.Description + s.String() + cutRunes(inertText(v.Evidence), room, "\n\n(cut here)")
+	return t.put(ctx, repo, now, mark, in)
 }
 
-// put sends in, which adds note to the advisory now. GitHub has no conditional
-// update (If-Match) for advisories, so a person may publish or close it after
-// the last look at it. The answer tells: then what in replaced is put back at
-// once. The error is errUnsure when the result may still be there.
-func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryReport, note string, in map[string]any) error {
+// put sends in, which adds the result with this mark to the advisory now.
+// GitHub has no conditional update (If-Match) for advisories, so a person may
+// publish or close it after the last look at it. The answer tells: then what
+// in replaced is put back at once. The error is errUnsure when the result may
+// still be there.
+func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryReport, mark string, in map[string]any) error {
 	undo := map[string]any{"description": now.Description}
 	if _, ok := in["vulnerabilities"]; ok {
 		undo["vulnerabilities"] = append([]advisoryVuln{}, now.Vulnerabilities...) // [], never null
@@ -611,7 +617,7 @@ func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryRepo
 			if after, err = t.read(ctx, repo, now.GHSA); err != nil {
 				continue
 			}
-			if !strings.Contains(unixLines(after.Description), strings.TrimSpace(unixLines(note))) {
+			if !strings.Contains(after.Description, mark) {
 				return errors.New("it is not in the advisory")
 			}
 		}
@@ -624,8 +630,6 @@ func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryRepo
 	}
 	return errUnsure
 }
-
-func unixLines(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
 // privateStep runs one agent on undisclosed content: read-only checkout, no
 // shared cache, no network but the model, no container log, and no copy of the
@@ -643,6 +647,7 @@ func (r *Roles) privateStep(ctx context.Context, b *Bead, a *Agent, dir, prompt 
 // AdvisoryState is all the store keeps of an advisory.
 type AdvisoryState struct {
 	Repo, GHSA, State string
+	Mark              string // of the result being written: random, and only in advUnsure
 	Tries             int
 	At                time.Time
 }
@@ -657,7 +662,7 @@ func (s *Store) Advisory(repo, ghsa string) (AdvisoryState, error) {
 }
 
 func (s *Store) advisories(where string, args ...any) ([]AdvisoryState, error) {
-	rows, err := s.db.Query(`SELECT repo, ghsa, state, tries, at FROM advisories `+where+` ORDER BY repo, ghsa`, args...)
+	rows, err := s.db.Query(`SELECT repo, ghsa, state, mark, tries, at FROM advisories `+where+` ORDER BY repo, ghsa`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -666,7 +671,7 @@ func (s *Store) advisories(where string, args ...any) ([]AdvisoryState, error) {
 	for rows.Next() {
 		var a AdvisoryState
 		var at int64
-		if err := rows.Scan(&a.Repo, &a.GHSA, &a.State, &a.Tries, &at); err != nil {
+		if err := rows.Scan(&a.Repo, &a.GHSA, &a.State, &a.Mark, &a.Tries, &at); err != nil {
 			return nil, err
 		}
 		a.At = time.Unix(at, 0)
@@ -675,10 +680,21 @@ func (s *Store) advisories(where string, args ...any) ([]AdvisoryState, error) {
 	return out, rows.Err()
 }
 
+// SetAdvisory records a state other than advUnsure.
 func (s *Store) SetAdvisory(repo, ghsa, state string, tries int) error {
-	_, err := s.db.Exec(`INSERT INTO advisories (repo, ghsa, state, tries, at) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(repo, ghsa) DO UPDATE SET state = excluded.state, tries = excluded.tries, at = excluded.at`,
-		repo, ghsa, state, tries, time.Now().Unix())
+	return s.setAdvisory(repo, ghsa, state, "", tries)
+}
+
+// ExpectResult records, before the write, that the result with this mark may
+// be in the advisory: advUnsure.
+func (s *Store) ExpectResult(repo, ghsa, mark string, tries int) error {
+	return s.setAdvisory(repo, ghsa, advUnsure, mark, tries)
+}
+
+func (s *Store) setAdvisory(repo, ghsa, state, mark string, tries int) error {
+	_, err := s.db.Exec(`INSERT INTO advisories (repo, ghsa, state, mark, tries, at) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(repo, ghsa) DO UPDATE SET state = excluded.state, mark = excluded.mark, tries = excluded.tries, at = excluded.at`,
+		repo, ghsa, state, mark, tries, time.Now().Unix())
 	return err
 }
 

@@ -189,11 +189,13 @@ CREATE TABLE IF NOT EXISTS scanned (
     filed INTEGER NOT NULL DEFAULT 0
 );
 -- Security advisories (advisory.go): how far triage is, and nothing of what
--- they say. The row goes once the advisory is published or closed.
+-- they say. mark is the random mark of a result whose write is not settled. The
+-- row goes once the advisory is published or closed.
 CREATE TABLE IF NOT EXISTS advisories (
     repo TEXT NOT NULL,
     ghsa TEXT NOT NULL,
     state TEXT NOT NULL,
+    mark TEXT NOT NULL DEFAULT '',
     tries INTEGER NOT NULL DEFAULT 0,
     at INTEGER NOT NULL,
     PRIMARY KEY (repo, ghsa)

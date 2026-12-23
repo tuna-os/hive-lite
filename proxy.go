@@ -40,6 +40,7 @@ type grant struct {
 	inFlight    atomic.Int64
 	starting    atomic.Bool // the agent's container does not run yet
 	private     bool        // log nothing that the agent or the vendor wrote
+	limited     atomic.Bool // the vendor's last answer was a 429
 }
 
 func newProxy(cfg *Config, store *Store) *Proxy {
@@ -182,6 +183,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			g.last.Store(time.Now().UnixNano())
+			g.limited.Store(resp.StatusCode == http.StatusTooManyRequests)
 			resp.Body = activityReader{resp.Body, g}
 			return nil
 		},

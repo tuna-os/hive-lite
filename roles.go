@@ -945,7 +945,12 @@ func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir,
 		// A session that never started is the cluster's failure, not the
 		// agent's: neither a usage limit (a registry's 429 reads like one) nor
 		// a broken agent.
-		if out := tail(res.Out, 4000) + " " + res.Err.Error(); !res.NotStarted && quotaRE.MatchString(out) {
+		out := tail(res.Out, 4000) + " " + res.Err.Error()
+		limited := quotaRE.MatchString(out)
+		if m.private { // the transcript may quote the report: only the vendor's word counts
+			out, limited = "", res.Limited
+		}
+		if !res.NotStarted && limited {
 			until := r.limitHit(a.Name, limitReset(out, time.Now()), time.Now())
 			r.store.SetCooling(a.Name, until)
 			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))

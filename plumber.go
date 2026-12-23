@@ -198,11 +198,10 @@ func (p *Plumber) ownerBead() (*Bead, error) {
 
 var (
 	clogRE = regexp.MustCompile(`failed:|made no change|evidence does not check out|refused|escalated|needs a human|did not converge|watchdog|timeout|closed without merge|conflict`)
-	// advisoryLog: what may tell of an undisclosed advisory.
-	// "security scan": the digest feeds public issues, which must not tell that
-	// a repo has an undisclosed hole. Only the scan's own lines start so: a title
-	// in another line cannot hide it.
-	quietRE = regexp.MustCompile(`usage limit|cooling until|` + advisoryLog + `|^\S+ \S+ (?:[\w.-]+/[\w.-]+: )?security scan\b`)
+	// advisoryLog and "security scan": the digest feeds public issues, which must
+	// not tell that a repo has an undisclosed hole. Only hive-lite's own lines
+	// about these start so: a title in another line cannot hide it.
+	quietRE = regexp.MustCompile(`usage limit|cooling until|^\S+ \S+ (?:` + advisoryLog + `|(?:[\w.-]+/[\w.-]+: )?security scan\b)`)
 	normRE  = regexp.MustCompile(`[0-9a-f]{7,40}|\d+`)
 )
 
