@@ -21,6 +21,23 @@ if %s; then
 fi`, moves, t.TempDir(), branch, r.remote, then), "Kept both sides.")
 }
 
+func restart(t *testing.T, r *rig) {
+	t.Helper()
+	if err := r.a.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := openStore(filepath.Join(r.a.cfg.DataDir, "hive.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.ClearLeases(); err != nil {
+		t.Fatal(err)
+	}
+	r.a.store, r.a.forge = st, &Forge{gh: r.a.gh, cfg: r.a.cfg, store: st}
+	r.a.wire()
+}
+
 func TestMovedHeadCostsNoRound(t *testing.T) {
 	for _, why := range []string{"conflict", "ci"} {
 		t.Run(why, func(t *testing.T) {
@@ -66,22 +83,29 @@ func TestMovedHeadCostsNoRound(t *testing.T) {
 }
 
 func TestRepeatedRejectionAtOneHeadIsCharged(t *testing.T) {
-	r := newRig(t, "auto-merge")
-	pr := approvedPR(t, r)
-	r.pushToMain(t, "README.md", "a conflicting line on main")
-	r.fk.conflict = true
-	r.fk.syncHeads(t, r.remote, "")
-	moveDuringRun(t, r, pr.Head.Ref, "true", ":")
-	runs, max := roleRuns(t, r, "worker"), r.a.cfg.Governor.MaxRetries
-	for i := 0; i < 4*max && !r.bead(t, 7).Escalated; i++ {
-		r.clearBackoff(t)
-		r.tick(t)
-	}
-	if b := r.bead(t, 7); !b.Escalated || b.ConflictRounds != max {
-		t.Fatalf("rejections at one head did not reach the cap: %+v", b)
-	}
-	if n := roleRuns(t, r, "worker") - runs; n != max+1 {
-		t.Fatalf("%d rounds at one head, want one free and %d charged", n, max)
+	for _, restarts := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restarts=%v", restarts), func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			r.pushToMain(t, "README.md", "a conflicting line on main")
+			r.fk.conflict = true
+			r.fk.syncHeads(t, r.remote, "")
+			moveDuringRun(t, r, pr.Head.Ref, "true", ":")
+			runs, max := roleRuns(t, r, "worker"), r.a.cfg.Governor.MaxRetries
+			for i := 0; i < 4*max && !r.bead(t, 7).Escalated; i++ {
+				if restarts {
+					restart(t, r)
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if b := r.bead(t, 7); !b.Escalated || b.ConflictRounds != max {
+				t.Fatalf("rejections at one head did not reach the cap: %+v", b)
+			}
+			if n := roleRuns(t, r, "worker") - runs; n != max+1 {
+				t.Fatalf("%d rounds at one head, want one free and %d charged", n, max)
+			}
+		})
 	}
 }
 
