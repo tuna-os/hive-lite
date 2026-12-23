@@ -7,9 +7,6 @@ import (
 	"time"
 )
 
-// ownerMergeRig parks issue 7's approved PR for the owner's merge: its review
-// quorum approved it, and no decider ruling is left to merge it, nor the extra
-// one that an approved head gets (extraRuling).
 func ownerMergeRig(t *testing.T, env ...string) (*rig, *fakePR) {
 	t.Helper()
 	r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, env...)
@@ -28,7 +25,6 @@ func ownerMergeRig(t *testing.T, env ...string) (*rig, *fakePR) {
 	return r, pr
 }
 
-// look ticks with every backoff over.
 func (r *rig) look(t *testing.T) {
 	t.Helper()
 	r.clearBackoff(t)
@@ -36,7 +32,6 @@ func (r *rig) look(t *testing.T) {
 	r.tick(t)
 }
 
-// stillParked: the item is in the owner's queue and he was pinged once.
 func stillParked(t *testing.T, r *rig) {
 	t.Helper()
 	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated {
@@ -75,12 +70,6 @@ func branchUpdates(r *rig) int {
 	return strings.Count(strings.Join(r.fk.writes, "\n"), "PUT /pulls/")
 }
 
-// These tests look at the forge, the runs and the database only, never at a
-// name that merge_wait.go defines: so they also compile, and fail on the
-// missing upkeep, against the code from before it.
-
-// A PR that waits only for the owner's merge was frozen: main moved on, and it
-// conflicted by the time he looked (hive-lite#306; PRs #112 and #178).
 func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
 	t.Run("conflict", func(t *testing.T) {
 		r, pr := ownerMergeRig(t)
@@ -107,12 +96,12 @@ func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
 
 		r.setConflict(false)
 		r.fk.syncHeads(t, r.remote, "pending")
-		r.look(t) // CI runs on the new head: no review yet, and not ready
+		r.look(t)
 		if n := roleRuns(t, r, "reviewer"); n != reviews || strings.Contains(comments(r, 7), "**ready to merge**") {
 			t.Fatalf("%d new reviews before CI passed:\n%s", n-reviews, comments(r, 7))
 		}
 		r.fk.syncHeads(t, r.remote, "success")
-		r.look(t) // the review
+		r.look(t)
 		if n := roleRuns(t, r, "reviewer"); n != reviews+2 {
 			t.Fatalf("%d reviews of the new head, want its quorum of 2", n-reviews)
 		}
@@ -190,7 +179,6 @@ func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
 			t.Fatalf("%d conflict rounds, want 1 to %d", n, r.a.cfg.Governor.MaxRetries)
 		}
 	})
-	// What broke #112: the merge was clean, and a test crashed after it.
 	t.Run("new head fails CI", func(t *testing.T) {
 		r, _ := ownerMergeRig(t)
 		r.pushToMain(t, "other.txt", "a line from main")
@@ -217,8 +205,6 @@ func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
 		stillParked(t, r)
 		wantComment(t, r, "the merge dropped a line")
 	})
-	// The decider answers the guarded-path question with ESCALATE: also a
-	// wait for the owner's merge only.
 	t.Run("the decider hands the merge to the owner", func(t *testing.T) {
 		r, _ := quorumRig(t, []string{"rev-claude:claude"}, `DECISION_JSON={"decision":"ESCALATE","who":"owner","rationale":"The change is needed."}`)
 		r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
@@ -255,8 +241,6 @@ func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
 	})
 }
 
-// An escalation may also name a check that hive-lite runs (done_probe.go). Its
-// comment then says both, and correcting it does not end the PR's upkeep.
 func TestOwnerMergeWaitKeepsItsDoneProbe(t *testing.T) {
 	r, _ := ownerMergeRig(t)
 	r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "open"}}
@@ -264,7 +248,7 @@ func TestOwnerMergeWaitKeepsItsDoneProbe(t *testing.T) {
 		t.Helper()
 		b := r.bead(t, 7)
 		r.a.gov.setProbe(b, &DoneProbe{Kind: probePRMerged, Repo: "o/r", Number: number}, whoOwner)
-		b.ConflictRounds = r.a.cfg.Governor.MaxRetries // no round is left
+		b.ConflictRounds = r.a.cfg.Governor.MaxRetries
 		if err := r.a.store.Save(b); err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +260,6 @@ func TestOwnerMergeWaitKeepsItsDoneProbe(t *testing.T) {
 	wantComment(t, r, "could not keep PR")
 	wantComment(t, r, "`o/r#41` is merged")
 
-	// The comment names another check than the one that runs: it is corrected.
 	probe(42)
 	m := r.a.store.CommentMark("o/r", 7, escalationMarker)
 	m.At -= int64(2 * probeEvery / time.Second)
@@ -291,12 +274,11 @@ func TestOwnerMergeWaitKeepsItsDoneProbe(t *testing.T) {
 		t.Fatal("an unchanged state was written again")
 	}
 	r.setConflict(false)
-	r.look(t) // the correction did not end the upkeep
+	r.look(t)
 	wantComment(t, r, "**ready to merge**")
 	wantComment(t, r, "`o/r#42` is merged")
 }
 
-// parkedFor sets how long the item has waited for the owner.
 func parkedFor(t *testing.T, r *rig, d time.Duration) {
 	t.Helper()
 	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-d).Unix()); err != nil {
@@ -304,7 +286,6 @@ func parkedFor(t *testing.T, r *rig, d time.Duration) {
 	}
 }
 
-// setPR changes what GitHub says of the PR.
 func (r *rig) setPR(change func()) {
 	r.fk.mu.Lock()
 	defer r.fk.mu.Unlock()
@@ -318,7 +299,6 @@ func dontWantComment(t *testing.T, r *rig, not string) {
 	}
 }
 
-// steady: another look at the same state edits nothing.
 func steady(t *testing.T, r *rig) {
 	t.Helper()
 	stillParked(t, r)
@@ -329,8 +309,6 @@ func steady(t *testing.T, r *rig) {
 	}
 }
 
-// A branch that hive-lite cannot update goes stale without a conflict. The
-// escalation says so, whatever the reason.
 func TestOwnerMergeWaitSaysWhenItCannotUpdate(t *testing.T) {
 	const cannot = "could not keep PR"
 	fork := func(pr *fakePR) {
@@ -348,7 +326,7 @@ func TestOwnerMergeWaitSaysWhenItCannotUpdate(t *testing.T) {
 			t.Fatal("pushed to a fork")
 		}
 		steady(t, r)
-		r.setPR(func() { pr.MergeableState = "clean"; r.fk.behind = 0 }) // its author updated it
+		r.setPR(func() { pr.MergeableState = "clean"; r.fk.behind = 0 })
 		r.look(t)
 		wantComment(t, r, "**ready to merge**")
 	})
@@ -356,7 +334,7 @@ func TestOwnerMergeWaitSaysWhenItCannotUpdate(t *testing.T) {
 		r, pr := ownerMergeRig(t)
 		r.setPR(func() { fork(pr); r.fk.behind = 5 })
 		r.look(t)
-		dontWantComment(t, r, "on a fork") // parked just now
+		dontWantComment(t, r, "on a fork")
 		parkedFor(t, r, 25*time.Hour)
 		r.look(t)
 		wantComment(t, r, "**ready to merge**")
@@ -409,10 +387,7 @@ func TestOwnerMergeWaitSaysWhenItCannotUpdate(t *testing.T) {
 	})
 }
 
-// What the escalation says holds for the head the PR has now, and for its
-// checks as they are now.
 func TestOwnerMergeWaitTakesBackReady(t *testing.T) {
-	// ready is a rig whose escalation says that the PR is ready.
 	ready := func(t *testing.T) (*rig, *fakePR) {
 		r, pr := ownerMergeRig(t)
 		r.pushToMain(t, "README.md", "a line from main")
@@ -431,7 +406,6 @@ func TestOwnerMergeWaitTakesBackReady(t *testing.T) {
 		sha := strings.TrimSpace(sh(t, r.remote, "git", "-c", "user.name=p", "-c", "user.email=p@x", "commit-tree", tree, "-p", old, "-m", "a push"))
 		sh(t, r.remote, "git", "update-ref", "refs/heads/"+pr.Head.Ref, sha)
 		r.fk.syncHeads(t, r.remote, ci)
-		// headLags: hive-lite's own push is no longer recent
 		r.a.roles.coolMu.Lock()
 		r.a.roles.pushed = nil
 		r.a.roles.coolMu.Unlock()
@@ -440,7 +414,7 @@ func TestOwnerMergeWaitTakesBackReady(t *testing.T) {
 	t.Run("a new head while its CI is pending", func(t *testing.T) {
 		r, pr := ready(t)
 		sha := push(t, r, pr, "pending")
-		r.tick(t) // at once: not only when the next look at the old head is due
+		r.tick(t)
 		dontWantComment(t, r, "**ready to merge**")
 		wantComment(t, r, "not ready to merge yet")
 		wantComment(t, r, short(sha))
@@ -491,7 +465,6 @@ func TestOwnerMergeWaitTakesBackReady(t *testing.T) {
 				r, _ := rig(t)
 				reviews := roleRuns(t, r, "reviewer")
 				r.look(t)
-				// The head is older than stallAfter; the re-run is not.
 				_, _ = r.a.store.db.Exec(`UPDATE beads SET merge_wait = json_set(merge_wait, '$.since', ?)`, time.Now().Add(-2*stallAfter).Unix())
 				r.fk.syncHeads(t, r.remote, "pending")
 				r.look(t)
@@ -525,10 +498,7 @@ func TestOwnerMergeWaitTakesBackReady(t *testing.T) {
 	})
 }
 
-// A head without checks is reviewed at once where the repo has no CI. Where it
-// has CI, they may only not have registered yet, and the review waits for them.
 func TestOwnerMergeWaitWithoutChecks(t *testing.T) {
-	// newHead runs a conflict round; no check reports on the head it makes.
 	newHead := func(t *testing.T, r *rig, pr *fakePR) {
 		t.Helper()
 		old := pr.Head.SHA
@@ -551,7 +521,6 @@ func TestOwnerMergeWaitWithoutChecks(t *testing.T) {
 	t.Run("no CI", func(t *testing.T) {
 		r, pr := ownerMergeRig(t)
 		reviews := roleRuns(t, r, "reviewer")
-		// The base's checks (a deploy, say) are not the PR's.
 		r.setPR(func() { r.fk.checks[pr.Head.SHA] = "none"; r.fk.checks["main"] = "success" })
 		newHead(t, r, pr)
 		r.look(t)
@@ -594,7 +563,6 @@ func TestOwnerMergeWaitWithoutChecks(t *testing.T) {
 		r.look(t)
 		reviewed(t, r, reviews+2, "the grace period is over")
 	})
-	// Without a reviewed head to compare with, the base branch tells.
 	for state, want := range map[string]int{"none": 2, "success": 0} {
 		t.Run("no head was reviewed, base checks "+state, func(t *testing.T) {
 			r, pr := ownerMergeRig(t)

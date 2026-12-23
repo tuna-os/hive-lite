@@ -16,28 +16,20 @@ import (
 	"time"
 )
 
-// Forge is the GitHub adapter (spec §3). Reads are ETag-cached polls. Every
-// write goes through write(), which records it in audit_log: hive-lite is
-// the only holder of forge credentials, so this is the write broker.
-//
-// The forge carries only what a human acts on. Inputs: the actionable and
-// hold labels people set, human reviews, CI results. Outputs: branches, PRs,
-// one posted review verdict, merges, and a needs-human label + comment when a
-// bead escalates. All other tracking stays in SQLite.
 type Forge struct {
 	gh    *GH
 	cfg   *Config
 	store *Store
 
 	reqMu   sync.Mutex
-	req     map[string]reqEntry // repo -> required checks on its default branch
-	renamed map[string]bool     // repo -> configured under an old name (Renamed)
+	req     map[string]reqEntry
+	renamed map[string]bool
 
-	queue queueState // the maintainer's queue (queue.go)
+	queue queueState
 
-	registry string // the container registry's URL; empty: ghcr.io (done_probe.go)
+	registry string
 
-	pacLogged sync.Map // checks whose unreadable cluster log was logged (pac_log.go)
+	pacLogged sync.Map
 }
 
 type reqEntry struct {
@@ -47,10 +39,6 @@ type reqEntry struct {
 
 const reqTTL = 10 * time.Minute
 
-// RequiredChecks lists the checks the default branch requires, from its
-// rulesets and its classic branch protection. These are the checks GitHub
-// itself gates a merge on. A repo with none returns an empty list. A failure
-// to read the rules is an error: the caller waits instead of guessing.
 func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, error) {
 	f.reqMu.Lock()
 	if e, ok := f.req[repo]; ok && time.Since(e.at) < reqTTL {
@@ -116,7 +104,6 @@ func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, erro
 	return names, nil
 }
 
-// BranchPrefix names hive-lite's branches: hive-lite/<issue>.
 const BranchPrefix = "hive-lite/"
 
 func branchFor(issue int) string { return fmt.Sprintf("%s%d", BranchPrefix, issue) }
@@ -135,16 +122,12 @@ func issueOfBranch(ref string) (int, bool) {
 
 type PRState struct {
 	PR
-	Draft  bool `json:"draft"`
-	Merged bool `json:"merged"`
-	State  string
-	// MergeableState is set only by a single-PR GET: "dirty" means the PR
-	// conflicts with its base.
+	Draft          bool `json:"draft"`
+	Merged         bool `json:"merged"`
+	State          string
 	MergeableState string `json:"mergeable_state"`
 }
 
-// mergesCleanly: GitHub computed that the PR does not conflict with its base.
-// "unknown" is not computed yet, and "draft" can hide a conflict.
 func (p *PRState) mergesCleanly() bool {
 	switch p.MergeableState {
 	case "clean", "unstable", "has_hooks", "behind", "blocked":
@@ -163,14 +146,13 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 	if err != nil {
 		reason = err.Error()
 		if strings.HasSuffix(path, "/security-advisories") {
-			reason = bare(err).Error() // GitHub's answer may quote an undisclosed finding
+			reason = bare(err).Error()
 		}
 	}
 	f.store.Audit(runID, method, path, repo, "ALLOW", reason)
 	return err
 }
 
-// admissionLabels: an open issue that carries any of these is admitted.
 func (c *Config) admissionLabels() []string {
 	names := []string{c.Labels.Actionable}
 	if l := c.Intake.Actionable; l != "" && l != names[0] {
@@ -179,8 +161,6 @@ func (c *Config) admissionLabels() []string {
 	return names
 }
 
-// ActionableIssues returns open issues that carry labels.actionable or
-// intake.actionable_label (what triage sets), each once.
 func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, error) {
 	names := f.cfg.admissionLabels()
 	var out []Issue
@@ -202,8 +182,6 @@ func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, err
 	return out, firstErr
 }
 
-// OpenPRs returns hive-lite's open PRs keyed by issue number, and every
-// open PR keyed by its own number (a contributor's comes from a fork).
 func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map[int]*PRState, error) {
 	var prs []PRState
 	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100", repo), nil, &prs); err != nil {
@@ -223,7 +201,6 @@ func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map
 	return out, all, nil
 }
 
-// PRFiles lists the paths a PR changes (up to 300).
 func (f *Forge) PRFiles(ctx context.Context, repo string, n int) ([]string, error) {
 	var out []string
 	for page := 1; page <= 3; page++ {
@@ -249,7 +226,6 @@ func (f *Forge) GetPR(ctx context.Context, repo string, n int) (*PRState, error)
 	return &p, err
 }
 
-// BehindBy is how many commits base has that head lacks (compare API).
 func (f *Forge) BehindBy(ctx context.Context, repo, base, head string) (int, error) {
 	var c struct {
 		BehindBy int `json:"behind_by"`
@@ -258,9 +234,6 @@ func (f *Forge) BehindBy(ctx context.Context, repo, base, head string) (int, err
 	return c.BehindBy, err
 }
 
-// UpdateBranch merges the PR's base into its head on GitHub, if the head is
-// still sha. GitHub refuses (422) when the merge conflicts: errConflict. It
-// also answers 422 when the head moved, which says nothing about a conflict.
 func (f *Forge) UpdateBranch(ctx context.Context, repo string, pr int, sha string) error {
 	err := f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, pr), repo, map[string]string{"expected_head_sha": sha}, nil)
 	var he *HTTPError
@@ -270,8 +243,6 @@ func (f *Forge) UpdateBranch(ctx context.Context, repo string, pr int, sha strin
 	return err
 }
 
-// UpdatedOnto says whether sha is the merge commit GitHub's update-branch
-// made of base: nothing has been pushed since the branch was updated.
 func (f *Forge) UpdatedOnto(ctx context.Context, repo, base, sha string) (bool, error) {
 	var c struct {
 		Parents []struct {
@@ -291,12 +262,8 @@ func (f *Forge) GetIssue(ctx context.Context, repo string, n int) (*Issue, error
 	return &is, err
 }
 
-// maxCheckPages bounds the check-run pages read per commit (100 runs each).
 const maxCheckPages = 10
 
-// CheckRuns lists every check run on a sha. It reads every page: a big
-// matrix (tunaOS has 300+ check runs per commit) hides a failing required
-// check past the first 100, and CI then reads green when it is red.
 func (f *Forge) CheckRuns(ctx context.Context, repo, sha string) ([]CheckRun, error) {
 	var all []CheckRun
 	for page := 1; page <= maxCheckPages; page++ {
@@ -312,15 +279,9 @@ func (f *Forge) CheckRuns(ctx context.Context, repo, sha string) ([]CheckRun, er
 			return all, nil
 		}
 	}
-	// cannot see them all: never let that read as green
 	return append(all, CheckRun{Name: "(more check runs than hive-lite reads)", Status: "queued"}), nil
 }
 
-// latestRuns keeps only the newest run of each check (by app and name), as
-// GitHub does when it gates a merge: a re-run that passed replaces the run it
-// re-ran. Without this a cancelled first attempt reads as a failing check
-// forever (tuna-os/hive PR #370: "ste" was cancelled, re-run green, and
-// hive-lite refused the merge and sent the worker to fix it).
 func latestRuns(runs []CheckRun) []CheckRun {
 	idx := map[string]int{}
 	var out []CheckRun
@@ -341,8 +302,6 @@ func latestRuns(runs []CheckRun) []CheckRun {
 	return out
 }
 
-// CommitStatuses lists the commit statuses on a sha, the newest per context
-// (the combined-status API already collapses them).
 func (f *Forge) CommitStatuses(ctx context.Context, repo, sha string) ([]commitStatus, error) {
 	var st struct {
 		Statuses []commitStatus `json:"statuses"`
@@ -353,17 +312,14 @@ func (f *Forge) CommitStatuses(ctx context.Context, repo, sha string) ([]commitS
 	return st.Statuses, nil
 }
 
-// CI is the combined state of check runs and commit statuses on a sha.
 type CI struct {
-	State        string // none | pending | success | failure
-	HeadState    string // state of every reported check and required check on this sha
+	State        string
+	HeadState    string
 	Failed       []CheckRun
-	Checks       []CheckRun // the checks that gate the merge, newest run of each
+	Checks       []CheckRun
 	HeadFailures []CheckRun
-	Idle         bool // nothing on the sha is still running
-	// Stuck: the checks that hold the sha in pending and will not move
-	// (stuckChecks). State stays pending: a stuck check is never green.
-	Stuck []CheckRun
+	Idle         bool
+	Stuck        []CheckRun
 }
 
 func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
@@ -385,7 +341,6 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 	ci := CI{State: "none"}
 	required, err := f.RequiredChecks(ctx, repo)
 	if err != nil {
-		// cannot read what the branch requires: wait, never guess green
 		return CI{State: "pending", HeadState: "pending"}, nil
 	}
 	headState, headChecks := allHeadCheckState(required, runs.CheckRuns, st.Statuses)
@@ -396,9 +351,6 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		ci.Idle = idle(runs.CheckRuns, st.Statuses)
 		ci.Stuck = f.stuckChecks(ctx, repo, runs.CheckRuns, st.Statuses, time.Now())
 		if ci.State == "pending" && (ci.Idle || len(ci.Stuck) > 0 && len(ci.Failed) == 0) {
-			// A required check is missing or stuck and nothing else runs, so
-			// it may never come (a renamed job). A failure the PR caused is worth
-			// a fix round meanwhile; one main shares is not (bst-ci#205).
 			var red []CheckRun
 			for _, c := range runs.CheckRuns {
 				if c.Conclusion == "failure" || c.Conclusion == "timed_out" {
@@ -452,8 +404,6 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 	return ci, nil
 }
 
-// allHeadCheckState includes non-required checks because hive-lite's merge
-// gate must wait for every check reported on the exact head.
 func allHeadCheckState(required []string, runs []CheckRun, statuses []commitStatus) (string, []CheckRun) {
 	checks := append([]CheckRun(nil), runs...)
 	present := make(map[string]bool, len(runs)+len(statuses))
@@ -504,10 +454,6 @@ func failedHeadChecks(checks []CheckRun) []CheckRun {
 	return failed
 }
 
-// notOnBase drops the failures the default branch has too: with no required
-// checks every check gates the merge, and a check that is red on main
-// (homebrew-tap's "Test casks" since 2026-12-14) is not the PR's to fix.
-// When the base cannot be read, every failure stays.
 func (f *Forge) notOnBase(ctx context.Context, repo string, failed []CheckRun) []CheckRun {
 	base, err := f.DefaultBranch(ctx, repo)
 	if err != nil || base == "" {
@@ -532,9 +478,6 @@ func (f *Forge) notOnBase(ctx context.Context, repo string, failed []CheckRun) [
 	return out
 }
 
-// splitOnBase separates the failures that the PR's base branch has too (a
-// completed failure of the same name on base's head) from those only the head
-// has. When the base cannot be read, everything counts as the head's.
 func (f *Forge) splitOnBase(ctx context.Context, repo, base string, failed []CheckRun) (own, onBase []CheckRun) {
 	if base == "" || len(failed) == 0 {
 		return failed, nil
@@ -559,8 +502,6 @@ func (f *Forge) splitOnBase(ctx context.Context, repo, base string, failed []Che
 	return own, onBase
 }
 
-// HumanChangesRequest returns the newest CHANGES_REQUESTED review from a
-// human writer that no later approval superseded.
 func (f *Forge) HumanChangesRequest(ctx context.Context, repo string, pr int) (*Review, error) {
 	var rs []Review
 	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", repo, pr), nil, &rs); err != nil {
@@ -599,21 +540,12 @@ func (f *Forge) IssueComments(ctx context.Context, repo string, n int) ([]Commen
 	return cs, err
 }
 
-// CheckLog returns what a failed Actions job (check run id == job id) tells:
-// its annotations (the ::error lines, which can be far from the log's end),
-// then the tail of its log without the trailing post-job cleanup.
 func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
 	return f.CheckLogTail(ctx, repo, c, 12000)
 }
 
-// CheckLogTail is CheckLog with the log tail cut to n bytes.
 func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int) string {
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
-		// Other check apps have no job log to fetch, but may put one in
-		// the check's text: Pipelines-as-Code writes the failing step's
-		// tail there, and its details link is often not reachable. When
-		// that shows no failure (only a test runner's summary, a list of
-		// skipped tests), the cluster has the full log.
 		t := checkText(c.Output.Text, 12000)
 		if isPaCCheck(c, "", f.cfg.PaC()) && !showsFailure(t) {
 			lg, err := pacClusterLog(ctx, c.Output.Text)
@@ -632,11 +564,6 @@ func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int
 	return f.JobLog(ctx, repo, c.ID, n)
 }
 
-// JobLog is a job's annotations, failures first, followed by its log, cut
-// before the post-job cleanup steps, which say nothing about a failure. n is
-// the budget in bytes for the annotations and the log together: annotations
-// that do not fit are cut from the end, and a long log is cut to its failure
-// lines plus a tail.
 func (f *Forge) JobLog(ctx context.Context, repo string, id int64, n int) string {
 	type annotation struct {
 		Level   string `json:"annotation_level"`
@@ -726,17 +653,8 @@ func boundedAnnotationText(annotations string, budget int) string {
 	return prefix + marker
 }
 
-// postStepRE matches the line that opens a post step's output: "Post job
-// cleanup." or "Post Run <action>", either of them in a log group or not. An
-// action reference has a slash and no space, which build output that only
-// starts with "Post Run" does not.
 var postStepRE = regexp.MustCompile(`^(?:##\[group\])?(?:Post job cleanup\.|Post Run [^\s/]+/\S+)$`)
 
-// trimCleanup drops the post-job steps at the end of a job log, so a tail of
-// it reaches the failing step. The runner prints a header (postStepRE) for
-// every action with a post step, so the cut is at the first one after the last
-// ##[error] line: a build that prints the same words before it fails keeps its
-// error.
 func trimCleanup(log string) string {
 	lines := strings.Split(log, "\n")
 	cut := -1
@@ -759,8 +677,6 @@ var (
 	blankLineRE = regexp.MustCompile(`\n{3,}`)
 )
 
-// checkText is a check's output text as plain text, its tail kept within
-// budget bytes: the error snippet comes last.
 func checkText(text string, budget int) string {
 	t := html.UnescapeString(htmlTagRE.ReplaceAllString(strings.ReplaceAll(text, "<br>", "\n"), " "))
 	t = strings.TrimSpace(blankLineRE.ReplaceAllString(t, "\n\n"))
@@ -770,10 +686,6 @@ func checkText(text string, budget int) string {
 	return t
 }
 
-// Renamed reports a repo configured under a name GitHub no longer uses.
-// GitHub redirects the old name, so another spoke listing the new one would
-// work the same issues (tuna-os/media-writer was tuna-os/escape-hatch,
-// 2026-12-19). Checked once per process; an unreadable repo is not renamed.
 func (f *Forge) Renamed(ctx context.Context, repo string) bool {
 	f.reqMu.Lock()
 	if f.renamed == nil {
@@ -800,7 +712,6 @@ func (f *Forge) Renamed(ctx context.Context, repo string) bool {
 	return v
 }
 
-// Public reports whether GitHub says repo is public; any error says no.
 func (f *Forge) Public(ctx context.Context, repo string) bool {
 	var r struct {
 		Private *bool `json:"private"`
@@ -817,8 +728,6 @@ func (f *Forge) DefaultBranch(ctx context.Context, repo string) (string, error) 
 	return r.DefaultBranch, err
 }
 
-// ---- writes (audited) ----
-
 func (f *Forge) AddLabel(ctx context.Context, runID, repo string, n int, labels ...string) error {
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/labels", repo, n), repo, map[string]any{"labels": labels}, nil)
 }
@@ -827,12 +736,11 @@ func (f *Forge) RemoveLabel(ctx context.Context, runID, repo string, n int, labe
 	err := f.write(ctx, runID, "DELETE", fmt.Sprintf("/repos/%s/issues/%d/labels/%s", repo, n, urlPathEscape(label)), repo, nil, nil)
 	var he *HTTPError
 	if errors.As(err, &he) && he.Status == 404 {
-		return nil // already gone
+		return nil
 	}
 	return err
 }
 
-// CloseIssue closes an issue; reason is completed or not_planned.
 func (f *Forge) CloseIssue(ctx context.Context, runID, repo string, n int, reason string) error {
 	if f.store != nil && f.store.Paused("close") {
 		return errPaused
@@ -850,8 +758,6 @@ func (f *Forge) ClosePR(ctx context.Context, runID, repo string, n int) error {
 	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, n), repo, map[string]string{"state": "closed"}, nil)
 }
 
-// KeepIssueOpen rewrites closing keywords for issue in the PR's description
-// ("Closes #12" -> "Refs #12"), so merging the PR leaves the issue open.
 func (f *Forge) KeepIssueOpen(ctx context.Context, runID, repo string, pr, issue int) error {
 	p, err := f.GetPR(ctx, repo, pr)
 	if err != nil {
@@ -864,7 +770,6 @@ func (f *Forge) KeepIssueOpen(ctx context.Context, runID, repo string, pr, issue
 	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, pr), repo, map[string]string{"body": body}, nil)
 }
 
-// closingRE matches GitHub's closing keywords for issue n.
 func closingRE(n int) *regexp.Regexp {
 	return regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#` + strconv.Itoa(n) + `\b`)
 }
@@ -874,19 +779,12 @@ func (f *Forge) Comment(ctx context.Context, runID, repo string, n int, body str
 	return err
 }
 
-// post creates a comment and returns its id.
 func (f *Forge) post(ctx context.Context, runID, repo string, n int, body string) (int64, error) {
 	var c Comment
 	err := f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/comments", repo, n), repo, map[string]string{"body": body}, &c)
 	return c.ID, err
 }
 
-// UpsertComment keeps one comment of hive-lite's on repo#n, found by the
-// hidden marker it carries: it edits that comment, and creates it only when
-// there is none. An edit notifies nobody; every new comment notifies every
-// subscriber. The comment's id is cached in the store; without it, the
-// (ETag-cached) comment list is searched for the newest marked comment that a
-// bot wrote. It returns the comment's id.
 func (f *Forge) UpsertComment(ctx context.Context, runID, repo string, n int, marker, body string) (int64, error) {
 	if !strings.Contains(body, marker) {
 		body = marker + "\n" + body
@@ -912,7 +810,6 @@ func (f *Forge) UpsertComment(ctx context.Context, runID, repo string, n int, ma
 			}
 			return m.ID, err
 		}
-		// a person deleted it: post it again
 	}
 	id, err := f.post(ctx, runID, repo, n, body)
 	if err != nil {
@@ -923,11 +820,6 @@ func (f *Forge) UpsertComment(ctx context.Context, runID, repo string, n int, ma
 	return id, nil
 }
 
-// OpenPR opens a PR from head into base. When GitHub answers 422 "a pull
-// request already exists" (a crashed run opened it, or a retry after a lost
-// response), it adopts the open PR from the same head (retargeting it to base if needed) and rewrites its
-// title and body to this call's: the earlier run's summary and closing keyword
-// no longer describe the branch (tuna-os/media-writer#264 failed 12 times).
 func (f *Forge) OpenPR(ctx context.Context, runID, repo, head, base, title, body string) (*PRState, error) {
 	var p PRState
 	err := f.write(ctx, runID, "POST", "/repos/"+repo+"/pulls", repo,
@@ -942,8 +834,6 @@ func (f *Forge) OpenPR(ctx context.Context, runID, repo, head, base, title, body
 	if gerr := f.gh.Do(ctx, "GET", q, nil, &open); gerr != nil {
 		return &p, fmt.Errorf("%w (listing open PRs failed: %v)", err, gerr)
 	}
-	// Only our own branch in this repo, never a fork's. Prefer the PR with the
-	// wanted base; one on another base is retargeted.
 	var pick *PRState
 	for i := range open {
 		o := &open[i]
@@ -968,19 +858,13 @@ func (f *Forge) OpenPR(ctx context.Context, runID, repo, head, base, title, body
 	return pick, nil
 }
 
-// PostReview posts a COMMENT review: a GitHub App cannot approve a PR it
-// authored, and approval is the merge gate's call, not the forge's.
 func (f *Forge) PostReview(ctx context.Context, runID, repo string, pr int, sha, body string) error {
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, pr), repo,
 		map[string]string{"commit_id": sha, "body": body, "event": "COMMENT"}, nil)
 }
 
-// errQueued: the PR is in the repo's merge queue; GitHub merges it once the
-// queue's checks pass. Callers treat it as "merging", not as a failure.
 var errQueued = errors.New("in the merge queue")
 
-// QueueState asks GitHub whether the PR is in the merge queue now, and at
-// which head. open is false once the PR merged or closed.
 func (f *Forge) QueueState(ctx context.Context, repo string, pr int) (inQueue, open bool, head string, err error) {
 	owner, name, _ := strings.Cut(repo, "/")
 	var out struct {
@@ -997,7 +881,6 @@ func (f *Forge) QueueState(ctx context.Context, repo string, pr int) (inQueue, o
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
-	// a read, though GraphQL takes it as a POST: not through write, which audits
 	q := `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state isInMergeQueue headRefOid } } }`
 	if err := f.gh.Do(ctx, "POST", "/graphql", map[string]any{"query": q, "variables": map[string]any{"owner": owner, "name": name, "number": pr}}, &out); err != nil {
 		return false, false, "", err
@@ -1012,15 +895,11 @@ func (f *Forge) QueueState(ctx context.Context, repo string, pr int) (inQueue, o
 	return p.IsInMergeQueue, p.State == "OPEN", p.HeadRefOid, nil
 }
 
-// errConflict: GitHub refused the merge (or the branch update) because the branch conflicts with its
-// base. Retrying cannot help; a conflict round on the worker can.
 var errConflict = errors.New("the PR has merge conflicts with its base")
 
-// Merge merges the PR at sha. A repo whose rules require a merge queue
-// refuses a direct merge (405); the PR is then enqueued, pinned to sha.
 func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method string) error {
 	if f.store != nil && f.store.Paused("merge") {
-		return errPaused // the backstop: callers check first and wait
+		return errPaused
 	}
 	err := f.write(ctx, "", "PUT", fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, pr), repo,
 		map[string]string{"sha": sha, "merge_method": method}, nil)
@@ -1029,13 +908,9 @@ func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method stri
 		return fmt.Errorf("%w: %w", errConflict, err)
 	}
 	if errors.As(err, &he) && he.Status == 405 && strings.Contains(strings.ToLower(he.Body), "base branch was modified") {
-		// main moved between the check and the merge: try again, it is not
-		// a verdict on the PR (spindle#1022 was escalated for this)
 		return fmt.Errorf("%w: %w", errInfra, err)
 	}
 	if errors.As(err, &he) && he.Status == 409 && strings.Contains(strings.ToLower(he.Body), "head branch was modified") {
-		// a push landed after the head was read (a fix round): the new head
-		// is reviewed and gated again; not a verdict (spindle#1069)
 		return fmt.Errorf("%w: %w", errInfra, err)
 	}
 	if !errors.As(err, &he) || he.Status != 405 || !strings.Contains(strings.ToLower(he.Body), "merge queue") {
@@ -1082,7 +957,6 @@ type commitStatus struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-// idle: every check run and commit status on the sha has finished.
 func idle(runs []CheckRun, statuses []commitStatus) bool {
 	for _, c := range runs {
 		if c.Status != "completed" {
@@ -1097,14 +971,6 @@ func idle(runs []CheckRun, statuses []commitStatus) bool {
 	return true
 }
 
-// stuckChecks returns the unfinished checks of a sha when none of them will
-// move any more: each has been queued for over requiredGrace (or running for
-// over stallAfter, GitHub's own limit for a job), and nothing else on the sha
-// runs or finished within requiredGrace, so they do not wait for a runner that
-// another job holds. The clock is each check's own, not the bead's time in its
-// stage, which a push does not restart. A check whose age cannot be read may
-// still move. A commit status is never stuck itself (there is no run to clear),
-// but one left pending for over stallAfter does not hide the stuck checks.
 func (f *Forge) stuckChecks(ctx context.Context, repo string, runs []CheckRun, statuses []commitStatus, now time.Time) []CheckRun {
 	older := func(at string, d time.Duration) bool {
 		t, err := time.Parse(time.RFC3339, at)
@@ -1135,7 +1001,6 @@ func (f *Forge) stuckChecks(ctx context.Context, repo string, runs []CheckRun, s
 		c.Since = c.StartedAt
 		stuck = append(stuck, c)
 	}
-	// Last, as it costs a request per check: the first young one ends it.
 	for i := range stuck {
 		if c := &stuck[i]; c.Since == "" {
 			if c.Since = f.checkCreated(ctx, repo, *c); !older(c.Since, grace(*c)) {
@@ -1146,18 +1011,11 @@ func (f *Forge) stuckChecks(ctx context.Context, repo string, runs []CheckRun, s
 	return stuck
 }
 
-// jobURLRE finds the workflow job in the details URL of an Actions check run.
 var jobURLRE = regexp.MustCompile(`/actions/runs/\d+(?:/attempts/\d+)?/job/(\d+)`)
 
-// checkCreated is when a check with no start time was created, "" when that
-// cannot be read. GitHub leaves started_at null until a check starts, and a
-// check run has no created_at. The job of an Actions check has one; its id is
-// the one in the details URL, not the check run's. Any other check has only its
-// suite's times, and only the last change counts: a new run in an old suite is
-// not old.
 func (f *Forge) checkCreated(ctx context.Context, repo string, c CheckRun) string {
 	if c.ID == 0 {
-		return "" // not a check on GitHub: see CheckRuns
+		return ""
 	}
 	if m := jobURLRE.FindStringSubmatch(c.DetailsURL); m != nil {
 		var job struct {
@@ -1168,7 +1026,7 @@ func (f *Forge) checkCreated(ctx context.Context, repo string, c CheckRun) strin
 			return job.CreatedAt
 		}
 		if !isNotFound(err) && !forgeRefused(err) {
-			return "" // an outage: look again next tick
+			return ""
 		}
 	}
 	var suite struct {
@@ -1180,10 +1038,6 @@ func (f *Forge) checkCreated(ctx context.Context, repo string, c CheckRun) strin
 	return suite.UpdatedAt
 }
 
-// gateOnRequired is the CI state as GitHub gates the merge: only required
-// checks count. Hive-lite separately gates its merge on every head check.
-// A required check that has not reported, or is still running, is a wait;
-// a failing one is a failure.
 func gateOnRequired(required []string, runs []CheckRun, statuses []commitStatus) CI {
 	ci := CI{State: "success"}
 	pending := false
@@ -1224,7 +1078,7 @@ func gateOnRequired(required []string, runs []CheckRun, statuses []commitStatus)
 			ci.Failed = append(ci.Failed, c)
 		case stat != nil:
 		default:
-			pending = true // required, but it has not reported yet
+			pending = true
 		}
 	}
 	switch {
@@ -1236,11 +1090,8 @@ func gateOnRequired(required []string, runs []CheckRun, statuses []commitStatus)
 	return ci
 }
 
-// errPaused: a person paused this class of write (hive-lite pause). Not a
-// failure of the item: it waits, and no try or ruling is used.
 var errPaused = fmt.Errorf("%w: paused by a person (hive-lite resume to lift)", errInfra)
 
-// OpenIssues lists a repo's open issues, newest first, up to pages*100.
 func (f *Forge) OpenIssues(ctx context.Context, repo string, pages int) ([]Issue, error) {
 	var out []Issue
 	for p := 1; p <= pages; p++ {
@@ -1260,9 +1111,6 @@ func (f *Forge) OpenIssues(ctx context.Context, repo string, pages int) ([]Issue
 	return out, nil
 }
 
-// OpenPRCovers says whether an open pull request works the issue: a live one
-// (livePRCovers), or, with intake.covered_stale_days below 0, any that refers
-// to it.
 func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, error) {
 	if d := f.cfg.Intake.CoveredStaleDays; d > 0 {
 		return f.livePRCovers(ctx, repo, n, time.Now().AddDate(0, 0, -d))
@@ -1287,10 +1135,6 @@ func (f *Forge) OpenPRCovers(ctx context.Context, repo string, n int) (bool, err
 	return false, nil
 }
 
-// livePRCovers says whether a live open PR works the issue: one that closes
-// it, or hive-lite's own PR for it, that does not conflict with its base and
-// has had a commit or a person's comment since cutoff. A PR that only mentions
-// the issue does not count. It only reads.
 func (f *Forge) livePRCovers(ctx context.Context, repo string, n int, cutoff time.Time) (bool, error) {
 	type ref struct {
 		repo string
@@ -1325,7 +1169,7 @@ func (f *Forge) livePRCovers(ctx context.Context, repo string, n int, cutoff tim
 	if err != nil {
 		return false, err
 	}
-	for _, e := range slices.Backward(evs) { // the newest is the likeliest to be live
+	for _, e := range slices.Backward(evs) {
 		p := e.Source.Issue
 		if e.Event != "cross-referenced" || p == nil || p.PullRequest == nil || p.State != "open" {
 			continue
@@ -1344,15 +1188,13 @@ func (f *Forge) livePRCovers(ctx context.Context, repo string, n int, cutoff tim
 		if live {
 			return true, nil
 		}
-		if err != nil && !isNotFound(err) && firstErr == nil { // not found: a PR in a repo hive-lite cannot read
+		if err != nil && !isNotFound(err) && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return false, firstErr
 }
 
-// livePR: the PR does not conflict with its base, and its head commit or a
-// person's comment or review on it is newer than cutoff.
 func (f *Forge) livePR(ctx context.Context, repo string, n int, cutoff time.Time) (bool, error) {
 	p, err := f.GetPR(ctx, repo, n)
 	if err != nil || p.MergeableState == "dirty" {
@@ -1360,7 +1202,6 @@ func (f *Forge) livePR(ctx context.Context, repo string, n int, cutoff time.Time
 	}
 	active, err := f.activeSince(ctx, repo, p, cutoff)
 	if active && p.MergeableState == "unknown" {
-		// This read makes GitHub compute it: the caller asks again later.
 		return false, fmt.Errorf("%w: %s#%d: GitHub has not computed yet whether it conflicts", errInfra, repo, n)
 	}
 	return active, err
@@ -1383,7 +1224,7 @@ func (f *Forge) activeSince(ctx context.Context, repo string, p *PRState, cutoff
 	byPerson := func(u User, body string) bool {
 		return !strings.HasSuffix(u.Login, "[bot]") && !agentSigRE.MatchString(body)
 	}
-	for _, kind := range []string{"issues", "pulls"} { // the conversation, then comments on lines
+	for _, kind := range []string{"issues", "pulls"} {
 		cs, err := allPages[Comment](ctx, f.gh, fmt.Sprintf("/repos/%s/%s/%d/comments", repo, kind, p.Number))
 		if err != nil {
 			return false, err
@@ -1403,8 +1244,6 @@ func (f *Forge) activeSince(ctx context.Context, repo string, p *PRState, cutoff
 	return false, err
 }
 
-// closesIssue: body, of a PR in prRepo, has a closing keyword for repo#n, in
-// any form GitHub links: "#n" (in the same repo), "owner/repo#n" or the URL.
 func closesIssue(body, prRepo, repo string, n int) bool {
 	if prRepo == repo && closingRE(n).MatchString(body) {
 		return true
@@ -1413,7 +1252,6 @@ func closesIssue(body, prRepo, repo string, n int) bool {
 	return regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:` + q + `#|https://github\.com/` + q + `/issues/)` + strconv.Itoa(n) + `\b`).MatchString(body)
 }
 
-// allPages reads every page of a list.
 func allPages[T any](ctx context.Context, gh *GH, path string) ([]T, error) {
 	var all []T
 	for page := 1; ; page++ {

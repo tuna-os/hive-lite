@@ -1,13 +1,5 @@
 package main
 
-// stale.go: hive-lite carries on PRs their authors left. An open PR in a
-// managed repo that is not on a hive-lite/ branch, has not changed for
-// [governor] carry_on_after and names the issue it closes becomes that issue's item. Its
-// commits move to hive-lite/<issue> with the author credited, the original
-// closes with a pointer, and the pipeline drives the rest: rebase, CI
-// fixes, review, merge. The maintainer, 2026-12-19: "Can hive-lite drive
-// those PRs?" (52 of his agents' PRs sat open in tuna-desktop alone).
-
 import (
 	"context"
 	"fmt"
@@ -19,11 +11,6 @@ import (
 	"time"
 )
 
-// leftInFlight: how many carried-on PRs a repo works at once (1: each one
-// costs a full CI run per push, and CI minutes are the scarce thing). A
-// carried-on PR counts against the repo's PR cap like any of hive-lite's:
-// the cap limits the CI hive-lite drives, and tunaOS went to 6 open PRs
-// against its cap of 3 on 2026-12-19 when carry-on skipped it.
 const leftInFlight = 1
 
 var (
@@ -31,9 +18,6 @@ var (
 	leftRefsRE   = regexp.MustCompile(`(?i)\brefs?\.?\s+#(\d+)\b`)
 )
 
-// leftPRIssue is the issue a PR body names in this repo, and the keyword to
-// carry on: "Closes" for a PR that closes it, "Refs" for one that only
-// refers to it. 0 when it names none.
 func leftPRIssue(body string) (int, string) {
 	kw, m := "Closes", leftClosesRE.FindStringSubmatch(body)
 	if m == nil {
@@ -46,10 +30,9 @@ func leftPRIssue(body string) (int, string) {
 	return n, kw
 }
 
-// left says whether p is a PR its author left, one hive-lite should carry on.
 func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
 	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) {
-		return false // a fork's PR is the contribute module's; hive-lite's own are driven already
+		return false
 	}
 	if _, ok := issueOfBranch(p.Head.Ref); ok {
 		return false
@@ -67,9 +50,6 @@ func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
 	return true
 }
 
-// carryOnLeft takes over at most one left PR in repo per tick, while fewer
-// than leftInFlight carried-on PRs are open there and the repo is under its
-// PR cap.
 func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[int]*PRState) {
 	if g.cfg.carryOnAfter() <= 0 || len(ours) >= g.openPRCap(repo) {
 		return
@@ -82,7 +62,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 	for n := range all {
 		nums = append(nums, n)
 	}
-	slices.Sort(nums) // oldest first
+	slices.Sort(nums)
 	now := time.Now()
 	for _, n := range nums {
 		p := all[n]
@@ -98,7 +78,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 			continue
 		}
 		g.mu.Lock()
-		g.triedLeft[key] = true // once per start, whatever happens
+		g.triedLeft[key] = true
 		g.mu.Unlock()
 		is, err := g.forge.GetIssue(ctx, repo, issue)
 		if err != nil || is.PullRequest != nil || is.State != "open" || g.cfg.parkedFor(is.Labels) || hasLabel(is.Labels, g.cfg.Labels.Hold) {
@@ -115,7 +95,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 			log.Printf("%s: carry on PR #%d: %v", b.ID, n, err)
 			continue
 		}
-		ours[issue] = np // this tick's pipeline sees the continuation, not a vanished PR
+		ours[issue] = np
 		_ = g.forge.AddLabel(ctx, "", repo, issue, g.cfg.Labels.Actionable)
 		b.PR, b.HeadSHA, b.AuthorAgent, b.Stage = np.Number, np.Head.SHA, "adopted:"+p.User.Login, StPROpen
 		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA, b.MalformedNoChange = 0, false, "", "", "", 0
@@ -127,9 +107,6 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 	}
 }
 
-// continuePR continues pr in hive-lite's own branch for b's issue: its head
-// becomes hive-lite/<issue>, a PR from there credits the author, and the
-// original closes with a pointer to it.
 func continuePR(ctx context.Context, git *Git, forge *Forge, gh *GH, b *Bead, pr *PRState, login, why, keyword, toAuthor string) (*PRState, error) {
 	mirror, err := git.mirror(ctx, b.Repo)
 	if err != nil {

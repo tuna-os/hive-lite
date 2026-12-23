@@ -10,8 +10,6 @@ import (
 	"github.com/hivecommons/hive/crux/sandbox"
 )
 
-// A podman session's /tmp is a directory of its run on disk: podman's own is
-// a tmpfs, charged to the session's memory.
 func TestPodmanSessionTmpIsOnDisk(t *testing.T) {
 	bin, home := t.TempDir(), t.TempDir()
 	args := filepath.Join(bin, "args")

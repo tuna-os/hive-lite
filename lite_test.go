@@ -33,12 +33,10 @@ import (
 	"github.com/hivecommons/hive/crux/api"
 )
 
-// ---- a fake forge: just enough GitHub REST, backed by maps ----
-
 type fakePR struct {
 	PRState
 	reviews []Review
-	files   []string // the paths it changes; nil: README.md
+	files   []string
 }
 
 type fakeGH struct {
@@ -47,65 +45,63 @@ type fakeGH struct {
 	prs                                        map[int]*fakePR
 	listPRs                                    []PRState
 	comments                                   map[int][]Comment
-	checks                                     map[string]string         // sha -> "success" | "failure" | "pending"
-	checkRuns                                  map[string][]CheckRun     // sha -> explicitly supplied check runs
-	statuses                                   map[string][]commitStatus // sha -> commit statuses
-	required                                   []string                  // checks the default branch requires (a ruleset)
-	rulesErr                                   bool                      // reading the rules fails
-	force422, listPRsErr, patchPRErr, rerun403 bool                      // force422/listPRsErr/patchPRErr make the PR list / PATCH answer errors; rerun403 makes rerun-failed-jobs answer 403 "cannot be retried"
+	checks                                     map[string]string
+	checkRuns                                  map[string][]CheckRun
+	statuses                                   map[string][]commitStatus
+	required                                   []string
+	rulesErr                                   bool
+	force422, listPRsErr, patchPRErr, rerun403 bool
 	next                                       int
-	writes                                     []string                 // every non-GET, in order
-	closed                                     map[int]string           // closed issues -> state_reason
-	mq                                         bool                     // repo requires a merge queue
-	ruleset                                    string                   // merges are refused with this ruleset message
-	merges                                     int                      // merge attempts
-	conflict                                   bool                     // merges are refused: the PR conflicts with its base
-	archived                                   bool                     // creating an issue gets 403: the repo is archived
-	issuesOff                                  bool                     // creating an issue gets 410: the repo has issues turned off
-	baseMoved                                  int                      // the next merges are refused: "Base branch was modified"
-	headMoved                                  int                      // the next merges are refused: 409 "Head branch was modified"
-	queued                                     []string                 // node ids enqueued
-	inQueue                                    map[int]bool             // PRs in the merge queue now
-	queueErr                                   bool                     // asking whether a PR is in the merge queue fails
-	timeline                                   map[int]string           // issue -> state of a PR that refers to it ("open" | "closed")
-	events                                     map[int][]map[string]any // issue -> its timeline, served in pages; replaces timeline
-	commitAt                                   map[string]time.Time     // sha -> committer date
-	runs                                       []WorkflowRun            // Actions runs, newest first
-	boards                                     []string                 // org project boards (ids)
-	fullName                                   string                   // the repo's name on GitHub, if renamed
-	prAuthor                                   map[int]string           // PR number -> author login (default the App)
-	minted                                     []map[string]any         // scoped installation tokens asked for
+	writes                                     []string
+	closed                                     map[int]string
+	mq                                         bool
+	ruleset                                    string
+	merges                                     int
+	conflict                                   bool
+	archived                                   bool
+	issuesOff                                  bool
+	baseMoved                                  int
+	headMoved                                  int
+	queued                                     []string
+	inQueue                                    map[int]bool
+	queueErr                                   bool
+	timeline                                   map[int]string
+	events                                     map[int][]map[string]any
+	commitAt                                   map[string]time.Time
+	runs                                       []WorkflowRun
+	boards                                     []string
+	fullName                                   string
+	prAuthor                                   map[int]string
+	minted                                     []map[string]any
 	repos                                      map[string]*fakeGH
-	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
-	jobMade                                    map[int64]string           // job id -> created_at; a check run has no such field
-	cancel409                                  bool                       // cancelling a run answers 409
-	jobCode                                    int                        // reading one job answers this error status
-	suites                                     map[int64]map[string]any   // check suite id -> check suite
-	mergeRefuse                                string                     // if set, merges are refused over this required check
-	commentID                                  int64                      // the last comment id handed out
-	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
-	behind                                     int                        // commits the base has that a PR head lacks (compare)
-	updateRefuse                               bool                       // update-branch answers 422: the merge conflicts
-	updateFail                                 *HTTPError                 // update-branch answers this error instead
-	updated                                    map[string]bool            // heads that are update-branch merge commits
-	removeLabelFailures                        int                        // DELETE label requests that should fail
-	addLabelFailures, editFailures             int                        // label additions / comment edits that should fail
-	repoErr, runsErr                           bool                       // reading the repository / a workflow's runs answers 403
-	runErr                                     bool                       // reading one run answers 500
-	noRuns                                     bool                       // a workflow's runs answer 404: GitHub has never run it
-	dispatchCode                               int                        // a dispatch answers this error status, and starts no run
-	checksErr                                  bool                       // reading a commit's check runs answers 502
-	advisories                                 []map[string]any           // repository security advisories, oldest first
-	advisoryListCode, advisoryPostCode         int                        // listing / creating an advisory answers this error status
-	advisoryLost                               bool                       // creating an advisory works, but answers 502
-	advisoryHidden                             bool                       // the token has no advisory permission: a public repository lists the published ones only
-	tokenPerms                                 map[string]string          // what an installation token's answer says it grants; nil leaves it out
-	dirs                                       map[string]bool            // directories on the default branch (contents)
-	issueListCode                              int                        // listing issues of every state answers this error status
+	jobs                                       map[int64][]map[string]any
+	jobMade                                    map[int64]string
+	cancel409                                  bool
+	jobCode                                    int
+	suites                                     map[int64]map[string]any
+	mergeRefuse                                string
+	commentID                                  int64
+	edits                                      int
+	behind                                     int
+	updateRefuse                               bool
+	updateFail                                 *HTTPError
+	updated                                    map[string]bool
+	removeLabelFailures                        int
+	addLabelFailures, editFailures             int
+	repoErr, runsErr                           bool
+	runErr                                     bool
+	noRuns                                     bool
+	dispatchCode                               int
+	checksErr                                  bool
+	advisories                                 []map[string]any
+	advisoryListCode, advisoryPostCode         int
+	advisoryLost                               bool
+	advisoryHidden                             bool
+	tokenPerms                                 map[string]string
+	dirs                                       map[string]bool
+	issueListCode                              int
 }
 
-// linked serves one page of a list as GitHub does, with the next page's URL in
-// the Link header.
 func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
 	q := r.URL.Query()
 	at, _ := strconv.Atoi(q.Get("after"))
@@ -117,8 +113,6 @@ func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
 	_ = json.NewEncoder(w).Encode(append([]T{}, all[at:end]...))
 }
 
-// paged is the page of a list that the query asks for; all of it, when the
-// query names no page size.
 func paged[T any](q url.Values, all []T) []T {
 	per, _ := strconv.Atoi(q.Get("per_page"))
 	if per < 1 {
@@ -181,7 +175,7 @@ func (f *fakeGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if r.Method != "GET" && !strings.HasSuffix(p, "/access_tokens") { // a token changes nothing on the forge
+	if r.Method != "GET" && !strings.HasSuffix(p, "/access_tokens") {
 		f.writes = append(f.writes, r.Method+" "+p)
 	}
 	seg := strings.Split(strings.Trim(p, "/"), "/")
@@ -190,7 +184,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	var in map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	switch {
-	case r.URL.Path == "/user" && r.Method == "GET": // a GitHub token's own login: "Bearer gh-<login>"
+	case r.URL.Path == "/user" && r.Method == "GET":
 		login, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer gh-")
 		if !ok {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -200,7 +194,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case r.URL.Path == "/app" && r.Method == "GET":
 		out(map[string]string{"slug": "hive-lite"})
 	case f.repoErr && p == "" || f.runsErr && strings.HasPrefix(p, "/actions/workflows/") && seg[len(seg)-1] == "runs":
-		w.Header().Set("X-RateLimit-Remaining", "4000") // an error, not a rate limit
+		w.Header().Set("X-RateLimit-Remaining", "4000")
 		http.Error(w, `{"message":"try again"}`, 403)
 	case f.noRuns && strings.HasPrefix(p, "/actions/workflows/") && seg[len(seg)-1] == "runs":
 		http.Error(w, `{"message":"Not Found"}`, 404)
@@ -253,7 +247,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		_, _ = w.Write([]byte("step 3: assertion failed: wanted green"))
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "rerun-failed-jobs":
 		if f.rerun403 {
-			w.Header().Set("X-RateLimit-Remaining", "4000") // a refusal, not a rate limit
+			w.Header().Set("X-RateLimit-Remaining", "4000")
 			http.Error(w, `{"message":"This workflow run cannot be retried"}`, 403)
 			return
 		}
@@ -322,7 +316,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case len(seg) == 2 && seg[0] == "branches" && r.Method == "GET":
 		out(map[string]any{"name": seg[1], "protected": false})
 	case p == "/issues" && r.Method == "POST" && f.archived:
-		w.Header().Set("X-RateLimit-Remaining", "4000") // a permission 403, not a rate limit
+		w.Header().Set("X-RateLimit-Remaining", "4000")
 		http.Error(w, `{"message":"Repository was archived so is read-only.","status":"403"}`, 403)
 	case p == "/issues" && r.Method == "POST" && f.issuesOff:
 		http.Error(w, `{"message":"Issues has been disabled in this repository."}`, 410)
@@ -350,8 +344,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(ev)
 	case p == "/security-advisories" && (r.Method == "GET" && f.advisoryListCode != 0 || r.Method == "POST" && (f.advisoryPostCode != 0 || f.advisoryHidden)):
-		w.Header().Set("X-RateLimit-Remaining", "4000") // a refusal, not a rate limit
-		b, _ := json.Marshal(in)                        // GitHub may quote what it refuses
+		w.Header().Set("X-RateLimit-Remaining", "4000")
+		b, _ := json.Marshal(in)
 		w.WriteHeader(cmp.Or(map[string]int{"GET": f.advisoryListCode, "POST": f.advisoryPostCode}[r.Method], 403))
 		out(map[string]string{"message": "Resource not accessible by integration: " + string(b)})
 	case p == "/security-advisories" && r.Method == "GET":
@@ -409,7 +403,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		ls := f.labels(num(1))
-		name, _ := url.PathUnescape(strings.Join(seg[3:], "/")) // the server decodes %2F in a label name
+		name, _ := url.PathUnescape(strings.Join(seg[3:], "/"))
 		var keep []Label
 		for _, l := range *ls {
 			if l.Name != name {
@@ -540,7 +534,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		w.WriteHeader(http.StatusAccepted)
 		out(map[string]any{"message": "Updating pull request branch."})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "files" && r.Method == "GET":
-		files := []string{"README.md"} // what the fake worker changes
+		files := []string{"README.md"}
 		if fp := f.prs[num(1)]; fp != nil && fp.files != nil {
 			files = fp.files
 		}
@@ -622,7 +616,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		runs := []CheckRun{}
-		if f.checks[seg[1]] == "failure-on-page-2" { // a big matrix: the red check is past the first 100
+		if f.checks[seg[1]] == "failure-on-page-2" {
 			if r.URL.Query().Get("page") == "2" {
 				runs = append(runs, CheckRun{ID: 101, Name: "Lint", Status: "completed", Conclusion: "failure"})
 			} else {
@@ -640,20 +634,20 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "failure"})
 		case "pending":
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "in_progress"})
-		case "cancelled-leg": // the aggregate failed because a leg was cancelled
+		case "cancelled-leg":
 			runs = append(runs, CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "failure", DetailsURL: "https://github.com/o/r/actions/runs/42/job/1"})
-		case "unlisted-cancelled": // required check "test" passed; ruleset check "Recipe compliance" failed
+		case "unlisted-cancelled":
 			runs = append(runs,
 				CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 2, Name: "Recipe compliance", Status: "completed", Conclusion: "failure", DetailsURL: "https://github.com/o/r/actions/runs/42/job/1"})
-		case "unlisted-pending": // re-run of "Recipe compliance" is still running while "test" is green
+		case "unlisted-pending":
 			runs = append(runs,
 				CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 2, Name: "Recipe compliance", Status: "in_progress", DetailsURL: "https://github.com/o/r/actions/runs/42/job/1"})
-		case "rerun-green": // a cancelled first attempt, then a re-run that passed (listed newest first)
+		case "rerun-green":
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "cancelled"})
-		case "matrix": // the required check passed; an image cell that is not required failed
+		case "matrix":
 			runs = append(runs, CheckRun{ID: 1, Name: "Lint", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
 		case "matrix-green":
@@ -664,17 +658,17 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 				CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
 		case "matrix-no-lint":
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
-		case "matrix-no-lint-red": // the required check never reports; another check the PR broke failed
+		case "matrix-no-lint-red":
 			runs = append(runs, CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
-		case "pac-cancelled": // the cluster cancelled a Pipelines-as-Code run
+		case "pac-cancelled":
 			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "cancelled"})
-		case "pac-evicted": // a run the cluster timed out before it tested anything
+		case "pac-evicted":
 			c := CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"}
 			c.Output.Text = "PipelineRun tunaos-lint-x7 failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"
 			runs = append(runs, c)
-		case "pac-old": // a failed Pipelines-as-Code check
+		case "pac-old":
 			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
-		case "pac-new": // its re-run, started by /retest
+		case "pac-new":
 			runs = append(runs, CheckRun{ID: 9, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
 		case "build-red":
@@ -682,7 +676,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		case "build-lint-red":
 			runs = append(runs, CheckRun{ID: 1, Name: "build", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 2, Name: "Lint", Status: "completed", Conclusion: "failure"})
-		case "rerun-red": // passed once, then a re-run failed
+		case "rerun-red":
 			runs = append(runs, CheckRun{ID: 9, Name: "test", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 3, Name: "test", Status: "completed", Conclusion: "success"})
 		}
@@ -704,7 +698,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "createProjectV2") {
 			f.mu.Unlock()
-			time.Sleep(20 * time.Millisecond) // a slow create: concurrent callers overlap
+			time.Sleep(20 * time.Millisecond)
 			f.mu.Lock()
 			id := fmt.Sprintf("P%d", len(f.boards)+1)
 			f.boards = append(f.boards, id)
@@ -740,7 +734,6 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	}
 }
 
-// setSHAChecks marks CI for every open PR's current remote head.
 func (f *fakeGH) syncHeads(t *testing.T, remote string, state string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -773,8 +766,6 @@ func sh(t *testing.T, dir string, args ...string) string {
 	return string(b)
 }
 
-// fakeAgent acts as worker, reviewer or decider depending on the prompt.
-// WORKER_NOCHANGE: the worker changes nothing until a ruling is in its prompt.
 const fakeAgent = `#!/bin/sh
 p=$(cat)
 [ -n "$PROMPT_LOG" ] && printf '%s\n=====\n' "$p" >> "$PROMPT_LOG"
@@ -851,7 +842,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 		"WORKER_TIMEOUT_MARKER": os.Getenv("WORKER_TIMEOUT_MARKER"), "WORKER_TIMEOUT_SECONDS": os.Getenv("WORKER_TIMEOUT_SECONDS")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
-	cfg.Intake.Actionable = "stage/010-actionable" // its default with intake on; tests turn intake on after defaults()
+	cfg.Intake.Actionable = "stage/010-actionable"
 	cfg.defaults()
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
@@ -871,7 +862,6 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	return &rig{a: a, fk: fk, remote: remote}
 }
 
-// tick runs one governor tick and waits for its jobs.
 func (r *rig) tick(t *testing.T) {
 	t.Helper()
 	r.a.gov.Tick(context.Background())
@@ -898,15 +888,11 @@ func (r *rig) clearBackoff(t *testing.T) {
 	}
 }
 
-// ---- tests ----
-
-// The whole happy path in auto-merge mode, and the forge sees only the PR,
-// one review and the merge: no labels, no status comments, no markers.
 func TestAutoMergeHappyPathAndNoSpam(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 
-	r.tick(t) // worker
+	r.tick(t)
 	pr := r.fk.onlyPR()
 	if pr == nil || pr.Head.Ref != "hive-lite/7" || !strings.Contains(pr.Body, "Closes #7") || pr.Title != "docs: append a line" {
 		t.Fatalf("PR: %+v", pr)
@@ -915,16 +901,16 @@ func TestAutoMergeHappyPathAndNoSpam(t *testing.T) {
 		t.Fatalf("bead after worker: %+v", b)
 	}
 	r.fk.syncHeads(t, r.remote, "pending")
-	r.tick(t) // CI pending: nothing
+	r.tick(t)
 	if b := r.bead(t, 7); b.ReviewSHA != "" {
 		t.Fatal("reviewed before CI finished")
 	}
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // reviewer approves; merge gate merges in the same tick? no: next tick sees 050
+	r.tick(t)
 	if b := r.bead(t, 7); b.Verdict != "APPROVE" {
 		t.Fatalf("verdict: %+v", b)
 	}
-	r.tick(t) // 050 -> merge
+	r.tick(t)
 	r.tick(t)
 	if !pr.Merged {
 		t.Fatalf("not merged; bead %+v", r.bead(t, 7))
@@ -939,7 +925,6 @@ func TestAutoMergeHappyPathAndNoSpam(t *testing.T) {
 	if len(r.fk.comments[7]) != 0 {
 		t.Fatalf("issue spam: %+v", r.fk.comments[7])
 	}
-	// The forge writes are in the audit log.
 	rows, _ := r.a.store.AuditTail(10)
 	if len(rows) != 3 || rows[0].Decision != "ALLOW" {
 		t.Fatalf("audit: %+v", rows)
@@ -985,7 +970,7 @@ func TestPRHoldWaitsForHuman(t *testing.T) {
 	if r.bead(t, 3).Stage != StMergeReady {
 		t.Fatalf("stage %s", r.bead(t, 3).Stage)
 	}
-	pr.Labels = nil // a human removes the hold
+	pr.Labels = nil
 	r.tick(t)
 	if !pr.Merged {
 		t.Fatal("not merged after hold release")
@@ -1011,11 +996,9 @@ func TestReviewerRequestsChangesThenEscalates(t *testing.T) {
 	if !strings.Contains(r.fk.comments[5][0].Body, "wrong file") {
 		t.Fatal("escalation should carry the unposted review")
 	}
-	// post_reviews=final: REQUEST_CHANGES verdicts stayed internal.
 	if n := len(r.fk.onlyPR().reviews); n != 0 {
 		t.Fatalf("posted %d internal reviews", n)
 	}
-	// A human removing needs-human is the retry signal.
 	r.fk.issues[5].Labels = []Label{{"hive/actionable"}}
 	r.tick(t)
 	if b := r.bead(t, 5); b.Retries > 1 || b.Escalated {
@@ -1023,8 +1006,6 @@ func TestReviewerRequestsChangesThenEscalates(t *testing.T) {
 	}
 }
 
-// The MaxRetries-th fix round is still reviewed: fix pushes count in Retries,
-// but only a failed review (LastError set) means the review did not complete.
 func TestLastFixRoundIsReviewed(t *testing.T) {
 	r := newRig(t, "auto-merge", "RC_FIRST=3", "RC_COUNT="+filepath.Join(t.TempDir(), "n"))
 	r.fk.issues[6] = &Issue{Number: 6, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -1045,7 +1026,7 @@ func TestCIFailureFixRound(t *testing.T) {
 	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "failure")
-	r.tick(t) // fix round
+	r.tick(t)
 	b := r.bead(t, 8)
 	if b.Retries != 1 || b.CIHandledSHA == "" {
 		t.Fatalf("fix: %+v", b)
@@ -1055,8 +1036,6 @@ func TestCIFailureFixRound(t *testing.T) {
 	}
 }
 
-// hive#395: the PR's base (v4) is red on the same check, so a CI fix round
-// cannot act on it. The decider is asked; no round is spent.
 func TestCIRedOnBaseGoesToDecider(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
@@ -1329,10 +1308,6 @@ func TestCIMixedKeepsOnlyHeadFailures(t *testing.T) {
 	}
 }
 
-// installer#442 (PR #581, 2026-12-19): the aggregate required check failed
-// only because one leg was cancelled; the merge sat refused for 5 hours.
-// The failed jobs are re-run once per head; a second failure goes to the
-// decider, and a real failure still gets a fix round.
 func TestCancelledLegRerunsOncePerHead(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
@@ -1351,7 +1326,7 @@ func TestCancelledLegRerunsOncePerHead(t *testing.T) {
 	if b := r.bead(t, 8); b.Retries != 0 {
 		t.Fatalf("a fix round ran for a cancelled leg: %+v", b)
 	}
-	r.tick(t) // still failing at the same head: no second re-run, the decider is asked
+	r.tick(t)
 	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs"); n != 1 {
 		t.Fatalf("%d re-runs, want 1", n)
 	}
@@ -1360,8 +1335,6 @@ func TestCancelledLegRerunsOncePerHead(t *testing.T) {
 	}
 }
 
-// If a re-run uncovers a real failure in the previously-cancelled leg, the PR
-// must go to a CI fix round rather than being parked for the decider.
 func TestRealFailureAfterRerunGetsFixRound(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", RunAttempt: 1}}
@@ -1373,7 +1346,7 @@ func TestRealFailureAfterRerunGetsFixRound(t *testing.T) {
 	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "cancelled-leg")
-	r.tick(t) // re-run once
+	r.tick(t)
 	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs"); n != 1 {
 		t.Fatalf("%d re-runs, want 1", n)
 	}
@@ -1381,7 +1354,7 @@ func TestRealFailureAfterRerunGetsFixRound(t *testing.T) {
 	r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "failure"
 	r.fk.jobs[42][1]["conclusion"] = "failure"
 	r.fk.mu.Unlock()
-	r.tick(t) // re-run uncovered a real failure: fix round, not decider
+	r.tick(t)
 	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs"); n != 1 {
 		t.Fatalf("%d re-runs, want 1", n)
 	}
@@ -1390,9 +1363,6 @@ func TestRealFailureAfterRerunGetsFixRound(t *testing.T) {
 	}
 }
 
-// Fail-fast workflows (a real failure in one matrix leg cancelling sibling
-// legs, with no aggregate job) and large matrices (>100 jobs with a real
-// failure on page 2) must go to a fix round, not re-run.
 func TestFailFastAndPaginatedJobsGetFixRound(t *testing.T) {
 	t.Run("fail-fast", func(t *testing.T) {
 		r := newRig(t, "auto-merge")
@@ -1438,11 +1408,6 @@ func TestFailFastAndPaginatedJobsGetFixRound(t *testing.T) {
 	})
 }
 
-// installer#442 (PR #581): when the PR reaches 050-merge-ready (CIState read
-// success) and GitHub refuses the merge over a required check whose aggregate
-// failed only because a leg was cancelled, hive-lite re-runs it once per head,
-// waits while it runs, and merges when green; a second cancellation goes to the
-// decider, and a real failure goes to a CI fix round.
 func TestMergeGateCancelledLegRerunsOncePerHead(t *testing.T) {
 	t.Run("rerun-and-merge", func(t *testing.T) {
 		r := withDecider(newRig(t, "auto-merge"))
@@ -1456,21 +1421,19 @@ func TestMergeGateCancelledLegRerunsOncePerHead(t *testing.T) {
 		r.fk.mergeRefuse = "Recipe compliance"
 		pr := approvedPR(t, r)
 		r.fk.syncHeads(t, r.remote, "unlisted-cancelled")
-		r.tick(t) // reaches 050-merge-ready, merge refused -> re-runs run 42 once
+		r.tick(t)
 		if n := strings.Count(strings.Join(r.fk.writes, "\n"), "POST /actions/runs/42/rerun-failed-jobs"); n != 1 {
 			t.Fatalf("%d re-runs, want 1: %v", n, r.fk.writes)
 		}
 		if b := r.bead(t, 7); b.Retries != 0 || b.BackoffUntil != 0 || b.Stage != StPROpen {
 			t.Fatalf("after merge-gate re-run: %+v", b)
 		}
-		// While the re-run is running, hive-lite waits instead of retrying the merge.
 		r.fk.syncHeads(t, r.remote, "unlisted-pending")
 		mergesBefore := strings.Count(strings.Join(r.fk.writes, "\n"), fmt.Sprintf("PUT /pulls/%d/merge", pr.Number))
 		r.tick(t)
 		if m := strings.Count(strings.Join(r.fk.writes, "\n"), fmt.Sprintf("PUT /pulls/%d/merge", pr.Number)); m != mergesBefore {
 			t.Fatalf("retried merge while re-run was in progress: %v", r.fk.writes)
 		}
-		// Once the re-run passes, the merge gate merges the PR.
 		r.fk.mu.Lock()
 		r.fk.mergeRefuse = ""
 		r.fk.mu.Unlock()
@@ -1493,12 +1456,12 @@ func TestMergeGateCancelledLegRerunsOncePerHead(t *testing.T) {
 		r.fk.mergeRefuse = "Recipe compliance"
 		approvedPR(t, r)
 		r.fk.syncHeads(t, r.remote, "unlisted-cancelled")
-		r.tick(t) // 050-merge-ready -> refused -> 1st re-run
-		r.tick(t) // 050-merge-ready -> refused again -> parked for decider (no 2nd re-run)
+		r.tick(t)
+		r.tick(t)
 		if n := strings.Count(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs"); n != 1 {
 			t.Fatalf("%d re-runs, want 1", n)
 		}
-		r.tick(t) // decider runs
+		r.tick(t)
 		if b := r.bead(t, 7); b.Decisions != 1 || b.Retries != 0 {
 			t.Fatalf("want decider ruling after second cancellation, got %+v", b)
 		}
@@ -1516,11 +1479,11 @@ func TestMergeGateCancelledLegRerunsOncePerHead(t *testing.T) {
 		r.fk.mergeRefuse = "Recipe compliance"
 		approvedPR(t, r)
 		r.fk.syncHeads(t, r.remote, "unlisted-cancelled")
-		r.tick(t) // 050-merge-ready -> refused -> real failure -> queued for CI fix round
+		r.tick(t)
 		if strings.Contains(strings.Join(r.fk.writes, "\n"), "rerun-failed-jobs") {
 			t.Fatal("re-ran a merge-gate failure with a real failing leg")
 		}
-		r.tick(t) // worker runs CI fix round
+		r.tick(t)
 		if b := r.bead(t, 7); b.Retries != 1 || b.Decisions != 0 {
 			t.Fatalf("want CI fix round (retries=1, decisions=0), got %+v", b)
 		}
@@ -1547,8 +1510,6 @@ func TestRealFailureAmongCancelledGetsFixRound(t *testing.T) {
 	}
 }
 
-// A subscription's usage limit is not the item's fault: the item waits for the
-// agent to cool down and does not use up a try, however long the limit lasts.
 func TestUsageLimitWaitsWithoutUsingTries(t *testing.T) {
 	r := newRig(t, "auto-merge", "WORKER_FAIL=API Error: 429 rate limit")
 	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -1560,7 +1521,7 @@ func TestUsageLimitWaitsWithoutUsingTries(t *testing.T) {
 	if _, ok := r.a.roles.Cooling()["fake"]; !ok {
 		t.Fatal("quota error did not cool the agent")
 	}
-	for i := 0; i < 5; i++ { // the agent is still cooling: nothing runs, nothing counts
+	for i := 0; i < 5; i++ {
 		r.clearBackoff(t)
 		r.tick(t)
 	}
@@ -1582,7 +1543,7 @@ func TestWorkerFailureBackoff(t *testing.T) {
 	if b := r.bead(t, 4); b.Retries != 1 || b.BackoffUntil <= time.Now().Unix() || b.Stage != StActionable {
 		t.Fatalf("after failure: %+v", b)
 	}
-	r.tick(t) // backoff: nothing runs
+	r.tick(t)
 	if runs, _ := r.a.store.Runs(10); len(runs) != 1 {
 		t.Fatalf("ran during backoff: %d", len(runs))
 	}
@@ -1633,10 +1594,6 @@ func TestWorkerTimeoutRetryUsesDifferentAgentAndSmallerSlice(t *testing.T) {
 	}
 }
 
-// The agent whose last worker run on an item hit the run timeout or the
-// watchdog goes after the item's other ready agents, although its long run
-// makes it the least recently started (gtk-office-suite#1345: 9 timeouts of
-// one agent in 6 hours, 2026-12-22). It still runs when no other agent can.
 func TestWorkerRunLimitPutsAgentLastForThatItem(t *testing.T) {
 	for _, tc := range []struct {
 		name, lastError string
@@ -1647,7 +1604,7 @@ func TestWorkerRunLimitPutsAgentLastForThatItem(t *testing.T) {
 			r.a.cfg.Governor.IdleTimeoutSec = 1
 			r.a.roles.sb.idlePoll = 10 * time.Millisecond
 			r.a.cfg.Providers = map[string]*Provider{"p": {Name: "p"}}
-			fake.Provider = "p" // only a proxied agent has a watchdog
+			fake.Provider = "p"
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1662,8 +1619,6 @@ func TestWorkerRunLimitPutsAgentLastForThatItem(t *testing.T) {
 			tc.limit(r, fake)
 			r.fk.issues[4] = &Issue{Number: 4, Title: "x", Body: "make a change", Labels: []Label{{"hive/actionable"}}}
 
-			// round runs the item's next round; fake started an hour ago,
-			// other minutes ago and, when busy, is still on another item.
 			round := func(busy bool) {
 				t.Helper()
 				if busy {
@@ -1680,13 +1635,13 @@ func TestWorkerRunLimitPutsAgentLastForThatItem(t *testing.T) {
 				r.tick(t)
 				r.fk.syncHeads(t, r.remote, "failure")
 			}
-			round(true) // fake hits the limit
+			round(true)
 			if b := r.bead(t, 4); !strings.Contains(b.LastError, tc.lastError) {
 				t.Fatalf("first round: %q, want %q", b.LastError, tc.lastError)
 			}
-			round(false) // the retry: other opens the PR
-			round(false) // a fix round: other again
-			round(true)  // only fake can run
+			round(false)
+			round(false)
+			round(true)
 
 			runs, err := r.a.store.ItemRuns(beadID("o/r", 4))
 			if err != nil {
@@ -1699,7 +1654,6 @@ func TestWorkerRunLimitPutsAgentLastForThatItem(t *testing.T) {
 			if want := []string{"fake", "other", "other", "fake"}; !slices.Equal(got, want) {
 				t.Fatalf("agents = %q, want %q", got, want)
 			}
-			// fake's last run succeeded: least recently used first again
 			ro.used = map[string]time.Time{"fake": time.Now().Add(-time.Hour), "other": time.Now()}
 			if got, err := ro.workerOrder(r.bead(t, 4)); err != nil || !slices.Equal(got, []string{"fake", "other"}) {
 				t.Fatalf("order after fake succeeded = %q, %v", got, err)
@@ -1708,8 +1662,6 @@ func TestWorkerRunLimitPutsAgentLastForThatItem(t *testing.T) {
 	}
 }
 
-// A run counts as use until it ends: a long one must not leave its agent
-// looking the least recently used.
 func TestAgentUsedStampedWhenRunEnds(t *testing.T) {
 	r := newRig(t, "auto-merge", "WORKER_SLEEP=1", "WORKER_FAIL=boom")
 	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -1726,15 +1678,12 @@ func TestAgentUsedStampedWhenRunEnds(t *testing.T) {
 	}
 }
 
-// A fix round learns of an earlier timeout too, also when another agent
-// finished the round after it and LastError no longer names it
-// (tuta-unofficial-sdk#109: ten 1h runs of the same agent, 2026-12-21).
 func TestFixRoundAfterWorkerTimeoutAsksForSmallerSlice(t *testing.T) {
 	const note = "previous attempt hit the run timeout"
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Roles.InOrder = []string{"worker"}
 	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Body: "make a change", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // opens the PR
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "failure")
 
 	dir := t.TempDir()
@@ -1748,7 +1697,7 @@ func TestFixRoundAfterWorkerTimeoutAsksForSmallerSlice(t *testing.T) {
 	fake.Env["PROMPT_LOG"] = plog
 	fake.Env["WORKER_TIMEOUT_MARKER"], fake.Env["WORKER_TIMEOUT_SECONDS"] = filepath.Join(dir, "timeout-once"), "3"
 
-	for range 3 { // fake times out and other pushes; fake pushes; fake pushes
+	for range 3 {
 		r.clearBackoff(t)
 		r.tick(t)
 		r.fk.syncHeads(t, r.remote, "failure")
@@ -1782,8 +1731,6 @@ func TestFixRoundAfterWorkerTimeoutAsksForSmallerSlice(t *testing.T) {
 	}
 }
 
-// A conflict round cannot be done in part: it hears of the timeout, but is not
-// told to leave conflicts for later.
 func TestConflictRoundAfterWorkerTimeout(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	b := &Bead{ID: beadID("o/r", 1), Repo: "o/r"}
@@ -1801,8 +1748,6 @@ func TestConflictRoundAfterWorkerTimeout(t *testing.T) {
 	}
 }
 
-// Workers were told to run CI's commands until they pass, but not that a
-// silent command or a long run gets them killed.
 func TestWorkerPromptStatesRunLimits(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	var c CheckRun
@@ -1927,8 +1872,6 @@ func TestProxySwapsKeyAndAudits(t *testing.T) {
 	if c := call("POST", "/v1/files", tok); c != 403 {
 		t.Fatalf("allowlist: %d", c)
 	}
-	// a path outside /p/ goes to the run's own provider (muse resolves its
-	// model catalog against the host root), still under the allowlist
 	root := func(path, key string) int {
 		req, _ := http.NewRequest("POST", px.URL+path, strings.NewReader("{}"))
 		req.Header.Set("Authorization", "Bearer "+key)
@@ -1992,9 +1935,6 @@ func TestInitAndConfigTemplate(t *testing.T) {
 	}
 }
 
-// TestRealClaudeThroughProxy runs the real claude CLI (local engine) with
-// only a run token: the proxy holds the real OAuth token. Opt-in:
-// LITE_REAL_CLAUDE=1 and CLAUDE_CODE_OAUTH_TOKEN set.
 func TestRealClaudeThroughProxy(t *testing.T) {
 	if os.Getenv("LITE_REAL_CLAUDE") == "" || os.Getenv("CLAUDE_CODE_OAUTH_TOKEN") == "" {
 		t.Skip("set LITE_REAL_CLAUDE=1 and CLAUDE_CODE_OAUTH_TOKEN")
@@ -2035,9 +1975,6 @@ func (r *rig) realClaude(t *testing.T) {
 	r.a.cfg.Governor.RunTimeoutSec = 300
 }
 
-// TestRealClaudePodman is the same run inside crux's rootless podman sandbox:
-// read-only rootfs, caps dropped, keep-id, pasta with only host loopback
-// mapped for the proxy. Opt-in: LITE_REAL_PODMAN_IMAGE=<image with claude>.
 func TestRealClaudePodman(t *testing.T) {
 	img := os.Getenv("LITE_REAL_PODMAN_IMAGE")
 	if img == "" || os.Getenv("CLAUDE_CODE_OAUTH_TOKEN") == "" {
@@ -2057,10 +1994,6 @@ func TestRealClaudePodman(t *testing.T) {
 	t.Logf("PR %q: %s", pr.Title, sh(t, r.remote, "git", "show", "hive-lite/1:CONTRIBUTING.md"))
 }
 
-// TestRealClaudePodmanRust checks the runner image's toolchain and the shared
-// build cache: the agent must build and test a crate inside the sandbox, and
-// the build output must land in the cache. Opt-in like TestRealClaudePodman;
-// LITE_REAL_CACHE names the cache (default: a temp dir, a cold toolchain install).
 func TestRealClaudePodmanRust(t *testing.T) {
 	img := os.Getenv("LITE_REAL_PODMAN_IMAGE")
 	if img == "" || os.Getenv("CLAUDE_CODE_OAUTH_TOKEN") == "" {
@@ -2085,7 +2018,7 @@ func TestRealClaudePodmanRust(t *testing.T) {
 	sh(t, r.remote, "git", "show", "hive-lite/1:Cargo.toml")
 	target := filepath.Join(cache, "target", "o_r")
 	t.Cleanup(func() { os.RemoveAll(target) })
-	var built []string // the layout under target/ changes between cargo releases
+	var built []string
 	_ = filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && strings.Contains(strings.ReplaceAll(d.Name(), "_", "-"), "lite-probe") {
 			built = append(built, p)
@@ -2121,8 +2054,6 @@ func TestQuotaGuardStopsCalling(t *testing.T) {
 	}
 }
 
-// Beside a full hive on the same App, hive-lite's PRs carry the hive's pause
-// label so the hive leaves them alone: one extra write, on the PR.
 func TestPRLabelsInOneWrite(t *testing.T) {
 	r := newRig(t, "pr-hold")
 	r.a.cfg.Labels.PR = []string{"hive-pause/school"}
@@ -2138,18 +2069,16 @@ func TestPRLabelsInOneWrite(t *testing.T) {
 	}
 }
 
-// A repo with no CI: the reviewer approves, the merge gate cannot pass, so
-// after the grace period the PR goes to a human instead of waiting forever.
 func TestNoCIEscalatesInsteadOfHanging(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker opens the PR; no checks or statuses will ever appear
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "")
 	pr := r.fk.onlyPR()
 	r.fk.mu.Lock()
 	pr.CreatedAt = time.Now().Add(-time.Hour)
 	r.fk.mu.Unlock()
-	r.tick(t) // reviewer approves
+	r.tick(t)
 	r.tick(t)
 	if pr.Merged {
 		t.Fatal("merged without CI")
@@ -2159,10 +2088,6 @@ func TestNoCIEscalatesInsteadOfHanging(t *testing.T) {
 	}
 }
 
-// ---- the decider ----
-
-// withDecider adds a decider: its own agent, as in production, running the
-// same fake (sharing its env), so a worker's failures do not rest it.
 func withDecider(r *rig) *rig {
 	judge := *r.a.cfg.Agents["fake"]
 	judge.Name = "judge"
@@ -2181,18 +2106,16 @@ func comments(r *rig, n int) string {
 	return strings.Join(s, "\n---\n")
 }
 
-// The worker does not know what is wanted: instead of three blind retries
-// and a needs-human label, the decider rules once and the work ships.
 func TestDeciderRulesInsteadOfParking(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "A or B", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	if b := r.bead(t, 7); b.Retries != 1 || !strings.Contains(b.LastError, "A or B?") {
 		t.Fatalf("worker's reason not kept: %+v", b)
 	}
 	r.clearBackoff(t)
-	r.tick(t) // decider rules DIRECT at once, no blind retries
+	r.tick(t)
 	b := r.bead(t, 7)
 	if b.Decisions != 1 || b.Direction == "" || b.Stage != StActionable {
 		t.Fatalf("after ruling: %+v", b)
@@ -2200,7 +2123,7 @@ func TestDeciderRulesInsteadOfParking(t *testing.T) {
 	if c := comments(r, 7); !strings.Contains(c, "hive-lite ruled, on the maintainer's behalf: go ahead") || !strings.Contains(c, "Append one line") {
 		t.Fatalf("ruling comment: %q", c)
 	}
-	r.tick(t) // worker, now with the binding ruling in its prompt
+	r.tick(t)
 	pr := r.fk.onlyPR()
 	if pr == nil {
 		t.Fatalf("no PR after the ruling: %+v", r.bead(t, 7))
@@ -2229,7 +2152,6 @@ func TestDeciderClosesResolvedIssue(t *testing.T) {
 	}
 }
 
-// A repo with no CI: the decider rules on the approved PR and merges it.
 func TestDeciderMergesApprovedPRWithoutCI(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound change; the repo has no CI.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -2239,8 +2161,8 @@ func TestDeciderMergesApprovedPRWithoutCI(t *testing.T) {
 	r.fk.mu.Lock()
 	pr.CreatedAt = time.Now().Add(-time.Hour)
 	r.fk.mu.Unlock()
-	r.tick(t) // reviewer approves
-	r.tick(t) // no CI past the grace period: decider merges
+	r.tick(t)
+	r.tick(t)
 	r.tick(t)
 	if !pr.Merged || r.bead(t, 7).Stage != StMerged {
 		t.Fatalf("not merged: %+v", r.bead(t, 7))
@@ -2278,7 +2200,6 @@ func TestDeciderMergingGuardedPRResetsConflictRounds(t *testing.T) {
 	}
 }
 
-// The decider refuses nothing by fiat: a merge ruling on red CI is refused.
 func TestDeciderCannotMergeRedCI(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -2291,7 +2212,6 @@ func TestDeciderCannotMergeRedCI(t *testing.T) {
 	}
 }
 
-// The decider's own ESCALATE is final: one label, one comment, no more rulings.
 func TestDeciderEscalates(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
 		`DECISION_JSON={"decision":"ESCALATE","rationale":"Needs a hardware token."}`))
@@ -2310,9 +2230,6 @@ func TestDeciderEscalates(t *testing.T) {
 	}
 }
 
-// Work parked for a human stays with the human, even when the decider is
-// turned on later with rulings to spare: no agent revisits the maintainer's
-// queue until they act (James, 2026-12-18). This was once a takeover.
 func TestParkedWorkStaysWithThePerson(t *testing.T) {
 	r := newRig(t, "auto-merge", "WORKER_FAIL=boom")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
@@ -2330,8 +2247,6 @@ func TestParkedWorkStaysWithThePerson(t *testing.T) {
 	}
 }
 
-// A database from the previous build (old CHECK constraints) migrates in
-// place and keeps its rows.
 func TestStoreMigratesOldSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hive.db")
 	old := strings.NewReplacer(", '070-closed'", "", ", 'decider'", "").Replace(schema)
@@ -2375,14 +2290,12 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	}
 }
 
-// A database that lacks only the newest beads columns is rebuilt with them.
 func TestStoreMigratesNewestColumns(t *testing.T) {
 	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES", ",            -- the head whose stuck runs", ",            -- the check that tells"} {
 		t.Run(last, func(t *testing.T) { migratesFrom(t, last) })
 	}
 }
 
-// migratesFrom opens a database whose beads table ends at the column before last.
 func migratesFrom(t *testing.T, last string) {
 	path := filepath.Join(t.TempDir(), "hive.db")
 	i := strings.Index(schema, last)
@@ -2417,14 +2330,13 @@ func migratesFrom(t *testing.T, last string) {
 	}
 }
 
-// An outage (quota, forge, checkout) does not use up one of an item's rulings.
 func TestDeciderOutageDoesNotSpendRulings(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.clearBackoff(t)
 	r.a.gh.mu.Lock()
-	r.a.gh.pausedUntil = time.Now().Add(time.Hour) // quota exhausted
+	r.a.gh.pausedUntil = time.Now().Add(time.Hour)
 	r.a.gh.mu.Unlock()
 	b := r.bead(t, 7)
 	b.Stage, b.DecideWhy = StNeedsHuman, "stuck"
@@ -2439,17 +2351,15 @@ func TestDeciderOutageDoesNotSpendRulings(t *testing.T) {
 	}
 }
 
-// A repo that requires a merge queue: hive-lite enqueues the approved head
-// once, then waits for GitHub to merge it.
 func TestMergeQueueEnqueuesOnce(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.mq = true
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // review
-	r.tick(t) // merge gate: 405 -> enqueue
-	r.tick(t) // already queued at this head: nothing
+	r.tick(t)
+	r.tick(t)
+	r.tick(t)
 	pr := r.fk.onlyPR()
 	if len(r.fk.queued) != 1 || r.fk.queued[0] != "PR_node101@"+pr.Head.SHA {
 		t.Fatalf("queued: %v", r.fk.queued)
@@ -2458,7 +2368,7 @@ func TestMergeQueueEnqueuesOnce(t *testing.T) {
 		t.Fatalf("not marked queued: %+v", b)
 	}
 	r.fk.mu.Lock()
-	pr.Merged, pr.State = true, "closed" // GitHub merges it from the queue
+	pr.Merged, pr.State = true, "closed"
 	r.fk.mu.Unlock()
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StMerged {
@@ -2466,12 +2376,9 @@ func TestMergeQueueEnqueuesOnce(t *testing.T) {
 	}
 }
 
-// GitHub refuses a push to a PR in the merge queue, so no fix round starts
-// while it is there, whoever enqueued it and however long ago
-// (tuna-desktop#365). Once GitHub drops it, the fix round comes.
 func TestNoFixRoundWhileInMergeQueue(t *testing.T) {
 	enqueue := func(t *testing.T, r *rig) {
-		r.tick(t) // merge gate: 405 -> enqueue
+		r.tick(t)
 		if len(r.fk.queued) != 1 {
 			t.Fatalf("not enqueued: %v", r.fk.queued)
 		}
@@ -2519,7 +2426,7 @@ func TestNoFixRoundWhileInMergeQueue(t *testing.T) {
 			r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 			r.tick(t)
 			r.fk.syncHeads(t, r.remote, "matrix-green")
-			r.tick(t) // review
+			r.tick(t)
 			pr := r.fk.onlyPR()
 			head := pr.Head.SHA
 			tip := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
@@ -2534,7 +2441,7 @@ func TestNoFixRoundWhileInMergeQueue(t *testing.T) {
 			if b := r.bead(t, 7); b.Stage != StMergeReady || b.Retries != 0 || b.ConflictRounds != 0 || b.Decisions != 0 || !queued(b, head) {
 				t.Fatalf("bead does not wait on the queue: %+v", b)
 			}
-			r.fk.inQueue[pr.Number] = false // GitHub drops it: its run failed
+			r.fk.inQueue[pr.Number] = false
 			for i := 0; i < 4 && tip() == head; i++ {
 				r.tick(t)
 			}
@@ -2545,8 +2452,6 @@ func TestNoFixRoundWhileInMergeQueue(t *testing.T) {
 	}
 }
 
-// A PR that merged since the PR list was read is not fixed, and not counted as
-// merged before GitHub's REST API says so.
 func TestMergeQueueAnswers(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
@@ -2560,7 +2465,6 @@ func TestMergeQueueAnswers(t *testing.T) {
 	if !r.a.gov.inMergeQueue(ctx, b, head) || b.Stage == StMerged {
 		t.Fatalf("a merged PR: %+v", b)
 	}
-	// GitHub does not answer: hive-lite's own mark decides
 	r.fk.queueErr = true
 	b.LastError = ""
 	if r.a.gov.inMergeQueue(ctx, b, head) {
@@ -2572,8 +2476,6 @@ func TestMergeQueueAnswers(t *testing.T) {
 	}
 }
 
-// The PR entered the merge queue while the agent ran: the refused push is a
-// wait on the queue, not a failed try.
 func TestPushRefusedByMergeQueueCostsNoTry(t *testing.T) {
 	for _, why := range []string{"ci", "conflict"} {
 		t.Run(why, func(t *testing.T) {
@@ -2617,8 +2519,6 @@ func TestPushRefusedByMergeQueueCostsNoTry(t *testing.T) {
 	}
 }
 
-// pushToMain commits a change to the remote's main, as a human merging
-// something else would.
 func (r *rig) pushToMain(t *testing.T, file, line string) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "other")
@@ -2633,13 +2533,12 @@ func (r *rig) pushToMain(t *testing.T, file, line string) string {
 	return strings.TrimSpace(sh(t, dir, "git", "rev-parse", "HEAD"))
 }
 
-// approvedPR runs issue 7 to an approved PR with green CI.
 func approvedPR(t *testing.T, r *rig) *fakePR {
 	t.Helper()
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // review
+	r.tick(t)
 	if b := r.bead(t, 7); b.Verdict != "APPROVE" {
 		t.Fatalf("not approved: %+v", b)
 	}
@@ -2654,10 +2553,10 @@ func TestConflictRoundMergesBaseIn(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
 	oldHead := pr.Head.SHA
-	mainTip := r.pushToMain(t, "README.md", "a line someone else landed") // same spot: a real conflict
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
 	r.fk.conflict = true
 	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
-		r.tick(t) // merge gate: 405 conflict -> conflict round
+		r.tick(t)
 	}
 	ps := parents(t, r.remote, pr.Head.Ref)
 	if len(ps) != 2 || ps[0] != oldHead || ps[1] != mainTip {
@@ -2675,7 +2574,6 @@ func TestConflictRoundMergesBaseIn(t *testing.T) {
 			t.Fatal("force push")
 		}
 	}
-	// the merged head goes through the gate again: CI and a fresh review
 	r.fk.conflict = false
 	r.fk.syncHeads(t, r.remote, "success")
 	r.tick(t)
@@ -2741,7 +2639,7 @@ func TestCleanConflictRoundNeedsNoAgent(t *testing.T) {
 	pr := approvedPR(t, r)
 	oldHead := pr.Head.SHA
 	mainTip := r.pushToMain(t, "OTHER.md", "unrelated")
-	r.fk.conflict = true // GitHub says conflict; git merges it cleanly
+	r.fk.conflict = true
 	count := func() int {
 		rs, _ := r.a.store.Runs(1000)
 		return len(rs)
@@ -2759,8 +2657,6 @@ func TestCleanConflictRoundNeedsNoAgent(t *testing.T) {
 }
 
 func TestDeciderMergeClearsPendingDirection(t *testing.T) {
-	// A ruling to merge used to leave an earlier DIRECT pending: the next
-	// tick asked for another fix round and escalated seconds after queueing.
 	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","keep_issue_open":true,"rationale":"Sound; part of the issue.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
 	pr := approvedPR(t, r)
 	r.fk.mq = true
@@ -2770,7 +2666,7 @@ func TestDeciderMergeClearsPendingDirection(t *testing.T) {
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	r.tick(t) // decider: MERGE -> enqueued
+	r.tick(t)
 	r.tick(t)
 	r.tick(t)
 	b = r.bead(t, 7)
@@ -2792,9 +2688,9 @@ func TestDeciderPromptStatesWorkerLimits(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider
+	r.tick(t)
 	b, _ := os.ReadFile(log)
 	for _, want := range []string{"NO forge access", "keep_issue_open", "Never DIRECT a rebase"} {
 		if !strings.Contains(string(b), want) {
@@ -2831,8 +2727,6 @@ func TestKeepIssueOpenRegexp(t *testing.T) {
 }
 
 func TestWorktreeSurvivesMirrorRefresh(t *testing.T) {
-	// Another run's fetch --prune used to delete this run's local job/*
-	// branch, leaving HEAD unborn ("You do not have the initial commit yet").
 	r := newRig(t, "auto-merge")
 	g := r.a.roles.git
 	ctx := context.Background()
@@ -2842,7 +2736,7 @@ func TestWorktreeSurvivesMirrorRefresh(t *testing.T) {
 	}
 	defer wt.Remove()
 	r.pushToMain(t, "OTHER.md", "x")
-	if _, err := g.mirror(ctx, "o/r"); err != nil { // what a concurrent run does
+	if _, err := g.mirror(ctx, "o/r"); err != nil {
 		t.Fatal(err)
 	}
 	if conflicts, err := wt.MergeIn(ctx, "main"); err != nil || len(conflicts) != 0 {
@@ -2951,7 +2845,6 @@ func TestConflictRoundAcceptsOursWhenTreeMatchesBranch(t *testing.T) {
 	}
 }
 
-// A decider that is out of usage waits for it and keeps all its rulings.
 func TestDeciderWaitsOutUsageLimit(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_FAIL=boom"))
 	until := time.Now().Add(2 * time.Hour)
@@ -2959,7 +2852,7 @@ func TestDeciderWaitsOutUsageLimit(t *testing.T) {
 	r.a.roles.cool["judge"] = until
 	r.a.roles.coolMu.Unlock()
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
-	for i := 0; i < 5; i++ { // the worker fails its tries; then the decider is wanted
+	for i := 0; i < 5; i++ {
 		r.tick(t)
 		if b := r.bead(t, 7); b.DecideWhy == "" {
 			r.clearBackoff(t)
@@ -2971,8 +2864,6 @@ func TestDeciderWaitsOutUsageLimit(t *testing.T) {
 	}
 }
 
-// The shared build cache: one rustup and cargo home, a target dir per repo,
-// and the directory to mount; nothing without a cache_dir.
 func TestCacheEnv(t *testing.T) {
 	dir := t.TempDir()
 	s := &Sandbox{cfg: &Config{}}
@@ -2991,9 +2882,7 @@ func TestCacheEnv(t *testing.T) {
 		"CARGO_TARGET_DIR": dir + "/target/tuna-os_compass",
 		"GOMODCACHE":       dir + "/gomod",
 		"GOCACHE":          dir + "/gobuild",
-		// GOPATH too: Go's checksum database (GOPATH/pkg/sumdb) landed in the
-		// plumber's checkout, $HOME being the worktree (2026-12-18 21:42)
-		"GOPATH": dir + "/gopath",
+		"GOPATH":           dir + "/gopath",
 	}
 	for k, v := range want {
 		if env[k] != v {
@@ -3015,8 +2904,6 @@ func TestCacheDirMustBeAbsolute(t *testing.T) {
 	}
 }
 
-// In the podman sandbox the worker learns what it can run, and that a missing
-// tool is a reason to do the part it can, not to stop.
 func TestWorkerPromptDescribesSandbox(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	if r.a.roles.envNote() != "" {
@@ -3034,9 +2921,6 @@ func TestWorkerPromptDescribesSandbox(t *testing.T) {
 	}
 }
 
-// GitHub can still say "conflict" after a round merged the base in. The next
-// round must see the base is already there and push nothing (compass#539 got
-// an empty second merge commit), then merge once GitHub catches up.
 func TestStaleConflictAddsNoEmptyMerge(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
@@ -3050,7 +2934,7 @@ func TestStaleConflictAddsNoEmptyMerge(t *testing.T) {
 	if merged == oldHead {
 		t.Fatal("no conflict round")
 	}
-	r.fk.syncHeads(t, r.remote, "success") // CI green on the merged head; GitHub still says conflict
+	r.fk.syncHeads(t, r.remote, "success")
 	for i := 0; i < 6; i++ {
 		r.tick(t)
 		r.clearBackoff(t)
@@ -3067,9 +2951,6 @@ func TestStaleConflictAddsNoEmptyMerge(t *testing.T) {
 	}
 }
 
-// A PR that does part of an issue must not close it (hive#37 closed after 8 of
-// 670 findings), and once it merges the issue gets its next part instead of
-// holding a slot forever.
 func TestPartialPRLeavesIssueOpenAndContinues(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := newRig(t, "auto-merge", "WORKER_PARTIAL=1", "PROMPT_LOG="+log)
@@ -3087,7 +2968,7 @@ func TestPartialPRLeavesIssueOpenAndContinues(t *testing.T) {
 		t.Fatalf("not merged: %+v", b)
 	}
 	for i := 0; i < 3 && r.bead(t, 7).PR == first; i++ {
-		r.tick(t) // grace, then the next part: a new worker run and PR
+		r.tick(t)
 		r.clearBackoff(t)
 	}
 	b := r.bead(t, 7)
@@ -3100,7 +2981,6 @@ func TestPartialPRLeavesIssueOpenAndContinues(t *testing.T) {
 	}
 }
 
-// A merged PR whose issue GitHub closed is done: no next part.
 func TestMergedAndClosedIssueIsDone(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
@@ -3110,7 +2990,7 @@ func TestMergedAndClosedIssueIsDone(t *testing.T) {
 		r.tick(t)
 	}
 	r.fk.mu.Lock()
-	delete(r.fk.issues, 7) // GitHub closed it: it leaves the actionable list
+	delete(r.fk.issues, 7)
 	r.fk.mu.Unlock()
 	for i := 0; i < 3; i++ {
 		r.tick(t)
@@ -3121,8 +3001,6 @@ func TestMergedAndClosedIssueIsDone(t *testing.T) {
 	}
 }
 
-// tunaOS#5242: a failing required check past the first 100 check runs read as
-// green, the decider ruled MERGE and the merge gate asked again every tick.
 func TestCIReadsEveryCheckRunPage(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.checks["abc"] = "failure-on-page-2"
@@ -3132,9 +3010,6 @@ func TestCIReadsEveryCheckRunPage(t *testing.T) {
 	}
 }
 
-// Every ruling except ESCALATE cites evidence, and hive-lite checks it before
-// acting: a ruling that rests on a missing file, a false "merged" or a check
-// result that is not so is rejected and counts as a failed ruling.
 func TestDeciderEvidenceIsChecked(t *testing.T) {
 	for name, tc := range map[string]struct {
 		evidence string
@@ -3170,7 +3045,6 @@ func TestDeciderEvidenceIsChecked(t *testing.T) {
 	}
 }
 
-// A check result that is not so: "passed" for a failing check.
 func TestDeciderCheckEvidence(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -3195,9 +3069,6 @@ func TestDeciderCheckEvidence(t *testing.T) {
 	}
 }
 
-// #157: a true claim about an open PR was rejected because the word "merged"
-// described something else in it. A claim that calls the cited PR open may do
-// that; one that says it is merged, or does not say whose merge it means, may not.
 func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -3253,7 +3124,7 @@ func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 			t.Errorf("true claim %q on an open PR: %v", claim, err)
 		}
 	}
-	for _, claim := range []string{ // false, or not clear, about an open PR
+	for _, claim := range []string{
 		"merged",
 		"#204 is merged",
 		"Merged PR that adds X",
@@ -3280,11 +3151,9 @@ func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 		"Open PR that was merged on main",
 		"Open issue #7 was fixed by a merged PR",
 		"#204 was open and is a merged PR",
-		// Without "Open PR" at its start, a claim does not say whose merge it means.
 		"Resets the streak after a merged PR",
 		"Counts merged PRs per day",
 		"Closes #7 once merged",
-		// A conditional word after a past-tense verb tells of a merge.
 		"#204 closed #7 once merged",
 		"#204 fixed main once merged",
 		"Main went green once the PR merged",
@@ -3293,7 +3162,6 @@ func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 		"Open PR that closed #7 once merged",
 		"Open PR; main went green once it merged",
 		"Open PR; once merged, it fixed main",
-		// Merged PRs that take in the cited one.
 		"#204 is one of several merged PRs",
 		"#204 is one of two merged PRs",
 		"#204 is one of today's merged PRs",
@@ -3308,7 +3176,6 @@ func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 		"Open PR that belongs to the merged PRs",
 		"Open PR that counts merged PRs, including this one",
 		"Open PR that counts merged PRs #205 and #204",
-		// Not merged at one time, merged later.
 		"#204 wasn't merged until yesterday",
 		"#204 was not merged until yesterday",
 		"#204 hadn't been merged before Monday but is now",
@@ -3316,14 +3183,12 @@ func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 		"#204 wasn't merged by hand but by the queue",
 		"#204 could not be merged until yesterday",
 		"#204 should be merged by now",
-		// The cited PR changed state after the "open".
 		"Open PR in the merged state",
 		"Open PR until yesterday; in the merged state now",
 		"Open PR until yesterday; closes #7 once merged",
 		"Draft PR turned into a merged PR",
 		"Open PR which ended up a merged PR",
 		"Open PR that has the merged label",
-		// Another PR's number does not carry the cited PR's merge.
 		"Open PR; #205 and #204 are merged",
 		"Open PR; #205 is merged and so is #204, a merged PR",
 		"Open PR that fixes #205 is merged",
@@ -3345,7 +3210,6 @@ func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 		}
 	}
 
-	// The rejection names the wording, and the note says how to rephrase it.
 	err := check("#204", "Adds a streak count to the governor. PR #204 was merged on main yesterday.")
 	if err == nil || !strings.Contains(err.Error(), `(wording "PR #204 was merged on main yesterday.")`) {
 		t.Fatalf("rejection does not name the wording: %v", err)
@@ -3355,7 +3219,6 @@ func TestDecider_checkEvidenceMergedClaims(t *testing.T) {
 	}
 }
 
-// A commit status (a DCO bot, external CI) is a check the decider may cite.
 func TestDeciderCheckEvidenceCommitStatus(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -3376,7 +3239,7 @@ func TestDeciderCheckEvidenceCommitStatus(t *testing.T) {
 		ok         bool
 	}{
 		{"dco", "dco failed", true},
-		{"ext", "failed", true}, // error counts as failed
+		{"ext", "failed", true},
 		{"dco", "dco passed", false},
 		{"ok", "passed", true},
 		{"ok", "failed", false},
@@ -3394,8 +3257,6 @@ func TestDeciderCheckEvidenceCommitStatus(t *testing.T) {
 	}
 }
 
-// A restart (deploy) cuts in-flight runs short. That must not cost the item
-// one of its tries: a busy spoke could otherwise never be redeployed safely.
 func TestShutdownCostsNoTry(t *testing.T) {
 	r := newRig(t, "auto-merge", "WORKER_SLEEP=5")
 	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -3412,9 +3273,6 @@ func TestShutdownCostsNoTry(t *testing.T) {
 	}
 }
 
-// GitHub's 405 "Base branch was modified" means main moved under the merge.
-// A decider MERGE that hits it must not use up a ruling (spindle#1022 was
-// escalated after this); the merge is simply tried again.
 func TestDeciderMergeRetriesWhenBaseMoved(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound.","evidence":[{"kind":"file","ref":"README.md","claim":"x"}]}`))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -3427,7 +3285,7 @@ func TestDeciderMergeRetriesWhenBaseMoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 8 && r.bead(t, 7).Stage != StMerged; i++ {
-		r.tick(t) // one ruling; the refused merges are retried by the merge gate
+		r.tick(t)
 		r.clearBackoff(t)
 	}
 	if b := r.bead(t, 7); b.Stage != StMerged || b.Decisions != 1 {
@@ -3435,9 +3293,6 @@ func TestDeciderMergeRetriesWhenBaseMoved(t *testing.T) {
 	}
 }
 
-// GitHub's 409 "Head branch was modified": a fix round pushed while the
-// decider ruled. Not the decider's fault, so no ruling is used up
-// (spindle#1069 was escalated after this); the head is looked at again.
 func TestDeciderMergeRetriesWhenHeadMoved(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound.","evidence":[{"kind":"file","ref":"README.md","claim":"x"}]}`))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -3450,14 +3305,11 @@ func TestDeciderMergeRetriesWhenHeadMoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.tick(t)
-	if b := r.bead(t, 7); b.Decisions != 1 || b.Escalated { // the ruling itself, not the refused merge
+	if b := r.bead(t, 7); b.Decisions != 1 || b.Escalated {
 		t.Fatalf("a moved head used up a ruling: decisions %d escalated %v (%s)", b.Decisions, b.Escalated, b.LastError)
 	}
 }
 
-// Only the newest run of each check counts: a cancelled attempt that a
-// re-run replaced is not a failure, and a pass that a re-run replaced is not
-// a pass.
 func TestCIUsesLatestRunOfEachCheck(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	for mode, want := range map[string]string{"rerun-green": "success", "rerun-red": "failure"} {
@@ -3469,9 +3321,6 @@ func TestCIUsesLatestRunOfEachCheck(t *testing.T) {
 	}
 }
 
-// Required checks that have not reported are a wait, and rules that cannot be
-// read are a wait too. HeadState also records failures from non-required checks
-// for the stricter merge gate.
 func TestCIGatesOnRequiredChecks(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.required = []string{"Lint"}
@@ -3485,13 +3334,11 @@ func TestCIGatesOnRequiredChecks(t *testing.T) {
 			t.Errorf("%s: head state %q, want failure", mode, ci.HeadState)
 		}
 	}
-	// no required checks: every check counts, as before
 	r2 := newRig(t, "auto-merge")
 	r2.fk.checks["m"] = "matrix"
 	if ci, _ := r2.a.forge.CIState(context.Background(), "o/r", "m"); ci.State != "failure" {
 		t.Errorf("without rules a failing check must block, got %s", ci.State)
 	}
-	// unreadable rules: wait
 	r3 := newRig(t, "auto-merge")
 	r3.fk.rulesErr = true
 	r3.fk.checks["m"] = "success"
@@ -3538,9 +3385,6 @@ func TestMergeGateWaitsForEveryHeadCheck(t *testing.T) {
 	}
 }
 
-// A repo in required_checks_only merges past its advisory checks, never past a
-// required one; elsewhere a red check holds the merge unless the base branch
-// is red on it too.
 func TestMergeGateAdvisoryChecks(t *testing.T) {
 	done := func(name, conclusion string) CheckRun {
 		return CheckRun{Name: name, Status: "completed", Conclusion: conclusion}
@@ -3619,8 +3463,6 @@ func TestMergeGateRequiresE2EProofForLabelledPRs(t *testing.T) {
 	}
 }
 
-// The decider is told the exact names of the checks that gate the merge, and
-// why its last ruling's evidence was rejected, so it cites a real check.
 func TestDeciderSeesCheckNamesAndRejection(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.required = []string{"hive-lite-test"}
@@ -3654,8 +3496,6 @@ func TestDeciderSeesCheckNamesAndRejection(t *testing.T) {
 	}
 }
 
-// A claim that a maintainer decided something must cite the comment, and
-// hive-lite checks the comment exists here, who wrote it, and what it says.
 func TestDeciderCommentEvidence(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -3709,13 +3549,12 @@ Close this audit as done; ok; 5" screen.`, User: User{"owner"}, AuthorAssociatio
 		{"issuecomment-9002", "a user (not a maintainer) commented on the decision", true},
 		{"issuecomment-9002", "not a maintainer, but the owner approved", false},
 		{"issuecomment-4242", "the maintainer approved", false},
-		{"issuecomment-9003", "Maintainer states the preview half is merged", false}, // an agent, as the owner
+		{"issuecomment-9003", "Maintainer states the preview half is merged", false},
 		{"issuecomment-9003", "a contributor agent reported the preview half merged", true},
-		{"issuecomment-9004", `maintainer wrote "Fix landed in #911"`, false},            // the full hive's decider, as the owner
-		{"issuecomment-9004", `Standing ruling reaffirmed: "Fix landed in #911"`, false}, // tuna-mail#14: no "maintainer", still an agent
+		{"issuecomment-9004", `maintainer wrote "Fix landed in #911"`, false},
+		{"issuecomment-9004", `Standing ruling reaffirmed: "Fix landed in #911"`, false},
 		{"issuecomment-9004", `the full hive's decider recorded "Fix landed in #911"`, true},
 		{"#7", "x", false},
-		// tuna-reef-hive[bot] (contributor / none), with and without a signature
 		{"issuecomment-9101", "the hive decider's earlier ruling (a bot comment)", true},
 		{"issuecomment-9101", "tuna-reef-hive[bot]'s triage note asking for a decision", true},
 		{"issuecomment-9102", "the hive decider's earlier ruling (a bot comment)", true},
@@ -3724,7 +3563,6 @@ Close this audit as done; ok; 5" screen.`, User: User{"owner"}, AuthorAssociatio
 		{"issuecomment-9101", "the maintainer approved this", false},
 		{"issuecomment-9102", "the maintainer approved this", false},
 		{"issuecomment-9101", `the bot's note: "fabricated quote"`, false},
-		// hive-lite's own comments talk about the maintainer; a claim crediting the bot passes
 		{"issuecomment-9104", "hive-lite's earlier ruling, on the maintainer's behalf, directed the worker to X", true},
 		{"issuecomment-9105", "hive-lite's triage bot asked the maintainer to choose between A and B", true},
 		{"issuecomment-9104", "the maintainer approved X", false},
@@ -3791,9 +3629,6 @@ Close this audit as done; ok; 5" screen.`, User: User{"owner"}, AuthorAssociatio
 	}
 }
 
-// The pipeline chart counts beads per stage, split by how long each has been
-// in its stage. stage_since moves only when the stage changes, so a bead that
-// keeps retrying in one stage still shows as stuck.
 func TestPipelineCountsTimeInStage(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	st := r.a.store
@@ -3812,7 +3647,6 @@ func TestPipelineCountsTimeInStage(t *testing.T) {
 	mk(2, StPROpen)
 	mk(3, StActionable)
 	mk(4, StMerged)
-	// bead 1 entered "PR open" 7 hours ago, then kept being saved there
 	if _, err := st.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*time.Hour).Unix(), old.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -3838,7 +3672,6 @@ func TestPipelineCountsTimeInStage(t *testing.T) {
 	if done[StMerged] != 1 {
 		t.Errorf("done: %v", done)
 	}
-	// a stage change restarts the clock
 	old.Stage = StFixing
 	if err := st.Save(old); err != nil {
 		t.Fatal(err)
@@ -3849,7 +3682,6 @@ func TestPipelineCountsTimeInStage(t *testing.T) {
 			t.Errorf("fixing after a stage change: %+v", c)
 		}
 	}
-	// the page and the JSON both carry it
 	srv := httptest.NewServer(r.a.routes())
 	defer srv.Close()
 	resp, err := http.Get(srv.URL + "/")
@@ -3872,8 +3704,6 @@ func TestPipelineCountsTimeInStage(t *testing.T) {
 	}
 }
 
-// Admission: a repo takes at most max_queued issues that have not started;
-// the rest wait outside the pipeline, labelled, and the status says so.
 func TestAdmissionBoundsTheQueue(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Governor.MaxQueued = 2
@@ -3890,7 +3720,6 @@ func TestAdmissionBoundsTheQueue(t *testing.T) {
 	if l := r.a.status().Load["o/r"]; !strings.Contains(l, "4 waiting for a queue slot") {
 		t.Errorf("load %q", l)
 	}
-	// once a queued bead starts (has a PR), the next issue is admitted
 	bs[0].PR = 99
 	bs[0].Stage = StPROpen
 	if err := r.a.store.Save(bs[0]); err != nil {
@@ -3904,9 +3733,6 @@ func TestAdmissionBoundsTheQueue(t *testing.T) {
 	}
 }
 
-// A PR parked only because its CI was red goes back into the pipeline by
-// itself once its required checks pass, freeing the slot it held. A PR
-// parked for a person's decision does not.
 func TestGateParkedPRRecovers(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -3920,14 +3746,12 @@ func TestGateParkedPRRecovers(t *testing.T) {
 		}
 		r.fk.issues[7].Labels = []Label{{"hive/actionable"}, {r.a.cfg.Labels.NeedsHuman}}
 	}
-	// red: stays parked
 	park("3 fix rounds did not converge (last feedback: ci) (after 3 rulings by the decider)")
 	r.fk.checks[pr.Head.SHA] = "failure"
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StNeedsHuman {
 		t.Fatalf("recovered on red CI: %s", b.Stage)
 	}
-	// green: back in the pipeline, label gone, a comment says why
 	r.fk.checks[pr.Head.SHA] = "success"
 	r.clearBackoff(t)
 	r.tick(t)
@@ -3941,7 +3765,6 @@ func TestGateParkedPRRecovers(t *testing.T) {
 	if !strings.Contains(comments(r, 7), "required checks pass now") {
 		t.Error("no comment saying why it resumed")
 	}
-	// parked for a person's decision: green CI does not unpark it
 	park("the decider escalated: needs a hardware token")
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StNeedsHuman {
@@ -3949,8 +3772,6 @@ func TestGateParkedPRRecovers(t *testing.T) {
 	}
 }
 
-// The pipeline counts only the repos hive-lite works on; a held repo's
-// frozen beads are reported apart instead of as a clog.
 func TestPipelineLeavesOutHeldRepos(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	if _, err := r.a.store.Ensure("x/held", 1, "t", ""); err != nil {
@@ -3968,8 +3789,6 @@ func TestPipelineLeavesOutHeldRepos(t *testing.T) {
 	}
 }
 
-// Work spreads across agents: least recently used first, cooling and
-// unready agents skipped, fallback agents only when no other can run.
 func TestAgentOrderSpreadsAndFallsBack(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	tok := filepath.Join(t.TempDir(), "tok")
@@ -4011,16 +3830,12 @@ func TestLimitReset(t *testing.T) {
 		"Individual quota reached. Resets in 26h23m47s.": 26*time.Hour + 23*time.Minute + 47*time.Second,
 		"limit hit, resets in 2d 3h":                     51 * time.Hour,
 		"Claude AI usage limit reached|1797560000":       time.Unix(1797560000, 0).Sub(now),
-		"resets in 30s":  time.Minute,        // at least a minute
-		"Resets in 400h": 8 * 24 * time.Hour, // at most eight days
-		// muse: the window's end as a timestamp.
-		"API error 429: Subscription quota exhausted. Your usage window resets at 2026-12-21T00:00:00Z.": 72 * time.Hour,
-		// codex: a date far off (here past the clamp).
+		"resets in 30s":  time.Minute,
+		"Resets in 400h": 8 * 24 * time.Hour,
+		"API error 429: Subscription quota exhausted. Your usage window resets at 2026-12-21T00:00:00Z.":                                                   72 * time.Hour,
 		"You’ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again at Jan 14th, 2027 6:44 PM.": 8 * 24 * time.Hour,
-		// Claude Code: a clock time with no date, the next one (15:00 is 15h after midnight).
-		"You've hit your monthly spend limit · raise it at clau.de/usage-credits · your weekly limit resets 3pm (UTC)": 15 * time.Hour,
-		// Kiro: a monthly quota lasts to the month's end (here past the clamp).
-		`Kiro API error: {"__type":"ServiceQuotaExceededException","message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}`: 8 * 24 * time.Hour,
+		"You've hit your monthly spend limit · raise it at clau.de/usage-credits · your weekly limit resets 3pm (UTC)":                                     15 * time.Hour,
+		`Kiro API error: {"__type":"ServiceQuotaExceededException","message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}`:              8 * 24 * time.Hour,
 	} {
 		if got := limitReset(in, now).Sub(now); got != want {
 			t.Errorf("%q: %v, want %v", in, got, want)
@@ -4042,7 +3857,6 @@ func TestLimitReset(t *testing.T) {
 	}
 }
 
-// An agent's own login is copied into the run's HOME, and only there.
 func TestHomeFilesCopied(t *testing.T) {
 	src := filepath.Join(t.TempDir(), "token")
 	os.WriteFile(src, []byte("secret"), 0o644)
@@ -4063,9 +3877,6 @@ func TestHomeFilesCopied(t *testing.T) {
 	}
 }
 
-// A process agent gets the answer's schema as a file under its HOME, so a CLI
-// that enforces schemas (codex --output-schema) uses hive-lite's keys: codex
-// on the decider eval answered "ruling"/"verdict" instead (2026-12-19).
 func TestProcessAgentGetsSchemaFile(t *testing.T) {
 	home := t.TempDir()
 	schema := json.RawMessage(`{"type":"object","required":["decision"]}`)
@@ -4078,8 +3889,6 @@ func TestProcessAgentGetsSchemaFile(t *testing.T) {
 	}
 }
 
-// A run's checkout is a worktree of the mirror; the sandbox must mount the
-// mirror, or git fails inside every run ("not a git repository").
 func TestGitCommonDirFindsTheMirror(t *testing.T) {
 	root := t.TempDir()
 	m := filepath.Join(root, "mirrors", "o", "r.git")
@@ -4091,7 +3900,7 @@ func TestGitCommonDirFindsTheMirror(t *testing.T) {
 			t.Fatalf("git %v: %v %s", c, err, out)
 		}
 	}
-	m, _ = filepath.EvalSymlinks(m) // git records the real path (/home -> /var/home)
+	m, _ = filepath.EvalSymlinks(m)
 	if got := gitCommonDir(filepath.Join(root, "work", "o_r-1")); got != m {
 		t.Fatalf("gitCommonDir = %q, want the mirror %q", got, m)
 	}
@@ -4100,9 +3909,6 @@ func TestGitCommonDirFindsTheMirror(t *testing.T) {
 	}
 }
 
-// Right after a fix round pushes, GitHub may still report the old head. The
-// old head's REQUEST_CHANGES must not start another fix round (brussels#160
-// lost a round this way and escalated): hive-lite waits for GitHub.
 func TestNoFixRoundWhileGitHubLagsAPush(t *testing.T) {
 	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"no"}`)
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -4114,7 +3920,7 @@ func TestNoFixRoundWhileGitHubLagsAPush(t *testing.T) {
 	}
 	old := r.fk.prs[b.PR].Head.SHA
 	b.Stage, b.ReviewSHA, b.Verdict, b.VerdictBody = StPROpen, old, "REQUEST_CHANGES", "fix it"
-	b.HeadSHA = "f00dfeedf00dfeedf00dfeedf00dfeedf00dfeed" // pushed a moment ago
+	b.HeadSHA = "f00dfeedf00dfeedf00dfeedf00dfeedf00dfeed"
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
@@ -4125,8 +3931,6 @@ func TestNoFixRoundWhileGitHubLagsAPush(t *testing.T) {
 	}
 }
 
-// A person's pause stops merges until resume, and lives in the store, so a
-// restart (a new store handle) does not lift it.
 func TestPauseMergeHoldsUntilResume(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -4160,7 +3964,6 @@ func TestPauseMergeHoldsUntilResume(t *testing.T) {
 	}
 }
 
-// While closes are paused, a CLOSE_ISSUE ruling is a proposal for a person.
 func TestPauseCloseTurnsRulingIntoProposal(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
 		`DECISION_JSON={"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Already on main.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
@@ -4177,7 +3980,6 @@ func TestPauseCloseTurnsRulingIntoProposal(t *testing.T) {
 	}
 }
 
-// Moving a file out of a denied path is a change to that path.
 func TestDeniedPathCaughtThroughRename(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	c := t.TempDir()
@@ -4198,8 +4000,6 @@ func TestDeniedPathCaughtThroughRename(t *testing.T) {
 	}
 }
 
-// hive-lite is opinionated about tests: the worker writes the failing test
-// first, and the reviewer proves red-green before approving.
 func TestRulesAskForRedGreen(t *testing.T) {
 	for name, want := range map[string][]string{
 		"worker":   {workerRules, "red then green", "see it fail", "static analysis"},
@@ -4213,16 +4013,14 @@ func TestRulesAskForRedGreen(t *testing.T) {
 	}
 }
 
-// A worker that says the issue stays open, without setting "partial", must
-// not get a PR that closes the issue on merge.
 func TestSummaryThatKeepsIssueOpenIsPartial(t *testing.T) {
 	for summary, want := range map[string]bool{
-		"Refs #222 (not Closes), because the verbs stay open.":               true, // remora#222
-		"Adds the script half of step 2. The issue stays open for the rest.": true, // bst-ci#152
-		"This is partial work and does not close the issue.":                 true, // gtk-office-suite#1534
-		"Slice 1 of #2537: the signer, no UI yet.":                           true, // gtk-office-suite#2537
+		"Refs #222 (not Closes), because the verbs stay open.":               true,
+		"Adds the script half of step 2. The issue stays open for the rest.": true,
+		"This is partial work and does not close the issue.":                 true,
+		"Slice 1 of #2537: the signer, no UI yet.":                           true,
 		"Fixes the parser and adds a regression test.":                       false,
-		"Refs #9 for context.":                                               false, // another issue
+		"Refs #9 for context.":                                               false,
 	} {
 		if got := keepsOpen(summary, 222); got != want && !(strings.Contains(summary, "2537") && got) {
 			t.Errorf("keepsOpen(%q) = %v, want %v", summary, got, want)
@@ -4238,16 +4036,12 @@ func TestSummaryThatKeepsIssueOpenIsPartial(t *testing.T) {
 	}
 }
 
-// ---- intake: triage and scans ----
-
 func (r *rig) intake(t *testing.T) {
 	t.Helper()
 	r.a.intake.forget("o/r")
 	r.a.intake.Tick(context.Background(), true)
 }
 
-// An issue nobody staged gets a verdict; an actionable one gets the source
-// label and its done-when, and is not triaged again until it changes.
 func TestTriageMakesIssueActionable(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := newRig(t, "auto-merge", "PROMPT_LOG="+log,
@@ -4256,9 +4050,9 @@ func TestTriageMakesIssueActionable(t *testing.T) {
 	r.fk.issues[5] = &Issue{Number: 5, Title: "parser drops the last line", UpdatedAt: "t1"}
 	r.fk.issues[6] = &Issue{Number: 6, Title: "staged already", Labels: []Label{{"stage/040-covered-by-pr"}}, UpdatedAt: "t1"}
 	r.fk.timeline = map[int]string{6: "open"}
-	r.a.cfg.Intake.CoveredStaleDays = -1 // any open PR that refers to it
+	r.a.cfg.Intake.CoveredStaleDays = -1
 	r.fk.issues[7] = &Issue{Number: 7, Title: "[Epic] everything", UpdatedAt: "t1"}
-	r.fk.issues[9] = &Issue{Number: 9, Title: "Dependency Dashboard", UpdatedAt: "t1"} // Renovate's
+	r.fk.issues[9] = &Issue{Number: 9, Title: "Dependency Dashboard", UpdatedAt: "t1"}
 	r.intake(t)
 	r.intake(t)
 	if v, _, _ := r.a.store.Triage(beadID("o/r", 9)); v != "SKIP" {
@@ -4280,7 +4074,6 @@ func TestTriageMakesIssueActionable(t *testing.T) {
 	if !strings.Contains(string(p), "may not change these paths, so work that must change them is not ACTIONABLE: .github/workflows/") {
 		t.Fatal("the triager is not told about denied paths")
 	}
-	// Nothing changed: no second run, even with the label gone.
 	r.fk.issues[5].Labels = nil
 	r.intake(t)
 	p, _ = os.ReadFile(log)
@@ -4289,8 +4082,6 @@ func TestTriageMakesIssueActionable(t *testing.T) {
 	}
 }
 
-// Covered by a PR that is no longer open: triaged again, and the stale
-// label goes.
 func TestTriageRetakesStaleCoveredIssue(t *testing.T) {
 	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"NEEDS_DECISION","question":"Ship A or B? I recommend A.","rationale":"two designs"}`)
 	r.a.cfg.Intake.Triage = true
@@ -4306,7 +4097,6 @@ func TestTriageRetakesStaleCoveredIssue(t *testing.T) {
 	}
 }
 
-// A close needs evidence that holds.
 func TestTriageCloseNeedsEvidence(t *testing.T) {
 	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"CLOSE","close_reason":"completed","rationale":"done","evidence":[{"kind":"file","ref":"NOPE.md","claim":"the fix"}]}`)
 	r.a.cfg.Intake.Triage = true
@@ -4328,7 +4118,6 @@ func TestTriageCloseNeedsEvidence(t *testing.T) {
 	}
 }
 
-// A bare number as a pr/issue ref is normalized to "#N"; the issue must still exist.
 func TestTriageCloseBareIssueRef(t *testing.T) {
 	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"CLOSE","close_reason":"completed","rationale":"done","evidence":[{"kind":"issue","ref":"7","claim":"covered"}]}`)
 	r.a.cfg.Intake.Triage = true
@@ -4340,8 +4129,6 @@ func TestTriageCloseBareIssueRef(t *testing.T) {
 	}
 }
 
-// A scan files each new finding once, skips one an open issue already has,
-// and only scans a repo short of work.
 func TestScanFilesNewFindingsOnce(t *testing.T) {
 	r := newRig(t, "auto-merge", `SCAN_JSON={"findings":[`+
 		`{"title":"Parser panics on empty input","body":"src/p.rs:3","done_when":"cargo test empty","fingerprint":"panic:src/p.rs:empty"},`+
@@ -4360,7 +4147,6 @@ func TestScanFilesNewFindingsOnce(t *testing.T) {
 		!strings.Contains(filed[0].Body, "**Done when:** cargo test empty") {
 		t.Fatalf("filed: %+v", filed)
 	}
-	// Due again, same finding: filed once only.
 	r.a.store.db.Exec(`UPDATE scanned SET at = 0`)
 	delete(r.fk.issues, filed[0].Number)
 	r.intake(t)
@@ -4369,7 +4155,6 @@ func TestScanFilesNewFindingsOnce(t *testing.T) {
 			t.Fatalf("filed again: %+v", is)
 		}
 	}
-	// Enough actionable work: no scan.
 	r.a.store.db.Exec(`UPDATE scanned SET at = 0`)
 	for i := 0; i < 5; i++ {
 		r.fk.issues[200+i] = &Issue{Number: 200 + i, Title: fmt.Sprint("w", i), Labels: []Label{{"stage/010-actionable"}}}
@@ -4380,8 +4165,6 @@ func TestScanFilesNewFindingsOnce(t *testing.T) {
 	}
 }
 
-// An issue waiting on a person's decision is not asked again; once someone
-// answers (the issue changes), it is triaged again and can become actionable.
 func TestTriageRevisitsAnsweredDecision(t *testing.T) {
 	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"NEEDS_DECISION","question":"A or B?","rationale":"r"}`)
 	r.a.cfg.Intake.Triage = true
@@ -4390,7 +4173,7 @@ func TestTriageRevisitsAnsweredDecision(t *testing.T) {
 	if len(r.fk.comments[8]) != 0 {
 		t.Fatalf("asked again: %+v", r.fk.comments[8])
 	}
-	r.fk.issues[8].UpdatedAt = "t2" // a person answered
+	r.fk.issues[8].UpdatedAt = "t2"
 	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = `{"verdict":"ACTIONABLE","done_when":"B is built and tested","rationale":"answered: B"}`
 	r.intake(t)
 	ls := r.fk.issues[8].Labels
@@ -4399,9 +4182,6 @@ func TestTriageRevisitsAnsweredDecision(t *testing.T) {
 	}
 }
 
-// gtk-office-suite#1553 was closed on code that should turn a render
-// fixture green while the fixture was still amber: a measured outcome needs
-// a check that shows it.
 func TestRulesWantMeasuredOutcomes(t *testing.T) {
 	for name, rules := range map[string]string{"decider": deciderRules, "triage": triageRules} {
 		if !strings.Contains(rules, "fixture leaves amber") {
@@ -4410,8 +4190,6 @@ func TestRulesWantMeasuredOutcomes(t *testing.T) {
 	}
 }
 
-// An agent whose backend fails every run rests after a few, so the fallback
-// gets the work instead of the broken agent being tried first forever.
 func TestBrokenAgentRestsSoFallbackRuns(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.roles.cool = map[string]time.Time{}
@@ -4425,7 +4203,7 @@ func TestBrokenAgentRestsSoFallbackRuns(t *testing.T) {
 		t.Fatal("still ready after repeated backend failures")
 	}
 	r.a.roles.noteBroken("other", true)
-	r.a.roles.noteBroken("other", false) // a success clears the count
+	r.a.roles.noteBroken("other", false)
 	r.a.roles.noteBroken("other", true)
 	r.a.roles.noteBroken("other", true)
 	if r.a.roles.cooling("other") {
@@ -4433,8 +4211,6 @@ func TestBrokenAgentRestsSoFallbackRuns(t *testing.T) {
 	}
 }
 
-// Triage that fails only because agents are out of quota is retried soon,
-// not recorded as a failure that waits six hours.
 func TestTriageOutOfQuotaIsNotAFailure(t *testing.T) {
 	r := newRig(t, "auto-merge", "WORKER_FAIL=You've hit your usage limit · resets 6am")
 	r.a.cfg.Intake.Triage = true
@@ -4447,10 +4223,6 @@ func TestTriageOutOfQuotaIsNotAFailure(t *testing.T) {
 	}
 }
 
-// muse's base URL is the proxy's /p/meta, which maps to https://api.meta.ai/v1,
-// but it fetches its model catalog at the host root, /muse-code/models, which
-// upstream serves at https://api.meta.ai/muse-code/models (no /v1). A root path
-// is forwarded to the upstream's host root, not under the upstream's path.
 func TestProxyRootPathSkipsUpstreamPath(t *testing.T) {
 	var gotPath string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -4489,17 +4261,12 @@ func TestProxyRootPathSkipsUpstreamPath(t *testing.T) {
 	}
 }
 
-// GitHub runs no pull_request workflows on a PR that conflicts with its
-// base, so its required checks never report and CI reads "pending" forever.
-// tunaOS#5835, tunaos-packages#1299 and gtk-office-suite#3093 sat 7-9 h that
-// way. A PR whose head has no check at all and that GitHub calls dirty gets a
-// conflict round.
 func TestConflictedPRWithNoChecksGetsConflictRound(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.required = []string{"Lint"}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
-	r.fk.syncHeads(t, r.remote, "") // no check reports on the head
+	r.fk.syncHeads(t, r.remote, "")
 	pr := r.fk.onlyPR()
 	oldHead := pr.Head.SHA
 	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
@@ -4512,10 +4279,6 @@ func TestConflictedPRWithNoChecksGetsConflictRound(t *testing.T) {
 	}
 }
 
-// An agent's own state (muse's .local/share/muse, a pip --user install under
-// .local/lib, tool caches under .cache) must never be committed: it reached
-// hive-operator#197 and tunaos-packages#1299. Files the repo already tracks
-// there still count.
 func TestAgentHomeDirsAreNotCommitted(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo more >> README.md; mkdir -p .local/share/muse .cache .config/go/telemetry/local go/pkg/sumdb; echo s > .local/share/muse/s.db; echo c > .cache/c; echo n > .config/go/telemetry/local/asm.count; echo l > go/pkg/sumdb/latest; echo '{"summary":"x"}'`}
@@ -4523,8 +4286,6 @@ func TestAgentHomeDirsAreNotCommitted(t *testing.T) {
 	r.fk.issues[9] = &Issue{Number: 9, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	files := sh(t, r.remote, "git", "ls-tree", "-r", "--name-only", "hive-lite/9")
-	// .config/go: Go's telemetry counters, written by any go command an agent
-	// runs; they reached the plumber's first fix (2026-12-18 18:44)
 	if strings.Contains(files, ".local/") || strings.Contains(files, ".cache/") || strings.Contains(files, ".config/go/") || strings.Contains(files, "go/pkg/") {
 		t.Fatalf("agent home files committed:\n%s", files)
 	}
@@ -4533,8 +4294,6 @@ func TestAgentHomeDirsAreNotCommitted(t *testing.T) {
 	}
 }
 
-// One repo can keep a lower PR cap than the rest (tunaOS stays at 3 while
-// other repos take 5): max_open_prs_repo overrides max_open_prs for a repo.
 func TestPerRepoOpenPRCap(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Governor.MaxOpenPRs = 5
@@ -4549,11 +4308,6 @@ func TestPerRepoOpenPRCap(t *testing.T) {
 	}
 }
 
-// With more candidates than slots, the one that has waited longest in its
-// stage goes first. Before, repo order and the forge's newest-first issue
-// order decided, and tuna-desktop#1631, #1601 and #1038 sat queued 32 h
-// while newer issues ran. Kind still comes first: rulings, fixes, reviews,
-// then new work.
 func TestLongestWaitingGoesFirst(t *testing.T) {
 	b := func(id string) *Bead { return &Bead{ID: id} }
 	cands := []candidate{
@@ -4571,10 +4325,6 @@ func TestLongestWaitingGoesFirst(t *testing.T) {
 	}
 }
 
-// A queued bead whose issue was closed or lost its actionable label leaves
-// the queue; one a person labelled needs-human is parked, not queued. Both
-// used to count against max_queued forever: tuna-desktop held 13 queued
-// beads (3 of them closed issues) against a cap of 7 and admitted nothing.
 func TestGoneOrParkedIssuesLeaveTheQueue(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Governor.MaxQueued = 2
@@ -4585,7 +4335,7 @@ func TestGoneOrParkedIssuesLeaveTheQueue(t *testing.T) {
 	if _, err := r.a.gov.reconcile(ctx, "o/r"); err != nil {
 		t.Fatal(err)
 	}
-	r.fk.closed[1] = "completed" // closed by someone else
+	r.fk.closed[1] = "completed"
 	r.fk.issues[2].Labels = append(r.fk.issues[2].Labels, Label{r.a.cfg.Labels.NeedsHuman})
 	r.fk.issues[3] = &Issue{Number: 3, Title: "i3", Labels: []Label{{"hive/actionable"}}}
 	r.fk.issues[4] = &Issue{Number: 4, Title: "i4", Labels: []Label{{"hive/actionable"}}}
@@ -4598,8 +4348,6 @@ func TestGoneOrParkedIssuesLeaveTheQueue(t *testing.T) {
 	if b := r.bead(t, 2); b.Stage != StNeedsHuman || !b.Escalated {
 		t.Errorf("needs-human issue's bead: stage %s escalated %v", b.Stage, b.Escalated)
 	}
-	// the label is a person's (or the decider's own escalation): the
-	// decider does not take it back (tunaOS#5487 got a fourth ruling)
 	withDecider(r)
 	cs, err := r.a.gov.reconcile(ctx, "o/r")
 	if err != nil {
@@ -4617,10 +4365,6 @@ func TestGoneOrParkedIssuesLeaveTheQueue(t *testing.T) {
 	}
 }
 
-// An issue hive-lite closed that a person reopened (and that still carries
-// the actionable label) is worked again: the audit reopened
-// gtk-office-suite#1553 and tuna-desktop#1699, and both sat closed in the
-// store.
 func TestReopenedIssueStartsAgain(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	b, _ := r.a.store.Ensure("o/r", 5, "x", "u")
@@ -4638,9 +4382,6 @@ func TestReopenedIssueStartsAgain(t *testing.T) {
 	}
 }
 
-// A usage limit outlives a restart. The cooling map lived in memory only, so
-// each deploy (eight on 2026-12-18) sent agy and agy-gemini, out of quota
-// for days, straight back into runs that failed on the quota.
 func TestCoolingSurvivesRestart(t *testing.T) {
 	r := newRig(t, "auto-merge", "WORKER_FAIL=usage limit reached. Resets in 16h26m44s.")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -4654,10 +4395,6 @@ func TestCoolingSurvivesRestart(t *testing.T) {
 	}
 }
 
-// gtk-office-suite#2537 (a signing feature with UI and certificate
-// management) was closed by a one-file PR whose worker gave no summary:
-// with nothing saying it was done, the PR still said "Closes". A PR with no
-// summary only refs its issue, and the reviewer checks a "Closes" claim.
 func TestNoSummaryDoesNotCloseTheIssue(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo x >> README.md; echo '{"title":"feat: a slice"}'`}
@@ -4672,11 +4409,6 @@ func TestNoSummaryDoesNotCloseTheIssue(t *testing.T) {
 	}
 }
 
-// Go leaves its module cache read-only (dirs 0555). A run that put one in
-// its worktree left a tree os.RemoveAll could not delete, so every later
-// "git worktree add" for that item failed (ccleft#151: 9 fix rounds and 3
-// rulings spent). Checkout clears such a tree; the shared cache keeps Go's
-// caches out of the worktree and writable.
 func TestCheckoutClearsReadOnlyLeftovers(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	ro := filepath.Join(r.a.cfg.DataDir, "work", "o_r-7", "go", "pkg", "mod", "x@v1")
@@ -4696,10 +4428,6 @@ func TestCheckoutClearsReadOnlyLeftovers(t *testing.T) {
 	}
 }
 
-// With no required checks every check gates the merge, so a check that is
-// red on the default branch too blocked every PR in the repo: homebrew-tap's
-// "Test casks" (Tavern segfaults, main red since 2026-12-14) escalated a
-// sound PR. A failure the default branch has as well is not the PR's.
 func TestFailureAlsoOnDefaultBranchDoesNotBlock(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	ctx := context.Background()
@@ -4714,11 +4442,6 @@ func TestFailureAlsoOnDefaultBranchDoesNotBlock(t *testing.T) {
 	}
 }
 
-// bst-ci#205: the branch rule still required "actionlint" after its job was
-// folded into "Test", so the required check never reported and CI read
-// pending forever, while "Test" failed on the PR's own ruff error (green on
-// main). With nothing left running, a failure the PR caused gets a fix
-// round; one that main shares stays a wait.
 func TestMissingRequiredCheckStillSurfacesThePRsFailure(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.required = []string{"Lint"}
@@ -4734,17 +4457,13 @@ func TestMissingRequiredCheckStillSurfacesThePRsFailure(t *testing.T) {
 	}
 }
 
-// gtk-office-suite#1875: the PR said its "Render parity" check was the
-// measurement, that check failed ("green -> amber"), and the reviewer, who
-// saw no CI at all, approved; the merge closed the issue. The reviewer now
-// sees every check on the head that has not passed, and the rule.
 func TestReviewerSeesChecksThatHaveNotPassed(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := newRig(t, "auto-merge", "PROMPT_LOG="+log)
 	r.fk.required = []string{"Lint"}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
-	r.fk.syncHeads(t, r.remote, "matrix") // Lint (required) passed; sailfin:tuna failed
+	r.fk.syncHeads(t, r.remote, "matrix")
 	r.tick(t)
 	b, _ := os.ReadFile(log)
 	var review string
@@ -4761,11 +4480,6 @@ func TestReviewerSeesChecksThatHaveNotPassed(t *testing.T) {
 	}
 }
 
-// gtk-office-suite PR #3155: the decider ruled MERGE saying "CI on the PR
-// head is now green throughout" while the real-document render had failed
-// on the very baseline the PR set ("A: green -> amber"). It saw only the
-// required checks, which were green. It now sees the rest that have not
-// passed, and is told a failed one is not green.
 func TestDeciderSeesChecksThatHaveNotPassed(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
@@ -4784,7 +4498,7 @@ func TestDeciderSeesChecksThatHaveNotPassed(t *testing.T) {
 			dec = p
 		}
 	}
-	if !strings.Contains(dec, "Head branch: hive-lite/7") { // tuna-mail#9: it wrote "HEAD of PR #102 branch"
+	if !strings.Contains(dec, "Head branch: hive-lite/7") {
 		t.Fatalf("decider prompt does not name the PR's head branch:\n%s", dec)
 	}
 	if !strings.Contains(dec, "- sailfin:tuna: failure") {
@@ -4795,16 +4509,12 @@ func TestDeciderSeesChecksThatHaveNotPassed(t *testing.T) {
 	}
 }
 
-// tunaOS#6101, 2026-12-23: Pipelines-as-Code reported on a conflicting PR,
-// GitHub ran none of the Actions checks, and the PR was parked as if the
-// branch rule were wrong. A person had nothing to fix there: the conflict
-// needs a conflict round.
 func TestConflictedPRWithOnlyAnOutsideCheckGetsConflictRound(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.required = []string{"Lint"}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
-	r.fk.syncHeads(t, r.remote, "matrix-no-lint") // another check passes; Lint never comes
+	r.fk.syncHeads(t, r.remote, "matrix-no-lint")
 	pr := r.fk.onlyPR()
 	oldHead := pr.Head.SHA
 	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
@@ -4821,17 +4531,13 @@ func TestConflictedPRWithOnlyAnOutsideCheckGetsConflictRound(t *testing.T) {
 	}
 }
 
-// ...and when nothing failed, a required check that never reports while
-// every other check finished parks the PR with the check's name after an
-// hour, instead of a silent wait; a person must fix the branch rule. Once
-// the gate passes, the PR goes back into the pipeline by itself.
 func TestRequiredCheckThatNeverReportsIsEscalated(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Governor.MaxDecisions = 0
 	r.fk.required = []string{"actionlint"}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
-	r.fk.syncHeads(t, r.remote, "success") // "test" passes; "actionlint" never comes
+	r.fk.syncHeads(t, r.remote, "success")
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StPROpen {
 		t.Fatalf("parked too early: %+v", b)
@@ -4847,10 +4553,6 @@ func TestRequiredCheckThatNeverReportsIsEscalated(t *testing.T) {
 	}
 }
 
-// The decider's Discussion labelled an agent's comment posted from the
-// owner's account "(maintainer)", and the evidence check then rejected the
-// ruling for trusting that label: 27 of 35 rejections on 2026-12-18, each a
-// ruling spent. The prompt now says such a comment is an agent's.
 func TestDiscussionMarksAgentComments(t *testing.T) {
 	var s strings.Builder
 	c := Comment{ID: 1234, Body: "Decision: do X.\n\n-- hive: backend=agy", AuthorAssociation: "OWNER"}
@@ -4865,19 +4567,11 @@ func TestDiscussionMarksAgentComments(t *testing.T) {
 	if !strings.Contains(out, "hanthor (maintainer), issuecomment-5678") {
 		t.Fatalf("the maintainer's own comment lost its label:\n%s", out)
 	}
-	// Three rulings were still rejected after that: the claim said "Earlier
-	// ruling: ..." and the check, rightly strict since tuna-mail#14, wants
-	// the word agent. The rules say how to cite one, and that form passes.
 	if !strings.Contains(deciderRules, `begin the claim with "An agent's comment:"`) || !agentWordRE.MatchString("An agent's comment: \"stays open\"") {
 		t.Fatal("the decider is not told how to cite an agent's comment")
 	}
 }
 
-// GitHub reads closing keywords in commit messages too, and a squash merge
-// carries them. A worker wrote "the PR must say `Refs #1022`, not
-// `Closes #1022`" in its summary, the summary went into the commit message,
-// and the merge closed spindle#1022 that the decider had kept open. The PR
-// description alone decides whether the issue closes.
 func TestCommitMessageNeverClosesTheIssue(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", "cat >/dev/null; echo x >> README.md; echo '{\"summary\":\"Partial. The PR must say Refs #7, not `Closes #7`.\",\"partial\":true}'"}
@@ -4889,9 +4583,6 @@ func TestCommitMessageNeverClosesTheIssue(t *testing.T) {
 	}
 }
 
-// RUN: the decider asks for a CI run no agent can start; hive-lite checks it
-// publishes nothing, dispatches it, waits, and the decider rules again on its
-// result (20 of 55 escalations on 2026-12-18 needed only a run).
 func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","inputs":{"publish":"false"},"dispatch":true},"rationale":"Measure it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
@@ -4904,15 +4595,15 @@ func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "wf")
 	sh(t, dir, "git", "push", "-q", "origin", "main")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Measure it", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: RUN
+	r.tick(t)
 	b := r.bead(t, 7)
 	if b.Plumb == "" || len(r.fk.runs) != 1 || !strings.Contains(strings.Join(r.fk.writes, "\n"), "POST /actions/workflows/check.yml/dispatches") {
 		t.Fatalf("no dispatch: %+v writes %v", b, r.fk.writes)
 	}
 	r.clearBackoff(t)
-	r.tick(t) // the run is still going: nothing else moves the item
+	r.tick(t)
 	if b := r.bead(t, 7); b.Plumb == "" || b.RunsUsed != 1 || b.Decisions != 0 {
 		t.Fatalf("left the run early: %+v", b)
 	}
@@ -4920,7 +4611,7 @@ func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "failure"
 	r.fk.mu.Unlock()
 	r.clearBackoff(t)
-	r.tick(t) // done: the decider rules again, with the result
+	r.tick(t)
 	p, _ := os.ReadFile(log)
 	parts := strings.Split(string(p), "=====")
 	var last string
@@ -4932,16 +4623,11 @@ func TestRunRulingDispatchesAndRulesOnTheResult(t *testing.T) {
 	if !strings.Contains(last, "finished: failure") || !strings.Contains(last, "assertion failed") || !strings.Contains(last, "report") {
 		t.Fatalf("the decider did not get the run's result:\n%s", last)
 	}
-	// the result went into the status comment, which the next ruling then
-	// edited over: one comment on the issue, never a new one per event
 	if c := r.fk.comments[7]; len(c) != 1 || !strings.Contains(c[0].Body, statusMarker) || r.fk.edits < 2 {
 		t.Fatalf("want one status comment, edited: %d edits\n%s", r.fk.edits, comments(r, 7))
 	}
 }
 
-// tuna-desktop, 2026-12-22: 13 dispatches of the same full battery on main in 8
-// hours, one per item. A dispatched run answers other items too, until the
-// decider that got its result asks again.
 func TestDispatchReusesARecentRun(t *testing.T) {
 	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339) }
 	spec := RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true}
@@ -5120,8 +4806,6 @@ func TestFailedRunDispatchConsumesRunBudget(t *testing.T) {
 	}
 }
 
-// A RUN that publishes, or runs on a ref other than main or the PR's
-// head, is refused before anything is dispatched.
 func TestRunThatPublishesIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	wf := filepath.Join(dir, ".github", "workflows")
@@ -5137,14 +4821,14 @@ func TestRunThatPublishesIsRefused(t *testing.T) {
 		ok   bool
 	}{
 		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "false", "flavor": "base"}}, true},
-		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"flavor": "base"}}, false},                        // publish left at its default
-		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "true"}}, false},                       // publishes
-		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "false", "flavor": "release"}}, false}, // a value that publishes
-		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "false", "nope": "x"}}, false},         // undeclared input
-		{RunSpec{Workflow: "ungated.yml", Dispatch: true}, false},                                                                   // publishes via a called workflow
-		{RunSpec{Workflow: "nightly.yml", Dispatch: true}, false},                                                                   // no workflow_dispatch
-		{RunSpec{Workflow: "nightly.yml"}, true},                                                                                    // wait for the nightly
-		{RunSpec{Workflow: "nightly.yml", Ref: "hive-lite/7"}, true},                                                                // the PR's head
+		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"flavor": "base"}}, false},
+		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "true"}}, false},
+		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "false", "flavor": "release"}}, false},
+		{RunSpec{Workflow: "gated.yml", Dispatch: true, Inputs: map[string]string{"publish": "false", "nope": "x"}}, false},
+		{RunSpec{Workflow: "ungated.yml", Dispatch: true}, false},
+		{RunSpec{Workflow: "nightly.yml", Dispatch: true}, false},
+		{RunSpec{Workflow: "nightly.yml"}, true},
+		{RunSpec{Workflow: "nightly.yml", Ref: "hive-lite/7"}, true},
 		{RunSpec{Workflow: "nightly.yml", Ref: "other"}, false},
 		{RunSpec{Workflow: "../../etc/passwd"}, false},
 		{RunSpec{Workflow: "missing.yml"}, false},
@@ -5286,16 +4970,12 @@ func TestDeciderFeedbackDoesNotMislabelNonRefusal(t *testing.T) {
 	}
 }
 
-// The stall sweep: an item in a PR stage for over 6 hours with nothing
-// running goes to the decider with the reason, whatever kept it there
-// (bst-ci PR #205 sat 3 hours on a required check that never came, and
-// nothing in hive-lite noticed). No item stays in a stage forever.
 func TestStalledPRGoesToTheDecider(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
-	r.fk.syncHeads(t, r.remote, "pending") // CI never finishes
+	r.fk.syncHeads(t, r.remote, "pending")
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StPROpen || b.Decisions != 0 {
 		t.Fatalf("want a PR waiting on CI: %+v", b)
@@ -5399,8 +5079,6 @@ func TestStallSweepWaitsForCoolingBackoff(t *testing.T) {
 	})
 }
 
-// The plumber reads clogs from the logs once per kind, not per item, and
-// leaves usage limits out (agent selection handles those).
 func TestPlumberDigestGroupsClogs(t *testing.T) {
 	dir := t.TempDir()
 	lg := filepath.Join(dir, "spoke.log")
@@ -5425,10 +5103,6 @@ func TestPlumberDigestGroupsClogs(t *testing.T) {
 	}
 }
 
-// tunaOS#5487 and gtk-office-suite#3040, the first waits: the decider waited
-// for a run already in progress on the PR's head, and only runs created
-// after the ruling counted, so it would have waited 26 hours. A wait takes
-// the run still going, or the next one.
 func TestRunWaitTakesTheRunInProgress(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	old := time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339)
@@ -5444,10 +5118,6 @@ func TestRunWaitTakesTheRunInProgress(t *testing.T) {
 	}
 }
 
-// gtk-office-suite#3041: a RUN was the item's third and last ruling, so the
-// run's result went to a person instead of back to the decider. A RUN only
-// gathers facts: it uses no ruling, and an item gets at most two failing
-// RUNs per streak (with a separate six-RUN total loop guard).
 func TestRunUsesNoRuling(t *testing.T) {
 	run := `{"decision":"RUN","run":{"workflow":"check.yml","dispatch":false},"rationale":"Measure it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "DECISION_JSON="+run))
@@ -5459,9 +5129,9 @@ func TestRunUsesNoRuling(t *testing.T) {
 	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "wf")
 	sh(t, dir, "git", "push", "-q", "origin", "main")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Measure it", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	b := r.bead(t, 7)
-	b.Decisions = r.a.cfg.Governor.MaxDecisions - 1 // one ruling left
+	b.Decisions = r.a.cfg.Governor.MaxDecisions - 1
 	r.a.store.Save(b)
 	finish := func() {
 		r.fk.mu.Lock()
@@ -5469,14 +5139,14 @@ func TestRunUsesNoRuling(t *testing.T) {
 		r.fk.mu.Unlock()
 	}
 	r.clearBackoff(t)
-	r.tick(t) // decider: RUN, its last ruling left untouched
+	r.tick(t)
 	if b := r.bead(t, 7); b.Plumb == "" || b.RunsUsed != 1 || b.Decisions != r.a.cfg.Governor.MaxDecisions-1 {
 		t.Fatalf("RUN used a ruling: %+v", b)
 	}
 	for i := 0; i < 3; i++ {
 		finish()
 		r.clearBackoff(t)
-		r.tick(t) // the result goes back to the decider, which asks for another run
+		r.tick(t)
 	}
 	b = r.bead(t, 7)
 	if b.RunsUsed != maxRuns || b.RunsTotal != maxRuns || !strings.Contains(b.LastError, "run refused: this item has had its 2 RUNs in this failure streak") {
@@ -5484,20 +5154,14 @@ func TestRunUsesNoRuling(t *testing.T) {
 	}
 }
 
-// James, 2026-12-18 on tuna-desktop#1518 (needs runs on a physical
-// laptop): work that truly needs a person goes to a queue that notifies
-// them, and no agent revisits it until they act. An escalation assigns the
-// maintainer and @-mentions them; the item stays frozen through ticks and
-// the stall clock; the maintainer's comment is their answer and goes to
-// the decider, with the item back in the pipeline.
 func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, `DECISION_JSON={"decision":"ESCALATE","rationale":"It needs runs on the physical laptop."}`))
 	r.a.cfg.Governor.Maintainer = "boss"
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Bench it", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: ESCALATE
+	r.tick(t)
 	b := r.bead(t, 7)
 	if !b.Escalated || !strings.Contains(strings.Join(r.fk.writes, "\n"), "POST /issues/7/assignees") || !strings.Contains(comments(r, 7), "@boss") {
 		t.Fatalf("not queued for the maintainer: %+v\nwrites %v\n%s", b, r.fk.writes, comments(r, 7))
@@ -5507,7 +5171,7 @@ func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 		return strings.Count(string(p), "You decide on behalf of the maintainer")
 	}
 	before := decides()
-	b.Decisions = 0 // even with rulings left (an older park), nothing revisits it
+	b.Decisions = 0
 	r.a.store.Save(b)
 	r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-9*time.Hour).Unix(), b.ID)
 	for i := 0; i < 3; i++ {
@@ -5522,7 +5186,7 @@ func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 	r.fk.issues[7].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	r.fk.mu.Unlock()
 	r.clearBackoff(t)
-	r.tick(t) // the maintainer answered: the decider rules with the answer
+	r.tick(t)
 	p, _ := os.ReadFile(log)
 	if decides() != before+1 || !strings.Contains(string(p), "Use the numbers from my laptop run") {
 		t.Fatalf("the maintainer's answer did not reach the decider")
@@ -5530,15 +5194,12 @@ func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 	if !strings.Contains(strings.Join(r.fk.writes, "\n"), "DELETE /issues/7/assignees") {
 		t.Fatalf("not taken out of the maintainer's queue: %v", r.fk.writes)
 	}
-	// The decider escalated again. The answer it ruled on is spent: it
-	// must not release the item again (2026-12-19: 25 ESCALATE rulings on
-	// ohio#224 in ten minutes, one per tick, on one answer).
 	if b := r.bead(t, 7); !b.Escalated {
 		t.Fatalf("the decider's ESCALATE did not queue it again: %+v", b)
 	}
 	for i := 0; i < 3; i++ {
 		r.fk.mu.Lock()
-		r.fk.issues[7].UpdatedAt = time.Now().Add(time.Duration(5+i) * time.Minute).UTC().Format(time.RFC3339) // the escalation touched it
+		r.fk.issues[7].UpdatedAt = time.Now().Add(time.Duration(5+i) * time.Minute).UTC().Format(time.RFC3339)
 		r.fk.mu.Unlock()
 		r.clearBackoff(t)
 		r.tick(t)
@@ -5548,8 +5209,6 @@ func TestEscalationQueuesForTheMaintainer(t *testing.T) {
 	}
 }
 
-// James, 2026-12-18: "hive-lite can publish without my approval". With
-// allow_publish a RUN may publish; undeclared inputs are still refused.
 func TestRunMayPublishWhenAllowed(t *testing.T) {
 	dir := t.TempDir()
 	wf := filepath.Join(dir, ".github", "workflows")
@@ -5568,8 +5227,6 @@ func TestRunMayPublishWhenAllowed(t *testing.T) {
 	}
 }
 
-// The queue board was created four times on its first day: the governor
-// steps repos concurrently and find-or-create was not serialized.
 func TestQueueBoardIsCreatedOnce(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	var wg sync.WaitGroup
@@ -5588,10 +5245,6 @@ func TestQueueBoardIsCreatedOnce(t *testing.T) {
 	}
 }
 
-// A checkout killed mid-way (a deploy restart, 2026-12-18 19:11) leaves its
-// worktree locked in the mirror: "worktree prune" skips locked ones, so
-// every later checkout under that name failed ("Preparing worktree", exit
-// 128): the plumber's next pass, and earlier ccleft-151 and remora-222.
 func TestCheckoutAfterAKilledCheckout(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	ctx := context.Background()
@@ -5600,17 +5253,13 @@ func TestCheckoutAfterAKilledCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	sh(t, wt.mirror, "git", "worktree", "lock", wt.Dir)
-	os.RemoveAll(wt.Dir) // the kill: a locked registration, a half-made dir
+	os.RemoveAll(wt.Dir)
 	os.MkdirAll(filepath.Join(wt.Dir, "half"), 0o755)
 	if _, err := r.a.roles.git.Checkout(ctx, "o/r", "main", "plumber"); err != nil {
 		t.Fatalf("checkout after a killed one: %v", err)
 	}
 }
 
-// GitHub was unreachable for a few minutes (2026-12-18 19:56-20:09): a
-// worker's or reviewer's checkout failed at "git fetch" and the failure
-// counted as one of the item's tries, as the decider's never did. An
-// outage costs nothing.
 func TestCheckoutOutageCostsNoTry(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Forge.GitURL = filepath.Join(t.TempDir(), "unreachable")
@@ -5621,10 +5270,6 @@ func TestCheckoutOutageCostsNoTry(t *testing.T) {
 	}
 }
 
-// installer#442 (2026-12-18 21:08): the PR's own "Recipe compliance" run was
-// cancelled, the decider dispatched the workflow, it passed, and the merge
-// was refused: GitHub gates on the PR's own run. RUN with rerun re-runs the
-// failed jobs of the newest run on the ref and waits for that attempt.
 func TestRunRerunsThePRsOwnRun(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","dispatch":false,"rerun":true},"rationale":"Re-run the cancelled check.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
@@ -5639,14 +5284,14 @@ func TestRunRerunsThePRsOwnRun(t *testing.T) {
 	old := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "cancelled", Event: "push", RunAttempt: 1, CreatedAt: old}}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: RUN rerun
+	r.tick(t)
 	if !strings.Contains(strings.Join(r.fk.writes, "\n"), "POST /actions/runs/42/rerun-failed-jobs") {
 		t.Fatalf("no rerun: %v", r.fk.writes)
 	}
 	r.clearBackoff(t)
-	r.tick(t) // the attempt is queued: still waiting
+	r.tick(t)
 	if b := r.bead(t, 7); b.Plumb == "" {
 		t.Fatalf("stopped waiting before the new attempt finished: %+v", b)
 	}
@@ -5663,9 +5308,6 @@ func TestRunRerunsThePRsOwnRun(t *testing.T) {
 	}
 }
 
-// tuna-os/hive-lite#107: GitHub answered 403 "cannot be retried" to a RUN
-// rerun. That is a fact for the next ruling, not a failed ruling: it costs no
-// decision, and the next prompt says it.
 func TestRefusedRerunCostsNoRulingAndIsToldToTheDecider(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","dispatch":false,"rerun":true},"rationale":"Re-run it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
@@ -5681,9 +5323,9 @@ func TestRefusedRerunCostsNoRulingAndIsToldToTheDecider(t *testing.T) {
 	r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "push", RunAttempt: 1, CreatedAt: old}}
 	r.fk.rerun403 = true
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: RUN rerun, refused
+	r.tick(t)
 	b := r.bead(t, 7)
 	if b.RunsUsed != 0 || b.Decisions != 0 || b.Escalated || b.Plumb != "" || b.DecideWhy == "" || !strings.Contains(b.LastError, "re-run of check.yml was refused by GitHub") {
 		t.Fatalf("a refused re-run was counted or lost: %+v", b)
@@ -5694,8 +5336,6 @@ func TestRefusedRerunCostsNoRulingAndIsToldToTheDecider(t *testing.T) {
 	if !strings.Contains(string(p), "that run cannot be re-run") || !strings.Contains(string(p), "Asking for the same re-run again will be refused again") {
 		t.Fatalf("the decider was not told its re-run was refused: %.2000s", p)
 	}
-	// the decider keeps ruling the same re-run: the refusals in a row are
-	// counted, no run is used, and the third reaches a person.
 	b = r.bead(t, 7)
 	if b.Escalated || !strings.HasPrefix(b.LastError, "decider: evidence rejected (2)") || b.RunsUsed != 0 || b.Decisions != 0 {
 		t.Fatalf("second refusal not counted in a row: %+v", b)
@@ -5708,19 +5348,12 @@ func TestRefusedRerunCostsNoRulingAndIsToldToTheDecider(t *testing.T) {
 	}
 }
 
-// Four decider runs on tunaOS timed out at 30 minutes on 2026-12-18 (two on
-// tunaOS#4517, which spent its rulings that way and was parked for a person
-// for nothing): the decider was building. It is told its time limit and to
-// leave measurements to RUN.
 func TestDeciderIsToldItsTimeLimit(t *testing.T) {
 	if !strings.Contains(deciderRules, "Never build images or run whole test suites") || !strings.Contains(deciderRules, "time limit") {
 		t.Fatal("the decider is not told to stay inside its time limit")
 	}
 }
 
-// James, 2026-12-18: hive-lite files fuzzing, mutation-testing and static
-// analysis issues only where they are appropriate for the project. The
-// scanner is told when each fits, never for docs or config repos, and once.
 func TestScannerFilesPracticeOnlyWhereItFits(t *testing.T) {
 	for _, want := range []string{`"practice:fuzz"`, `"practice:mutation"`, `"practice:static"`, "only where it fits this project", "Never for a repository of docs"} {
 		if !strings.Contains(scanRules, want) {
@@ -5729,10 +5362,6 @@ func TestScannerFilesPracticeOnlyWhereItFits(t *testing.T) {
 	}
 }
 
-// James, 2026-12-18: issues triage marked as needing the maintainer's
-// decision (130 open) are decided by the decider on his behalf; only what
-// it escalates reaches him. A fed issue that carries the decision label
-// goes to the decider before any worker, and its ruling takes the label off.
 func TestDecisionIssueGoesToTheDeciderFirst(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
@@ -5747,15 +5376,12 @@ func TestDecisionIssueGoesToTheDeciderFirst(t *testing.T) {
 	if b.Decisions != 1 || b.Direction == "" || hasLabel(r.fk.issues[7].Labels, "stage/045-needs-decision") {
 		t.Fatalf("not ruled, or the label stayed: %+v %v", b, r.fk.issues[7].Labels)
 	}
-	r.tick(t) // the worker, under the ruling
+	r.tick(t)
 	if r.fk.onlyPR() == nil {
 		t.Fatalf("no PR after the ruling: %+v", r.bead(t, 7))
 	}
 }
 
-// 80 open decisions were fed at once on 2026-12-18. Rulings rank first, so
-// they would take every slot and stall fixes, reviews and merges. Deciders
-// get at most half of a spoke's slots (at least one).
 func TestDecidersTakeAtMostHalfTheSlots(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.a.cfg.Governor.MaxParallel = 4
@@ -5770,27 +5396,19 @@ func TestDecidersTakeAtMostHalfTheSlots(t *testing.T) {
 	}
 }
 
-// tuna-desktop#1542 (2026-12-18 22:02): a RUN of the benchmark workflow
-// succeeded, and the decider escalated because the numbers were in the job
-// log and an artifact it never saw: a run's report gave log tails only for
-// failed jobs, and artifact names only. It now gives the log tails of
-// successful jobs too, and the text of small artifacts.
 func TestRunReportShowsSuccessfulLogsAndArtifacts(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.runs = []WorkflowRun{{ID: 77, Status: "completed", Conclusion: "success", HTMLURL: "https://example/run"}}
 	run := r.fk.runs[0]
 	rep := r.a.forge.RunReport(context.Background(), "o/r", &run)
-	if !strings.Contains(rep, "assertion failed: wanted green") { // the fake's job log
+	if !strings.Contains(rep, "assertion failed: wanted green") {
 		t.Fatalf("no log tail for a successful job:\n%s", rep)
 	}
-	if !strings.Contains(rep, "idle wakeups/s: 41") { // the fake artifact's text
+	if !strings.Contains(rep, "idle wakeups/s: 41") {
 		t.Fatalf("no artifact text:\n%s", rep)
 	}
 }
 
-// tuna-os/ci#28 (2026-12-18 22:47, 22:54): "git push: unable to access
-// ... Connection timed out" twice, each counted as one of the item's
-// tries. A push that cannot reach the forge is an outage: no try is lost.
 func TestPushOutageIsForgeDown(t *testing.T) {
 	for _, out := range []string{
 		"fatal: unable to access 'https://github.com/tuna-os/ci.git/': Connection timed out after 300041 milliseconds",
@@ -5806,11 +5424,6 @@ func TestPushOutageIsForgeDown(t *testing.T) {
 	}
 }
 
-// 2026-12-19: reef listed tuna-os/media-writer, the old name of
-// tuna-os/escape-hatch, which school listed under its new name. GitHub
-// redirects the old name, so both spokes worked the same issues, opened
-// PRs on the same branches and closed the same issue twice. A repo
-// configured under a name GitHub no longer uses is skipped, loudly.
 func TestRenamedRepoIsNotWorked(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.fullName = "o/new-name"
@@ -5821,11 +5434,6 @@ func TestRenamedRepoIsNotWorked(t *testing.T) {
 	}
 }
 
-// tuna-os/hive#378 (2026-12-19 00:33): load 72 on 32 cores, 52 `pi`
-// processes at ~27 cores in all. They were hive-lite sandboxes started
-// between 02:13 and 03:41 the day before and left running by restarts:
-// stopping hive-lite does not stop the podman containers it started. A
-// reaper removes any sandbox older than twice the run timeout plus 10m.
 func TestReaperRemovesOrphanedSandboxes(t *testing.T) {
 	bin := t.TempDir()
 	log := filepath.Join(bin, "log")
@@ -5847,16 +5455,11 @@ esac
 	if !strings.Contains(string(b), "crux-step-old-1-1") || strings.Contains(string(b), "rm -f -t 5 crux-step-new") {
 		t.Fatalf("reaper calls:\n%s", b)
 	}
-	// 2026-12-19 02:20: nine sandboxes sat in podman's "created" state for
-	// up to 22h (crun create hung); `podman ps` without -a never saw them
 	if !strings.Contains(string(b), "ps -a ") {
 		t.Fatalf("the reaper lists only running sandboxes:\n%s", b)
 	}
 }
 
-// tuna-os/hive#378: sessions had no CPU bound, so a pile of them took the
-// host (load up to 115 on 32 cores, Konflux pods killed by node pressure).
-// The shipped configs cap a session at 2 CPUs.
 func TestDeployConfigsCapSessionCPUs(t *testing.T) {
 	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
 		var c Config
@@ -5869,8 +5472,6 @@ func TestDeployConfigsCapSessionCPUs(t *testing.T) {
 	}
 }
 
-// tuna-os/media-writer is the old name of tuna-os/escape-hatch, which school
-// works. Two spokes that list one repository would both work its issues.
 func TestDeployConfigsListEachRepoOnce(t *testing.T) {
 	repos := func(f string) map[string]bool {
 		t.Helper()
@@ -5880,7 +5481,7 @@ func TestDeployConfigsListEachRepoOnce(t *testing.T) {
 		}
 		set := map[string]bool{}
 		for _, r := range c.Forge.Repos {
-			set[strings.ToLower(r)] = true // GitHub names ignore case
+			set[strings.ToLower(r)] = true
 		}
 		if set["tuna-os/media-writer"] {
 			t.Errorf("%s lists tuna-os/media-writer, the old name of tuna-os/escape-hatch", f)
@@ -5919,8 +5520,6 @@ func TestDeployConfigsCopilotFallback(t *testing.T) {
 			if copilot.Env["COPILOT_MODEL"] != "gpt-6-luna" {
 				t.Errorf("COPILOT_MODEL = %q, want gpt-6-luna", copilot.Env["COPILOT_MODEL"])
 			}
-			// The family must be explicit: agentFamily does not read env, and
-			// the review quorum skips an agent whose family it cannot tell.
 			if copilot.Family != "openai" {
 				t.Errorf("copilot family = %q, want openai", copilot.Family)
 			}
@@ -5987,8 +5586,6 @@ func TestDeployConfigsCopilotFallback(t *testing.T) {
 	}
 }
 
-// tuna-os/hive-lite#220: on a schema mismatch agentstep reruns the whole
-// command in the same HOME, so the script must find its token both times.
 func TestCopilotAgentRunsTwiceInOneHome(t *testing.T) {
 	const token = "stub-copilot-token"
 	home, bin := t.TempDir(), t.TempDir()
@@ -6031,10 +5628,6 @@ echo answer
 	}
 }
 
-// James, 2026-12-19: the plumber files the symptom and its root cause as an
-// issue; another agent brings the PR through the normal pipeline, so a
-// reviewer's objection becomes a fix round instead of a discarded attempt.
-// One issue per cause: a fingerprint already open is not filed again.
 func TestPlumberFilesTheCauseOnce(t *testing.T) {
 	plumb := `{"issue":true,"fingerprint":"openpr-422","title":"OpenPR fails when the branch already has a PR","body":"**Symptom** 2x HTTP 422"}`
 	r := withDecider(newRig(t, "auto-merge", "PLUMBER_JSON="+plumb))
@@ -6067,10 +5660,6 @@ func TestPlumberFilesTheCauseOnce(t *testing.T) {
 	}
 }
 
-// tuna-os/hive-lite's own code goes through the normal pipeline now
-// (2026-12-19); changes to its guardrails (proxy, sandbox, the publish and
-// workflow gates) must still wait for a person. A PR touching a guarded
-// path is never merged by hive-lite: it goes to the maintainer's queue.
 func TestGuardedPathWaitsForAPerson(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
@@ -6084,8 +5673,6 @@ func TestGuardedPathWaitsForAPerson(t *testing.T) {
 	}
 }
 
-// TestOpenPRAdoptsExisting: tuna-os/media-writer#264 failed 12 times with 422
-// "A pull request already exists" after a crashed run left its PR open.
 func TestOpenPRAdoptsExisting(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	ctx := context.Background()
@@ -6112,8 +5699,6 @@ func TestOpenPRAdoptsExisting(t *testing.T) {
 	}
 }
 
-// A PR open on our own branch but targeting another base: the POST still
-// answers 422 (the fake is told so), and the PR is adopted and retargeted.
 func TestOpenPRAdoptsOtherBase(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -6160,10 +5745,6 @@ func TestOpenPRAdoptsOtherBase(t *testing.T) {
 	}
 }
 
-// compass#558 (2026-12-19 02:11, 02:16): the decider ruled RUN of
-// actions-security.yml twice, and GitHub refused both dispatches ("failed
-// to parse workflow: Invalid dependency lockfile"). It never saw why. It is
-// told, and that a workflow GitHub cannot parse needs a DIRECT fix.
 func TestDeciderSeesWhyItsRunCouldNotStart(t *testing.T) {
 	n := rejectedNote(`decider: dispatch actions-security.yml: github: HTTP 422: {"message":"Invalid Argument - failed to parse workflow: Invalid dependency lockfile"}`)
 	if !strings.Contains(n, "failed to parse workflow") || !strings.Contains(n, "DIRECT") {
@@ -6171,11 +5752,6 @@ func TestDeciderSeesWhyItsRunCouldNotStart(t *testing.T) {
 	}
 }
 
-// tuna-os/hive-lite#1 (filed by hive-lite's own scan): the allowlist was a
-// plain prefix match on the raw path, and the proxy (a bare http.Server)
-// cleans nothing, so `/v1/messages/../../admin/keys` passed as
-// `/v1/messages` and reached the upstream with the daemon's real key.
-// A path that is not canonical is refused before the allowlist.
 func TestProxyRefusesPathTraversal(t *testing.T) {
 	hits := 0
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -6193,7 +5769,7 @@ func TestProxyRefusesPathTraversal(t *testing.T) {
 	defer revoke()
 	status := func(path string) int {
 		req, _ := http.NewRequest("POST", px.URL+path, strings.NewReader("{}"))
-		req.URL.Opaque = path // send the path exactly as written
+		req.URL.Opaque = path
 		req.Header.Set("Authorization", "Bearer "+tok)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -6222,11 +5798,6 @@ func TestProxyRefusesPathTraversal(t *testing.T) {
 	}
 }
 
-// 2026-12-19 02:54-03:17: four rulings (escape-hatch#299, hive#385,
-// gnome-extensions-store#42 twice) were rejected for calling a bot
-// account's comment (tuna-reef-hive[bot]'s triage) the maintainer's: the
-// Discussion labelled agent-signed and maintainer comments, but said
-// nothing about bot accounts. A bot's comment is labelled as one.
 func TestDiscussionMarksBotComments(t *testing.T) {
 	var s strings.Builder
 	c := Comment{ID: 4242, Body: "**Needs a decision.** Which option?", AuthorAssociation: "NONE"}
@@ -6252,8 +5823,6 @@ func TestNonMaintainerCommentMarkedAndHinted(t *testing.T) {
 	}
 }
 
-// A fix round that changes nothing parks for the decider at once, keeping
-// the worker's reason and the "(last feedback: ci)" marker.
 func TestFixNoChangeParksForDecider(t *testing.T) {
 	plog := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog))
@@ -6261,11 +5830,8 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 	r.tick(t)
 	pr := r.fk.onlyPR()
 	r.fk.checks[pr.Head.SHA] = "failure"
-	// the next worker run exits cleanly having changed nothing; a fallback
-	// agent must not be tried after it
 	r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = "1"
 	marker := filepath.Join(t.TempDir(), "second-ran")
-	// "second" has not run yet, so it is tried first; "fake" is the fallback
 	second := *r.a.cfg.Agents["fake"]
 	second.Name = "second"
 	r.a.cfg.Agents["second"] = &second
@@ -6276,7 +5842,7 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	r.tick(t) // fix round: no change
+	r.tick(t)
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("fallback worker ran after a no-change fix round")
 	}
@@ -6285,13 +5851,12 @@ func TestFixNoChangeParksForDecider(t *testing.T) {
 		t.Fatalf("worker's reason not kept: %+v", b)
 	}
 	r.clearBackoff(t)
-	r.tick(t) // parked for the decider on the first no-change, not re-dispatched
+	r.tick(t)
 	b = r.bead(t, 7)
 	p, _ := os.ReadFile(plog)
 	if b.Decisions != 1 || b.Direction == "" || !strings.Contains(string(p), "A or B?") || !strings.Contains(string(p), "(last feedback: ci)") {
 		t.Fatalf("decider not asked at once with the worker's reason: %+v", b)
 	}
-	// a new head clears a stale no-change
 	b.Stage, b.HeadSHA, b.DecideWhy = StPROpen, "old", ""
 	b.LastError = errNoChange.Error()
 	if err := r.a.store.Save(b); err != nil {
@@ -6409,9 +5974,6 @@ esac
 	}
 }
 
-// malformedWorker makes the fake worker leave a clean tree: it reports first,
-// and retry once its prompt holds the corrective section. The returned log
-// holds every worker prompt.
 func malformedWorker(t *testing.T, r *rig, first, retry string) (prompts func() []string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -6438,8 +6000,6 @@ esac
 	}
 }
 
-// A clean tree with a PR description, however it opens, is malformed. A reason
-// for making no change is not, even when it opens or ends like a PR body.
 func TestMalformedNoChangeSummary(t *testing.T) {
 	for _, tc := range []struct {
 		name, summary string
@@ -6532,8 +6092,6 @@ func TestMalformedNoChangeSummary(t *testing.T) {
 	}
 }
 
-// Issue #235: a fix round that answers a clean tree with "This PR …" gets the
-// one corrective retry, not a ruling; a second such answer escalates.
 func TestMalformedFixThisPRGetsOneRetry(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -6561,36 +6119,32 @@ func TestMalformedFixThisPRGetsOneRetry(t *testing.T) {
 	}
 }
 
-// The retry state is hive-lite's own: a blocked answer that quotes the
-// corrective prompt's phrase still reaches the decider.
 func TestMalformedNoChangeEchoReachesDecider(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	prompts := malformedWorker(t, r, "## Adds a thing",
 		"My earlier malformed no-change report was wrong. The work is blocked: the render lab cannot run here.")
-	r.tick(t) // malformed
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // the retry: blocked, quoting the phrase
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // the decider rules on the blocker
+	r.tick(t)
 	if b := r.bead(t, 7); b.Decisions != 1 || b.Direction == "" {
 		t.Fatalf("blocked report did not reach the decider: %+v", b)
 	}
 	if n := len(prompts()); n != 2 {
 		t.Fatalf("%d worker runs before the ruling, want 2", n)
 	}
-	r.tick(t) // the worker acts on the ruling, a fresh start
+	r.tick(t)
 	if p := prompts(); len(p) != 3 || strings.Contains(p[2], "## Required correction") {
 		t.Fatalf("after the ruling the worker was treated as malformed (%d runs)", len(p))
 	}
 }
 
-// A worker that never stops returning PR descriptions gets exactly one
-// corrective retry, even when its tries are already used up.
 func TestMalformedNoChangeRetryIsBounded(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		retries int // tries used before the first malformed report
+		retries int
 	}{{"first try", 0}, {"at the retry cap", 2}} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := withDecider(newRig(t, "auto-merge"))
@@ -6622,8 +6176,6 @@ func TestMalformedNoChangeRetryIsBounded(t *testing.T) {
 	}
 }
 
-// Every counted outcome of a corrective retry leaves the "retry owed" state,
-// so no failure can repeat the run past max_retries.
 func TestMalformedNoChangeStateMovesOn(t *testing.T) {
 	malformed := fmt.Errorf("%w; %w", errNoChange, errMalformedNoChange)
 	r := withDecider(newRig(t, "auto-merge"))
@@ -6650,8 +6202,6 @@ func TestMalformedNoChangeStateMovesOn(t *testing.T) {
 	}
 }
 
-// A merge refused over a required check gets a CI fix round; a malformed
-// report from that round gets the corrective retry, not a ruling.
 func TestMalformedNoChangeAfterRefusedMergeGetsOneRetry(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.required = []string{"test"}
@@ -6681,13 +6231,12 @@ func TestMalformedNoChangeAfterRefusedMergeGetsOneRetry(t *testing.T) {
 	}
 }
 
-// a successful fix push clears an earlier no-change from the bead
 func TestFixPushClearsNoChange(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	pr := r.fk.onlyPR()
-	r.fk.syncHeads(t, r.remote, "failure") // pr.Head.SHA == b.HeadSHA, so only publish can clear it
+	r.fk.syncHeads(t, r.remote, "failure")
 	b := r.bead(t, 7)
 	b.BackoffUntil, b.CIHandledSHA, b.LastError = 0, "none", errNoChange.Error()
 	if err := r.a.store.Save(b); err != nil {
@@ -6699,9 +6248,6 @@ func TestFixPushClearsNoChange(t *testing.T) {
 	}
 }
 
-// Issue #8: a WAIT_UNTIL ruling parks an item until a future date without
-// escalating or putting it on the maintainer's board, uses no ruling, ignores
-// the stall sweep, and returns to the decider with its note after the date.
 func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	until := time.Now().UTC().Add(maxWait + 10*time.Minute).Truncate(time.Second).Format(time.RFC3339)
@@ -6712,14 +6258,14 @@ func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 	r.a.cfg.Governor.QueueProject = "Queue"
 	r.fk.issues[7] = &Issue{Number: 7, Title: "comparison window", Body: "x", Labels: []Label{{"hive/actionable"}}}
 
-	r.tick(t) // worker: no change
+	r.tick(t)
 	b := r.bead(t, 7)
-	b.Decisions = r.a.cfg.Governor.MaxDecisions - 1 // one ruling left: WAIT_UNTIL must not spend it
+	b.Decisions = r.a.cfg.Governor.MaxDecisions - 1
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
 	r.clearBackoff(t)
-	r.tick(t) // decider: WAIT_UNTIL
+	r.tick(t)
 
 	b = r.bead(t, 7)
 	if b.Stage != StWaiting || b.Escalated || b.WaitUntil == 0 || b.WaitThen != note || b.Decisions != r.a.cfg.Governor.MaxDecisions-1 {
@@ -6735,8 +6281,6 @@ func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 		t.Fatalf("WAIT_UNTIL comment missing wait details:\n%s", comments(r, 7))
 	}
 
-	// Even past stallAfter (7 days in stage), before the date nothing dispatches it
-	// and neither the stall sweep, Pipeline, nor Plumber marks it stuck/parked.
 	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*24*time.Hour).Unix(), b.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -6766,7 +6310,6 @@ func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 		t.Fatalf("waiting bead appeared in plumber digest:\n%s", d)
 	}
 
-	// After the date arrives, the decider gets it with the note.
 	if _, err := r.a.store.db.Exec(`UPDATE beads SET wait_until = ? WHERE id = ?`, time.Now().Add(-time.Minute).Unix(), b.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -6866,22 +6409,20 @@ func TestWaitUntilRefusesInvalidOrOver30Days(t *testing.T) {
 		}
 	}
 
-	// End-to-end rig test: a date more than 30 days out is refused by the governor/decider loop.
 	log := filepath.Join(t.TempDir(), "prompts")
 	far := now.Add(31 * 24 * time.Hour).Format(time.RFC3339)
 	badWait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"check metrics","rationale":"Wait 31 days.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, far)
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, "DECISION_JSON="+badWait))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Wait 31 days", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: refused WAIT_UNTIL > 30 days
+	r.tick(t)
 
 	b := r.bead(t, 7)
 	if b.Stage == StWaiting || b.WaitUntil != 0 || !strings.Contains(b.LastError, "wait refused:") || !strings.Contains(b.LastError, "30 days") || b.Decisions != 0 {
 		t.Fatalf("date >30 days out was not refused cleanly: %+v", b)
 	}
 
-	// Next attempt sees why it was refused and succeeds with a 7-day date.
 	okDate := time.Now().UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339)
 	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"check metrics","rationale":"Wait 7 days.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, okDate)
 	r.clearBackoff(t)
@@ -6902,9 +6443,9 @@ func TestWaitUntilWithOpenPRAndMigration(t *testing.T) {
 	wait := fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":%q,"rationale":"Soak PR for 7 days.","evidence":[{"kind":"file","ref":"README.md","claim":"the repository file"}]}`, until, note)
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log, "DECISION_JSON="+wait))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Canary PR", Body: "please", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker opens PR
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "pending")
-	r.tick(t) // CI pending -> 030-pr-open
+	r.tick(t)
 	b := r.bead(t, 7)
 	if b.Stage != StPROpen || b.PR == 0 {
 		t.Fatalf("want open PR waiting on CI: %+v", b)
@@ -6912,12 +6453,11 @@ func TestWaitUntilWithOpenPRAndMigration(t *testing.T) {
 	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-7*time.Hour).Unix(), b.ID); err != nil {
 		t.Fatal(err)
 	}
-	r.tick(t) // stall sweep -> decider -> WAIT_UNTIL
+	r.tick(t)
 	if b = r.bead(t, 7); b.Stage != StWaiting || b.Escalated || b.Decisions != 0 {
 		t.Fatalf("open PR not parked in waiting: %+v", b)
 	}
 
-	// Even with green CI and >6h in stage, nothing reviews, merges, or sweeps it before the date.
 	r.fk.syncHeads(t, r.remote, "success")
 	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-8*time.Hour).Unix(), b.ID); err != nil {
 		t.Fatal(err)
@@ -6929,7 +6469,6 @@ func TestWaitUntilWithOpenPRAndMigration(t *testing.T) {
 		t.Fatalf("PR moved before wait date: runs %d->%d merged=%v", len(runsBefore), len(runsAfter), r.fk.onlyPR().Merged)
 	}
 
-	// After the date, the decider wakes up with the note and merges the green PR.
 	if _, err := r.a.store.db.Exec(`UPDATE beads SET wait_until = ? WHERE id = ?`, time.Now().Add(-time.Minute).Unix(), b.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -6939,7 +6478,6 @@ func TestWaitUntilWithOpenPRAndMigration(t *testing.T) {
 		t.Fatalf("PR did not merge after wait ended: %+v merged=%v", b, r.fk.onlyPR().Merged)
 	}
 
-	// Migration from the schema just prior to WAIT_UNTIL (has runs_used, lacks wait_until and 046-waiting).
 	path := filepath.Join(t.TempDir(), "prev.db")
 	prev := strings.ReplaceAll(schema, ", '046-waiting'", "")
 	i := strings.Index(prev, "    runs_used INTEGER NOT NULL DEFAULT 0,")
@@ -6971,18 +6509,16 @@ func TestWaitUntilWithOpenPRAndMigration(t *testing.T) {
 	}
 }
 
-// A worker that has nothing left to do (already merged) after a DIRECT ruling
-// must go to a person, not loop through the remaining rulings.
 func TestNoChangeAfterRulingEscalates(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "WORKER_NOCHANGE_ALWAYS=1"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: DIRECT
+	r.tick(t)
 	if b := r.bead(t, 7); b.Decisions != 1 || b.Stage != StActionable {
 		t.Fatalf("after ruling: %+v", b)
 	}
-	r.tick(t) // worker: no change again
+	r.tick(t)
 	r.clearBackoff(t)
 	r.tick(t)
 	b := r.bead(t, 7)
@@ -6991,21 +6527,19 @@ func TestNoChangeAfterRulingEscalates(t *testing.T) {
 	}
 }
 
-// A DIRECT on the last allowed ruling must not leave MaxRetries blind reruns,
-// and a human retry must not carry the stale ruling.
 func TestNoChangeAfterLastRulingEscalates(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "WORKER_NOCHANGE_ALWAYS=1"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: DIRECT
+	r.tick(t)
 	b := r.bead(t, 7)
 	if b.Direction == "" {
 		t.Fatalf("no direction: %+v", b)
 	}
 	b.Decisions = r.a.cfg.Governor.MaxDecisions
 	r.a.store.Save(b)
-	r.tick(t) // worker: no change again
+	r.tick(t)
 	r.clearBackoff(t)
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated {
@@ -7013,16 +6547,12 @@ func TestNoChangeAfterLastRulingEscalates(t *testing.T) {
 	}
 }
 
-// Triage must state the ref format the evidence check enforces.
 func TestTriageRulesStateRefFormat(t *testing.T) {
 	if !strings.Contains(triageRules, `"#123" or "owner/repo#123"`) {
 		t.Error("triage rules do not state the pr/issue ref format")
 	}
 }
 
-// An issue a maintainer filed is their direction, however short: triage is
-// told to research it and find the plausible good idea, not send it back
-// (compass#564, "switch gui framework from iced to rune", title only).
 func TestTriageResearchesMaintainerIssues(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := newRig(t, "auto-merge", "PROMPT_LOG="+log,
@@ -7040,10 +6570,6 @@ func TestTriageResearchesMaintainerIssues(t *testing.T) {
 	}
 }
 
-// GitHub keeps calling a PR dirty (stale mergeability, or work that already
-// landed) although the base is already merged into its head. The conflict
-// round finds nothing to merge; those rounds must count toward max_retries and
-// then park the bead instead of cycling forever (hive-lite#34).
 func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.required = []string{"Lint"}
@@ -7057,7 +6583,7 @@ func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
 	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
 		r.tick(t)
 	}
-	r.fk.syncHeads(t, r.remote, "") // base is in the head now; GitHub still says dirty, no checks
+	r.fk.syncHeads(t, r.remote, "")
 	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+6; i++ {
 		r.clearBackoff(t)
 		r.tick(t)
@@ -7074,9 +6600,6 @@ func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
-// The merge gate is refused as conflicting, yet the base is already in the
-// head: each round resets nothing and the rounds count until the bead parks
-// (hive-lite#34, merge-gate path).
 func TestMergeGateAlreadyMergedConflictIsBounded(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
@@ -7086,7 +6609,7 @@ func TestMergeGateAlreadyMergedConflictIsBounded(t *testing.T) {
 	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
 		r.tick(t)
 	}
-	r.fk.syncHeads(t, r.remote, "success") // base is merged in; CI green; GitHub still refuses
+	r.fk.syncHeads(t, r.remote, "success")
 	mergesBefore := r.fk.merges
 	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
 		r.clearBackoff(t)
@@ -7104,18 +6627,14 @@ func TestMergeGateAlreadyMergedConflictIsBounded(t *testing.T) {
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
-// GitHub refused the merge for a reason the next tick cannot change (a
-// ruleset counting an older failed run of a required check): the merge
-// waits mergeRetryWait before it asks again. installer#442 was refused 202
-// times on 2026-12-19, every ~45 s, because the merge gate ignored the wait.
 func TestRefusedMergeWaitsBeforeRetrying(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.ruleset = `Required status check \"Recipe compliance\" is failing.`
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // review
-	r.tick(t) // merge gate: refused
+	r.tick(t)
+	r.tick(t)
 	for i := 0; i < 4; i++ {
 		r.tick(t)
 	}
@@ -7130,9 +6649,6 @@ func TestRefusedMergeWaitsBeforeRetrying(t *testing.T) {
 	}
 }
 
-// A role named in roles.in_order tries its agents in the order listed,
-// skipping cooling ones, instead of spreading least recently used first
-// (James 2026-12-19: claude-b falls back to Gemini, then Muse).
 func TestAgentOrderInOrderRole(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Agents = map[string]*Agent{
@@ -7160,10 +6676,9 @@ func TestDeciderFilesCrossRepoFollowUps(t *testing.T) {
 	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
 	other := r.fk.addRepo("o/other")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Split work", Body: "needs o/other", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
 
-	// Unmanaged repo must be refused without creating anything.
 	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Move to unmanaged.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"follow_ups":[{"repo":"o/unmanaged","title":"Bad","body":"nope","actionable":true}]}`
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage == StClosed || !strings.Contains(b.LastError, "o/unmanaged") {
@@ -7174,7 +6689,6 @@ func TestDeciderFilesCrossRepoFollowUps(t *testing.T) {
 	}
 	r.clearBackoff(t)
 
-	// Evidence check must not be weakened even with follow_ups.
 	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"No evidence.","follow_ups":[{"repo":"o/other","title":"Part A","body":"Do A","actionable":true}]}`
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage == StClosed || !strings.Contains(b.LastError, "no evidence") {
@@ -7185,7 +6699,6 @@ func TestDeciderFilesCrossRepoFollowUps(t *testing.T) {
 	}
 	r.clearBackoff(t)
 
-	// Cap of 10 follow-up issues per ruling must be enforced.
 	var eleven []FollowUp
 	for i := 0; i < 11; i++ {
 		eleven = append(eleven, FollowUp{Repo: "o/other", Title: fmt.Sprintf("Item %d", i), Body: "body"})
@@ -7196,7 +6709,6 @@ func TestDeciderFilesCrossRepoFollowUps(t *testing.T) {
 		t.Fatalf("11 follow-ups were not refused: err=%v issues=%d", err, len(other.issues))
 	}
 
-	// Managed repo (2 issues: one actionable, one for a person) files once and links both ways.
 	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Work moved to o/other.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"follow_ups":[{"repo":"o/other","title":"Part A","body":"Do A","actionable":true},{"repo":"o/other","title":"Part B","body":"Do B","actionable":false}]}`
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StClosed {
@@ -7237,7 +6749,6 @@ func TestDeciderFilesCrossRepoFollowUps(t *testing.T) {
 		}
 	}
 
-	// Retry (even with an empty follow_ups cache) creates no duplicates thanks to the marker on the forge.
 	if _, err := r.a.store.db.Exec(`DELETE FROM follow_ups`); err != nil {
 		t.Fatal(err)
 	}
@@ -7260,7 +6771,6 @@ func TestDeciderFilesCrossRepoFollowUps(t *testing.T) {
 }
 
 func TestDeciderFollowUpsWithKeepOpenAndEscalate(t *testing.T) {
-	// MERGE with keep_issue_open: true keeps the PR referencing the source issue ("Refs #7") and files in peer repo.
 	r := withDecider(newRig(t, "auto-merge"))
 	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
 	other := r.fk.addRepo("o/other")
@@ -7282,16 +6792,15 @@ func TestDeciderFollowUpsWithKeepOpenAndEscalate(t *testing.T) {
 		t.Fatalf("want 1 follow-up in o/other, got %d", len(other.issues))
 	}
 
-	// ESCALATE with follow_ups still puts the source issue in the maintainer's queue.
 	r2 := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
 		`DECISION_JSON={"decision":"ESCALATE","rationale":"Needs maintainer sign-off.","follow_ups":[{"repo":"o/other","title":"Follow-on","body":"Do after","actionable":false}]}`))
 	r2.a.cfg.Forge.PeerRepos = []string{"o/other"}
 	r2.a.cfg.Governor.Maintainer = "hanthor"
 	other2 := r2.fk.addRepo("o/other")
 	r2.fk.issues[8] = &Issue{Number: 8, Title: "Cross-repo", Body: "body", Labels: []Label{{"hive/actionable"}}}
-	r2.tick(t) // worker: no change
+	r2.tick(t)
 	r2.clearBackoff(t)
-	r2.tick(t) // decider: ESCALATE + follow_up
+	r2.tick(t)
 	b2 := r2.bead(t, 8)
 	if b2.Stage != StNeedsHuman || !b2.Escalated || !hasLabel(r2.fk.issues[8].Labels, r2.a.cfg.Labels.NeedsHuman) {
 		t.Fatalf("maintainer queue bypassed: %+v", b2)
@@ -7439,8 +6948,6 @@ func TestAgentMaxParallelTryAcquireSkipsBusyAgent(t *testing.T) {
 	releaseFree()
 }
 
-// Eight reviews waited for the one kiro seat, each holding a governor slot,
-// while other reviewers were free (2026-12-23).
 func TestAgentOrderPutsFullAgentsLast(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	seat := &Agent{Name: "seat", MaxParallel: 1}
@@ -7471,11 +6978,10 @@ func TestAgentOrderPutsFullAgentsLast(t *testing.T) {
 	}
 }
 
-// The author reviews its own PR only when every other reviewer failed.
 func TestAuthorReviewsLast(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // the worker opens the PR
+	r.tick(t)
 	b := r.bead(t, 7)
 	r.fk.syncHeads(t, r.remote, "success")
 	fake := r.a.cfg.Agents["fake"]
@@ -7524,8 +7030,6 @@ func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
 	}
 }
 
-// At MaxRetries tries, only the reviewer's own failure count parks the item:
-// a restart, usage limit or merge-gate note in LastError must not.
 func TestReviewParkOnlyOnRepeatedReviewFailures(t *testing.T) {
 	for _, tc := range []struct {
 		lastErr string
@@ -7555,8 +7059,6 @@ func TestReviewParkOnlyOnRepeatedReviewFailures(t *testing.T) {
 	}
 }
 
-// A worker that says it made no change (with a reason) is not followed by the
-// fallback agents on the same checkout: the decider rules on the reason.
 func TestNoChangeDoesNotBurnFallbackWorkers(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log))
@@ -7570,9 +7072,6 @@ func TestNoChangeDoesNotBurnFallbackWorkers(t *testing.T) {
 	}
 }
 
-// A follow-up for a repo with issues turned off is filed in the source repo,
-// saying where it belongs, and the ruling goes through. brussels#287's ruling
-// failed every tick on tuna-os/athens's 410 on 2026-12-19.
 func TestFollowUpForRepoWithIssuesOffIsFiledInSource(t *testing.T) {
 	testFollowUpUnavailableTarget(t, func(f *fakeGH) { f.issuesOff = true })
 }
@@ -7586,7 +7085,7 @@ func testFollowUpUnavailableTarget(t *testing.T, set func(*fakeGH)) {
 	r.a.cfg.Forge.PeerRepos = []string{"o/other"}
 	set(r.fk.addRepo("o/other"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Split work", Body: "needs o/other", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
 	r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Rest belongs in o/other.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the file"}],"follow_ups":[{"repo":"o/other","title":"Part A","body":"Do A","actionable":true}]}`
 	r.tick(t)
@@ -7606,9 +7105,6 @@ func testFollowUpUnavailableTarget(t *testing.T, set func(*fakeGH)) {
 	}
 }
 
-// A bead parked because the base is already merged in must not get a fresh
-// round budget from a decider MERGE ruling that GitHub still refuses as
-// conflicting: it goes to a person (hive-lite#34, decider path).
 func TestDeciderMergeAlreadyMergedConflictEscalates(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -7617,7 +7113,7 @@ func TestDeciderMergeAlreadyMergedConflictEscalates(t *testing.T) {
 	pr := r.fk.onlyPR()
 	r.fk.conflict = true
 	b := r.bead(t, 7)
-	b.LastError = errBaseMerged + " (3 rounds at abc)" // as park leaves it
+	b.LastError = errBaseMerged + " (3 rounds at abc)"
 	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
 		t.Fatal(err)
 	}
@@ -7626,8 +7122,6 @@ func TestDeciderMergeAlreadyMergedConflictEscalates(t *testing.T) {
 	}
 }
 
-// With the decider on, the merge gate hands a base-merged conflict loop to the
-// decider instead of paging a person (hive-lite#34).
 func TestMergeGateAlreadyMergedConflictParksForDecider(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	pr := approvedPR(t, r)
@@ -7654,8 +7148,6 @@ func TestMergeGateAlreadyMergedConflictParksForDecider(t *testing.T) {
 	t.Fatalf("never parked: %+v", r.bead(t, 7))
 }
 
-// A MERGE ruling that returns early (CI pending) must not give a base-merged
-// bead a fresh round budget.
 func TestDeciderMergePendingKeepsBaseMergedRounds(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -7672,8 +7164,6 @@ func TestDeciderMergePendingKeepsBaseMergedRounds(t *testing.T) {
 	}
 }
 
-// With the decider on, a merged PR whose issue is still open goes to the
-// decider before any worker starts on the already-merged repo.
 func TestMergedOpenIssueGoesToDeciderFirst(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_PARTIAL=1"))
 	defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
@@ -7698,9 +7188,6 @@ func TestMergedOpenIssueGoesToDeciderFirst(t *testing.T) {
 	}
 }
 
-// Whatever the bead carries into a merged-open state (an earlier DIRECT
-// ruling, or an exhausted ruling budget), it goes to the decider or a person,
-// never to a blind next-part worker.
 func TestMergedOpenIssueNeverBlindlyDispatchesWorker(t *testing.T) {
 	for _, name := range []string{"after-direct", "budget-exhausted"} {
 		t.Run(name, func(t *testing.T) {
@@ -7719,7 +7206,7 @@ func TestMergedOpenIssueNeverBlindlyDispatchesWorker(t *testing.T) {
 				b.Direction = "do the rest"
 			} else {
 				b.Decisions = r.a.cfg.Governor.MaxDecisions
-				b.MergedOpenRounds = maxMergedOpenRounds // fresh budgets already used up
+				b.MergedOpenRounds = maxMergedOpenRounds
 			}
 			r.a.store.Save(b)
 			for i := 0; i < 2; i++ {
@@ -7740,9 +7227,6 @@ func TestMergedOpenIssueNeverBlindlyDispatchesWorker(t *testing.T) {
 	}
 }
 
-// A decider MERGE on a PR touching a guarded path is the owner's call: one
-// ruling parks it for them, instead of the same refused MERGE until
-// MaxDecisions runs out.
 func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`))
 	r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
@@ -7755,7 +7239,6 @@ func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	if err == nil || pr.Merged || !errors.Is(err, errGuarded) {
 		t.Fatalf("want a guarded refusal, got %v (merged %v)", err, pr.Merged)
 	}
-	// through dispatch: the first refusal parks it for good
 	b.Stage, b.DecideWhy, b.Decisions = StNeedsHuman, "needs a ruling", 0
 	r.a.store.Save(b)
 	pr.CreatedAt = time.Now().Add(-time.Hour)
@@ -7764,7 +7247,7 @@ func TestDeciderMergeOnGuardedPathEscalatesAtOnce(t *testing.T) {
 	if pr.Merged || b.Stage != StNeedsHuman || b.DecideWhy != "" || b.Decisions > 1 {
 		t.Fatalf("not escalated at once: %+v", b)
 	}
-	ownerQueued(t, r, 7) // the owner's merge, not an operator's (hive-lite#85)
+	ownerQueued(t, r, 7)
 }
 
 func TestDeciderToldRunCap(t *testing.T) {
@@ -7778,7 +7261,6 @@ func TestDeciderToldRunCap(t *testing.T) {
 		os.Remove(log)
 		b := r.bead(t, 7)
 		b.RunsUsed = used
-		// The ruling (or its refusal) does not matter here: only the prompt does.
 		_, _ = r.a.roles.Decide(context.Background(), b, r.fk.issues[7], &pr.PRState)
 		raw, _ := os.ReadFile(log)
 		for _, p := range strings.Split(string(raw), "=====") {
@@ -7807,15 +7289,12 @@ func TestRejectedNoteMergeRefused(t *testing.T) {
 	}
 }
 
-// CI that tests a PR merged into its base fails every check on a conflicting
-// PR. The PR gets a conflict round, not a CI fix round: tunaOS#5872 had three
-// CI fix rounds (one hit the 30 min timeout) on 2026-12-19.
 func TestConflictedPRWithFailedChecksGetsConflictRound(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.required = []string{"Lint"}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
-	r.fk.syncHeads(t, r.remote, "failure") // every check failed: "does not merge cleanly"
+	r.fk.syncHeads(t, r.remote, "failure")
 	pr := r.fk.onlyPR()
 	oldHead := pr.Head.SHA
 	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
@@ -7828,8 +7307,6 @@ func TestConflictedPRWithFailedChecksGetsConflictRound(t *testing.T) {
 	}
 }
 
-// Rulings used before the merge do not count against the merged-and-open
-// question: it gets a fresh budget and reaches the decider, not a person.
 func TestMergedOpenGetsFreshRulingBudget(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_PARTIAL=1"))
 	defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
@@ -7857,8 +7334,6 @@ func TestMergedOpenGetsFreshRulingBudget(t *testing.T) {
 	}
 }
 
-// merge, still open, rule cannot repeat forever: after maxMergedOpenRounds
-// fresh budgets, a spent budget goes to a person.
 func TestMergedOpenFreshBudgetIsBounded(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_PARTIAL=1"))
 	defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
@@ -7886,9 +7361,6 @@ func TestMergedOpenFreshBudgetIsBounded(t *testing.T) {
 	}
 }
 
-// Removing the needs-human label also resets the phase count: a multi-part
-// issue a person sent on must not escalate at every later merge
-// (tuna-desktop#1548 and #596, 2026-12-22).
 func TestRetrySignalResetsMergedOpenRounds(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -7905,9 +7377,6 @@ func TestRetrySignalResetsMergedOpenRounds(t *testing.T) {
 	}
 }
 
-// The commit list in a prompt is bounded like the diff: tuna-os/hive#183's
-// decider prompt listed every commit between main and the PR's base (v4) and
-// reached 1,090,033 bytes, over the 1 MiB bound (2026-12-19).
 func TestCommitLogIsBounded(t *testing.T) {
 	var b strings.Builder
 	for i := 0; i < 20000; i++ {
@@ -7925,15 +7394,12 @@ func TestCommitLogIsBounded(t *testing.T) {
 	}
 }
 
-// tuna-os/hive#395 targets v4, not the default branch: the decider's diff and
-// commit list must cover only the PR's own commits.
 func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	pr := r.fk.onlyPR()
-	// v4 is the PR's current head; the PR then gains one commit of its own
 	dir := filepath.Join(t.TempDir(), "other")
 	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", pr.Head.Ref, r.remote, dir)
 	sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/v4")
@@ -7958,14 +7424,11 @@ func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
 		t.Fatalf("decider prompt lacks the PR's own change against its base:\n%s", dec)
 	}
 	commits := dec[strings.Index(dec, "## Commits"):strings.Index(dec, "## Diff")]
-	if n := strings.Count(commits, "\n") - 4; n != 1 { // heading, two fences, blank
+	if n := strings.Count(commits, "\n") - 4; n != 1 {
 		t.Fatalf("commit list covers %d commits, want only the PR's own:\n%s", n, commits)
 	}
 }
 
-// A base that keeps moving makes every merge attempt conflict again. The merge
-// gate zeroes Retries for an approved PR, so only a separate conflict-round
-// counter bounds the loop (hive-lite#87).
 func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
@@ -7976,7 +7439,7 @@ func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
 		r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
 		for j := 0; j < 6 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == head; j++ {
 			r.clearBackoff(t)
-			r.tick(t) // merge gate: conflict -> conflict round pushes a new head
+			r.tick(t)
 			if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
 				if !strings.Contains(b.LastError+b.DecideWhy, fmt.Sprintf("%d conflict rounds", max)) {
 					t.Fatalf("park reason lacks the round count: %+v", b)
@@ -7992,14 +7455,11 @@ func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
 			}
 		}
 		r.fk.syncHeads(t, r.remote, "success")
-		r.tick(t) // review of the new head
+		r.tick(t)
 	}
 	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
-// No ruling can clear the conflict-round cap: only a merge or a person does.
-// So a PR at the cap goes straight to a person instead of spending every
-// ruling on the same state first (hive-lite#277).
 func TestConflictCapSkipsTheDecider(t *testing.T) {
 	for name, ruling := range map[string]string{
 		"MERGE":  `DECISION_JSON={"decision":"MERGE","rationale":"The change is sound.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`,
@@ -8020,7 +7480,7 @@ func TestConflictCapSkipsTheDecider(t *testing.T) {
 				}
 				if !r.bead(t, 7).Escalated {
 					r.fk.syncHeads(t, r.remote, "success")
-					r.tick(t) // review of the new head
+					r.tick(t)
 				}
 			}
 			check := func() {
@@ -8039,13 +7499,12 @@ func TestConflictCapSkipsTheDecider(t *testing.T) {
 				}
 			}
 			check()
-			for i := 0; i < 3; i++ { // it stays with the person
+			for i := 0; i < 3; i++ {
 				r.clearBackoff(t)
 				r.tick(t)
 			}
 			check()
 
-			// The label comes off: a fresh round budget, not a ruling.
 			r.fk.mu.Lock()
 			r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
 			r.fk.mu.Unlock()
@@ -8058,9 +7517,6 @@ func TestConflictCapSkipsTheDecider(t *testing.T) {
 	}
 }
 
-// A worker that cannot resolve the conflict pushes nothing: the head stays
-// approved and green, so the merge gate zeroes Retries and asks for the same
-// round again. Failed rounds must count too (hive-lite#87).
 func TestFailedConflictRoundsAreBounded(t *testing.T) {
 	r := newRig(t, "auto-merge", "CONFLICT_UNRESOLVED=1")
 	pr := approvedPR(t, r)
@@ -8091,14 +7547,11 @@ func TestFailedConflictRoundsAreBounded(t *testing.T) {
 	t.Fatalf("failed conflict rounds never parked: %+v", r.bead(t, 7))
 }
 
-// A conflict worker that changes nothing says why. The decider rules on that
-// after the one round; the worker is not sent again at the same head
-// (hive-lite#293: 21 dispatches for one PR in six hours).
 func TestConflictNoChangeParksForDecider(t *testing.T) {
 	const escalate = `DECISION_JSON={"decision":"ESCALATE","who":"operator","rationale":"A person must pick a side."}`
 	for name, tc := range map[string]struct {
 		approved bool
-		script   string // what the conflict worker does before it reports
+		script   string
 	}{
 		"approved, merge left untouched":  {true, ""},
 		"no checks, merge left untouched": {false, ""},
@@ -8152,8 +7605,6 @@ func TestConflictNoChangeParksForDecider(t *testing.T) {
 	}
 }
 
-// A malformed report from a conflict round still gets its one corrective retry
-// before anything else, and spends no ruling.
 func TestMalformedConflictNoChangeGetsOneRetry(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	approvedPR(t, r)
@@ -8173,8 +7624,6 @@ func TestMalformedConflictNoChangeGetsOneRetry(t *testing.T) {
 	}
 }
 
-// The last conflict round of the budget goes to a person even when it changed
-// nothing: no ruling clears the cap. The worker's reason goes along.
 func TestConflictNoChangeAtTheCapSkipsTheDecider(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	approvedPR(t, r)
@@ -8202,8 +7651,6 @@ func TestConflictNoChangeAtTheCapSkipsTheDecider(t *testing.T) {
 	}
 }
 
-// A worker that tried and left markers did change something: that is a failed
-// round, which is retried, not a no-change report for the decider.
 func TestPartlyResolvedConflictIsRetried(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	approvedPR(t, r)
@@ -8219,7 +7666,6 @@ func TestPartlyResolvedConflictIsRetried(t *testing.T) {
 	}
 }
 
-// conflictWorker replaces the worker by one that runs script and reports summary.
 func conflictWorker(t *testing.T, r *rig, script, summary string) {
 	t.Helper()
 	w := *r.a.cfg.Agents["fake"]
@@ -8228,9 +7674,6 @@ func conflictWorker(t *testing.T, r *rig, script, summary string) {
 	r.a.cfg.Roles.Worker = []string{"conflict"}
 }
 
-// A conflict round is hive-lite's own upkeep for a moving base and has its own
-// budget: on a PR nobody approved yet it must not use up a round that answers
-// the reviewer (hive-lite#238). PR #192 was parked after two review rounds.
 func TestConflictRoundsSpendNoFixRounds(t *testing.T) {
 	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"still wrong"}`)
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -8238,7 +7681,6 @@ func TestConflictRoundsSpendNoFixRounds(t *testing.T) {
 	pr := r.fk.onlyPR()
 	max := r.a.cfg.Governor.MaxRetries
 	remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
-	// round ticks until one round of the given kind pushed, then checks both budgets
 	round := func(kind string, retries, conflicts int) {
 		t.Helper()
 		head := remoteHead()
@@ -8263,13 +7705,11 @@ func TestConflictRoundsSpendNoFixRounds(t *testing.T) {
 		r.fk.conflict = false
 		r.fk.syncHeads(t, r.remote, "success")
 		round("review", i, i-1)
-		// main moves: GitHub calls the new head dirty and runs no checks on it
 		r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
 		r.fk.conflict = true
 		r.fk.syncHeads(t, r.remote, "")
 		round("conflict", i, i)
 	}
-	// the last fix is still reviewed; only then are the fix rounds used up
 	r.fk.conflict = false
 	r.fk.syncHeads(t, r.remote, "success")
 	for i := 0; i < 4 && !r.bead(t, 7).Escalated; i++ {
@@ -8282,8 +7722,6 @@ func TestConflictRoundsSpendNoFixRounds(t *testing.T) {
 	}
 }
 
-// Conflict rounds that ran and failed on a PR nobody approved spend no fix
-// round either, and still run out (hive-lite#238).
 func TestFailedConflictRoundsSpendNoFixRounds(t *testing.T) {
 	r := newRig(t, "auto-merge", "CONFLICT_UNRESOLVED=1")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -8299,7 +7737,6 @@ func TestFailedConflictRoundsSpendNoFixRounds(t *testing.T) {
 		if b.Retries != 0 || b.ConflictRounds != i || b.Escalated {
 			t.Fatalf("after failed conflict round %d: %+v", i, b)
 		}
-		// 1, 2, 4 … minutes, as for any failed round
 		if wait := time.Until(time.Unix(b.BackoffUntil, 0)); wait > time.Minute<<(i-1) || wait < time.Minute<<(i-1)-30*time.Second {
 			t.Fatalf("backoff after failed conflict round %d is %s", i, wait)
 		}
@@ -8311,9 +7748,6 @@ func TestFailedConflictRoundsSpendNoFixRounds(t *testing.T) {
 	}
 }
 
-// A conflict round an outage stopped, or that found the base already merged in,
-// is in Retries, not in ConflictRounds. Used-up fix rounds do not stop a
-// conflict round, but Retries still bounds it (hive-lite#238).
 func TestConflictRoundsStayBoundedByRetries(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -8333,17 +7767,13 @@ func TestConflictRoundsStayBoundedByRetries(t *testing.T) {
 	}
 }
 
-// overtaken runs one cycle of a PR that keeps up with a busy base: main moves,
-// GitHub calls the PR dirty, a conflict round pushes a merge of main, and
-// GitHub then reports that head with the given mergeable_state. It returns
-// false when no round was pushed.
 func overtaken(t *testing.T, r *rig, pr *fakePR, i int, state string) bool {
 	t.Helper()
 	remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
 	head := remoteHead()
 	tip := r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
 	r.fk.conflict = true
-	r.fk.syncHeads(t, r.remote, "") // a dirty PR gets no checks
+	r.fk.syncHeads(t, r.remote, "")
 	for j := 0; j < 6 && remoteHead() == head; j++ {
 		r.clearBackoff(t)
 		r.tick(t)
@@ -8359,15 +7789,12 @@ func overtaken(t *testing.T, r *rig, pr *fakePR, i int, state string) bool {
 	}
 	r.fk.conflict = false
 	pr.MergeableState = state
-	r.fk.syncHeads(t, r.remote, "") // CI has not reported yet
+	r.fk.syncHeads(t, r.remote, "")
 	r.clearBackoff(t)
 	r.tick(t)
 	return true
 }
 
-// A conflict round that made the PR mergeable did its job. When main then moves
-// on and conflicts again, that is not a round that failed to converge, so it
-// does not count toward the cap (hive-lite#313).
 func TestOvertakenConflictRoundsDoNotReachTheCap(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
@@ -8381,8 +7808,6 @@ func TestOvertakenConflictRoundsDoNotReachTheCap(t *testing.T) {
 	}
 }
 
-// Rounds that main keeps overtaking still end: their total, which only a merge
-// or a person resets, has a hard limit. The label coming off starts it afresh.
 func TestOvertakenConflictRoundsHaveAHardLimit(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	pr := approvedPR(t, r)
@@ -8411,8 +7836,6 @@ func TestOvertakenConflictRoundsHaveAHardLimit(t *testing.T) {
 	}
 }
 
-// Only GitHub's word that a head merges forgives a round, and only the rounds
-// that pushed: one that ran and failed resolved nothing.
 func TestOnlyAMergeableHeadForgivesPushedConflictRounds(t *testing.T) {
 	for state, want := range map[string]int{
 		"clean": 1, "unstable": 1, "has_hooks": 1, "behind": 1, "blocked": 1,
@@ -8422,7 +7845,7 @@ func TestOnlyAMergeableHeadForgivesPushedConflictRounds(t *testing.T) {
 			r := newRig(t, "auto-merge")
 			pr := approvedPR(t, r)
 			b := r.bead(t, 7)
-			b.countConflict(false) // a failed round came first
+			b.countConflict(false)
 			if err := r.a.store.Save(b); err != nil {
 				t.Fatal(err)
 			}
@@ -8462,8 +7885,6 @@ func TestTrimCleanupKeepsEarlierExactMatch(t *testing.T) {
 	}
 }
 
-// The runner may fold a cleanup section in a log group, or head it with the
-// post step's name.
 func TestTrimCleanupHeaderForms(t *testing.T) {
 	ts := "2026-01-01T00:00:00.0000000Z "
 	cause := ts + "build\n" + ts + "##[error]Process completed with exit code 1."
@@ -8491,8 +7912,6 @@ func TestTrimCleanupHeaderForms(t *testing.T) {
 	}
 }
 
-// Each action with a post step (checkout, buildx, cache) prints its own
-// "Post job cleanup." header: all of them go, not only the last.
 func TestJobLogDropsEveryPostStep(t *testing.T) {
 	ts := "2026-01-01T00:00:00.0000000Z "
 	var log strings.Builder
@@ -8509,7 +7928,7 @@ func TestJobLogDropsEveryPostStep(t *testing.T) {
 	log.WriteString(ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n")
 
 	f := jobLogForgeWithLog(t, `[]`, log.String(), true)
-	for _, budget := range []int{2500, 4000} { // RunReport's and failLogs'
+	for _, budget := range []int{2500, 4000} {
 		got := f.JobLog(context.Background(), "o/r", 7, budget)
 		if !strings.Contains(got, "cannot find -lxkbcommon") || !strings.HasSuffix(got, "##[error]Process completed with exit code 1.") {
 			t.Errorf("budget %d: the cause is missing:\n%s", budget, got)
@@ -8610,8 +8029,6 @@ func TestJobLogBoundsHighVolumeAnnotations(t *testing.T) {
 	}
 }
 
-// GitHub returns annotations in the order they were made, so a failure can come
-// after many warnings. It must still survive the cut, which is from the end.
 func TestJobLogKeepsFailureListedAfterWarnings(t *testing.T) {
 	var anns strings.Builder
 	anns.WriteByte('[')
@@ -8624,12 +8041,11 @@ func TestJobLogKeepsFailureListedAfterWarnings(t *testing.T) {
 
 	for _, logOK := range []bool{true, false} {
 		f := jobLogForge(t, anns.String(), logOK)
-		for _, budget := range []int{2500, 4000} { // RunReport's and failLogs'
+		for _, budget := range []int{2500, 4000} {
 			got := f.JobLog(context.Background(), "o/r", 7, budget)
 			if len(got) > budget {
 				t.Errorf("log %v, budget %d: got %d bytes", logOK, budget, len(got))
 			}
-			// The order within a level is the API's.
 			want := "Annotations:\n[failure] first cannot find -lxkbcommon\n[failure] second exit code 1\n[warning] warning 00 "
 			if !strings.HasPrefix(got, want) {
 				t.Errorf("log %v, budget %d: failures are not first:\n%s", logOK, budget, got)
@@ -8681,8 +8097,6 @@ func TestFailureExcerptKeepsEarlyError(t *testing.T) {
 	}
 }
 
-// tuna-mail#9: the Gradle log named the fix in "* What went wrong:", but the
-// excerpt kept only the generic "* Try:" tail.
 func TestFailureExcerptKeepsGradleWhatWentWrong(t *testing.T) {
 	var sb strings.Builder
 	for i := 0; i < 300; i++ {
@@ -8724,10 +8138,6 @@ func TestFailureExcerptOtherTools(t *testing.T) {
 	}
 }
 
-// tunaos-packages#1260: a RUN of .tekton/lint.yaml was refused as "not a file
-// name in .github/workflows". A Pipelines-as-Code check is re-run by a
-// "/retest <pipelinerun>" comment on the PR; hive-lite then waits for a new
-// check run of it to finish on the head.
 func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
@@ -8766,8 +8176,6 @@ func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
 	}
 }
 
-// The Pipelines-as-Code app id and check prefix come from [forge]: with no app
-// id a check is recognized by its name prefix only; with one, by the app too.
 func TestIsPaCCheckConfigurable(t *testing.T) {
 	byApp := CheckRun{Name: "other", App: &struct {
 		ID   int64  `json:"id"`
@@ -8794,8 +8202,6 @@ func TestIsPaCCheckConfigurable(t *testing.T) {
 	}
 }
 
-// A review that asks for "Refs #7" instead of "Closes #7" gives the worker
-// nothing to change in code: the control plane rewrites the description.
 func TestFixRoundWithoutDiffRewritesClosesToRefs(t *testing.T) {
 	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"partial: use Refs #7"}`)
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -8815,7 +8221,6 @@ func TestFixRoundWithoutDiffRewritesClosesToRefs(t *testing.T) {
 	if strings.Contains(r.fk.onlyPR().Body, "Closes #7") || !strings.Contains(r.fk.onlyPR().Body, "Refs #7") {
 		t.Fatalf("still closes: %s (bead %+v)", r.fk.onlyPR().Body, r.bead(t, 7))
 	}
-	// the rewritten description is reviewed again, not sent back to a worker
 	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat); case "$p" in *"independent reviewer"*) echo '{"verdict":"APPROVE","summary":"ok"}';; *) echo '{"summary":"x"}';; esac`}
 	r.tick(t)
 	if b := r.bead(t, 7); b.Verdict != "APPROVE" || strings.Contains(b.LastError, "no change") {
@@ -8823,7 +8228,6 @@ func TestFixRoundWithoutDiffRewritesClosesToRefs(t *testing.T) {
 	}
 }
 
-// The same rewrite when the fix round also changes code goes through publish.
 func TestFixRoundWithDiffRewritesClosesToRefs(t *testing.T) {
 	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"partial: use Refs #7"}`)
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -8842,8 +8246,6 @@ func TestFixRoundWithDiffRewritesClosesToRefs(t *testing.T) {
 	}
 }
 
-// With no rulings left, a fix round that changed nothing escalates instead of
-// dispatching the worker again.
 func TestFixNoChangeEscalatesWhenRulingsExhausted(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"fix it"}`))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -8862,20 +8264,14 @@ func TestFixNoChangeEscalatesWhenRulingsExhausted(t *testing.T) {
 	}
 }
 
-// ---- escalation discipline: only what needs the owner reaches him ----
-
-// "Deliberated on James's behalf (hive-lite board): verdict ..." is agent text
-// posted from the owner's account. Read as his answer it reset the ruling
-// budget and re-queued the item minutes later (ohio#82, tuna-desktop#1111,
-// tuna-remote#5): it is neither his answer nor cited as his word.
 func TestDeliberationIsNotTheMaintainersAnswer(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, `DECISION_JSON={"decision":"ESCALATE","who":"owner","rationale":"Only the owner can generate the backup key."}`))
 	r.a.cfg.Governor.Maintainer = "hanthor"
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Backup signing key", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: ESCALATE
+	r.tick(t)
 	b := r.bead(t, 7)
 	if !b.Escalated {
 		t.Fatalf("not escalated: %+v", b)
@@ -8906,11 +8302,6 @@ func TestDeliberationIsNotTheMaintainersAnswer(t *testing.T) {
 	}
 }
 
-// An agent's note from the owner's account that carried no Hive signature
-// counted as his answer: an "Owner-action sweep" over the queue had 10 items
-// ruled on and escalated again within three minutes (cluster#38,
-// spindle#1163). Every form agents sign with leaves the item queued, and his
-// own words still answer it, also when they quote or mention an agent.
 func TestAgentNoteIsNotTheMaintainersAnswer(t *testing.T) {
 	const ask = "Still open: generate the backup key pair.\n\n"
 	for _, tc := range []struct {
@@ -8939,9 +8330,9 @@ func TestAgentNoteIsNotTheMaintainersAnswer(t *testing.T) {
 			r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log, `DECISION_JSON={"decision":"ESCALATE","who":"owner","rationale":"Only the owner can generate the backup key."}`))
 			r.a.cfg.Governor.Maintainer = "hanthor"
 			r.fk.issues[7] = &Issue{Number: 7, Title: "Backup signing key", Body: "x", Labels: []Label{{"hive/actionable"}}}
-			r.tick(t) // worker: no change
+			r.tick(t)
 			r.clearBackoff(t)
-			r.tick(t) // decider: ESCALATE
+			r.tick(t)
 			if b := r.bead(t, 7); !b.Escalated {
 				t.Fatalf("not escalated: %+v", b)
 			}
@@ -8949,7 +8340,7 @@ func TestAgentNoteIsNotTheMaintainersAnswer(t *testing.T) {
 				p, _ := os.ReadFile(log)
 				return strings.Count(string(p), "You decide on behalf of the maintainer")
 			}
-			pings := func() int { // each escalation to the owner assigns them
+			pings := func() int {
 				r.fk.mu.Lock()
 				defer r.fk.mu.Unlock()
 				return strings.Count(strings.Join(r.fk.writes, "\n"), "POST /issues/7/assignees")
@@ -8983,16 +8374,13 @@ func TestAgentNoteIsNotTheMaintainersAnswer(t *testing.T) {
 	}
 }
 
-// Evidence that does not check out costs no ruling: the decider is asked
-// again with the checker's message, and only three rejections in a row reach
-// a person, an operator (spindle#112, tuna-remote#14, compass#558).
 func TestEvidenceRejectionsAreFreeUntilThreeInARow(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+log,
 		`DECISION_JSON={"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Done.","evidence":[{"kind":"file","ref":"src/gone.rs","claim":"x"}]}`))
 	r.a.cfg.Governor.Maintainer = "boss"
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	for i := 1; i <= 2; i++ {
 		r.clearBackoff(t)
 		r.tick(t)
@@ -9020,7 +8408,7 @@ func TestAlternatingDeciderRejectionsReachRetryCap(t *testing.T) {
 	r.a.cfg.Governor.Maintainer = "boss"
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
 
-	r.tick(t) // worker: no change
+	r.tick(t)
 	for i, response := range []string{wait, evidence, wait} {
 		r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = response
 		r.clearBackoff(t)
@@ -9037,9 +8425,6 @@ func TestAlternatingDeciderRejectionsReachRetryCap(t *testing.T) {
 	}
 }
 
-// Another spoke's needs-human label is not hive-lite's to keep: a ruling that
-// moves the item takes it off, or the worker never starts (escape-hatch#264,
-// twice).
 func TestRulingClearsAnotherSpokesLabel(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "A or B", Labels: []Label{{"hive/actionable"}, {r.a.cfg.Labels.NeedsHuman}}}
@@ -9049,21 +8434,19 @@ func TestRulingClearsAnotherSpokesLabel(t *testing.T) {
 	}
 	b.Stage, b.DecideWhy = StNeedsHuman, "the worker made no change"
 	r.a.store.Save(b)
-	r.tick(t) // decider: DIRECT
+	r.tick(t)
 	if b := r.bead(t, 7); b.Decisions != 1 || b.Direction == "" {
 		t.Fatalf("no ruling: %+v", b)
 	}
 	if hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
 		t.Fatalf("the DIRECT ruling left the other spoke's label on: %v", r.fk.issues[7].Labels)
 	}
-	r.tick(t) // the worker, as directed
+	r.tick(t)
 	if r.fk.onlyPR() == nil {
 		t.Fatalf("the worker did not start after the ruling: %+v", r.bead(t, 7))
 	}
 }
 
-// operatorOnly: the item carries the operator's label, not the owner's, and
-// never reached the owner (no assignment, no @-mention, no board).
 func operatorOnly(t *testing.T, r *rig, n int) {
 	t.Helper()
 	r.fk.mu.Lock()
@@ -9082,10 +8465,6 @@ func operatorOnly(t *testing.T, r *rig, n int) {
 	}
 }
 
-// hive-lite's own mechanical stops are an operator's work, not the owner's:
-// a required check that never reports, the decider out of rulings (the
-// round cap), and a MERGE the workflow safety check refuses. A guarded path
-// is the owner's (TestGuardedPathAsksTheDeciderThenTheOwner).
 func TestMechanicalEscalationsGoToTheOperator(t *testing.T) {
 	setup := func(t *testing.T, r *rig) *rig {
 		r.a.cfg.Governor.Maintainer, r.a.cfg.Governor.QueueProject = "boss", "Needs you"
@@ -9118,7 +8497,7 @@ func TestMechanicalEscalationsGoToTheOperator(t *testing.T) {
 	})
 	t.Run("workflow safety refusal", func(t *testing.T) {
 		r := setup(t, withDecider(newRig(t, "auto-merge")))
-		r.a.cfg.Governor.GuardedReviews = -1 // no review quorum: the check refuses
+		r.a.cfg.Governor.GuardedReviews = -1
 		r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 		r.a.cfg.Agents["fake"].Env["BAD"] = strings.Replace(wfBase, "  pull_request:\n", "  pull_request_target:\n", 1)
 		r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat)
@@ -9129,7 +8508,7 @@ case "$p" in
 esac`}
 		r.a.cfg.Agents["judge"].Cmd = r.a.cfg.Agents["fake"].Cmd
 		r.fk.issues[7] = &Issue{Number: 7, Title: "CI", Body: "x", Labels: []Label{{"hive/actionable"}}}
-		r.tick(t) // worker: a workflow change the safety check refuses
+		r.tick(t)
 		r.fk.syncHeads(t, r.remote, "success")
 		b := r.bead(t, 7)
 		b.Stage, b.DecideWhy, b.Decisions = StNeedsHuman, "stuck", r.a.cfg.Governor.MaxDecisions-1
@@ -9137,7 +8516,7 @@ esac`}
 		r.fk.mu.Lock()
 		r.fk.writes = nil
 		r.fk.mu.Unlock()
-		r.tick(t) // decider: MERGE, refused by the workflow safety check, its last ruling
+		r.tick(t)
 		if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "workflow safety check") {
 			t.Fatalf("not parked over the refused MERGE: %+v", b)
 		}
@@ -9145,7 +8524,6 @@ esac`}
 	})
 }
 
-// ownerQueued: the item carries the owner's label, not the operator's.
 func ownerQueued(t *testing.T, r *rig, n int) {
 	t.Helper()
 	r.fk.mu.Lock()
@@ -9155,10 +8533,6 @@ func ownerQueued(t *testing.T, r *rig, n int) {
 	}
 }
 
-// A PR touching a guarded path goes to the decider before anyone:
-// hive-lite#2 sent a whole PR to the owner over one optional CI hunk, which
-// a DIRECT could drop. What the decider cannot cut is the owner's merge, not
-// an operator's (hive-lite#85: he reserved guarded paths, 2026-12-19).
 func TestGuardedPathAsksTheDeciderThenTheOwner(t *testing.T) {
 	merge := `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`
 	t.Run("the decider rules first", func(t *testing.T) {
@@ -9167,12 +8541,12 @@ func TestGuardedPathAsksTheDeciderThenTheOwner(t *testing.T) {
 		r.a.cfg.Governor.Maintainer = "boss"
 		r.a.cfg.Governor.GuardedPathsOwnerOnly = []string{"o/r:README.md"}
 		pr := approvedPR(t, r)
-		r.tick(t) // merge gate: guarded, to the decider
+		r.tick(t)
 		b := r.bead(t, 7)
 		if pr.Merged || b.Escalated || !strings.Contains(b.DecideWhy, "guarded path README.md") {
 			t.Fatalf("not handed to the decider: %+v", b)
 		}
-		r.tick(t) // decider: MERGE, refused: the owner's now
+		r.tick(t)
 		b = r.bead(t, 7)
 		if p, _ := os.ReadFile(log); !strings.Contains(string(p), "DIRECT the worker to drop it") {
 			t.Fatal("the decider was not told it may cut the guarded change")
@@ -9198,8 +8572,6 @@ func TestGuardedPathAsksTheDeciderThenTheOwner(t *testing.T) {
 	})
 }
 
-// The decider's ESCALATE says who: "operator" stays off the owner's queue;
-// "owner" reaches him as before.
 func TestEscalateSaysWho(t *testing.T) {
 	for who, owner := range map[string]bool{"operator": false, "owner": true} {
 		t.Run(who, func(t *testing.T) {
@@ -9224,9 +8596,6 @@ func TestEscalateSaysWho(t *testing.T) {
 	}
 }
 
-// follow_ups work with WAIT_UNTIL: the cross-repo rollout is filed and this
-// issue waits for it, instead of escalating because other repos must change
-// (ci#28, ci#29, ci#32). The rules say so, and so does a refusal.
 func TestFollowUpsWithWaitUntil(t *testing.T) {
 	until := time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1",
@@ -9248,7 +8617,6 @@ func TestFollowUpsWithWaitUntil(t *testing.T) {
 	}
 }
 
-// The rules that keep the owner's queue to what needs him.
 func TestDeciderRulesKeepTheOwnersQueueNarrow(t *testing.T) {
 	for _, want := range []string{
 		"Waiting is never a reason to ESCALATE",
@@ -9260,7 +8628,6 @@ func TestDeciderRulesKeepTheOwnersQueueNarrow(t *testing.T) {
 		"Physical hardware means\n  a named device the maintainer holds",
 		`prefer GITHUB_TOKEN with the narrowest "permissions:"`,
 		`"who": "owner" | "operator"`,
-		// hive-lite#308: agents finish their half and clear blockers first
 		"DIRECT that change now, when it\n     fails safely without the step",
 		"ESCALATE only what is left",
 		"rule WAIT_UNTIL on\n     that issue and name it in \"waits_on\"",
@@ -9280,9 +8647,6 @@ func TestDeciderRulesKeepTheOwnersQueueNarrow(t *testing.T) {
 	}
 }
 
-// A WAIT_UNTIL that names its blockers gets each into the pipeline, once, and
-// never one that is closed, held, waiting on a person or outside the rosters
-// (ohio#224 went to the owner while its blocker ohio#223 had no label).
 func TestWaitUntilAdmitsItsBlockers(t *testing.T) {
 	wait := func(refs ...string) string {
 		on, _ := json.Marshal(refs)
@@ -9295,7 +8659,7 @@ func TestWaitUntilAdmitsItsBlockers(t *testing.T) {
 		r.a.cfg.Intake.Actionable = "stage/010-actionable"
 		other := r.fk.addRepo("o/other")
 		r.fk.issues[7] = &Issue{Number: 7, Title: "Owner step", Body: "x", Labels: []Label{{"hive/actionable"}}}
-		r.tick(t) // worker: no change
+		r.tick(t)
 		r.clearBackoff(t)
 		return r, other
 	}
@@ -9324,7 +8688,6 @@ func TestWaitUntilAdmitsItsBlockers(t *testing.T) {
 		if c := comments(r, 7); !strings.Contains(c, "o/r#23") || !strings.Contains(c, "o/other#5") {
 			t.Fatalf("the ruling does not name the blockers:\n%s", c)
 		}
-		// the same ruling again finds them admitted, and files no copy
 		var d Decision
 		if err := json.Unmarshal([]byte(wait("#23", "o/other#5")), &d); err != nil {
 			t.Fatal(err)
@@ -9377,10 +8740,6 @@ func TestWaitUntilAdmitsItsBlockers(t *testing.T) {
 	}
 }
 
-// A Pipelines-as-Code check has no Actions job log; its failing step's log
-// tail is in the check's output text, which the fix worker and decider
-// never saw (only the summary "has failed"), so items escalated to an
-// operator just to read the error (2026-12-20).
 func TestCheckLogReadsPaCOutputText(t *testing.T) {
 	var c CheckRun
 	c.Name = "Pipelines as Code CI / tuna-check"
@@ -9396,9 +8755,6 @@ func TestCheckLogReadsPaCOutputText(t *testing.T) {
 	}
 }
 
-// Issue #116: a worker that makes no change because the head already
-// satisfies the task is not stuck: the decider verifies the claim, no person
-// is pinged, and the ruling uses no decision.
 func TestWorkerAlreadyDoneIsVerifiedNotEscalated(t *testing.T) {
 	closeJSON := `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Verified in README.md.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`
 	for _, shape := range []string{"direction", "review", "ci"} {
@@ -9407,13 +8763,13 @@ func TestWorkerAlreadyDoneIsVerifiedNotEscalated(t *testing.T) {
 			r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog, "DECISION_JSON="+closeJSON))
 			r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
 			if shape != "direction" {
-				r.tick(t) // opens the PR
+				r.tick(t)
 				pr := r.fk.onlyPR()
 				r.fk.checks[pr.Head.SHA] = "failure"
 			}
 			r.a.cfg.Agents["fake"].Env["WORKER_ALREADY_DONE"] = "1"
 			if shape == "direction" {
-				r.tick(t) // worker: no change, already done
+				r.tick(t)
 				b := r.bead(t, 7)
 				b.Direction, b.Decisions, b.BackoffUntil = "Do the thing.", 1, 0
 				if err := r.a.store.Save(b); err != nil {
@@ -9429,7 +8785,7 @@ func TestWorkerAlreadyDoneIsVerifiedNotEscalated(t *testing.T) {
 			if err := r.a.store.Save(b); err != nil {
 				t.Fatal(err)
 			}
-			r.tick(t) // worker: no change, already done
+			r.tick(t)
 			if b := r.bead(t, 7); !strings.Contains(b.LastError, alreadyDoneMark) {
 				t.Fatalf("claim not kept: %+v", b)
 			}
@@ -9440,8 +8796,6 @@ func TestWorkerAlreadyDoneIsVerifiedNotEscalated(t *testing.T) {
 	}
 }
 
-// Issue #317: a worker copies the final-message template, so a field that only
-// the rules above it name is left out, and its claim reads as a stuck worker.
 func TestWorkerTemplateListsEverySchemaField(t *testing.T) {
 	_, tail, ok := strings.Cut(workerRules, "Your final message must be only this JSON object:")
 	if !ok {
@@ -9482,9 +8836,6 @@ func (r *rig) verifyAlreadyDone(t *testing.T, plog string, decisions int) {
 	}
 }
 
-// A fix round for a Pipelines-as-Code check shows the worker the check's
-// output text, fenced inside <untrusted>, and points at .tekton/, not
-// .github/workflows.
 func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 	r := newRig(t, "advisory")
 	var c CheckRun
@@ -9534,7 +8885,6 @@ func TestRejectedNoteForRefusedRerun(t *testing.T) {
 	}
 }
 
-// Actions job logs prefix every line with a timestamp.
 func TestFailureExcerptTimestampedLog(t *testing.T) {
 	var sb strings.Builder
 	ts := func(s string) { sb.WriteString("2026-12-20T02:37:00.1234567Z " + s + "\n") }
@@ -9585,9 +8935,6 @@ func TestFailureExcerptManyMarkersWithinBudget(t *testing.T) {
 	}
 }
 
-// Every new escalation is one log line naming who it is for, so escalations
-// per hour can be counted from a spoke's log; an escalation that is already
-// on the issue logs nothing more.
 func TestEscalationLogsOneLine(t *testing.T) {
 	var buf syncBuf
 	log.SetOutput(&buf)
@@ -9624,11 +8971,6 @@ func (s *syncBuf) String() string {
 	return s.b.String()
 }
 
-// A Pipelines-as-Code check the cluster cancelled or timed out tested
-// nothing: hive-lite posts /retest once per head instead of a fix round
-// (24 items got no-change fix rounds for it on 2026-12-20, most then
-// escalated). A second infra failure on the head goes to the decider; a
-// real PaC failure still gets a fix round.
 func TestPaCInfraFailureRetestsOncePerHead(t *testing.T) {
 	for _, state := range []string{"pac-cancelled", "pac-evicted"} {
 		t.Run(state, func(t *testing.T) {
@@ -9644,7 +8986,7 @@ func TestPaCInfraFailureRetestsOncePerHead(t *testing.T) {
 			if b := r.bead(t, 8); b.Retries != 0 || b.Stage == StFixing || b.Decisions != 0 {
 				t.Fatalf("an infra failure spent a fix round or a ruling: %+v", b)
 			}
-			r.tick(t) // the re-run ended the same way: the decider, not a second /retest
+			r.tick(t)
 			if got := comments(r, pr); strings.Count(got, "/retest") != 1 {
 				t.Fatalf("re-ran twice on one head: %q", got)
 			}
@@ -9668,8 +9010,6 @@ func TestPaCInfraFailureRetestsOncePerHead(t *testing.T) {
 	})
 }
 
-// ActionableIssues must return an issue labelled only by intake
-// (intake.actionable_label), and an issue with both labels once.
 func TestActionableIssuesAcceptsIntakeLabel(t *testing.T) {
 	r := newRig(t, "pr-hold")
 	r.fk.issues[1] = &Issue{Number: 1, Title: "intake only", Labels: []Label{{Name: r.a.cfg.Intake.Actionable}}}
@@ -9692,9 +9032,6 @@ func TestActionableIssuesAcceptsIntakeLabel(t *testing.T) {
 	}
 }
 
-// With intake off, the default stage/010-actionable (another hive's label)
-// admits nothing (#297). An explicit label, or intake on, still admits it. What
-// the plumber files is admitted in every case.
 func TestAdmissionLabelsFollowIntake(t *testing.T) {
 	const own, stage = "hive-lite/actionable", "stage/010-actionable"
 	base := "[labels]\nactionable = \"" + own + "\"\n"
@@ -9750,9 +9087,6 @@ func TestAdmissionLabelsFollowIntake(t *testing.T) {
 	}
 }
 
-// A long cooldown parks an agent that may still work (agy-gemini, 2026-12-20:
-// a 140h limit, yet runs kept succeeding). A cooled agent whose probe
-// succeeds becomes ready; one whose probe hits the limit stays cooling.
 func TestProbeClearsLongCooldown(t *testing.T) {
 	for _, tc := range []struct {
 		name, cmd string
@@ -9774,7 +9108,6 @@ func TestProbeClearsLongCooldown(t *testing.T) {
 			if got := len(r.a.store.Cooling()) == 0; got != tc.ready {
 				t.Fatalf("store cleared = %v, want %v", got, tc.ready)
 			}
-			// at most one probe an hour
 			r.a.roles.cool["fake"] = until
 			r.a.store.SetCooling("fake", until)
 			r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo '{"reply":"OK"}'`}
@@ -9796,12 +9129,6 @@ func TestProbeSkipsShortCooldown(t *testing.T) {
 	}
 }
 
-// GitHub refuses a merge over a required check while a newer run of the same
-// name (another workflow's job, a re-run) is skipped or successful: the
-// refusal is believed. installer#638 retried its merge 6 times and #625 5
-// times on 2026-12-21 over a failed "Unit Tests (no display)" with a newer
-// skipped twin; escape-hatch#487 7 times over a cancelled "e2e-proof-gate"
-// with a newer successful twin.
 func TestRefusedCheckRunsBelieveGitHubOverNewerTwins(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.checkRuns = map[string][]CheckRun{
@@ -9827,9 +9154,6 @@ func TestRefusedCheckRunsBelieveGitHubOverNewerTwins(t *testing.T) {
 	}
 }
 
-// noChangeAfterDirect is a PR whose Pipelines-as-Code check failed, whose CI
-// fix round changed nothing, and whose worker then changed nothing again under
-// the decider's DIRECT ruling at the same head.
 func noChangeAfterDirect(t *testing.T, workerEnv ...string) *rig {
 	t.Helper()
 	r := withDecider(newRig(t, "auto-merge"))
@@ -9841,13 +9165,13 @@ func noChangeAfterDirect(t *testing.T, workerEnv ...string) *rig {
 	for _, k := range workerEnv {
 		r.a.cfg.Agents["fake"].Env[k] = "1"
 	}
-	r.tick(t) // CI fix round: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: DIRECT
+	r.tick(t)
 	if b := r.bead(t, 8); b.Decisions != 1 || !b.DirectionPending {
 		t.Fatalf("no DIRECT ruling after the first no-change round: %+v", b)
 	}
-	r.tick(t) // the ruling's round: no change, same head
+	r.tick(t)
 	if b := r.bead(t, 8); b.Retries != 1 || !strings.Contains(b.LastError, errNoChange.Error()) {
 		t.Fatalf("the ruling's round did not end without a change: %+v", b)
 	}
@@ -9869,10 +9193,6 @@ func roleRuns(t *testing.T, r *rig, role string) int {
 	return n
 }
 
-// hive-lite#249: five gtk-office-suite PRs with a red Pipelines-as-Code check
-// the diff could not cause went DIRECT, no change, DIRECT, no change until an
-// operator got them. A DIRECT whose round changed nothing is not followed by
-// another at that head; the decider is asked again and RUN re-runs the check.
 func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
 	const retest = `{"decision":"RUN","run":{"workflow":".tekton/lint.yaml","dispatch":false},"rationale":"The diff cannot cause it: re-run the check.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`
 	for name, env := range map[string][]string{
@@ -9883,7 +9203,7 @@ func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
 			r := noChangeAfterDirect(t, env...)
 			workers := roleRuns(t, r, "worker")
 			r.clearBackoff(t)
-			r.tick(t) // decider: DIRECT again, refused
+			r.tick(t)
 			b := r.bead(t, 8)
 			if b.Decisions != 1 || b.DecideWhy == "" || b.Stage != StNeedsHuman || b.Escalated {
 				t.Fatalf("a second DIRECT at the same head went through: %+v", b)
@@ -9893,7 +9213,7 @@ func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
 			}
 			r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = retest
 			r.clearBackoff(t)
-			r.tick(t) // decider: RUN
+			r.tick(t)
 			b = r.bead(t, 8)
 			if b.LastError != "waiting for the re-run of .tekton/lint.yaml" || b.Escalated || b.Decisions != 1 || b.RunsUsed != 1 || b.RunsTotal != 1 {
 				t.Fatalf("not waiting for the re-run: %+v", b)
@@ -9920,7 +9240,7 @@ func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
 	t.Run("a new head may be directed", func(t *testing.T) {
 		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
 		r.clearBackoff(t)
-		r.tick(t) // refused at the old head
+		r.tick(t)
 		dir := filepath.Join(t.TempDir(), "human")
 		sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", "hive-lite/8", r.remote, dir)
 		sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-q", "--allow-empty", "-m", "push")
@@ -9935,7 +9255,7 @@ func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
 	t.Run("GitHub refused the re-run", func(t *testing.T) {
 		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
 		r.clearBackoff(t)
-		r.tick(t) // refused; the decider then tried a rerun that GitHub refuses
+		r.tick(t)
 		b := r.bead(t, 8)
 		b.LastError = evidenceRejectMark + "2): " + errRerunRefused.Error() + ": re-run of ci.yml was refused by GitHub: cannot be retried"
 		if err := r.a.store.Save(b); err != nil {
@@ -9949,15 +9269,12 @@ func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
 	})
 }
 
-// hive-lite#301: the refusal of another DIRECT lived in the text of the
-// question, which the end of a RUN or a WAIT_UNTIL rewrites, so the next DIRECT
-// at the same head bought one more worker round with nothing to do.
 func TestDirectStaysRefusedAtTheHeadAfterOtherRulings(t *testing.T) {
 	const evidence = `"evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`
 	rule := func(t *testing.T, r *rig, decision string) *Bead {
 		t.Helper()
 		if decision == "" {
-			delete(r.a.cfg.Agents["judge"].Env, "DECISION_JSON") // the fake's default: DIRECT
+			delete(r.a.cfg.Agents["judge"].Env, "DECISION_JSON")
 		} else {
 			r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = decision
 		}
@@ -9996,11 +9313,11 @@ func TestDirectStaysRefusedAtTheHeadAfterOtherRulings(t *testing.T) {
 		run(t, r)
 		log := filepath.Join(t.TempDir(), "prompts")
 		r.a.cfg.Agents["judge"].Env["PROMPT_LOG"] = log
-		refused(t, r, rule(t, r, ""), workers, "the ci.yml run you asked for") // the run ends: DIRECT
+		refused(t, r, rule(t, r, ""), workers, "the ci.yml run you asked for")
 		if p, err := os.ReadFile(log); err != nil || !strings.Contains(string(p), "another DIRECT at this head is refused") {
 			t.Fatalf("the decider is not told before it rules (%v): %s", err, p)
 		}
-		refused(t, r, rule(t, r, ""), workers, "the ci.yml run you asked for") // asked again: DIRECT
+		refused(t, r, rule(t, r, ""), workers, "the ci.yml run you asked for")
 	})
 	t.Run("WAIT_UNTIL", func(t *testing.T) {
 		r, workers := start(t)
@@ -10060,10 +9377,6 @@ func TestDirectStaysRefusedAtTheHeadAfterOtherRulings(t *testing.T) {
 	})
 }
 
-// hive-lite#256: two gtk-office-suite PRs whose red check was a
-// Pipelines-as-Code one were parked by a RUN that waited for ci.yml on the
-// PR's head, where its run had finished and only a push starts another: 26
-// hours of waiting for nothing. Such a wait is refused, at no ruling.
 func TestWaitForARunThatNothingStartsIsRefused(t *testing.T) {
 	wait := func(ref string) string {
 		return fmt.Sprintf(`{"decision":"RUN","run":{"workflow":"ci.yml","ref":%q,"dispatch":false},"rationale":"Wait for CI.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`, ref)
@@ -10120,8 +9433,6 @@ func TestWaitForARunThatNothingStartsIsRefused(t *testing.T) {
 			t.Fatalf("a wait for the next run on main was refused, or took the finished one: %+v", b)
 		}
 	})
-	// The run was created 20 minutes before the ruling and ends before the
-	// first look at it: by then only its id tells it from an older one.
 	for _, ref := range []string{"hive-lite/8", "main"} {
 		t.Run("ends before the first look on "+ref+": reported", func(t *testing.T) {
 			r := rule(t, ref, "in_progress")
@@ -10162,9 +9473,6 @@ func TestWaitForARunThatNothingStartsIsRefused(t *testing.T) {
 	})
 }
 
-// A wait on a PR's head that is already parked, or whose run ended before
-// the first look, goes back after plumbStart; only the default branch, where
-// a schedule or a merge starts the next run, is worth plumbWait.
 func TestWaitOnAPRHeadEndsEarly(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	old := time.Now().Add(-48 * time.Hour).UTC().Format(time.RFC3339)
@@ -10192,9 +9500,6 @@ func TestWaitOnAPRHeadEndsEarly(t *testing.T) {
 	}
 }
 
-// A failed lookup of the default branch must not turn a wait on a PR's head
-// into one on the default branch, nor the other way round: the PR says which
-// it is, and without one the next poll asks again.
 func TestWaitOnAPRHeadEndsEarlyWhenTheLookupFails(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := func(head, base string) *PRState {
@@ -10229,7 +9534,6 @@ func TestWaitOnAPRHeadEndsEarlyWhenTheLookupFails(t *testing.T) {
 	if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil); !done {
 		t.Fatalf("the next poll did not end the wait: %+v", b)
 	}
-	// GitHub answers 404 for a workflow it never ran: no run, not an outage
 	r.fk.noRuns = true
 	b = parked("hive-lite/7")
 	if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 7}, nil); !done {
@@ -10237,8 +9541,6 @@ func TestWaitOnAPRHeadEndsEarlyWhenTheLookupFails(t *testing.T) {
 	}
 }
 
-// RUN and WAIT_UNTIL use no ruling, and neither does checking a worker's
-// "already done" claim: together they must not hand one back.
 func TestRunOnAlreadyDoneClaimKeepsTheRulingCount(t *testing.T) {
 	r := noChangeAfterDirect(t, "WORKER_ALREADY_DONE")
 	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"look again","rationale":"Wait.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`,
@@ -10250,8 +9552,6 @@ func TestRunOnAlreadyDoneClaimKeepsTheRulingCount(t *testing.T) {
 	}
 }
 
-// Re-running a check is a RUN, not an operator's step, and a no-change report
-// that leaves only a red check is not answered with DIRECT (hive-lite#249).
 func TestDeciderRulesRerunChecksWithRun(t *testing.T) {
 	_, operator, ok := strings.Cut(deciderRules, `"operator":`)
 	operator, _, ok2 := strings.Cut(operator, "an admin merge")

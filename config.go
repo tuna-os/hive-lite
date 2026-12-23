@@ -11,200 +11,109 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// Config is hive.toml. Internal tracking (stages, claims, retries, verdicts,
-// runs, spend, audit) lives in hive-lite's SQLite; the forge only carries what
-// a human acts on: the labels people set, the PRs, a final review, and a
-// needs-human escalation.
 type Config struct {
 	Forge struct {
-		Type            string   `toml:"type"`     // github (forgejo: not yet)
-		BaseURL         string   `toml:"base_url"` // REST API
-		GitURL          string   `toml:"git_url"`  // clone/push base
+		Type            string   `toml:"type"`
+		BaseURL         string   `toml:"base_url"`
+		GitURL          string   `toml:"git_url"`
 		Repos           []string `toml:"repos"`
-		PeerRepos       []string `toml:"peer_repos"`   // other spokes' repos (follow-up issues only)
-		PeerConfigs     []string `toml:"peer_configs"` // other spokes' hive.toml files (read for their repos)
+		PeerRepos       []string `toml:"peer_repos"`
+		PeerConfigs     []string `toml:"peer_configs"`
 		PollIntervalSec int      `toml:"poll_interval_sec"`
-		TokenEnv        string   `toml:"token_env"` // PAT auth
-		AppID           int64    `toml:"app_id"`    // App auth (preferred)
+		TokenEnv        string   `toml:"token_env"`
+		AppID           int64    `toml:"app_id"`
 		InstallationID  int64    `toml:"installation_id"`
 		KeyFile         string   `toml:"key_file"`
 		WebhookSecret   string   `toml:"webhook_secret_env"`
-		// Pipelines-as-Code checks: the GitHub app behind them (0: recognize
-		// them by name prefix only) and the prefix of their check names.
-		PaCAppID       int64  `toml:"pac_app_id"`
-		PaCCheckPrefix string `toml:"pac_check_prefix"` // default "Pipelines as Code CI / "
+		PaCAppID        int64    `toml:"pac_app_id"`
+		PaCCheckPrefix  string   `toml:"pac_check_prefix"`
 	} `toml:"forge"`
 
 	Labels struct {
-		Actionable string `toml:"actionable"`
-		Hold       string `toml:"hold"`
-		NeedsHuman string `toml:"needs_human"`
-		// Operator: the label for work a person must do that is not the
-		// owner's call (an admin merge, a VM test,
-		// host access). It stays off the owner's queue and board.
-		Operator string `toml:"operator"`
-		// Extra labels put on every PR hive-lite opens, in the same write as
-		// the hold label. Beside a full hive on the same App, its pause label
-		// (hive-pause/<hive>) keeps the hive from adopting hive-lite's PRs.
-		PR []string `toml:"pr"`
+		Actionable string   `toml:"actionable"`
+		Hold       string   `toml:"hold"`
+		NeedsHuman string   `toml:"needs_human"`
+		Operator   string   `toml:"operator"`
+		PR         []string `toml:"pr"`
 	} `toml:"labels"`
 
 	Governor struct {
-		AutonomyMode string `toml:"autonomy_mode"` // advisory | pr-hold | auto-merge
-		MaxOpenPRs   int    `toml:"max_open_prs"`  // per repo; at or above it the repo drains
-		// MaxOpenPRsRepo overrides max_open_prs for one repo ("owner/name").
-		MaxOpenPRsRepo map[string]int `toml:"max_open_prs_repo"`
-		// BundleMaxRepo turns bundling on for one repo ("owner/name" = 2 or
-		// 3): a worker on a small issue takes up to that many related small
-		// issues, its own included, into one PR (bundle.go). Off for a repo
-		// that is not listed.
-		BundleMaxRepo map[string]int `toml:"bundle_max_repo"`
-		// RequiredChecksOnly lists repos ("owner/name") whose branch rules
-		// are the whole merge bar: a check they do not require is advisory
-		// and never holds a merge. In every other repo each check reported
-		// on the head must be green.
-		RequiredChecksOnly []string `toml:"required_checks_only"`
-		MaxQueued          int      `toml:"max_queued"` // per repo: issues admitted but not yet started (default max_open_prs + 2)
-		MaxParallel        int      `toml:"max_parallel"`
-		RunTimeoutSec      int      `toml:"run_timeout_sec"`
-		IdleTimeoutSec     int      `toml:"idle_timeout_sec"` // no model traffic for this long kills a run; <0 off
-		MaxRetries         int      `toml:"max_retries"`
-		MaxDecisions       int      `toml:"max_decisions"` // decider rulings per issue before a human gets it (default 3)
-		// Maintainer: the GitHub login an escalation is assigned to and
-		// @-mentions: their queue. Empty: label and comment only.
-		Maintainer string `toml:"maintainer"`
-		// QueueProject: the title of the org project board that lists every
-		// queued item (created on first use). Empty: no board.
-		QueueProject string `toml:"queue_project"`
-		// OperatorProject: the board for operator escalations, if any.
-		// Empty: operator items go on no board (never the owner's).
-		OperatorProject string `toml:"operator_project"`
-		// AllowPublish: a RUN may dispatch a run that publishes (the maintainer,
-		// 2026-12-18: "hive-lite can publish without my approval"). Off by
-		// default: RUN then refuses any run that publishes. The dispatch of
-		// an E2E workflow (e2e_proof.go) keeps the same rule.
-		AllowPublish bool `toml:"allow_publish"`
-		// AllowWorkflows: agents may change .github/workflows/ (the maintainer,
-		// 2026-12-18), behind the workflow safety check (workflows.go). Off by
-		// default: workflows are then a denied path. deny_paths still wins.
-		AllowWorkflows bool `toml:"allow_workflows"`
-		// GuardedPaths: "owner/repo:path" prefixes of guardrails (hive-lite's
-		// own, now that its code goes through its own pipeline). A PR that
-		// changes one merges only by review quorum (guarded_reviews) or,
-		// with the quorum off, by a person. The decider may cut the guarded
-		// change out instead.
-		GuardedPaths []string `toml:"guarded_paths"`
-		// GuardedReviews: a PR that changes a guarded path, or that the
-		// workflow safety check flags, merges without a person once this many
-		// independent reviews (a model may repeat) approve its exact head, CI is
-		// green and the decider rules MERGE (quorum.go). Default 2; below 0
-		// turns the quorum off, and such PRs wait for a person again.
-		GuardedReviews int `toml:"guarded_reviews"`
-		// GuardedPathsOwnerOnly: "owner/repo:path" prefixes that only a
-		// person merges, quorum or not. Good candidates: hive-lite's
-		// credential proxy ("tuna-os/hive-lite:proxy.go") and a cluster's
-		// sops rules ("tuna-os/cluster:.sops.yaml").
-		GuardedPathsOwnerOnly []string `toml:"guarded_paths_owner_only"`
-		BudgetUSDDaily        float64  `toml:"budget_usd_daily"` // 0 = unlimited
-		MergeMethod           string   `toml:"merge_method"`
-		// PostReviews: "final" posts the reviewer's verdict once, when it
-		// approves or when the bead escalates; "all" posts every verdict.
-		PostReviews string `toml:"post_reviews"`
-		// ProbeAfter: a cooldown with more than this left gets a probe about
-		// hourly ("Reply with exactly: OK"); a success clears it. A Go
-		// duration, default "2h"; a huge value turns probing off.
-		ProbeAfter string `toml:"probe_after"`
-		// CarryOnAfter: how long a person's PR that names an issue sits
-		// untouched before hive-lite continues it on its own branch and
-		// CLOSES the original (stale.go). A Go duration, default "48h";
-		// "off" leaves such PRs alone.
-		CarryOnAfter string `toml:"carry_on_after"`
+		AutonomyMode          string         `toml:"autonomy_mode"`
+		MaxOpenPRs            int            `toml:"max_open_prs"`
+		MaxOpenPRsRepo        map[string]int `toml:"max_open_prs_repo"`
+		BundleMaxRepo         map[string]int `toml:"bundle_max_repo"`
+		RequiredChecksOnly    []string       `toml:"required_checks_only"`
+		MaxQueued             int            `toml:"max_queued"`
+		MaxParallel           int            `toml:"max_parallel"`
+		RunTimeoutSec         int            `toml:"run_timeout_sec"`
+		IdleTimeoutSec        int            `toml:"idle_timeout_sec"`
+		MaxRetries            int            `toml:"max_retries"`
+		MaxDecisions          int            `toml:"max_decisions"`
+		Maintainer            string         `toml:"maintainer"`
+		QueueProject          string         `toml:"queue_project"`
+		OperatorProject       string         `toml:"operator_project"`
+		AllowPublish          bool           `toml:"allow_publish"`
+		AllowWorkflows        bool           `toml:"allow_workflows"`
+		GuardedPaths          []string       `toml:"guarded_paths"`
+		GuardedReviews        int            `toml:"guarded_reviews"`
+		GuardedPathsOwnerOnly []string       `toml:"guarded_paths_owner_only"`
+		BudgetUSDDaily        float64        `toml:"budget_usd_daily"`
+		MergeMethod           string         `toml:"merge_method"`
+		PostReviews           string         `toml:"post_reviews"`
+		ProbeAfter            string         `toml:"probe_after"`
+		CarryOnAfter          string         `toml:"carry_on_after"`
 	} `toml:"governor"`
 
-	// Tune lets hive-lite choose max_parallel itself (tune.go). Off by default.
 	Tune TuneConfig `toml:"tune"`
 
-	// Roles name agents in fallback order.
 	Roles struct {
 		Worker   []string `toml:"worker"`
 		Reviewer []string `toml:"reviewer"`
-		// Decider: rules on the maintainer's behalf wherever hive-lite would
-		// otherwise park work for a human. Empty: park for a human, as before.
-		Decider []string `toml:"decider"`
-		// Triager and Scanner work the top of the funnel (intake.go).
-		// Empty: the worker's agents.
-		Triager []string `toml:"triager"`
-		Scanner []string `toml:"scanner"`
-		// Security runs the scheduled security scans (security_scan.go).
-		// Empty: the reviewer's agents.
+		Decider  []string `toml:"decider"`
+		Triager  []string `toml:"triager"`
+		Scanner  []string `toml:"scanner"`
 		Security []string `toml:"security"`
-		// InOrder names roles that try their agents in the order listed,
-		// the next one only while the earlier ones cool down or are not set
-		// up, instead of spreading work least recently used first. A worker
-		// that hit a run limit on an item keeps its place here too.
-		InOrder []string `toml:"in_order"`
+		InOrder  []string `toml:"in_order"`
 	} `toml:"roles"`
 
-	// Intake feeds the pipeline: it triages issues nobody has staged and
-	// scans repos that are running out of work (intake.go).
 	Intake struct {
-		Triage      bool   `toml:"triage"`
-		ScanHours   int    `toml:"scan_hours"`       // per repo; 0: no scans
-		ScanBelow   int    `toml:"scan_below"`       // scan only a repo with fewer open actionable issues (default 5)
-		MaxFindings int    `toml:"max_findings"`     // issues one scan may open (default 3)
-		Parallel    int    `toml:"parallel"`         // intake runs at once (default 2)
-		Actionable  string `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable; labels.actionable when both are off)
-		Decision    string `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
-		Covered     string `toml:"covered_label"`    // re-triaged once no live PR covers it (default stage/040-covered-by-pr)
-		// CoveredStaleDays: how many days a PR covers an issue after its last
-		// commit or human comment (forge.go, livePRCovers; default 3; below 0:
-		// any open PR that refers to the issue covers it, however old).
-		CoveredStaleDays int      `toml:"covered_stale_days"`
-		SkipLabels       []string `toml:"skip_labels"`
-		// BacklogPerTick: issues that already carry a stage label (from the
-		// full hive, or an agent) but have no hive-lite verdict, judged per
-		// intake tick, after new issues (default 2; below 0: none).
-		BacklogPerTick int `toml:"backlog_per_tick"`
-		// FocusRepos: repos whose backlog is judged first, in this order.
-		FocusRepos []string `toml:"focus_repos"`
-		// Decisions: the maintainer's project-wide decisions triage weighs
-		// (an issue resting on a dropped plan is obsolete), one line each.
-		Decisions []string `toml:"decisions"`
-		// The scheduled security scan (security_scan.go). Off unless
-		// security_scan_hours is above 0, and then only for security_repos.
-		SecurityScanHours   int      `toml:"security_scan_hours"`   // between two scans of a repo; 0: off
-		SecurityRepos       []string `toml:"security_repos"`        // the repos scanned, each also in forge.repos
-		SecurityPrivateFrom string   `toml:"security_private_from"` // the blocking bar, no default: low | medium | high | critical
-		SecurityFullDays    int      `toml:"security_full_days"`    // between two scans of the whole tree (default 30)
-		SecurityMaxFindings int      `toml:"security_max_findings"` // new findings one scan may file (default 5)
+		Triage              bool     `toml:"triage"`
+		ScanHours           int      `toml:"scan_hours"`
+		ScanBelow           int      `toml:"scan_below"`
+		MaxFindings         int      `toml:"max_findings"`
+		Parallel            int      `toml:"parallel"`
+		Actionable          string   `toml:"actionable_label"`
+		Decision            string   `toml:"decision_label"`
+		Covered             string   `toml:"covered_label"`
+		CoveredStaleDays    int      `toml:"covered_stale_days"`
+		SkipLabels          []string `toml:"skip_labels"`
+		BacklogPerTick      int      `toml:"backlog_per_tick"`
+		FocusRepos          []string `toml:"focus_repos"`
+		Decisions           []string `toml:"decisions"`
+		SecurityScanHours   int      `toml:"security_scan_hours"`
+		SecurityRepos       []string `toml:"security_repos"`
+		SecurityPrivateFrom string   `toml:"security_private_from"`
+		SecurityFullDays    int      `toml:"security_full_days"`
+		SecurityMaxFindings int      `toml:"security_max_findings"`
 	} `toml:"intake"`
 
-	// E2EProof: "owner/name" -> the required check that wants the URL of a
-	// green end-to-end run in the PR's description (e2e_proof.go). Off for a
-	// repo that is not listed.
 	E2EProof map[string]*E2EProof `toml:"e2e_proof"`
 
-	// Plumber: hive-lite's self-improvement loop (plumber.go). On one spoke
-	// only, the one whose roster holds hive-lite's own source repo.
 	Plumber struct {
-		Repo     string   `toml:"repo"`      // hive-lite's source repo, e.g. owner/hive-lite
-		Branch   string   `toml:"branch"`    // its branch, e.g. feat/hive-lite; fixes merge into it
-		Dir      string   `toml:"dir"`       // the source dir in it (default lite)
-		Hours    int      `toml:"hours"`     // between passes (default 1)
-		Logs     []string `toml:"logs"`      // every spoke's log, this one's included
-		Stores   []string `toml:"stores"`    // the other spokes' databases, read only
-		Test     []string `toml:"test"`      // go test arguments for the gate (default -race ./...)
-		MaxLines int      `toml:"max_lines"` // the largest change it may ship (default 400)
+		Repo     string   `toml:"repo"`
+		Branch   string   `toml:"branch"`
+		Dir      string   `toml:"dir"`
+		Hours    int      `toml:"hours"`
+		Logs     []string `toml:"logs"`
+		Stores   []string `toml:"stores"`
+		Test     []string `toml:"test"`
+		MaxLines int      `toml:"max_lines"`
 	} `toml:"plumber"`
 
-	// Contribute: the full hive's contributor relay protocol (contribute.go),
-	// opt-in. Off unless enabled.
 	Contribute struct {
-		Enabled  bool   `toml:"enabled"`
-		Listen   string `toml:"listen"`    // where relays connect (behind a TLS proxy); empty: the status listener
-		HiveName string `toml:"hive_name"` // shown to contributors
-		// PublicURL is where contributors reach this spoke, such as
-		// https://hive.example.org; invites print it.
+		Enabled   bool   `toml:"enabled"`
+		Listen    string `toml:"listen"`
+		HiveName  string `toml:"hive_name"`
 		PublicURL string `toml:"public_url"`
 	} `toml:"contribute"`
 
@@ -212,30 +121,23 @@ type Config struct {
 	Providers map[string]*Provider `toml:"providers"`
 
 	Sandbox struct {
-		Engine    string `toml:"engine"` // podman | kube | local
-		Image     string `toml:"image"`
-		Network   string `toml:"network"`    // podman --network
-		ProxyHost string `toml:"proxy_host"` // how a sandbox reaches the proxy
-		MemoryMB  int64  `toml:"memory_mb"`
-		// CacheDir is a host directory shared by every run for build caches
-		// (rustup toolchains, cargo crates, per-repo target dirs). Empty: none.
-		CacheDir string  `toml:"cache_dir"`
-		CPUs     float64 `toml:"cpus"`
-		// NoFootprint stops recording each run's memory and CPU (footprint.go).
-		NoFootprint bool `toml:"no_footprint"`
-		// local engine only: run agents as this uid/gid (0 = unchanged)
-		UID uint32 `toml:"uid"`
-		GID uint32 `toml:"gid"`
-		// Kube: engine "kube" runs each session as a Kubernetes Job in the
-		// daemon's namespace (tuna-os/hive#378), bounded by its quota.
-		Kube struct {
-			Claim          string `toml:"claim"`           // PVC holding data_dir, mounted at data_dir in the daemon
-			CacheClaim     string `toml:"cache_claim"`     // PVC holding cache_dir, mounted at cache_dir
-			Node           string `toml:"node"`            // nodeSelector kubernetes.io/hostname (the claims are node-local)
-			ServiceAccount string `toml:"service_account"` // for the session pods (none: the namespace default)
-			PriorityClass  string `toml:"priority_class"`  // for the session pods; must exist (none: the cluster default)
-			// Tolerate lists taint keys the session pods accept, for a node that keeps other pods off.
-			Tolerate []string `toml:"tolerate"`
+		Engine      string  `toml:"engine"`
+		Image       string  `toml:"image"`
+		Network     string  `toml:"network"`
+		ProxyHost   string  `toml:"proxy_host"`
+		MemoryMB    int64   `toml:"memory_mb"`
+		CacheDir    string  `toml:"cache_dir"`
+		CPUs        float64 `toml:"cpus"`
+		NoFootprint bool    `toml:"no_footprint"`
+		UID         uint32  `toml:"uid"`
+		GID         uint32  `toml:"gid"`
+		Kube        struct {
+			Claim          string   `toml:"claim"`
+			CacheClaim     string   `toml:"cache_claim"`
+			Node           string   `toml:"node"`
+			ServiceAccount string   `toml:"service_account"`
+			PriorityClass  string   `toml:"priority_class"`
+			Tolerate       []string `toml:"tolerate"`
 		} `toml:"kube"`
 	} `toml:"sandbox"`
 
@@ -249,46 +151,32 @@ type Config struct {
 	} `toml:"facts"`
 
 	DenyPaths []string            `toml:"deny_paths"`
-	Verify    map[string][]string `toml:"verify"` // repo -> command run in the sandbox after the worker
+	Verify    map[string][]string `toml:"verify"`
 
 	Commit struct {
 		Name  string `toml:"name"`
 		Email string `toml:"email"`
 	} `toml:"commit"`
 
-	DataDir string `toml:"data_dir"` // hive.db, mirrors, worktrees, transcripts
-	Listen  string `toml:"listen"`   // status + webhook HTTP
+	DataDir string `toml:"data_dir"`
+	Listen  string `toml:"listen"`
 }
 
-// Agent is one crux agentstep backend: claude or codex (crux builds the CLI
-// flags and parses the result) or process (Cmd, prompt on stdin).
 type Agent struct {
 	Name        string            `toml:"-"`
 	Backend     string            `toml:"backend"`
 	Model       string            `toml:"model"`
 	Cmd         []string          `toml:"cmd"`
-	Provider    string            `toml:"provider"`       // credentials come through this proxy provider
-	PriceInMTok float64           `toml:"price_in_mtok"`  // USD per 1M input tokens, for the budget
-	PriceOutMTk float64           `toml:"price_out_mtok"` // USD per 1M output tokens
-	Env         map[string]string `toml:"env"`            // fixed, non-secret
-	// HomeFiles are "host path:path under HOME" copied (0600) into each
-	// run's private HOME: the login of a CLI that holds its own credentials
-	// and cannot go through the proxy (agy). The agent can read them.
-	HomeFiles []string `toml:"home_files"`
-	// MaxParallel caps concurrent runs for this agent; zero means unlimited.
-	MaxParallel int `toml:"max_parallel"`
-	// Fallback agents run only when every other agent of the role is
-	// cooling down or not set up (a free tier, say).
-	Fallback bool `toml:"fallback"`
-	// Family: the model family (claude, gemini, openai, meta, amazon, ...)
-	// for a guarded PR's review quorum, which needs approvals from distinct
-	// families. Empty: guessed from the name, model, command and provider
-	// (agentFamily); an agent whose family cannot be told is not counted.
-	Family string `toml:"family"`
+	Provider    string            `toml:"provider"`
+	PriceInMTok float64           `toml:"price_in_mtok"`
+	PriceOutMTk float64           `toml:"price_out_mtok"`
+	Env         map[string]string `toml:"env"`
+	HomeFiles   []string          `toml:"home_files"`
+	MaxParallel int               `toml:"max_parallel"`
+	Fallback    bool              `toml:"fallback"`
+	Family      string            `toml:"family"`
 }
 
-// ready says whether an agent can run now, and if not, what is missing:
-// the daemon env var of its provider's key, or a home file.
 func (c *Config) ready(a *Agent) (bool, string) {
 	if p := c.Providers[a.Provider]; p != nil && p.KeyEnv != "" && os.Getenv(p.KeyEnv) == "" {
 		return false, "not set up: " + p.KeyEnv + " is not set in the daemon"
@@ -310,15 +198,12 @@ func expandHome(p string) string {
 	return p
 }
 
-// Provider is an upstream model API the proxy fronts. Real keys live only in
-// the daemon's environment; a sandbox gets a per-run token.
 type Provider struct {
-	Name     string `toml:"-"`
-	Upstream string `toml:"upstream"` // https://api.anthropic.com
-	KeyEnv   string `toml:"key_env"`  // daemon env var with the real key
-	Auth     string `toml:"auth"`     // x-api-key | bearer | anthropic-oauth
-	// Allow lists "METHOD /path-prefix" a sandbox may call.
-	Allow []string `toml:"allow"`
+	Name     string   `toml:"-"`
+	Upstream string   `toml:"upstream"`
+	KeyEnv   string   `toml:"key_env"`
+	Auth     string   `toml:"auth"`
+	Allow    []string `toml:"allow"`
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -337,9 +222,6 @@ func loadConfig(path string) (*Config, error) {
 	return c, c.validate()
 }
 
-// loadPeerRepos reads [forge].repos from any configured peer_configs (or
-// sibling hive-lite/*/hive.toml files when neither peer_configs nor
-// peer_repos is set), so a spoke knows the other spoke's roster.
 func (c *Config) loadPeerRepos(path string, md toml.MetaData) error {
 	read := func(p string) ([]string, error) {
 		var peer struct {
@@ -492,8 +374,6 @@ func (c *Config) defaults() {
 		in.CoveredStaleDays = 3
 	}
 	if in.Actionable == "" {
-		// With intake off nothing here sets the stage label: one on the forge
-		// is another hive's, and must not admit work (#297).
 		in.Actionable = c.Labels.Actionable
 		if in.Triage || in.ScanHours > 0 {
 			in.Actionable = "stage/010-actionable"
@@ -663,8 +543,6 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// validateAgent checks one agent's settings. At start only the agents a role
-// names are checked; a review-only run may pick any of them.
 func (c *Config) validateAgent(n string) error {
 	a := c.Agents[n]
 	if a == nil {
@@ -698,7 +576,6 @@ func (c *Config) runTimeout() time.Duration {
 	return time.Duration(c.Governor.RunTimeoutSec) * time.Second
 }
 
-// probeAfter is the cooldown length that earns a probe; a bad value is the default.
 func (c *Config) probeAfter() time.Duration {
 	if d, err := time.ParseDuration(c.Governor.ProbeAfter); err == nil && d > 0 {
 		return d
@@ -706,8 +583,6 @@ func (c *Config) probeAfter() time.Duration {
 	return 2 * time.Hour
 }
 
-// carryOnAfter is how long a PR sits untouched before hive-lite takes it
-// over (stale.go); 0 when it takes over none.
 func (c *Config) carryOnAfter() time.Duration {
 	if c.mode() == "advisory" {
 		return 0
@@ -716,11 +591,10 @@ func (c *Config) carryOnAfter() time.Duration {
 	if v == "" {
 		return 48 * time.Hour
 	}
-	d, _ := time.ParseDuration(v) // "off", and anything validate refuses: 0
+	d, _ := time.ParseDuration(v)
 	return max(d, 0)
 }
 
-// carryOnStatus is carry-on's part of the startup log.
 func (c *Config) carryOnStatus() string {
 	if d := c.carryOnAfter(); d > 0 {
 		return fmt.Sprintf("on after %s: an untouched PR that names an issue is continued on a hive-lite/ branch and the original is closed ([governor] carry_on_after = \"off\" stops this)", d)
@@ -730,14 +604,10 @@ func (c *Config) carryOnStatus() string {
 
 func (c *Config) mode() string { return c.Governor.AutonomyMode }
 
-// containerized: agents run in the runner image (podman or a Kubernetes
-// Job), with HOME at sandboxHome.
 func (c *Config) containerized() bool {
 	return c.Sandbox.Engine == "podman" || c.Sandbox.Engine == "kube"
 }
 
-// openPRCap is the PR cap for repo: its own max_open_prs_repo entry, else
-// max_open_prs.
 func (c *Config) openPRCap(repo string) int {
 	for r, n := range c.Governor.MaxOpenPRsRepo {
 		if strings.EqualFold(r, repo) && n > 0 {
@@ -747,7 +617,6 @@ func (c *Config) openPRCap(repo string) int {
 	return c.Governor.MaxOpenPRs
 }
 
-// bundleCap is how many issues one PR may take on in repo; below 2 is off.
 func (c *Config) bundleCap(repo string) int {
 	for r, n := range c.Governor.BundleMaxRepo {
 		if strings.EqualFold(r, repo) {
@@ -757,12 +626,10 @@ func (c *Config) bundleCap(repo string) int {
 	return 0
 }
 
-// requiredChecksOnly reports whether repo's non-required checks are advisory.
 func (c *Config) requiredChecksOnly(repo string) bool {
 	return slices.ContainsFunc(c.Governor.RequiredChecksOnly, func(r string) bool { return strings.EqualFold(r, repo) })
 }
 
-// e2eProof is repo's proof gate, or nil.
 func (c *Config) e2eProof(repo string) *E2EProof {
 	for r, p := range c.E2EProof {
 		if strings.EqualFold(r, repo) {
@@ -772,8 +639,6 @@ func (c *Config) e2eProof(repo string) *E2EProof {
 	return nil
 }
 
-// queueCap is how many not-yet-started issues repo admits: max_queued, or
-// for a repo with its own PR cap, that cap + 2.
 func (c *Config) queueCap(repo string) int {
 	for r, n := range c.Governor.MaxOpenPRsRepo {
 		if strings.EqualFold(r, repo) && n > 0 {
@@ -783,8 +648,6 @@ func (c *Config) queueCap(repo string) int {
 	return c.Governor.MaxQueued
 }
 
-// managedRepo returns the canonical "owner/name" from this spoke's or a peer
-// spoke's roster, or ("", false) when repo is not managed.
 func (c *Config) managedRepo(repo string) (string, bool) {
 	repo = strings.TrimSpace(repo)
 	for _, r := range c.Forge.Repos {
@@ -800,8 +663,6 @@ func (c *Config) managedRepo(repo string) (string, bool) {
 	return "", false
 }
 
-// allManagedRepos returns the deduplicated list of repos in this spoke's and
-// peer spokes' rosters.
 func (c *Config) allManagedRepos() []string {
 	seen := map[string]bool{}
 	var out []string
@@ -816,8 +677,6 @@ func (c *Config) allManagedRepos() []string {
 	return out
 }
 
-// parkedFor: the labels park the item for a person, the owner's
-// needs-human or the operator's label.
 func (c *Config) parkedFor(ls []Label) bool {
 	return hasLabel(ls, c.Labels.NeedsHuman) || hasLabel(ls, c.Labels.Operator)
 }

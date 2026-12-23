@@ -14,8 +14,6 @@ import (
 	"time"
 )
 
-// probeRig escalates issue 7 with the given done_probe ("" for none) to who,
-// and returns a counter of decider rulings.
 func probeRig(t *testing.T, who, probe string) (*rig, func() int, string) {
 	t.Helper()
 	log := filepath.Join(t.TempDir(), "prompts")
@@ -26,9 +24,9 @@ func probeRig(t *testing.T, who, probe string) (*rig, func() int, string) {
 		`DECISION_JSON={"decision":"ESCALATE","who":"`+who+`","rationale":"Only a person can do it."`+probe+`}`))
 	r.a.cfg.Governor.Maintainer = "boss"
 	r.fk.issues[7] = &Issue{Number: 7, Title: "An owner step", Body: "x", State: "open", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: ESCALATE
+	r.tick(t)
 	if b := r.bead(t, 7); !b.Escalated || b.Stage != StNeedsHuman {
 		t.Fatalf("not escalated: %+v", b)
 	}
@@ -41,7 +39,6 @@ func probeRig(t *testing.T, who, probe string) (*rig, func() int, string) {
 	return r, rulings, log
 }
 
-// probeDue makes the item's probe due, as if its interval had passed.
 func probeDue(t *testing.T, r *rig) {
 	t.Helper()
 	b := r.bead(t, 7)
@@ -57,8 +54,6 @@ func probeDue(t *testing.T, r *rig) {
 	}
 }
 
-// An owner's step that hive-lite can see is done leaves the queue without the
-// owner's word; the decider rules on the result, once (#307).
 func TestDoneProbePassTakesTheItemOffTheQueue(t *testing.T) {
 	for _, who := range []string{whoOwner, whoOperator} {
 		t.Run(who, func(t *testing.T) {
@@ -76,7 +71,7 @@ func TestDoneProbePassTakesTheItemOffTheQueue(t *testing.T) {
 			r.fk.prs[41].Merged, r.fk.prs[41].State = true, "closed"
 			r.fk.writes = nil
 			r.fk.mu.Unlock()
-			r.tick(t) // checked a moment ago: the interval is slow
+			r.tick(t)
 			if n := rulings(); n != 1 {
 				t.Fatalf("polled before the interval passed: %d rulings", n)
 			}
@@ -101,11 +96,9 @@ func TestDoneProbePassTakesTheItemOffTheQueue(t *testing.T) {
 			if len(r.fk.closed) != 0 || r.fk.issues[7].State != "open" {
 				t.Fatalf("a probe closed an issue: %v", r.fk.closed)
 			}
-			// The decider escalated with the same probe again: it is spent.
 			if b := r.bead(t, 7); !b.Escalated || b.DoneProbe != "" {
 				t.Fatalf("want it parked without the spent probe: %+v", b)
 			}
-			// A stale unproven count would forgive later rounds that failed.
 			if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictUnproven != 0 || b.ConflictTotal != 2 {
 				t.Fatalf("conflict rounds %d, unproven %d, total %d; want 0, 0, 2", b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal)
 			}
@@ -118,8 +111,6 @@ func TestDoneProbePassTakesTheItemOffTheQueue(t *testing.T) {
 	}
 }
 
-// Without a probe, or with one that hive-lite refuses, the owner's item waits
-// for the owner as before.
 func TestOwnerItemWithoutAProbeStillWaits(t *testing.T) {
 	for name, probe := range map[string]string{
 		"none":       "",
@@ -142,7 +133,6 @@ func TestOwnerItemWithoutAProbeStillWaits(t *testing.T) {
 	}
 }
 
-// A mechanical escalation says nothing about an earlier escalation's probe.
 func TestMechanicalEscalationDropsAnOldProbe(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
@@ -213,7 +203,6 @@ func TestGitHubProbes(t *testing.T) {
 	old := with(func(w *WorkflowRun) { w.CreatedAt = at(-time.Minute) })
 	rerun := with(func(w *WorkflowRun) { w.CreatedAt, w.StartedAt = at(-time.Hour), at(3*time.Minute) })
 	fork := with(func(w *WorkflowRun) { w.Event = "pull_request" })
-	// The rerun of an old run hides behind more than a page of newer runs.
 	behind := func(n int, noise WorkflowRun, last ...WorkflowRun) []WorkflowRun {
 		return append(slices.Repeat([]WorkflowRun{noise}, n), last...)
 	}
@@ -266,7 +255,6 @@ func TestGitHubProbes(t *testing.T) {
 	}
 }
 
-// The FlatPark entry of the allowlist: a PR for one of our apps exists (#307).
 func TestFlatparkProbe(t *testing.T) {
 	const app = "org.tunaos.Quickcast"
 	ours := []string{"registry/" + app + "/flatpark.yml"}
@@ -277,7 +265,7 @@ func TestFlatparkProbe(t *testing.T) {
 	for n := 2; n < 130; n++ {
 		many[n] = open(n, "feat: another app")
 	}
-	many[1] = open(1, "feat: add Quickcast ("+app+")", ours...) // the oldest: the last page
+	many[1] = open(1, "feat: add Quickcast ("+app+")", ours...)
 	closed := open(1, app, ours...)
 	closed.State = "closed"
 	for _, tc := range []struct {
@@ -320,8 +308,6 @@ func TestFlatparkProbe(t *testing.T) {
 	}
 }
 
-// nextRuling makes the decider's next rulings escalate to who with this probe, for
-// the same reason as probeRig's.
 func nextRuling(r *rig, who, probe string) {
 	if probe != "" {
 		probe = `,"done_probe":` + probe
@@ -329,8 +315,6 @@ func nextRuling(r *rig, who, probe string) {
 	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"ESCALATE","who":"` + who + `","rationale":"Only a person can do it."` + probe + `}`
 }
 
-// The escalation comment always names the check that hive-lite runs, also when
-// a later ruling changes nothing but the check.
 func TestEscalationCommentFollowsTheProbe(t *testing.T) {
 	const pr41, pr42 = `{"kind":"pr_merged","repo":"o/r","number":41}`, `{"kind":"pr_merged","repo":"o/r","number":42}`
 	const says41, says42, checks = "`o/r#41` is merged", "`o/r#42` is merged", "hive-lite checks about hourly"
@@ -390,8 +374,6 @@ func TestEscalationCommentFollowsTheProbe(t *testing.T) {
 	}
 }
 
-// A passed probe ends the escalation: the next step is a new comment, so its
-// person is told, and not an edit of the finished one.
 func TestNextStepAfterAPassedProbeIsANewEscalation(t *testing.T) {
 	r, rulings, _ := probeRig(t, whoOwner, `{"kind":"pr_merged","repo":"o/r","number":41}`)
 	r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "closed", Merged: true}}
@@ -407,7 +389,7 @@ func TestNextStepAfterAPassedProbeIsANewEscalation(t *testing.T) {
 func TestRegistryProbes(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
-		token, manifest int // status codes; 0: no answer in time
+		token, manifest int
 		present         bool
 		refused, fail   bool
 	}{
@@ -477,7 +459,6 @@ func TestRegistryProbes(t *testing.T) {
 	}
 }
 
-// A probe that errors counts as not done, and the item stays parked.
 func TestDoneProbeErrorKeepsTheItemParked(t *testing.T) {
 	r, rulings, _ := probeRig(t, whoOwner, `{"kind":"workflow_succeeded","repo":"o/r","workflow":"drift.yml"}`)
 	r.fk.mu.Lock()
@@ -491,8 +472,6 @@ func TestDoneProbeErrorKeepsTheItemParked(t *testing.T) {
 	ownerQueued(t, r, 7)
 }
 
-// A pass whose label removal fails does not spend the probe: the item is still
-// parked, so the probe must be able to release it at its next turn.
 func TestFailedUnlabelKeepsThePassedProbe(t *testing.T) {
 	for _, who := range []string{whoOwner, whoOperator} {
 		t.Run(who, func(t *testing.T) {
@@ -511,7 +490,7 @@ func TestFailedUnlabelKeepsThePassedProbe(t *testing.T) {
 			if w := strings.Join(r.fk.writes, "\n"); strings.Contains(w, "/assignees") {
 				t.Fatalf("a parked item left its person's queue:\n%s", w)
 			}
-			r.tick(t) // the interval holds for the retry too
+			r.tick(t)
 			if n := rulings(); n != 1 {
 				t.Fatalf("%d rulings before the next turn", n)
 			}
@@ -524,14 +503,11 @@ func TestFailedUnlabelKeepsThePassedProbe(t *testing.T) {
 	}
 }
 
-// Only an item with its park label is polled, so a label that could not be
-// added is added later; else its probe would never run.
 func TestFailedParkLabelIsAddedLater(t *testing.T) {
 	for _, who := range []string{whoOwner, whoOperator} {
 		t.Run(who, func(t *testing.T) {
 			r, rulings, _ := probeRig(t, who, "")
 			r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "closed", Merged: true}}
-			// The person asks for another look, and that ruling's label fails.
 			nextRuling(r, who, `{"kind":"pr_merged","repo":"o/r","number":41}`)
 			r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-time.Hour).Unix())
 			r.fk.mu.Lock()
@@ -560,8 +536,6 @@ func TestFailedParkLabelIsAddedLater(t *testing.T) {
 	}
 }
 
-// An edit of the escalation comment that failed is made at the next interval:
-// the comment must not go on naming a check that hive-lite does not run.
 func TestFailedCommentEditIsMadeLater(t *testing.T) {
 	const pr41 = `{"kind":"pr_merged","repo":"o/r","number":41}`
 	for name, tc := range map[string]struct{ second, has, hasNot string }{
@@ -579,7 +553,7 @@ func TestFailedCommentEditIsMadeLater(t *testing.T) {
 			r.fk.editFailures = 1
 			r.fk.mu.Unlock()
 			r.tick(t)
-			r.tick(t) // tried a moment ago
+			r.tick(t)
 			if all := comments(r, 7); rulings() != 2 || !strings.Contains(all, tc.hasNot) {
 				t.Fatalf("want the old comment after the failed edit, %d rulings:\n%s", rulings(), all)
 			}
