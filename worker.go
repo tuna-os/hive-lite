@@ -23,7 +23,8 @@ var workerSchema = json.RawMessage(`{
     "title":   {"type": "string"},
     "partial": {"type": "boolean"},
     "edit_pr": {"type": "boolean"},
-    "already_done": {"type": "boolean"}
+    "already_done": {"type": "boolean"},
+    "owner_step": ` + ownerStepSchema + `
   }
 }`)
 
@@ -62,12 +63,13 @@ var noChangeReasonRE = regexp.MustCompile(`(?im)\b(?:made|make|making|makes|need
 	`|\b(?:failing|failed|red) (?:\w+ )?(?:checks?|tests?|jobs?|runs?|builds?) (?:is|are|was|were|comes?|needs?)\b`)
 
 type workerAnswer struct {
-	Summary     string `json:"summary"`
-	Title       string `json:"title"`
-	Partial     bool   `json:"partial"`
-	EditPR      bool   `json:"edit_pr"`
-	AlreadyDone bool   `json:"already_done"`
-	NotDone     []int  `json:"not_done"`
+	Summary     string     `json:"summary"`
+	Title       string     `json:"title"`
+	Partial     bool       `json:"partial"`
+	EditPR      bool       `json:"edit_pr"`
+	AlreadyDone bool       `json:"already_done"`
+	NotDone     []int      `json:"not_done"`
+	OwnerStep   *ownerStep `json:"owner_step"`
 }
 
 const workerRules = `You are the worker for %s. You run once, in a fresh checkout, on one objective.
@@ -85,8 +87,9 @@ Rules:
 - When the checkout already satisfies the task and no edit is needed, make no change and set "already_done": true, with the evidence (file, commit) in the summary. hive-lite checks that claim; it never closes or merges on it alone.
 - When you make no edit for any other reason, the summary is not a PR description: say why you made no change and what blocks it. Do not describe the existing PR.
 - When your change does only part of the issue (one slice of a list, a first step), set "partial": true. The PR then refers to the issue without closing it, and hive-lite takes the next part after it merges.
+- Owner step: ` + ownerStepRule + `
 - Your final message must be only this JSON object:
-  {"summary": "<markdown: what changed and why — this becomes the description of a new PR>", "title": "<conventional-commit style PR title>", "partial": false, "edit_pr": false, "already_done": false}
+  {"summary": "<markdown: what changed and why — this becomes the description of a new PR>", "title": "<conventional-commit style PR title>", "partial": false, "edit_pr": false, "already_done": false, "owner_step": {"step": "<only as above; else leave owner_step out>", "main_works_without": false}}
   On a fix round of an open PR the summary becomes a commit message, and the PR keeps its title and description unless the feedback below says how to replace them ("edit_pr").
 `
 
@@ -173,6 +176,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
+			if errors.Is(res.Err, errNoChange) && fb != nil {
+				if err := r.reportStep(ctx, b, byWorker, "", pr, ans.OwnerStep); err != nil {
+					return err
+				}
+			}
 			var wrong []int
 			if pr != nil {
 				for _, n := range leftOpen(b, others, ans) {
@@ -342,10 +350,24 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		return err
 	}
 	if fb != nil {
+		pushed := *pr
+		pushed.Head.SHA = wt.Head(ctx)
+		// A step that holds the PR does so before the push: GitHub refuses a push
+		// to a queued PR, and may merge one that is pushed first. Any other report
+		// may lift a hold, so it waits until the change is on the PR.
+		holds := ans.OwnerStep.holds()
+		if holds {
+			if err := r.reportStep(ctx, b, byWorker, "", &pushed, ans.OwnerStep); err != nil {
+				return err
+			}
+		}
 		if err := wt.Push(ctx, b.Repo, pr.Head.Ref, false); err != nil {
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
+		if !holds {
+			b.declareStep(byWorker, "", pushed.Head.SHA, ans.OwnerStep)
+		}
 		if r.editsPR(b, pr, fb, ans) {
 			if err := r.editPR(ctx, runID, b, pr, others, agent, ans); err != nil {
 				return err
@@ -387,6 +409,18 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if err != nil {
 		return err
 	}
+	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
+	b.setOwnerSteps(b.carried())
+	b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
+	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
+	r.freeNotDone(b, others, ans)
+	if err := r.store.syncTriageSteps(b); err != nil {
+		log.Printf("%s: owner steps from triage: %v", b.ID, err)
+	}
+	// The PR may be an adopted one that is in the merge queue already. Saved
+	// whole, as a tick beside the run finds the PR's steps by its number. An error
+	// must not cost the PR its labels, one of which may be the hold.
+	held := errors.Join(r.store.Save(b), r.enforceHold(ctx, b, p.Number))
 	labels := append([]string{}, r.cfg.Labels.PR...)
 	if r.cfg.mode() == "pr-hold" {
 		labels = append(labels, r.cfg.Labels.Hold)
@@ -396,10 +430,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			log.Printf("%s: PR labels: %v", b.ID, err)
 		}
 	}
-	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
-	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
-	r.freeNotDone(b, others, ans)
-	return nil
+	return held
 }
 
 func (r *Roles) verify(ctx context.Context, repo, dir string) error {
@@ -487,9 +518,18 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}
+		if r.store != nil {
+			found := &Bead{ID: b.ID}
+			found.setOwnerSteps(b.carried())
+			if err := r.store.syncTriageSteps(found); err != nil {
+				return "", err
+			}
+			s.WriteString(found.stepsNote())
+		}
 		return s.String(), nil
 	}
 	fmt.Fprintf(&s, "\n## Objective\nThe branch already holds the earlier attempt (PR #%d). Address this feedback with new changes.\n", pr.Number)
+	s.WriteString(b.stepsNote())
 	switch fb.Why {
 	case "ci":
 		where := ".github/workflows"

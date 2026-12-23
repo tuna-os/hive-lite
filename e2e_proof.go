@@ -131,7 +131,7 @@ func (g *Governor) leaveQueue(ctx context.Context, b *Bead, pr *PRState) bool {
 	if g.mayQueue(b.Repo, pr, ci) {
 		return false
 	}
-	if err := g.forge.Dequeue(ctx, b.Repo, pr); err != nil {
+	if err := g.forge.Dequeue(ctx, b.Repo, pr.Number); err != nil {
 		log.Printf("%s: PR #%d is in the merge queue without a passing E2E proof gate; taking it out: %v", b.ID, pr.Number, err)
 		return false
 	}

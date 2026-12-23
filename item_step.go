@@ -86,6 +86,9 @@ func (s *itemStep) leaveQueueUnproven(context.Context) *outcome {
 
 func (s *itemStep) leaveToRunOrLease(ctx context.Context) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
+	if pr != nil && !g.enforceSteps(ctx, b, pr.Number) {
+		return rest()
+	}
 	s.proof = g.e2eProof(ctx, b, pr)
 	if s.proof == proofAdded {
 		return rest()
@@ -102,11 +105,17 @@ func (s *itemStep) leaveToRunOrLease(ctx context.Context) *outcome {
 func (s *itemStep) readHumanLabels(ctx context.Context) *outcome {
 	g, b, is := s.g, s.b, s.issue
 	s.needsHuman = g.cfg.parkedFor(is.Labels)
-	if b.Stage == StMerged && b.Escalated {
+	if b.Stage == StMerged && b.Escalated && b.OwnerSteps == "" {
 		s.needsHuman = g.mergedWhileParked(ctx, b, is, s.needsHuman)
 	}
 	if !(b.Stage == StNeedsHuman && b.Escalated && s.needsHuman) {
 		b.MergeWait = ""
+	}
+	if s.pr != nil && b.stepWithdrawn() {
+		if !g.releaseWithdrawn(ctx, b, is) {
+			return rest()
+		}
+		s.needsHuman = false
 	}
 	return nil
 }
@@ -185,13 +194,20 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			b.resetConflicts()
 			b.DirectedNoChangeSHA = ""
 			g.store.ForgetConflicts(b.ID)
-			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000)) + b.dropMergedPR(note)
+			if g.answersStep(c.User.Login) {
+				b.moveSteps(stepAsked, stepAnswered)
+			}
+			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); %srule on that answer:\n%s", c.User.Login, c.ID, b.answeredStepNote(), trunc(c.Body, 3000)) + b.dropMergedPR(note)
 			b.LastError = b.DecideWhy
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			if g.deciderOn() {
 				return s.send("decider", nil)
 			}
 			s.needsHuman = false
+			if pr != nil && b.answeredStepNote() != "" {
+				b.moveSteps(stepAnswered, stepSettled)
+				b.Stage, b.DecideWhy, b.LastError = StPROpen, "", ""
+			}
 		} else if strings.HasPrefix(b.DecideWhy, unansweredWhy) && g.deciderOn() {
 			if time.Now().Unix() < b.BackoffUntil {
 				return rest()
@@ -304,6 +320,7 @@ func (s *itemStep) restartReleased(ctx context.Context) *outcome {
 		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0
 		b.resetConflicts()
 		b.MergedOpenRounds = 0
+		b.moveSteps(stepAsked, "")
 		g.store.ForgetConflicts(b.ID)
 		b.Direction, b.DirectionPending = "", false
 		if assigned(is, g.cfg.Governor.Maintainer) {
@@ -321,8 +338,12 @@ func (s *itemStep) restartReopened(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	if b.Stage == StClosed && !s.needsHuman && pr == nil && g.store.InStageFor(b.ID) > reopenGrace {
 		log.Printf("%s: reopened: starting again", b.ID)
-		totalRuns := b.RunsTotal
+		totalRuns, steps := b.RunsTotal, b.carried()
 		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns}
+		b.setOwnerSteps(steps)
+	}
+	if b.Stage == StMerged && b.OwnerSteps != "" {
+		return rest()
 	}
 	return nil
 }
@@ -378,6 +399,9 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 				return rest()
 			}
 			if err == nil && p.Merged {
+				if !g.stepsBeforeMerged(b) {
+					return rest()
+				}
 				b.Stage = StMerged
 
 				b.resetConflicts()
@@ -387,6 +411,7 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 		if b.Stage != StActionable && b.Stage != StClaimed {
 			b.Stage = StActionable
 			b.PR, b.HeadSHA = 0, ""
+			g.endPRSteps(b)
 		}
 		malformedReport := b.MalformedNoChange == 1
 		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {

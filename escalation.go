@@ -42,6 +42,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		return
 	}
 	b.Stage, b.LastError, b.DecideWhy, b.MergeWait = StNeedsHuman, why, "", ""
+	b.moveSteps(stepAnswered, stepAsked)
 	probe := probeNote(b)
 	m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker)
 	mWho, mWhy, _ := strings.Cut(m.Key, "\x00")
@@ -60,6 +61,14 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		label = g.cfg.Labels.Operator
 	}
 	body := fmt.Sprintf("🐝 hive-lite needs a human here: %s\n\nRemove the `%s` label to let it try again.", why, label)
+	act := fmt.Sprintf("**comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", label)
+	if strings.HasPrefix(why, ownerStepWhy) {
+		act = fmt.Sprintf("**comment when it is done**, or say what you want instead. Taking the `%s` label off does not answer it.", label)
+		if !g.deciderOn() {
+			act = fmt.Sprintf("**comment when it is done**: any comment of yours merges the PR. Taking the `%s` label off does not answer it.", label)
+		}
+		body = fmt.Sprintf("🐝 hive-lite needs a human here: %s\n\nTo go on, %s", why, act)
+	}
 	if who == whoOperator {
 		body = fmt.Sprintf("🐝 hive-lite needs an operator here: %s\n\nAny maintainer with write access can do this; it is not the owner's call.", why)
 		if g.cfg.mode() != "advisory" {
@@ -77,7 +86,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		if mergeOnly(why) {
 			body += ". " + mergeWaitHelp(label)
 		} else {
-			body += fmt.Sprintf(". No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", label)
+			body += ". No agent touches it until you act: " + act
 		}
 	}
 	if !parked {

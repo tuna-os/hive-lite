@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,7 +56,7 @@ type fakeGH struct {
 	queued                                     []string
 	inQueue                                    map[int]bool
 	dequeued                                   int
-	dequeueErr                                 bool
+	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
 	timeline                                   map[int]string
 	events                                     map[int][]map[string]any
@@ -721,7 +722,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 				"state": state, "isInMergeQueue": f.inQueue[n], "headRefOid": f.prs[n].Head.SHA}}}})
 			return
 		}
-		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "markPullRequestReadyForReview") {
+		if r.URL.Path == "/graphql" && r.Method == "POST" && !f.readyErr && strings.Contains(in["query"].(string), "markPullRequestReadyForReview") {
 			for _, pr := range f.prs {
 				if pr.NodeID == in["variables"].(map[string]any)["id"] {
 					pr.Draft = false
@@ -729,6 +730,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 			out(map[string]any{"data": map[string]any{"markPullRequestReadyForReview": map[string]any{"pullRequest": map[string]any{"isDraft": false}}}})
 			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" {
+			if msg := badQueueInput(in["query"].(string)); msg != "" {
+				out(map[string]any{"errors": []map[string]any{{"message": msg}}})
+				return
+			}
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "dequeuePullRequest") {
 			if f.dequeueErr {
@@ -741,7 +748,21 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 					f.dequeued++
 				}
 			}
-			out(map[string]any{"data": map[string]any{"dequeuePullRequest": map[string]any{"clientMutationId": nil}}})
+			out(map[string]any{"data": map[string]any{"dequeuePullRequest": map[string]any{"mergeQueueEntry": map[string]any{"position": 1}}}})
+			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "PullRequest") && !strings.Contains(in["query"].(string), "enqueuePullRequest") {
+			draft := strings.Contains(in["query"].(string), "convertPullRequestToDraft")
+			if draft && f.draftErr || !draft && f.readyErr {
+				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Something went wrong"}}})
+				return
+			}
+			for _, pr := range f.prs {
+				if pr.NodeID == in["variables"].(map[string]any)["id"] {
+					pr.Draft = draft
+				}
+			}
+			out(map[string]any{"data": map[string]any{}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" {
@@ -759,6 +780,44 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	}
 }
 
+var queueInputs = map[string]struct {
+	pr     string
+	fields []string
+}{
+	"enqueuePullRequest": {"pullRequestId", []string{"clientMutationId", "expectedHeadOid", "jump", "pullRequestId"}},
+	"dequeuePullRequest": {"id", []string{"clientMutationId", "id"}},
+
+	"convertPullRequestToDraft":     {"pullRequestId", []string{"clientMutationId", "pullRequestId"}},
+	"markPullRequestReadyForReview": {"pullRequestId", []string{"clientMutationId", "pullRequestId"}},
+}
+
+var (
+	mutationInput = regexp.MustCompile(`(\w+)\(input: \{([^}]*)\}\)`)
+	inputField    = regexp.MustCompile(`(\w+):`)
+)
+
+func badQueueInput(query string) string {
+	m := mutationInput.FindStringSubmatch(query)
+	if m == nil {
+		return ""
+	}
+	want, ok := queueInputs[m[1]]
+	if !ok {
+		return ""
+	}
+	named := false
+	for _, f := range inputField.FindAllStringSubmatch(m[2], -1) {
+		if !slices.Contains(want.fields, f[1]) {
+			return fmt.Sprintf("InputObject for '%s' doesn't accept argument '%s'", m[1], f[1])
+		}
+		named = named || f[1] == want.pr
+	}
+	if !named {
+		return fmt.Sprintf("Argument '%s' on InputObject for '%s' is required", want.pr, m[1])
+	}
+	return ""
+}
+
 func (f *fakeGH) syncHeads(t *testing.T, remote string, state string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -769,6 +828,16 @@ func (f *fakeGH) syncHeads(t *testing.T, remote string, state string) {
 		pr.Head.SHA = strings.TrimSpace(sh(t, remote, "git", "rev-parse", pr.Head.Ref))
 		if state != "" {
 			f.checks[pr.Head.SHA] = state
+		}
+	}
+}
+
+func (f *fakeGH) runQueue() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for n, pr := range f.prs {
+		if f.inQueue[n] && pr.State == "open" && !pr.Draft && f.checks[pr.Head.SHA] == "success" {
+			pr.Merged, pr.State, f.inQueue[n] = true, "closed", false
 		}
 	}
 }

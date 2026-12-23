@@ -485,9 +485,13 @@ func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method stri
 	return errQueued
 }
 
-func (f *Forge) Dequeue(ctx context.Context, repo string, pr *PRState) error {
-	id := pr.NodeID
-	if id == "" {
+// Dequeue takes the PR out of the repo's merge queue.
+func (f *Forge) Dequeue(ctx context.Context, repo string, pr int) error {
+	p, err := f.GetPR(ctx, repo, pr)
+	if err != nil {
+		return err
+	}
+	if p.NodeID == "" {
 		return errors.New("merge queue: PR has no node id")
 	}
 	var out struct {
@@ -495,8 +499,10 @@ func (f *Forge) Dequeue(ctx context.Context, repo string, pr *PRState) error {
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
-	q := `mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }`
-	if err := f.write(ctx, "", "POST", "/graphql", repo, map[string]any{"query": q, "variables": map[string]string{"id": id}}, &out); err != nil {
+	// GitHub names the PR "id" here, but "pullRequestId" in enqueuePullRequest
+	// (DequeuePullRequestInput in its public GraphQL schema).
+	q := `mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { position } } }`
+	if err := f.write(ctx, "", "POST", "/graphql", repo, map[string]any{"query": q, "variables": map[string]string{"id": p.NodeID}}, &out); err != nil {
 		return fmt.Errorf("merge queue: %w", err)
 	}
 	if len(out.Errors) > 0 {
