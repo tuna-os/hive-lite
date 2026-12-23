@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS beads (
     wait_then TEXT NOT NULL DEFAULT '',             -- what to check when wait_until arrives
     conflict_rounds INTEGER NOT NULL DEFAULT 0,     -- conflict rounds that count toward max_retries (Bead.ConflictRounds)
     conflict_unproven INTEGER NOT NULL DEFAULT 0,   -- those of them that pushed, with no head reported mergeable since
-    conflict_total INTEGER NOT NULL DEFAULT 0,      -- every conflict round; only a merge or a person resets it
+    conflict_total INTEGER NOT NULL DEFAULT 0,      -- conflict rounds without those a mergeable head proved; only a merge or a person resets it
     merged_open_rounds INTEGER NOT NULL DEFAULT 0,  -- merged-and-still-open questions given a fresh ruling budget
     malformed_no_change INTEGER NOT NULL DEFAULT 0, -- a PR-description-shaped no-change report: 1 = corrective retry owed, 2 = retry used
     review_needs TEXT NOT NULL DEFAULT '',          -- what a REQUEST_CHANGES verdict waits for that no push supplies (reviewNeeds), as JSON
@@ -263,6 +263,7 @@ func (b *Bead) countConflict(pushed bool) {
 
 func (b *Bead) proveConflicts() {
 	b.ConflictRounds = max(0, b.ConflictRounds-b.ConflictUnproven)
+	b.ConflictTotal = max(0, b.ConflictTotal-b.ConflictUnproven)
 	b.ConflictUnproven = 0
 }
 
