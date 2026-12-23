@@ -187,12 +187,26 @@ func (s *itemStep) supplyMissingNeeds(ctx context.Context) *outcome {
 	return nil
 }
 
+// conflictsBeforeReview is false after a round that found the base merged in: GitHub's state is
+// stale then, and the merge gate bounds the rounds. In advisory mode a round could push nothing.
+func (s *itemStep) conflictsBeforeReview(ctx context.Context) bool {
+	g, b, pr := s.g, s.b, s.pr
+	if strings.HasPrefix(b.LastError, errBaseMerged) || g.cfg.mode() == "advisory" {
+		return false
+	}
+	p, err := g.forge.GetPR(ctx, b.Repo, pr.Number)
+	return err == nil && p.Head.SHA == pr.Head.SHA && p.MergeableState == "dirty"
+}
+
 func (s *itemStep) review(ctx context.Context) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	if b.ReviewSHA != pr.Head.SHA {
 		b.Stage = StPROpen
 		if n := reviewFails(b.LastError); n >= g.cfg.Governor.MaxRetries {
 			return decided(g.park(ctx, b, is, pr, "the review did not complete: "+b.LastError))
+		}
+		if s.conflictsBeforeReview(ctx) {
+			return s.conflictRound(ctx, " before its review")
 		}
 		return s.send("reviewer", nil)
 	}

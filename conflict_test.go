@@ -907,6 +907,14 @@ func TestEveryConflictEntryPointChecksTheCap(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"before the review": func(t *testing.T, r *rig, pr *fakePR) {
+			b := r.bead(t, 7)
+			b.Stage, b.Verdict, b.ReviewSHA = StPROpen, "", ""
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.tick(t)
+		},
 		"no checks":   func(t *testing.T, r *rig, pr *fakePR) { delete(r.fk.checks, pr.Head.SHA); r.tick(t) },
 		"checks fail": func(t *testing.T, r *rig, pr *fakePR) { r.fk.syncHeads(t, r.remote, "build-red"); r.tick(t) },
 		"stale update": func(t *testing.T, r *rig, pr *fakePR) {
@@ -1124,5 +1132,96 @@ func TestAcceptSeesADeniedBaseFileTakenOutOfAMerge(t *testing.T) {
 	}
 	if _, err := wt.Accept(ctx, r.a.cfg.DenyPaths); err == nil || !strings.Contains(err.Error(), "denied path") {
 		t.Fatalf("Accept = %v, want a denied path", err)
+	}
+}
+
+func TestConflictOnAGreenUnreviewedHeadIsFixedBeforeTheReview(t *testing.T) {
+	for name, guarded := range map[string]bool{"one review": false, "review quorum": true} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
+			reviews := 1
+			if guarded {
+				r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+				reviews = 2
+			}
+			pr := openedPR(t, r)
+			oldHead := pr.Head.SHA
+			mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+			r.fk.conflict = true
+			out := &syncBuf{}
+			log.SetOutput(out)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			r.tick(t)
+			if s := out.String(); !strings.Contains(s, "dispatch fix conflict") || strings.Contains(s, "dispatch reviewer") || roleRuns(t, r, "reviewer") != 0 {
+				t.Fatalf("want a conflict round and no review:\n%s", s)
+			}
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[0] != oldHead || ps[1] != mainTip {
+				t.Fatalf("want a merge commit of %s and %s, got parents %v", oldHead, mainTip, ps)
+			}
+			if b := r.bead(t, 7); b.ConflictRounds != 1 || b.ConflictTotal != 1 || b.ConflictRuns != 1 {
+				t.Fatalf("want one conflict round counted: %+v", b)
+			}
+			r.fk.conflict = false
+			r.fk.syncHeads(t, r.remote, "success")
+			drive(t, r, pr, 6)
+			if !pr.Merged || roleRuns(t, r, "reviewer") != reviews {
+				t.Fatalf("merged %v after %d review runs, want %d:\n%s", pr.Merged, roleRuns(t, r, "reviewer"), reviews, out)
+			}
+			if n := strings.Count(out.String(), "dispatch reviewer"); n != 1 {
+				t.Fatalf("%d review dispatches, want 1:\n%s", n, out)
+			}
+		})
+	}
+}
+
+func TestReviewStartsWhenNoConflictIsKnown(t *testing.T) {
+	for name, set := range map[string]func(r *rig, pr *fakePR){
+		"unknown state": func(r *rig, pr *fakePR) { pr.MergeableState = "unknown" },
+		"empty state":   func(r *rig, pr *fakePR) { pr.MergeableState = "" },
+		"failed GetPR":  func(r *rig, pr *fakePR) { r.fk.prErr = pr.Number },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := openedPR(t, r)
+			set(r, pr)
+			runs := roleRuns(t, r, "worker")
+			r.tick(t)
+			if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA || roleRuns(t, r, "worker") != runs {
+				t.Fatalf("want a review and no conflict round: %+v", b)
+			}
+		})
+	}
+}
+
+func TestStaleConflictBeforeTheReviewDoesNotHoldIt(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := openedPR(t, r)
+	head := pr.Head.SHA
+	r.fk.conflict = true
+	r.tick(t)
+	if b := r.bead(t, 7); !strings.HasPrefix(b.LastError, errBaseMerged) || b.ConflictTotal != 1 || roleRuns(t, r, "reviewer") != 0 {
+		t.Fatalf("want one conflict round that finds the base merged in: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.ReviewSHA != head || b.Verdict != "APPROVE" || b.ConflictTotal != 1 {
+		t.Fatalf("a stale conflict held the review: %+v", b)
+	}
+	if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != head {
+		t.Fatalf("a stale conflict pushed %s", now)
+	}
+}
+
+func TestConflictOnAnUnreviewedHeadInTheQueueIsNotPushedTo(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.mq = true
+	pr := openedPR(t, r)
+	head := pr.Head.SHA
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict, r.fk.inQueue[pr.Number] = true, true
+	runs := roleRuns(t, r, "worker")
+	r.tick(t)
+	if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != head || roleRuns(t, r, "worker") != runs || roleRuns(t, r, "reviewer") != 0 {
+		t.Fatalf("a round or a review ran on a queued PR: head %s, want %s: %+v", now, head, r.bead(t, 7))
 	}
 }
