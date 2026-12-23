@@ -244,9 +244,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			}
 		}
 	}
-	if g.cfg.mode() != "advisory" {
-		g.carryOnLeft(ctx, repo, prs, all)
-	}
+	g.carryOnLeft(ctx, repo, prs, all)
 	mainBreakages, err := g.groupMainBreakages(ctx, repo, issues, prs)
 	if err != nil {
 		log.Printf("%s: main-wide failure grouping: %v", repo, err)
@@ -728,24 +726,30 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if b.DirectionPending {
 			directed = directedNoChangeWhy(pr.Head.SHA) // Decide refuses another DIRECT at this head
 		}
+		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
+			// No ruling clears this cap, so none is spent on it: MERGE and
+			// DIRECT both came straight back here (tuna-desktop#2034).
+			why := fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(pr.Head.SHA))
+			if conflictNoChange(b, pr.Head.SHA) {
+				why += "; the last round made no change: " + b.LastError
+			}
+			g.escalate(ctx, b, why)
+			return candidate{}, false
+		}
+		// a failed conflict round counts in ConflictRounds, not in Retries
+		ran := b.Retries > 0 || conflictNoChange(b, pr.Head.SHA)
 		// A fix round that changed nothing says why: the decider rules on
 		// that instead of the worker being re-dispatched blindly. PR-body-
 		// shaped reports are the exception: they get one bounded retry.
-		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
+		if ran && alreadyDone(b) && g.deciderOn() {
 			return g.park(ctx, b, is, pr, alreadyDoneWhy+directed+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
 		}
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
+		if ran && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
 			why := directed + fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
 			return g.park(ctx, b, is, pr, why)
-		}
-		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
-			// No ruling clears this cap, so none is spent on it: MERGE and
-			// DIRECT both came straight back here (tuna-desktop#2034).
-			g.escalate(ctx, b, fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(pr.Head.SHA)))
-			return candidate{}, false
 		}
 		if fb.Why == "conflict" && g.contrib != nil {
 			// the author's rounds that pushed nothing: ConflictRounds has none of them
@@ -809,7 +813,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		return fix(&Feedback{Why: "ci", Checks: failed})
 	}
-	if conflicted(b, pr.Head.SHA) {
+	if conflicted(b, pr.Head.SHA) || conflictNoChange(b, pr.Head.SHA) {
 		return fix(&Feedback{Why: "conflict"})
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
@@ -1272,6 +1276,14 @@ func (g *Governor) markConflict(b *Bead, sha string) {
 }
 
 func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
+
+// conflictNoChange: the last conflict round at this head made no change, and
+// last_error holds the worker's reason behind the conflict mark. The head still
+// conflicts. Marking it again (markConflict) would lose the reason and send the
+// worker out once more (hive-lite#293).
+func conflictNoChange(b *Bead, sha string) bool {
+	return strings.HasPrefix(b.LastError, conflictMark(sha)+": ") && strings.Contains(b.LastError, errNoChange.Error())
+}
 
 // noCIGrace is how long an approved PR waits for CI to appear at all.
 var noCIGrace = 30 * time.Minute
@@ -2223,6 +2235,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			tries := &b.Retries
 			if c.role == "worker" && c.fb != nil && c.fb.Why == "conflict" && !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
 				tries = &b.ConflictRounds // it ran and failed; publish counts the pushed ones
+				if errors.Is(err, errNoChange) {
+					b.LastError = conflictMark(c.pr.Head.SHA) + ": " + b.LastError
+				}
 			}
 			*tries++
 			// exponential backoff: 1, 2, 4 … minutes
