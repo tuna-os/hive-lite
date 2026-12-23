@@ -32,6 +32,16 @@ Items labelled `needs_human` wait for you:
 - Merge the PR, if the item waits only for that. The decider then rules on what is left.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
 
+## Owner steps
+
+Triage, the worker and the reviewers report a step only you can do as `owner_step`.
+
+- `main` breaks without it: the PR is finished, reviewed and held. Only a comment by `governor.maintainer`
+  answers; removing the label does not. A held PR is taken out of the merge queue, except in `advisory` mode.
+  If GitHub refuses that, the PR is a draft until it is out.
+- `main` works without it: the PR merges, and the step gets its own issue.
+- An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
+
 ## Security scan
 
 Off by default. **Before you turn it on for a real repo, a person must review the disclosure path, and
@@ -62,6 +72,7 @@ security_osv          = false
 | Agents | `triage.go`, `worker.go`, `reviewer.go`, `decider.go` |
 | Rulings and escalation | `rulings.go`, `escalation.go` |
 | Merge gate | `merge_gate.go`, `quorum.go` |
+| Owner steps | `owner_step.go` |
 | GitHub | `forge.go`, `checks.go`, `github.go` |
 | Security scan | `security_scan.go`, `security_secrets.go`, `security_deps.go` |
 | Sandbox and proxy | `sandbox.go`, `proxy.go` |

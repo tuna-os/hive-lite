@@ -364,20 +364,23 @@ func (g *Governor) releaseBundle(b *Bead, comps []*Bead) error {
 	if err := g.store.EndBundle(b.ID, state); err != nil {
 		return err
 	}
+	steps := b.carryOver()
 	if state == "split" && (b.Stage == StActionable || b.Stage == StClaimed) {
 		log.Printf("%s: bundle split (%s): each of its %d issues gets its own PR", b.ID, trunc(firstLine(firstNonEmpty(b.LastError, "its PR was closed")), 200), len(comps)+1)
 		freeBead(b)
+		b.setOwnerSteps(steps)
 		if err := g.store.Save(b); err != nil {
 			return err
 		}
 	}
-	return g.freeCompanions(comps)
+	return g.freeCompanions(comps, steps)
 }
 
-func (g *Governor) freeCompanions(comps []*Bead) error {
+func (g *Governor) freeCompanions(comps []*Bead, steps []declaredStep) error {
 	var errs []error
 	for _, c := range comps {
 		freeBead(c)
+		c.setOwnerSteps(steps)
 		errs = append(errs, g.store.Save(c))
 	}
 	return errors.Join(errs...)
@@ -400,6 +403,9 @@ func (g *Governor) splitBundle(ctx context.Context, b *Bead, why string) bool {
 			return true
 		}
 		if p.Merged {
+			if !g.stepsBeforeMerged(b) {
+				return true
+			}
 			b.Stage, b.DecideWhy = StMerged, ""
 			return true
 		}
@@ -416,10 +422,12 @@ func (g *Governor) splitBundle(ctx context.Context, b *Bead, why string) bool {
 		return true
 	}
 	log.Printf("%s: bundle split (%s): %s get their own PRs", b.ID, why, strings.Join(nums, ", "))
-	if err := g.freeCompanions(comps); err != nil {
+	steps := b.carryOver()
+	if err := g.freeCompanions(comps, steps); err != nil {
 		log.Printf("%s: splitting the bundle: %v", b.ID, err)
 	}
 	freeBead(b)
+	b.setOwnerSteps(steps)
 	b.BackoffUntil = time.Now().Add(time.Minute).Unix()
 	return true
 }

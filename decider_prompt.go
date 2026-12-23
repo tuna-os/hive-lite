@@ -329,7 +329,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	section("issue")
 	writeCommentsN(&s, in.Comments, lim.comments, lim.comment)
 	section("comments")
-	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, lim.why))
+	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(trunc(in.Why, lim.why)))
 	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nLatest accepted until (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
 		in.Now.UTC().Format(time.RFC3339), in.Now.Add(maxWait+waitGrace).UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
 	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed, in.RunsTotal))

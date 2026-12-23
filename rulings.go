@@ -142,6 +142,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.ExtraRuling = ""
 	}
 	b.Decisions++
+	switch d.Decision {
+	case "MERGE":
+		b.moveSteps(stepAnswered, stepSettled)
+	case "DIRECT":
+		b.moveSteps(stepAnswered, "")
+	}
 	rejectedBefore := b.LastError
 	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" && d.Decision != "RUN" && d.Decision != "WAIT_UNTIL" {
 		b.Decisions--
@@ -227,11 +233,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			statusBody = body
 			unpark()
 			b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
-			if pr.Draft {
+			if pr.Draft && b.openSteps(declaredStep.holds) == "" {
 				return g.readyOwnDraft(ctx, b, pr)
 			}
 			if ci.State != "success" {
 				b.Stage = StPROpen
+				return nil
+			}
+			if g.holdForOwner(ctx, b) {
 				return nil
 			}
 			if g.store.Paused("merge") {
@@ -267,11 +276,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
 		statusBody = body
 		unpark()
-		if pr.Draft {
+		if pr.Draft && b.openSteps(declaredStep.holds) == "" {
 			return g.readyOwnDraft(ctx, b, pr)
 		}
 		if ci.State == "pending" {
 			b.Stage = StPROpen
+			return nil
+		}
+		if g.holdForOwner(ctx, b) {
 			return nil
 		}
 		if g.store.Paused("merge") {

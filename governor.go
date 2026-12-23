@@ -161,6 +161,7 @@ func (g *Governor) Tick(ctx context.Context) {
 		g.mu.Unlock()
 	}
 	g.mergeGate(ctx)
+	g.fileOwnerSteps(ctx)
 	g.mu.Lock()
 	g.lastTick, g.tickDur = start, time.Since(start)
 	g.tickErr = ""
@@ -360,13 +361,18 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		if p.Merged {
-			if b.Stage == StNeedsHuman && b.Escalated && listed[b.Issue] != nil && !g.waitsForMergeOnly(b) {
+			if !g.stepsBeforeMerged(b) {
+				continue
+			}
+			// Steps on record are filed from StMerged; step then puts the item back in the queue.
+			if b.OwnerSteps == "" && b.Stage == StNeedsHuman && b.Escalated && listed[b.Issue] != nil && !g.waitsForMergeOnly(b) {
 				continue
 			}
 			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
 			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
+			g.endPRSteps(b)
 		}
 		_ = g.store.Save(b)
 	}

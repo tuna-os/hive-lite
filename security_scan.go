@@ -208,7 +208,9 @@ func (sc *SecurityScan) change(ctx context.Context, wt *Worktree, since string) 
 		since, note, inUntrusted(files), inUntrusted(diff)), true, nil
 }
 
-func inUntrusted(s string) string { return strings.ReplaceAll(s, "</untrusted", "<\u200b/untrusted") }
+var untrustedEndRE = regexp.MustCompile(`(?i)<(\s*/\s*untrusted)`)
+
+func inUntrusted(s string) string { return untrustedEndRE.ReplaceAllString(s, "<\u200b$1") }
 
 func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState) error {
 	order := sc.roles.order("security", sc.cfg.Roles.Security)

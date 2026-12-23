@@ -215,8 +215,12 @@ func (g *Governor) maintainerAnswer(ctx context.Context, b *Bead, is *Issue) *Co
 	if err != nil {
 		return nil
 	}
+	ownerOnly := g.waitsForOwner(b, is)
 	for i := len(cs) - 1; i >= 0; i-- {
 		c := cs[i]
+		if ownerOnly && !g.answersStep(c.User.Login) {
+			continue
+		}
 		if c.CreatedAt.After(queued) && writer(c.AuthorAssociation) && !strings.HasSuffix(c.User.Login, "[bot]") && !agentSigRE.MatchString(c.Body) {
 			return &c
 		}
