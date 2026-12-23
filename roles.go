@@ -241,7 +241,7 @@ Rules:
 - When you make no edit for any other reason, the summary is not a PR description: say why you made no change and what blocks it. Do not describe the existing PR.
 - When your change does only part of the issue (one slice of a list, a first step), set "partial": true. The PR then refers to the issue without closing it, and hive-lite takes the next part after it merges.
 - Your final message must be only this JSON object:
-  {"summary": "<markdown: what changed and why — this becomes the PR description>", "title": "<conventional-commit style PR title>", "partial": false}
+  {"summary": "<markdown: what changed and why — this becomes the PR description>", "title": "<conventional-commit style PR title>", "partial": false, "already_done": false}
 `
 
 // runLimits tells a worker what stops its run: the run timeout, and the idle
@@ -1358,7 +1358,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	s.WriteString(r.runLimits())
 	s.WriteString(r.envNote())
 	if b.MalformedNoChange == 1 {
-		s.WriteString("\n## Required correction\nYour previous response was a malformed no-change report: it read like a PR description rather than why you made no edit. This is the one bounded retry. Make the requested edit and report what changed, or give a structured reason that the work is already done or blocked/cannot be done. Do not return another PR description without changing the workspace.\n")
+		s.WriteString("\n## Required correction\nYour previous response was a malformed no-change report: it read like a PR description rather than why you made no edit. This is the one bounded retry. Make the requested edit and report what changed, or, if the work is already done, set \"already_done\": true with the evidence in the summary; if it is blocked or cannot be done, say what blocks it. Do not return another PR description without changing the workspace.\n")
 	}
 	if f := facts(r.cfg, dir); f != "" {
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
@@ -2061,9 +2061,16 @@ var (
 	// <!-- hive:… --> markers (docs#906), hive-lite's own marker, or the
 	// board deliberation posted as "Deliberated on James's behalf (hive-lite
 	// board): verdict ..." (ohio#82: read as his answer, it re-queued the
-	// item minutes later).
+	// item minutes later). Also a comment that opens with "Owner-action
+	// sweep:" (cluster#38), and Claude Code's footer alone on its line, with
+	// or without the emoji and the link. A quoted line ("> ...") or a mention
+	// inside a sentence is not a signature: that is the person's own reply.
+	// The marker the README gives agents, <!-- hive-lite:agent-note -->, is
+	// one of the <!-- hive- --> markers.
 	agentWordRE = regexp.MustCompile(`(?i)\b(agent|bot|hive|decider|automat)`)
-	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]|^Deliberated on \S+ behalf`)
+	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]|^Deliberated on \S+ behalf` +
+		`|\A[\s*_#]*Owner-action sweep:` +
+		`|^[ \t*_]*(?:🤖[ \t*_]*)?Generated (?:by|with) \[?Claude Code\]?(?:\([^()\s]*\))?[ \t*_.]*\r?$`)
 )
 
 const (
