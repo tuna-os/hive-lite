@@ -316,9 +316,8 @@ func TestReviewRerunIgnoresTheOldFailure(t *testing.T) {
 
 func TestSuppliedBlockerIsReviewedAgain(t *testing.T) {
 	for name, v := range map[string]string{
-		"metadata": `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"metadata"}`,
-		"proof":    `{"verdict":"REQUEST_CHANGES","summary":"No boot proof.","needs":"proof"}`,
-		"rerun":    `{"verdict":"REQUEST_CHANGES","summary":"Re-run it.","needs":"rerun","checks":["nope"]}`,
+		"proof": `{"verdict":"REQUEST_CHANGES","summary":"No boot proof.","needs":"proof"}`,
+		"rerun": `{"verdict":"REQUEST_CHANGES","summary":"Re-run it.","needs":"rerun","checks":["nope"]}`,
 	} {
 		for _, rulingsLeft := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/%v", name, rulingsLeft), func(t *testing.T) {
@@ -350,7 +349,7 @@ func TestSuppliedBlockerIsReviewedAgain(t *testing.T) {
 }
 
 func TestLabelRemovalKeepsAnApproval(t *testing.T) {
-	r, sha := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"title","needs":"metadata"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
+	r, sha := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"title","needs":"proof"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
 	r.tick(t)
 	b := r.bead(t, 7)
 	b.Verdict, b.VerdictBody = "APPROVE", "the decider's"
@@ -367,7 +366,7 @@ func TestLabelRemovalKeepsAnApproval(t *testing.T) {
 }
 
 func TestGateRecheckReviewsABlockerAgain(t *testing.T) {
-	r, _ := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"title","needs":"metadata"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
+	r, _ := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"title","needs":"proof"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
 	r.tick(t)
 	b := r.bead(t, 7)
 	b.LastError, b.BackoffUntil = "MERGE refused: CI is failing", 0
@@ -392,7 +391,7 @@ func TestEditedPRIsReviewedBeforeARuling(t *testing.T) {
 	for _, state := range []string{"reviewed", "proof added", "ruling due", "parked"} {
 		t.Run(state, func(t *testing.T) {
 			needs := "metadata"
-			if state == "proof added" {
+			if state == "proof added" || state == "parked" {
 				needs = "proof"
 			}
 			r, sha := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"`+needs+`"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
@@ -426,11 +425,10 @@ func TestEditedPRIsReviewedBeforeARuling(t *testing.T) {
 
 func TestReviewWithNonCodeBlockerGoesToTheDecider(t *testing.T) {
 	for name, v := range map[string]string{
-		"metadata":      `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"metadata"}`,
 		"proof":         `{"verdict":"REQUEST_CHANGES","summary":"The title names no boot proof.","needs":"proof","comments":[]}`,
 		"unknown check": `{"verdict":"REQUEST_CHANGES","summary":"The title check needs a re-run.","needs":"rerun","checks":["nope"]}`,
 		"no check":      `{"verdict":"REQUEST_CHANGES","summary":"The title check needs a re-run.","needs":"rerun"}`,
-		"approve":       `{"verdict":"APPROVE","summary":"The title is wrong, else fine.","needs":"metadata"}`,
+		"approve":       `{"verdict":"APPROVE","summary":"The title names no boot proof, else fine.","needs":"proof"}`,
 		"refused":       strings.Replace(rerunVerdict(redJob), "The code", "The title and code", 1),
 	} {
 		t.Run(name, func(t *testing.T) {

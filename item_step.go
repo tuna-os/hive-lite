@@ -478,7 +478,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false
 	}
 	if n := neededAt(b, pr.Head.SHA); n != nil {
-		if c, ok, review := g.supplyNeeds(ctx, b, is, pr, n); !review {
+		if c, ok, review := g.supplyNeeds(ctx, b, is, pr, n, fix); !review {
 			return c, ok
 		}
 	}
