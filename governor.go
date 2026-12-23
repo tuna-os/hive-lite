@@ -1078,7 +1078,11 @@ func queued(b *Bead, sha string) bool {
 // A merged PR whose issue stays open: the issue gets its next part after a
 // grace period (GitHub closes an issue a few seconds after a closing merge).
 const (
-	maxMergedOpenRounds = 2 // fresh ruling budgets a merged-and-still-open issue gets
+	// Fresh ruling budgets a merged-and-still-open issue gets. Each one needs a
+	// merged PR, so it is progress, not a loop: with 2, three tuna-desktop issues
+	// of many parts (#1204, #1733, #1902) stopped for a person after their third
+	// merge on 2026-12-23.
+	maxMergedOpenRounds = 8
 	mergedOpenMark      = "merged, issue still open: PR #"
 	nextPartMark        = "next part after PR #"
 )
