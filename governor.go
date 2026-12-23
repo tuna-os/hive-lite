@@ -2720,7 +2720,18 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				}
 			}
 			if queued(b, p.Head.SHA) {
-				continue // in the merge queue at this head: GitHub merges it
+				if g.inMergeQueue(ctx, b, p) {
+					continue // GitHub merges it
+				}
+				// GitHub dropped it. After a failed queue run it is enqueued
+				// again once the mark expires. A conflict stays until a round
+				// fixes it, so that starts now: tuna-desktop#2418 on 2026-12-23.
+				if fresh, err := g.forge.GetPR(ctx, repo, b.PR); err == nil && fresh.Head.SHA == p.Head.SHA && fresh.MergeableState == "dirty" {
+					log.Printf("%s: PR #%d left the merge queue with a conflict: conflict round", b.ID, b.PR)
+					g.gateConflict(ctx, b, p.Head.SHA)
+					_ = g.store.Save(b)
+				}
+				continue
 			}
 			if extra {
 				g.extraRuling(b, p, gs)
@@ -2734,17 +2745,10 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
 				b.LastError = queuedMark(p.Head.SHA)
 			} else if errors.Is(err, errConflict) {
-				if g.conflictCapped(ctx, b, p.Head.SHA) || g.baseMergedLoop(ctx, b) {
+				if !g.gateConflict(ctx, b, p.Head.SHA) {
 					_ = g.store.Save(b)
 					continue
 				}
-				// approved: only the conflict is left. Rounds that found the
-				// base already merged in keep their count.
-				if !strings.HasPrefix(b.LastError, errBaseMerged) {
-					b.Retries = 0
-				}
-				b.Stage, b.BackoffUntil = StPROpen, 0
-				g.markConflict(b, p.Head.SHA)
 			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
 				// handled (re-run, wait, decider park, or CI fix round)
 			} else if err != nil {
@@ -2764,6 +2768,22 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			break // one merge per repo per tick
 		}
 	}
+}
+
+// gateConflict sends an approved PR that conflicts with its base to a conflict
+// round. False: the bead was parked instead, its rounds are used up.
+func (g *Governor) gateConflict(ctx context.Context, b *Bead, sha string) bool {
+	if g.conflictCapped(ctx, b, sha) || g.baseMergedLoop(ctx, b) {
+		return false
+	}
+	// approved: only the conflict is left. Rounds that found the base already
+	// merged in keep their count.
+	if !strings.HasPrefix(b.LastError, errBaseMerged) {
+		b.Retries = 0
+	}
+	b.Stage, b.BackoffUntil = StPROpen, 0
+	g.markConflict(b, sha)
+	return true
 }
 
 var requiredCheckRefusalRE = regexp.MustCompile(`(?i)required status check "([^"]+)" is failing`)

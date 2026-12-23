@@ -2545,6 +2545,37 @@ func TestNoFixRoundWhileInMergeQueue(t *testing.T) {
 	}
 }
 
+// tuna-desktop#2418, 2026-12-23: GitHub dropped the PR from the merge queue
+// because of a conflict, and it waited out the 45-minute queue mark before its
+// conflict round. A PR dropped without a conflict still waits.
+func TestConflictThatDropsAPRFromTheQueueIsFixedAtOnce(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.mq = true
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t) // review
+	r.tick(t) // merge gate: 405 -> enqueue
+	pr := r.fk.onlyPR()
+	head := pr.Head.SHA
+	if len(r.fk.queued) != 1 {
+		t.Fatalf("not enqueued: %v", r.fk.queued)
+	}
+	r.fk.inQueue[pr.Number] = false // dropped, no conflict
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StMergeReady || !queued(b, head) || len(r.fk.queued) != 1 {
+		t.Fatalf("a dropped PR without a conflict does not wait: %+v, queued %v", b, r.fk.queued)
+	}
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == head; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
+	}
+}
+
 // A PR that merged since the PR list was read is not fixed, and not counted as
 // merged before GitHub's REST API says so.
 func TestMergeQueueAnswers(t *testing.T) {
