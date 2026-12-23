@@ -516,6 +516,8 @@ type Feedback struct {
 	Human   *Review
 	// Conflicts: files left conflicted by merging the base in (Why "conflict").
 	Conflicts []string
+	// Cause: what showed the conflict, for the log line of the round.
+	Cause string
 }
 
 type Roles struct {
@@ -992,6 +994,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			// A real lag clears in a round or two; a PR GitHub calls dirty
 			// for good must not cycle forever, so each round counts.
 			b.Retries++
+			b.ConflictTotal++
 			b.LastError, b.BackoffUntil = errBaseMerged, time.Now().Add(2*time.Minute).Unix()
 			return nil
 		}
