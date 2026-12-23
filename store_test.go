@@ -58,7 +58,7 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 }
 
 func TestStoreMigratesNewestColumns(t *testing.T) {
-	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES", ",            -- the head whose stuck runs", ",            -- the check that tells", ",          -- the head whose quorum got", ",      -- the input files the ruling"} {
+	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES", ",            -- the head whose stuck runs", ",            -- the check that tells", ",          -- the head whose quorum", ",            -- the last head whose fix round", ",      -- the input files the ruling"} {
 		t.Run(last, func(t *testing.T) { migratesFrom(t, last) })
 	}
 }

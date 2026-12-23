@@ -97,6 +97,9 @@ type fakeGH struct {
 	artifacts                                  map[int64][]map[string]any
 	releases                                   map[string][]map[string]any
 	blobs                                      map[string][]byte
+	onEdit                                     func()
+	bodyEdits                                  map[int][]time.Time
+	editsErr, editsLost                        bool
 }
 
 func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
@@ -459,9 +462,27 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			f.prs[num(1)].State = st
 		}
 		if b, ok := in["body"].(string); ok {
+			if f.onEdit != nil {
+				f.onEdit()
+			}
 			f.prs[num(1)].Body = b
+			if f.bodyEdits == nil {
+				f.bodyEdits = map[int][]time.Time{}
+			}
+			if len(f.bodyEdits[num(1)]) == 0 {
+				f.bodyEdits[num(1)] = []time.Time{f.prs[num(1)].CreatedAt}
+			}
+			f.bodyEdits[num(1)] = append(f.bodyEdits[num(1)], time.Now())
+			f.editsErr = f.editsErr || f.editsLost
 		}
 		if b, ok := in["title"].(string); ok {
+			if old := f.prs[num(1)].Title; b != old {
+				if f.events == nil {
+					f.events = map[int][]map[string]any{}
+				}
+				f.events[num(1)] = append(f.events[num(1)], map[string]any{"event": "renamed", "created_at": time.Now().UTC().Format(time.RFC3339),
+					"rename": map[string]string{"from": old, "to": b}})
+			}
 			f.prs[num(1)].Title = b
 		}
 		out(map[string]any{})
@@ -723,6 +744,20 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			id := fmt.Sprintf("P%d", len(f.boards)+1)
 			f.boards = append(f.boards, id)
 			out(map[string]any{"data": map[string]any{"createProjectV2": map[string]any{"projectV2": map[string]any{"id": id, "url": "https://example/projects/" + id}}}})
+			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "userContentEdits") {
+			if f.editsErr {
+				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Something went wrong"}}})
+				return
+			}
+			all := f.bodyEdits[int(in["variables"].(map[string]any)["number"].(float64))]
+			nodes := []map[string]any{}
+			for _, at := range all {
+				nodes = append(nodes, map[string]any{"editedAt": at.UTC().Format(time.RFC3339)})
+			}
+			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+				"userContentEdits": map[string]any{"totalCount": len(all), "nodes": nodes}}}}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "isInMergeQueue") {
@@ -1080,12 +1115,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.DirectionInputs, b.MovedHead = "x", "y", "z", "w", "v", "u"
+	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.DirectionInputs, b.MovedHead, b.EditWait = "x", "y", "z", "w", "v", "u", "t"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.DirectionInputs != "v" || b.MovedHead != "u" {
-		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling, direction_inputs or moved_head not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.DirectionInputs != "v" || b.MovedHead != "u" || b.EditWait != "t" {
+		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling, direction_inputs, moved_head or edit_wait not kept: %+v %v", b, err)
 	}
 }
 

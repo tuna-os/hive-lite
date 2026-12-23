@@ -120,7 +120,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			}
 			if why == "" {
 				var err error
-				if d.waitRun, why, err = r.forge.runToWait(ctx, b.Repo, *d.Run, base, r.cfg.PaC()); err != nil {
+				if d.waitRun, why, err = r.forge.runToWait(ctx, b.Repo, *d.Run, base, pr, r.cfg.PaC()); err != nil {
 					res.Err = fmt.Errorf("%w: looking up the run of %s to wait for: %w", errInfra, d.Run.Workflow, err)
 				}
 			}

@@ -720,7 +720,7 @@ func TestDirectStaysRefusedAtTheHeadAfterOtherRulings(t *testing.T) {
 	run := func(t *testing.T, r *rig) {
 		t.Helper()
 		old := time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339)
-		r.fk.runs = []WorkflowRun{{ID: 42, Status: "in_progress", Event: "pull_request", RunAttempt: 1, CreatedAt: old}}
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "in_progress", Event: "pull_request", HeadSHA: r.fk.onlyPR().Head.SHA, RunAttempt: 1, CreatedAt: old}}
 		b := rule(t, r, `{"decision":"RUN","run":{"workflow":"ci.yml","ref":"hive-lite/8","dispatch":false},"rationale":"Wait for CI.",`+evidence)
 		if b.Plumb == "" || b.RunsUsed != 1 {
 			t.Fatalf("no RUN under way: %+v", b)

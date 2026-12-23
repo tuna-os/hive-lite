@@ -40,6 +40,7 @@ func TestMetadataReviewEditsOwnPR(t *testing.T) {
 	if !strings.Contains(string(data), "### The review asks for another PR title or description") || !strings.Contains(string(data), "Title: docs: append a line") {
 		t.Error("the worker was not shown the ask and the PR's present text")
 	}
+	r.clearBackoff(t)
 	r.tick(t)
 	if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != sha {
 		t.Fatalf("the same head was not reviewed again: %+v", b)

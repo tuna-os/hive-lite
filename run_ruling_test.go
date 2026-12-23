@@ -816,7 +816,7 @@ func TestWaitForARunThatNothingStartsIsRefused(t *testing.T) {
 	rule := func(t *testing.T, ref, status string) *rig {
 		t.Helper()
 		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
-		r.fk.runs = []WorkflowRun{{ID: 42, Status: status, Event: "pull_request", RunAttempt: 1, CreatedAt: old}}
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: status, Event: "pull_request", HeadSHA: r.fk.onlyPR().Head.SHA, RunAttempt: 1, CreatedAt: old}}
 		if status == "completed" {
 			r.fk.runs[0].Conclusion = "success"
 		}
@@ -887,7 +887,7 @@ func TestWaitForARunThatNothingStartsIsRefused(t *testing.T) {
 	})
 	t.Run("the lookup fails: an outage, ruled on again", func(t *testing.T) {
 		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
-		r.fk.runs = []WorkflowRun{{ID: 42, Status: "in_progress", Event: "pull_request", RunAttempt: 1, CreatedAt: old}}
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "in_progress", Event: "pull_request", HeadSHA: r.fk.onlyPR().Head.SHA, RunAttempt: 1, CreatedAt: old}}
 		r.fk.runsErr = true
 		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = wait("hive-lite/8")
 		r.clearBackoff(t)
@@ -902,6 +902,79 @@ func TestWaitForARunThatNothingStartsIsRefused(t *testing.T) {
 			t.Fatalf("not waiting for the run once the lookup works: %+v", b)
 		}
 	})
+}
+
+func TestRunWaitOnAPRHeadTakesOnlyARunOfThatHead(t *testing.T) {
+	const superseded = "aaaaaaaaaaaaaaaa"
+	old := time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+	run := func(id int64, sha string) WorkflowRun {
+		return WorkflowRun{ID: id, Status: "in_progress", Event: "pull_request", HeadSHA: sha, RunAttempt: 1, CreatedAt: old}
+	}
+	rule := func(t *testing.T, ref string, runs func(head string) []WorkflowRun) *Bead {
+		t.Helper()
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		r.fk.runs = runs(r.fk.onlyPR().Head.SHA)
+		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = fmt.Sprintf(`{"decision":"RUN","run":{"workflow":"ci.yml","ref":%q,"dispatch":false},"rationale":"Wait for CI.","evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`, ref)
+		r.clearBackoff(t)
+		r.tick(t)
+		return r.bead(t, 8)
+	}
+	onlyOld := func(string) []WorkflowRun { return []WorkflowRun{run(41, superseded)} }
+	t.Run("only a superseded commit's run: refused", func(t *testing.T) {
+		b := rule(t, "hive-lite/8", onlyOld)
+		if b.Plumb != "" || b.RunsTotal != 0 || !strings.Contains(b.LastError, noRunToWait+"no run of ci.yml is in progress on hive-lite/8") {
+			t.Fatalf("waits for a run of a superseded commit: %+v", b)
+		}
+	})
+	t.Run("both: takes the head's", func(t *testing.T) {
+		b := rule(t, "hive-lite/8", func(head string) []WorkflowRun { return []WorkflowRun{run(41, superseded), run(42, head)} })
+		if !strings.Contains(b.Plumb, `"run_id":42`) {
+			t.Fatalf("not waiting for the head's run: %+v", b)
+		}
+	})
+	t.Run("the default branch: any run in progress", func(t *testing.T) {
+		if b := rule(t, "main", onlyOld); !strings.Contains(b.Plumb, `"run_id":41`) {
+			t.Fatalf("not waiting for the run in progress on main: %+v", b)
+		}
+	})
+	t.Run("a wait saved without a run id", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.runs = []WorkflowRun{run(41, superseded)}
+		pr := &PRState{}
+		pr.Head.Ref, pr.Head.SHA, pr.Base.Ref = "hive-lite/8", "bbbbbbbbbbbbbbbb", "main"
+		p, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: "ci.yml", Ref: "hive-lite/8"}, Since: time.Now().Unix()})
+		b := &Bead{ID: beadID("o/r", 8), Repo: "o/r", Issue: 8, Stage: StNeedsHuman, Plumb: string(p)}
+		if _, done := r.a.gov.followRun(context.Background(), b, &Issue{Number: 8}, pr); done || strings.Contains(b.Plumb, "run_id") {
+			t.Fatalf("took a run of a superseded commit: %+v", b)
+		}
+	})
+}
+
+func TestRunResultNamesASupersededCommit(t *testing.T) {
+	const tested, head = "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"
+	for name, tc := range map[string]struct {
+		ref, sha string
+		stale    bool
+	}{
+		"the head moved during the wait": {"hive-lite/8", tested, true},
+		"still the head":                 {"hive-lite/8", head, false},
+		"the default branch":             {"main", tested, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			r.fk.runs = []WorkflowRun{{ID: 42, Status: "completed", Conclusion: "failure", Event: "pull_request", HeadSHA: tc.sha}}
+			pr := &PRState{}
+			pr.Head.Ref, pr.Head.SHA, pr.Base.Ref = "hive-lite/8", head, "main"
+			p, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: "ci.yml", Ref: tc.ref}, Since: time.Now().Unix(), RunID: 42})
+			b := &Bead{ID: beadID("o/r", 8), Repo: "o/r", Issue: 8, Stage: StNeedsHuman, Plumb: string(p)}
+			if _, ok := r.a.gov.followRun(context.Background(), b, &Issue{Number: 8}, pr); !ok || !strings.Contains(b.DecideWhy, "finished: failure") {
+				t.Fatalf("the result did not reach the decider: %+v", b)
+			}
+			if told := strings.Contains(b.DecideWhy, tested[:10]) && strings.Contains(b.DecideWhy, head[:10]); told != tc.stale {
+				t.Fatalf("names both commits: %v, want %v: %s", told, tc.stale, b.DecideWhy)
+			}
+		})
+	}
 }
 
 func TestWaitOnAPRHeadEndsEarly(t *testing.T) {
