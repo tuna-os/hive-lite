@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -228,4 +229,22 @@ esac
 	if !strings.Contains(string(b), "ps -a ") {
 		t.Fatalf("the reaper lists only running sandboxes:\n%s", b)
 	}
+}
+
+func TestCheckoutsOfOneRepoRunSideBySide(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	var wg sync.WaitGroup
+	for n := range 8 {
+		wg.Go(func() {
+			for range 12 {
+				wt, err := r.a.roles.git.Checkout(context.Background(), "o/r", "main", fmt.Sprintf("o_r-%d", n))
+				if err != nil {
+					t.Errorf("checkout %d: %v", n, err)
+					return
+				}
+				wt.Remove()
+			}
+		})
+	}
+	wg.Wait()
 }

@@ -35,6 +35,8 @@ type Governor struct {
 	tickErr            string
 }
 
+const movedHeadWait = 30 * time.Second
+
 type Job struct {
 	Bead    string    `json:"bead"`
 	Role    string    `json:"role"`
@@ -438,6 +440,10 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		if err == nil && c.role == "worker" {
 			b.MalformedNoChange = 0
 		}
+		firstMove := errors.Is(err, errHeadMoved) && c.role == "worker" && c.fb != nil && b.MovedHead != c.pr.Head.SHA
+		if firstMove {
+			b.MovedHead = c.pr.Head.SHA
+		}
 		if err != nil && ctx.Err() != nil {
 			b.LastError = "interrupted by a restart: " + err.Error()
 			if b.Stage == StClaimed {
@@ -505,6 +511,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		} else if errors.Is(err, errQueued) && c.role == "worker" && c.pr != nil {
 			b.Stage, b.LastError, b.BackoffUntil = StMergeReady, queuedMark(c.pr.Head.SHA), 0
 			log.Printf("%s: PR #%d is in the merge queue: the %s round was not pushed", b.ID, c.pr.Number, c.kind())
+		} else if firstMove {
+			b.LastError, b.BackoffUntil = err.Error(), time.Now().Add(movedHeadWait).Unix()
+			log.Printf("%s: PR #%d moved past %s during the %s round: it runs again on the new head", b.ID, c.pr.Number, short(c.pr.Head.SHA), c.kind())
 		} else if errors.Is(err, errLimit) {
 			b.LastError = err.Error()
 			names := g.cfg.Roles.Worker
