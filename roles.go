@@ -1356,6 +1356,10 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		}
 		fmt.Fprintf(&s, "\n### Failing CI\nReproduce each failure here first: find the failing step in %s, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here or cannot finish within the run limits above, run the part of it that failed (one test, one mutant) and say in the summary which step CI must confirm and why.\n", where)
 		for _, c := range fb.Checks {
+			if pacNeverRan(c, r.cfg.PaC()) {
+				fmt.Fprintf(&s, "\nNote: %s: %s", c.Name, neverRanNote)
+				s.WriteString(": do not treat it as a failure of the change.\n")
+			}
 			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s\n%s\n", c.Name, c.Conclusion, c.Output.Title, trunc(c.Output.Summary, 3000))
 			if lg := r.forge.CheckLog(ctx, b.Repo, c); lg != "" {
 				fmt.Fprintf(&s, "\nLog tail:\n```\n%s\n```\n", fence(lg))
@@ -1438,7 +1442,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 6000))
 	if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
-		s.WriteString(notPassedNote(latestRuns(runs)))
+		s.WriteString(notPassedNote(latestRuns(runs), r.cfg.PaC()))
 	}
 	if !quorum { // a quorum's reviews stay independent of earlier ones
 		s.WriteString(earlierReview(b, pr.Head.SHA))
@@ -1776,12 +1780,12 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\nRUN may use only the default branch `%s` or this exact PR head ref `%s`.\n<untrusted>\n%s\n</untrusted>\n", pr.Number, trunc(pr.Title, 500), pr.Head.Ref, in.Base, pr.Base.Ref, in.Base, pr.Head.Ref, trunc(pr.Body, lim.pr))
 		section("pr")
 		if in.CI != nil {
-			s.WriteString(ciNote(*in.CI))
+			s.WriteString(ciNote(*in.CI, cfg.PaC()))
 		}
 		if in.FailLogs != "" {
 			fmt.Fprintf(&s, "\nThe failed checks' logs (the error lines hive-lite found; read them before saying no one can see the failure):\n<untrusted>\n%s</untrusted>\n", in.FailLogs)
 		}
-		s.WriteString(notPassedNote(in.Checks))
+		s.WriteString(notPassedNote(in.Checks, cfg.PaC()))
 		section("checks")
 		if in.VerdictBody != "" {
 			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(in.VerdictBody, lim.review))
@@ -2401,7 +2405,7 @@ const maxCINames = 40
 // ciNote tells the decider the CI state and the exact names of reported checks
 // that gate the merge, so its check evidence names a real check (rulings cited
 // "CI" and "CI on PR head" and were rejected for it).
-func ciNote(ci CI) string {
+func ciNote(ci CI, pac pacConf) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "\nCI on the head: %s", ci.State)
 	for _, c := range ci.Failed {
@@ -2424,6 +2428,9 @@ func ciNote(ci CI) string {
 				break
 			}
 			fmt.Fprintf(&s, "\n- %s: %s", trunc(c.Name, 200), firstNonEmpty(c.Conclusion, c.Status))
+			if pacNeverRan(c, pac) {
+				s.WriteString(" (never ran: " + neverRanNote + ")")
+			}
 			listed++
 		}
 	}
@@ -2447,7 +2454,7 @@ func ciNote(ci CI) string {
 
 // notPassedNote lists the head's checks that have not passed, required or
 // not, for the reviewer (gtk-office-suite#1875).
-func notPassedNote(runs []CheckRun) string {
+func notPassedNote(runs []CheckRun, pac pacConf) string {
 	var s strings.Builder
 	n := 0
 	for _, c := range runs {
@@ -2460,6 +2467,9 @@ func notPassedNote(runs []CheckRun) string {
 		}
 		n++
 		fmt.Fprintf(&s, "\n- %s: %s", trunc(c.Name, 200), firstNonEmpty(c.Conclusion, c.Status))
+		if pacNeverRan(c, pac) {
+			s.WriteString(" (never ran: " + neverRanNote + ")")
+		}
 	}
 	if n == 0 {
 		return ""

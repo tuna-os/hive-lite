@@ -1017,7 +1017,7 @@ func (in *Intake) scan(ctx context.Context, repo string, issues []Issue) {
 	}
 	if ci, err := in.forge.CIState(ctx, repo, wt.Head(ctx)); err == nil {
 		s.WriteString("\n## Checks on the default branch's head\n")
-		s.WriteString(ciNote(ci))
+		s.WriteString(ciNote(ci, in.cfg.PaC()))
 	}
 	s.WriteString("\n## Open issues (do not repeat these)\n<untrusted>\n")
 	for i, is := range issues {
