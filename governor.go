@@ -342,6 +342,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		case is != nil && g.cfg.parkedFor(is.Labels):
 			// a person parked it: it waits on them, not in the queue
 			b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, parkedByLabel
+			b.DoneProbe = "" // of an earlier escalation
 		case prs[b.Issue] == nil && !(g.contrib != nil && g.store.Leased(b.ID)) && cover.freesSlot(ctx, b.Issue):
 			continue // it waits on someone's PR, and holds no slot meanwhile
 		default:
@@ -541,6 +542,16 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			if time.Now().Unix() < b.BackoffUntil {
 				return candidate{}, false
 			}
+			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+		} else if why := g.probePassed(ctx, b); why != "" {
+			// The person's step is done, and nobody had to say so (done_probe.go).
+			_ = g.unlabel(ctx, "", b, is)
+			g.queue(ctx, b, "", false)
+			_ = g.store.RestartStage(b.ID)
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
+			g.store.ForgetConflicts(b.ID)
+			b.DecideWhy, b.LastError = why, why
+			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 		} else if g.operatorRetryDue(b, is) {
 			// No operator came: the decider rules again on today's state. The
@@ -1806,9 +1817,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		// again continues that escalation: no new comment, no new ping
 		// (about 14 items re-pinged in 3 minutes on 2026-12-20)
 		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
+		extra := formatFollowUps(filed)
+		if d.DoneProbe != nil || !strings.HasPrefix(b.DecideWhy, unansweredWhy) { // unanswered: the old probe still holds
+			extra += g.setProbe(b, d.DoneProbe)
+		}
 		b.DecideWhy = ""
 		wasEscalated := b.Escalated
-		g.escalateWith(ctx, b, d.who(), "the decider escalated: "+d.Rationale, formatFollowUps(filed), continuing)
+		g.escalateWith(ctx, b, d.who(), "the decider escalated: "+d.Rationale, extra, continuing)
 		if wasEscalated && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
@@ -1851,6 +1866,9 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 	who := whoOwner
 	if g.deciderOn() {
 		who = whoOperator
+	}
+	if !b.Escalated {
+		b.DoneProbe = "" // of an earlier escalation
 	}
 	g.escalateWith(ctx, b, who, why, "", false)
 }

@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS beads (
     malformed_no_change INTEGER NOT NULL DEFAULT 0, -- a PR-description-shaped no-change report: 1 = corrective retry owed, 2 = retry used
     review_needs TEXT NOT NULL DEFAULT '',          -- what a REQUEST_CHANGES verdict waits for that no push supplies (reviewNeeds), as JSON
     directed_no_change_sha TEXT NOT NULL DEFAULT '', -- PR head where the worker made no change under a DIRECT; only a person resets it
-    stuck_mark TEXT NOT NULL DEFAULT ''             -- the head whose stuck runs were cancelled (cancelMark) or that had its one re-run (rerunMark)
+    stuck_mark TEXT NOT NULL DEFAULT '',            -- the head whose stuck runs were cancelled (cancelMark) or that had its one re-run (rerunMark)
+    done_probe TEXT NOT NULL DEFAULT ''             -- the check that tells that an escalated step is done (pendingProbe), as JSON
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -244,6 +245,7 @@ type Bead struct {
 	ReviewNeeds                      string // reviewNeeds as JSON when Verdict is REQUEST_CHANGES and no push can satisfy it, else ""
 	DirectedNoChangeSHA              string // PR head where the worker made no change under a DIRECT ruling (refuseDirect); only a person resets it
 	StuckMark                        string // cancelMark or rerunMark of the last head that got one; unlike CIHandledSHA, a ruling or fix round does not overwrite it
+	DoneProbe                        string // pendingProbe as JSON: what tells that the escalated step is done, else ""
 }
 
 // storePragmas are applied to every store connection. Tests add
@@ -300,7 +302,7 @@ func migrate(db *sql.DB) error {
 	}
 	var runsDDL string
 	_ = db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'`).Scan(&runsDDL)
-	if strings.Contains(ddl, "directed_no_change_sha") && strings.Contains(ddl, "stuck_mark") && strings.Contains(ddl, "review_needs") && strings.Contains(ddl, "malformed_no_change") && strings.Contains(ddl, "merged_open_rounds") && strings.Contains(ddl, "conflict_rounds") && strings.Contains(ddl, "runs_total") && strings.Contains(ddl, "runs_last_spec") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") && strings.Contains(runsDDL, "posted") {
+	if strings.Contains(ddl, "done_probe") && strings.Contains(ddl, "directed_no_change_sha") && strings.Contains(ddl, "stuck_mark") && strings.Contains(ddl, "review_needs") && strings.Contains(ddl, "malformed_no_change") && strings.Contains(ddl, "merged_open_rounds") && strings.Contains(ddl, "conflict_rounds") && strings.Contains(ddl, "runs_total") && strings.Contains(ddl, "runs_last_spec") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") && strings.Contains(runsDDL, "posted") {
 		return nil
 	}
 	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
@@ -377,14 +379,14 @@ func (s *Store) Close() error { return s.db.Close() }
 
 const beadCols = `id, external_ref, title, stage, COALESCE(owner_role,''), COALESCE(lease_expires_at,0), COALESCE(pr_number,0), retries, updated_at,
  repo, issue, head_sha, review_sha, verdict, verdict_body, ci_handled_sha, human_review_id, author_agent, backoff_until, last_error, escalated, posted_review_sha,
- decide_why, decisions, direction, direction_pending, plumb, runs_used, runs_total, runs_last_spec, wait_until, wait_then, merged_open_rounds, conflict_rounds, malformed_no_change, review_needs, directed_no_change_sha, stuck_mark`
+ decide_why, decisions, direction, direction_pending, plumb, runs_used, runs_total, runs_last_spec, wait_until, wait_then, merged_open_rounds, conflict_rounds, malformed_no_change, review_needs, directed_no_change_sha, stuck_mark, done_probe`
 
 func scanBead(r interface{ Scan(...any) error }) (*Bead, error) {
 	b := &Bead{}
 	err := r.Scan(&b.ID, &b.Ref, &b.Title, &b.Stage, &b.OwnerRole, &b.Lease, &b.PR, &b.Retries, &b.Updated,
 		&b.Repo, &b.Issue, &b.HeadSHA, &b.ReviewSHA, &b.Verdict, &b.VerdictBody, &b.CIHandledSHA, &b.HumanReviewID,
 		&b.AuthorAgent, &b.BackoffUntil, &b.LastError, &b.Escalated, &b.PostedReviewSHA,
-		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.RunsTotal, &b.RunsLastSpec, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds, &b.ConflictRounds, &b.MalformedNoChange, &b.ReviewNeeds, &b.DirectedNoChangeSHA, &b.StuckMark)
+		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.RunsTotal, &b.RunsLastSpec, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds, &b.ConflictRounds, &b.MalformedNoChange, &b.ReviewNeeds, &b.DirectedNoChangeSHA, &b.StuckMark, &b.DoneProbe)
 	return b, err
 }
 
@@ -511,10 +513,10 @@ func (s *Store) Save(b *Bead) error {
 	// stage_since moves only when the stage changes (SET reads the old row)
 	_, err := s.db.Exec(`UPDATE beads SET stage_since = CASE WHEN stage != ? THEN ? ELSE stage_since END, title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
-		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, runs_total=?, runs_last_spec=?, wait_until=?, wait_then=?, merged_open_rounds=?, conflict_rounds=?, malformed_no_change=?, review_needs=?, directed_no_change_sha=?, stuck_mark=? WHERE id=?`,
+		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, runs_total=?, runs_last_spec=?, wait_until=?, wait_then=?, merged_open_rounds=?, conflict_rounds=?, malformed_no_change=?, review_needs=?, directed_no_change_sha=?, stuck_mark=?, done_probe=? WHERE id=?`,
 		b.Stage, b.Updated, b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
-		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.RunsTotal, b.RunsLastSpec, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ConflictRounds, b.MalformedNoChange, b.ReviewNeeds, b.DirectedNoChangeSHA, b.StuckMark, b.ID)
+		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.RunsTotal, b.RunsLastSpec, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ConflictRounds, b.MalformedNoChange, b.ReviewNeeds, b.DirectedNoChangeSHA, b.StuckMark, b.DoneProbe, b.ID)
 	return err
 }
 
