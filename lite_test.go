@@ -4795,6 +4795,32 @@ func TestDeciderSeesChecksThatHaveNotPassed(t *testing.T) {
 	}
 }
 
+// tunaOS#6101, 2026-12-23: Pipelines-as-Code reported on a conflicting PR,
+// GitHub ran none of the Actions checks, and the PR was parked as if the
+// branch rule were wrong. A person had nothing to fix there: the conflict
+// needs a conflict round.
+func TestConflictedPRWithOnlyAnOutsideCheckGetsConflictRound(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "matrix-no-lint") // another check passes; Lint never comes
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	b := r.bead(t, 7)
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-2*time.Hour).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
+	}
+}
+
 // ...and when nothing failed, a required check that never reports while
 // every other check finished parks the PR with the check's name after an
 // hour, instead of a silent wait; a person must fix the branch rule. Once

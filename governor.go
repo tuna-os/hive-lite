@@ -971,6 +971,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	case "pending":
 		b.Stage = StPROpen
 		if name := missingRequired(ci); name != "" && g.store.InStageFor(b.ID) > requiredGrace {
+			// A check from outside Actions (Pipelines-as-Code) reports on a
+			// conflicting PR too, so anyReported above does not see that the
+			// Actions checks can never come: tunaOS#6101 on 2026-12-23.
+			if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
+				return conflictRound(fmt.Sprintf(" and %q never reported", name))
+			}
 			// Every other check finished an hour ago and this one never
 			// came: the branch rule likely names a job no workflow runs.
 			// Only a person can change the rule, so no ruling is spent.
