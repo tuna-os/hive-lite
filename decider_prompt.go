@@ -78,7 +78,8 @@ What the control plane and the worker can and cannot do (rule within this):
   gh. It must not touch .github/workflows/. Never direct it to do any of these.
 - When the title or description of hive-lite's own open PR must change, DIRECT the worker to write
   the new text and say what it must state: hive-lite puts the text from its answer on the PR, with
-  or without a change to files, and has the PR reviewed again.
+  or without a change to files, waits for the checks the edit starts, and has the PR reviewed
+  again. A re-run of an old check still reads the old description.
 - hive-lite writes the PR description itself and starts it with "Closes #<issue>". If the open
   PR is only part of the issue and the issue must stay open after the merge, set
   "keep_issue_open": true (with MERGE or DIRECT): hive-lite then rewrites the description's
@@ -138,7 +139,7 @@ Rule exactly one way:
   (with "dispatch": true), or the next run GitHub starts itself, such as a nightly or the push
   run on main (with "dispatch": false: a run of it still in progress on that ref counts, else the
   next one; on a PR's head a new run starts only with a new push, so a wait there is refused
-  when no run of it is in progress). Give "run": {"workflow": "<file in .github/workflows>",
+  when no run of its current head commit is in progress). Give "run": {"workflow": "<file in .github/workflows>",
   "ref": "<the default branch or the PR's head branch>", "inputs": {"<name>": "<value>"},
   "dispatch": true | false}. Every input that publishes, pushes, releases, deploys or uploads
   must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the

@@ -822,3 +822,23 @@ func TestRefusedCheckRunsBelieveGitHubOverNewerTwins(t *testing.T) {
 		}
 	}
 }
+
+// A MERGE ruling does not lift the hold label: pr-hold PRs, and any PR a
+// person holds, wait for the label to be removed.
+func TestDeciderMergeWaitsForTheHoldLabel(t *testing.T) {
+	r := withDecider(newRig(t, "pr-hold"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "widgets break", Labels: []Label{{r.a.cfg.Labels.Actionable}}, UpdatedAt: "t1"}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	b := r.bead(t, 7)
+	pr := r.fk.prs[b.PR]
+	if pr == nil || !hasHold(r.a.cfg, pr.Labels) {
+		t.Fatalf("want a held PR: %+v", pr)
+	}
+	if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &pr.PRState, &Decision{Decision: "MERGE", Rationale: "Sound.", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if pr.Merged || b.Stage != StMergeReady || b.LastError != heldReason {
+		t.Fatalf("merged=%v stage=%s err=%q", pr.Merged, b.Stage, b.LastError)
+	}
+}
