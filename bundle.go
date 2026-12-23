@@ -601,3 +601,15 @@ func leftOpen(b *Bead, others []int, ans workerAnswer) []int {
 	}
 	return out
 }
+
+// freeNotDone takes the companions among others that the answer left out of
+// b's PR altogether out of the bundle: they need not wait for the merge.
+func (r *Roles) freeNotDone(b *Bead, others []int, ans workerAnswer) {
+	for _, n := range others {
+		if slices.Contains(ans.NotDone, n) {
+			if err := r.store.splitOff(beadID(b.Repo, n)); err != nil {
+				log.Printf("%s: leaving #%d out of the bundle: %v", b.ID, n, err)
+			}
+		}
+	}
+}

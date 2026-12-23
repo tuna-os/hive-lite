@@ -544,3 +544,37 @@ func TestNamedByPRs(t *testing.T) {
 		t.Fatalf("%v", got)
 	}
 }
+
+// A fix round that rewrites the PR's description leaves a not_done companion
+// out of it and frees it, as a new PR does; the others keep their lines
+// (hive-lite#332).
+func TestBundleEditLeavesOneOut(t *testing.T) {
+	for name, tc := range map[string]struct{ verdict, change, flag string }{
+		"metadata":            {metadataVerdict, "", ""},
+		"review, clean tree":  {`{"verdict":"REQUEST_CHANGES","summary":"#9 is not done"}`, "", `,"edit_pr":true`},
+		"review, with a push": {`{"verdict":"REQUEST_CHANGES","summary":"#9 is not done"}`, "echo more >> README.md", `,"edit_pr":true`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := bundleRig(t, "VERDICT_JSON="+tc.verdict)
+			pr := bundledPR(t, r)
+			if !closingRE(9).MatchString(pr.Body) {
+				t.Fatalf("#9 is not in the PR to begin with:\n%s", pr.Body)
+			}
+			pr.Body = strings.Replace(pr.Body, "Closes #8", "Refs #8", 1) // part of it, from an earlier round
+			r.fk.syncHeads(t, r.remote, "success")
+			r.tick(t) // review
+			answerWith(r, filepath.Join(t.TempDir(), "prompts"), tc.change,
+				`{"summary":"The panel and the clock.","title":"fix(kde): two","not_done":[9]`+tc.flag+`}`)
+			r.tick(t)
+			if !strings.HasPrefix(pr.Body, "Closes #7\nRefs #8 (part of it: the issue stays open for the rest)\n\nThe panel and the clock.") || strings.Contains(pr.Body, "#9") {
+				t.Fatalf("want #7 closed, #8 referred to and #9 left out:\n%s", pr.Body)
+			}
+			if b := r.bead(t, 9); b.Stage != StActionable || b.PR != 0 || r.a.store.bundleState("o/r#9") != "split" {
+				t.Fatalf("#9 is not free: %+v", b)
+			}
+			if b := r.bead(t, 8); b.PR != pr.Number || r.a.store.bundleState("o/r#8") != "open" {
+				t.Fatalf("#8 left the bundle: %+v", b)
+			}
+		})
+	}
+}

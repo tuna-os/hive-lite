@@ -33,7 +33,8 @@ func (r *Roles) editsPR(b *Bead, pr *PRState, fb *Feedback, ans workerAnswer) bo
 // editPR replaces the PR's title and description with a fix round's answer.
 // Workers have no forge access, so the control plane does it. The link lines
 // and the footer stay hive-lite's own, and an issue the PR does not close now
-// stays open whatever the answer says.
+// stays open whatever the answer says. As in a new PR, a companion in not_done
+// is left out and freed.
 func (r *Roles) editPR(ctx context.Context, runID string, b *Bead, pr *PRState, others []int, agent string, ans workerAnswer) error {
 	now, err := r.forge.GetPR(ctx, b.Repo, pr.Number)
 	if err != nil {
@@ -52,8 +53,12 @@ func (r *Roles) editPR(ctx context.Context, runID string, b *Bead, pr *PRState, 
 	if b.AuthorAgent != "" && !strings.Contains(b.AuthorAgent, ":") { // not adopted:<login>
 		agent = b.AuthorAgent
 	}
-	body := continuedCredit(now.Body) + r.prBody(b, others, open, nil, agentPRText(trunc(ans.Summary, 50000)), agent)
-	return r.forge.UpdatePR(ctx, runID, b.Repo, pr.Number, title, body)
+	body := continuedCredit(now.Body) + r.prBody(b, others, open, ans.NotDone, agentPRText(trunc(ans.Summary, 50000)), agent)
+	if err := r.forge.UpdatePR(ctx, runID, b.Repo, pr.Number, title, body); err != nil {
+		return err
+	}
+	r.freeNotDone(b, others, ans)
+	return nil
 }
 
 // prBody is the description of hive-lite's PR: its link lines, the worker's

@@ -1298,14 +1298,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
-	for _, n := range others {
-		if slices.Contains(ans.NotDone, n) {
-			// left out of the PR altogether: it need not wait for the merge
-			if err := r.store.splitOff(beadID(b.Repo, n)); err != nil {
-				log.Printf("%s: leaving #%d out of the bundle: %v", b.ID, n, err)
-			}
-		}
-	}
+	r.freeNotDone(b, others, ans)
 	return nil
 }
 
