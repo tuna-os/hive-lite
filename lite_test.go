@@ -7369,6 +7369,73 @@ func TestAgentMaxParallelTryAcquireSkipsBusyAgent(t *testing.T) {
 	releaseFree()
 }
 
+// Eight reviews waited for the one kiro seat, each holding a governor slot,
+// while other reviewers were free (2026-12-23).
+func TestAgentOrderPutsFullAgentsLast(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	seat := &Agent{Name: "seat", MaxParallel: 1}
+	r.a.cfg.Agents = map[string]*Agent{"seat": seat, "luna": {Name: "luna"}, "sonnet": {Name: "sonnet"}}
+	r.a.cfg.Roles.InOrder = []string{"reviewer"}
+	ro := r.a.roles
+	ro.used = map[string]time.Time{"luna": time.Now(), "sonnet": time.Now().Add(-time.Minute)}
+	names := []string{"seat", "luna", "sonnet"}
+	if got := strings.Join(ro.order("reviewer", names), ","); got != "seat,luna,sonnet" {
+		t.Errorf("free seat: %q, want the listed order", got)
+	}
+	release, ok := ro.tryAcquireAgentSlot(seat)
+	if !ok {
+		t.Fatal("the seat is not free")
+	}
+	if got := strings.Join(ro.order("reviewer", names), ","); got != "luna,sonnet,seat" {
+		t.Errorf("full seat, in order: %q, want luna,sonnet,seat", got)
+	}
+	if got := strings.Join(ro.order("decider", names), ","); got != "sonnet,luna,seat" {
+		t.Errorf("full seat, least recently used first: %q, want sonnet,luna,seat", got)
+	}
+	if got := strings.Join(ro.order("reviewer", names[:1]), ","); got != "seat" {
+		t.Errorf("only the full seat: %q, want it kept, to wait for", got)
+	}
+	release()
+	if got := strings.Join(ro.order("reviewer", names), ","); got != "seat,luna,sonnet" {
+		t.Errorf("released seat: %q, want the listed order", got)
+	}
+}
+
+// The author reviews its own PR only when every other reviewer failed.
+func TestAuthorReviewsLast(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t) // the worker opens the PR
+	b := r.bead(t, 7)
+	r.fk.syncHeads(t, r.remote, "success")
+	fake := r.a.cfg.Agents["fake"]
+	broken := func(n string) *Agent {
+		a := *fake
+		a.Name, a.Cmd = n, []string{"false"}
+		return &a
+	}
+	r.a.cfg.Agents["r1"], r.a.cfg.Agents["r2"] = broken("r1"), broken("r2")
+	r.a.cfg.Roles.Reviewer = []string{b.AuthorAgent, "r1", "r2"}
+	r.a.cfg.Roles.InOrder = []string{"reviewer"}
+	r.tick(t)
+	rows, err := r.a.store.db.Query("SELECT agent_cli FROM runs WHERE role = 'reviewer' ORDER BY started_at, rowid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, n)
+	}
+	if want := "r1,r2," + b.AuthorAgent; strings.Join(got, ",") != want {
+		t.Errorf("reviewers tried: %v, want %s", got, want)
+	}
+}
+
 func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
 	c, err := loadConfig("deploy/hive.toml.reef")
 	if err != nil {

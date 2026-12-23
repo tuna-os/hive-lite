@@ -534,7 +534,10 @@ func (r *Roles) headLags(id, githubHead string) bool {
 // order is the role's agents to try, in turn: ready and not cooling, least
 // recently used first, so work spreads across subscriptions instead of
 // draining the first one; a role in roles.in_order keeps the listed order.
-// Fallback agents come in only when none of the others can run.
+// Fallback agents come in only when none of the others can run. An agent at
+// its max_parallel goes after the others in every role: on 2026-12-23 eight
+// reviews waited for the one kiro seat, each holding a governor slot, while
+// other reviewers were free.
 func (r *Roles) order(role string, names []string) []string {
 	var main, spare []string
 	for _, n := range names {
@@ -551,13 +554,22 @@ func (r *Roles) order(role string, names []string) []string {
 	if len(main) == 0 {
 		main = spare
 	}
-	if slices.Contains(r.cfg.Roles.InOrder, role) {
-		return main
+	if !slices.Contains(r.cfg.Roles.InOrder, role) {
+		r.coolMu.Lock()
+		sort.SliceStable(main, func(i, j int) bool { return r.used[main[i]].Before(r.used[main[j]]) })
+		r.coolMu.Unlock()
 	}
-	r.coolMu.Lock()
-	defer r.coolMu.Unlock()
-	sort.SliceStable(main, func(i, j int) bool { return r.used[main[i]].Before(r.used[main[j]]) })
+	full := map[string]bool{}
+	for _, n := range main {
+		full[n] = r.agentFull(r.cfg.Agents[n])
+	}
+	sort.SliceStable(main, func(i, j int) bool { return !full[main[i]] && full[main[j]] })
 	return main
+}
+
+// agentFull says whether a run of a would have to wait for its max_parallel.
+func (r *Roles) agentFull(a *Agent) bool {
+	return a.MaxParallel > 0 && len(r.agentSlot(a)) >= a.MaxParallel
 }
 
 // workerOrder is order for one item's worker round: an agent whose latest
@@ -1451,12 +1463,8 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 
 	// Separation of powers: prefer a reviewer agent that did not author it.
 	order := r.order("reviewer", r.cfg.Roles.Reviewer)
-	for i, n := range order {
-		if n != b.AuthorAgent {
-			order[0], order[i] = order[i], order[0]
-			break
-		}
-	}
+	// The author comes last, for when none of the others can.
+	sort.SliceStable(order, func(i, j int) bool { return order[i] != b.AuthorAgent && order[j] == b.AuthorAgent })
 	var errs []string
 	limited := true
 	for _, name := range order {
