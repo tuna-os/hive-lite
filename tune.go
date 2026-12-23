@@ -38,7 +38,7 @@ const (
 	tuneGain     = 1.05               // a higher limit must finish 5% more
 	tuneSure     = 1.5                // and beat the noise: this many standard errors
 	tuneCutEvery = 10 * time.Minute
-	tuneCalm     = 15 * time.Minute // calm for this long gives back one step
+	tuneCalm     = 5 * time.Minute  // calm for this long gives back one step: at 15, a cut from 18 to 6 took over an hour to undo
 	tuneMaxGap   = 10 * time.Minute // no tick for this long: the window is void
 )
 

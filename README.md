@@ -181,7 +181,7 @@ first, so work spreads across every source instead of draining the first.
 - **The status page** lists every agent with its state and when it was last used.
 - **Agents at once, tuned (`[tune]`):** with `enabled = true`, hive-lite moves `max_parallel` itself between `min_parallel` and `max_parallel` of that section (default: half of `[governor].max_parallel`, and that number).
   - It holds a limit for an hour and counts the worker runs that succeeded. After 6 hours in which work waited for a slot, it compares that limit with the ones `step` (2) above and below. A higher limit must finish 5% more, and by more than the noise between hours, or the lower one wins. Samples older than 7 days are dropped, so it checks again as the work and the host change.
-  - When the host's disk pressure (`io_pressure_high`, 60%) or memory pressure (`memory_pressure_high`, 10%) is high, it cuts the limit by a quarter at once, at most every 10 minutes, and gives it back in steps once the host has been calm for 15 minutes. The figures are "some avg60" of `/proc/pressure`.
+  - When the host's disk pressure (`io_pressure_high`, 60%) or memory pressure (`memory_pressure_high`, 10%) is high, it cuts the limit by a quarter at once, at most every 10 minutes, and gives it back in steps once the host has been calm for 5 minutes. The figures are "some avg60" of `/proc/pressure`.
   - It keeps its choice over a restart. Per-agent caps are not touched. `hive-lite tune` prints the results per limit; each change is logged with its reason.
 - **Open PRs, tuned (`[tune] open_prs = true`):** keeps the queue for GitHub's hosted runners short. Every 10 minutes it reads how long CI jobs waited in the repos that have PRs open. While the median is above `ci_wait_high_min` (15), the repo with the most jobs gets a fifth fewer PR slots, at most every 30 minutes. One with under a tenth of the jobs is never cut. A repo always keeps a third of its cap, and at least 2. Below half of that wait, a fifth of the cap comes back every 30 minutes. `max_open_prs` and `max_open_prs_repo` stay the upper limit, and PRs already open go on. Off by default; it does not need `enabled`.
 - **Per-agent concurrency:** `agents.<name>.max_parallel` limits simultaneous runs of an agent; it defaults to unlimited (`0`). When a worker is at its cap, hive-lite tries the next available worker, and in the other roles an agent at its cap goes after the free ones; the limit also applies across roles and probes.
@@ -216,7 +216,7 @@ disable the jcode agents and restore the prior pi lane configuration.
 - A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
 - A fix round for a review fixes every point and the other cases of the same kind in the PR.
 - A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update. If GitHub refuses the update because the PR conflicts with its base, a conflict round follows instead.
-- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`. When the worker leaves the conflict untouched, the decider rules on its reason after that one round.
+- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`. A round that pushed stops counting toward it once GitHub reports a head of the PR mergeable: the round resolved its conflict, and a later one comes from a base that moved on. A round that failed keeps counting. All conflict rounds together have a hard limit of 3 x `max_retries`, which only a merge or a person resets. When the worker leaves the conflict untouched, the decider rules on its reason after that one round.
 
 **E2E proof** (off by default). Some repos require a check that passes only when the PR's description names a green end-to-end run. No agent can know that URL, so hive-lite writes the line (`e2e_proof.go`):
 
@@ -399,7 +399,7 @@ maintainer's behalf (`[roles] decider`, Opus by default in `deploy/`):
 | the worker made no change (it does not know what is wanted) | 3 blind retries, then `needs-human` | the decider rules after the first |
 | worker failed `max_retries` times | `needs-human` | ruling |
 | fix rounds did not converge | `needs-human` | ruling |
-| conflict rounds did not converge | `needs-human` | an operator at once: no ruling clears that cap |
+| conflict rounds did not converge (the cap or the hard limit) | `needs-human` | an operator at once: no ruling clears either |
 | approved PR, repo reports no CI | `needs-human` | ruling (it can merge) |
 | parked before the decider existed | stays parked | ruled on, label removed |
 
