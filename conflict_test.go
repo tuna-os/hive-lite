@@ -706,36 +706,25 @@ func TestOvertakenConflictRoundsDoNotReachTheCap(t *testing.T) {
 			t.Fatalf("conflict round %d was not dispatched: %+v", i, r.bead(t, 7))
 		}
 	}
-	if b := r.bead(t, 7); b.Escalated || b.ConflictRounds != 0 || b.ConflictTotal != r.a.cfg.Governor.MaxRetries+1 {
+	if b := r.bead(t, 7); b.Escalated || b.ConflictRounds != 0 || b.ConflictTotal != 0 {
 		t.Fatalf("after the overtaken conflict rounds: %+v", b)
 	}
 }
 
-func TestOvertakenConflictRoundsHaveAHardLimit(t *testing.T) {
-	r := withDecider(newRig(t, "auto-merge"))
-	pr := approvedPR(t, r)
-	limit := conflictTotalFactor * r.a.cfg.Governor.MaxRetries
-	for i := 1; i <= limit; i++ {
-		if !overtaken(t, r, pr, i, "blocked") {
-			t.Fatalf("conflict round %d of %d was not dispatched: %+v", i, limit, r.bead(t, 7))
-		}
-	}
-	if overtaken(t, r, pr, limit+1, "blocked") {
-		t.Fatalf("a conflict round ran past the hard limit of %d: %+v", limit, r.bead(t, 7))
-	}
-	b := r.bead(t, 7)
-	if b.Stage != StNeedsHuman || !b.Escalated || roleRuns(t, r, "decider") != 0 || !strings.Contains(b.LastError, fmt.Sprintf("%d %s", limit, parkConflictCap)) {
-		t.Fatalf("not with a person at the hard limit: %+v", b)
-	}
-
-	r.fk.mu.Lock()
-	r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
-	r.fk.mu.Unlock()
-	if !overtaken(t, r, pr, limit+2, "clean") {
-		t.Fatalf("removing the label did not start the PR again: %+v", r.bead(t, 7))
-	}
-	if b := r.bead(t, 7); b.ConflictTotal != 1 || roleRuns(t, r, "decider") != 0 {
-		t.Fatalf("no fresh budget after the label came off: %+v", b)
+func TestRoundsThatClearTheConflictAreNeverCapped(t *testing.T) {
+	for _, state := range []string{"clean", "blocked"} {
+		t.Run(state, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			pr := approvedPR(t, r)
+			for i := range conflictTotalFactor*r.a.cfg.Governor.MaxRetries + 1 {
+				if !overtaken(t, r, pr, i, state) {
+					t.Fatalf("conflict round %d was not dispatched: %+v", i, r.bead(t, 7))
+				}
+			}
+			if b := r.bead(t, 7); b.Escalated || b.ConflictRounds != 0 || b.ConflictTotal != 0 || roleRuns(t, r, "decider") != 0 {
+				t.Fatalf("rounds that worked were charged: %+v", b)
+			}
+		})
 	}
 }
 
@@ -755,7 +744,7 @@ func TestOnlyAMergeableHeadForgivesPushedConflictRounds(t *testing.T) {
 			if !overtaken(t, r, pr, 1, state) {
 				t.Fatalf("no conflict round: %+v", r.bead(t, 7))
 			}
-			total := 2
+			total := want
 			if state == "dirty" {
 				total++
 			}
@@ -786,11 +775,7 @@ func TestConflictRoundsAreBoundedAcrossOperatorRetries(t *testing.T) {
 		r.tick(t)
 	}
 	for i := 0; i < 3*limit && r.bead(t, 7).ConflictTotal < limit; i++ {
-		state := ""
-		if i%4 == 0 {
-			state = "clean"
-		}
-		if overtaken(t, r, pr, i, state) {
+		if overtaken(t, r, pr, i, "") {
 			pushed++
 		} else if r.bead(t, 7).Escalated {
 			retries++

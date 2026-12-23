@@ -263,6 +263,7 @@ func (b *Bead) countConflict(pushed bool) {
 
 func (b *Bead) proveConflicts() {
 	b.ConflictRounds = max(0, b.ConflictRounds-b.ConflictUnproven)
+	b.ConflictTotal = max(0, b.ConflictTotal-b.ConflictUnproven)
 	b.ConflictUnproven = 0
 }
 
