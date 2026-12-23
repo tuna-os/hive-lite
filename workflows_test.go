@@ -130,12 +130,31 @@ esac`}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Run pytest in parallel", Body: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t) // worker: the bad change
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // review: the gate refuses
-	b := r.bead(t, 7)
-	if b.Verdict != "REQUEST_CHANGES" || !strings.Contains(b.VerdictBody, "pull_request_target") {
-		t.Fatalf("the gate did not refuse the bad change: %+v", b)
-	}
 	pr := r.fk.onlyPR()
+	// an earlier review's non-code blocker must not outlive the gate's refusal,
+	// which is work for a push
+	stale := func(b *Bead) {
+		t.Helper()
+		b.ReviewNeeds = reviewNeeds{Kind: "proof"}.String()
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := func(where string) *Bead {
+		t.Helper()
+		b := r.bead(t, 7)
+		if b.Verdict != "REQUEST_CHANGES" || !strings.Contains(b.VerdictBody, "pull_request_target") || neededAt(b, pr.Head.SHA) != nil {
+			t.Fatalf("%s did not refuse the bad change as work for a push: %+v", where, b)
+		}
+		return b
+	}
+	stale(r.bead(t, 7))
+	r.tick(t) // review: the gate refuses
+	b := refused("the review")
+	b.Stage, b.Verdict, b.HeadSHA, b.VerdictBody = StMergeReady, "APPROVE", pr.Head.SHA, ""
+	stale(b)
+	r.a.gov.mergeGate(context.Background())
+	b = refused("the merge gate")
 	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "ship it"}); err == nil || !strings.Contains(err.Error(), "workflow safety check") {
 		t.Fatalf("a decider MERGE bypassed the workflow gate: %v", err)
 	}
@@ -155,7 +174,17 @@ esac`}
 // The security review blocks like the normal review: its REQUEST_CHANGES
 // is the verdict, though the normal reviewer approved.
 func TestWorkflowSecurityReviewBlocks(t *testing.T) {
-	r := withDecider(newRig(t, "auto-merge", `SECURITY_JSON={"verdict":"REQUEST_CHANGES","summary":"timeout removed"}`))
+	for name, answer := range map[string]string{
+		"request changes":        `{"verdict":"REQUEST_CHANGES","summary":"timeout removed"}`,
+		"approve with a blocker": `{"verdict":"APPROVE","summary":"timeout removed","needs":"proof"}`,
+	} {
+		t.Run(name, func(t *testing.T) { securityReviewBlocks(t, answer) })
+	}
+}
+
+func securityReviewBlocks(t *testing.T, answer string) {
+	t.Helper()
+	r := withDecider(newRig(t, "auto-merge"))
 	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat)
 case "$p" in
@@ -163,13 +192,15 @@ case "$p" in
 *"You are the independent reviewer"*) echo '{"verdict":"APPROVE","summary":"looks right"}' ;;
 *) mkdir -p .github/workflows; printf 'name: X\non: [push]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n' > .github/workflows/x.yml; echo '{"summary":"Added a workflow."}' ;;
 esac`}
-	r.a.cfg.Agents["fake"].Env["SECURITY_JSON"] = `{"verdict":"REQUEST_CHANGES","summary":"timeout removed"}`
+	r.a.cfg.Agents["fake"].Env["SECURITY_JSON"] = answer
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Body: "y", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
 	r.tick(t)
 	if b := r.bead(t, 7); b.Verdict != "REQUEST_CHANGES" || !strings.Contains(b.VerdictBody, "workflow security review") || b.Stage == StMerged {
 		t.Fatalf("the security review's objection did not block: %+v", b)
+	} else if blocker := strings.Contains(answer, "needs"); (neededAt(b, b.ReviewSHA) != nil) != blocker {
+		t.Fatalf("a non-code blocker: %v, but recorded as %q", blocker, b.ReviewNeeds)
 	}
 }
 

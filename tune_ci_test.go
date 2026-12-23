@@ -27,7 +27,7 @@ func ciWaits(minutes float64) []ciLoad {
 	for i := range w {
 		w[i].Min = minutes
 	}
-	return []ciLoad{{Repo: "o/small", Jobs: 30, Waits: w[:5]}, {Repo: "o/Big", Jobs: 280, Waits: w}, {Repo: "o/idle"}}
+	return []ciLoad{{Repo: "o/small", Jobs: 40, Waits: w[:5]}, {Repo: "o/Big", Jobs: 280, Waits: w}, {Repo: "o/idle"}}
 }
 
 func TestCITunerCutsTheHeaviestRepoAndGivesBack(t *testing.T) {
@@ -102,6 +102,25 @@ func TestCITunerIgnoresAHandfulOfJobs(t *testing.T) {
 	ct.apply(tuneT0, []ciLoad{{Repo: "o/Big", Jobs: 3, Waits: []ciWait{{90, false}, {90, false}, {90, false}}}})
 	if len(ct.caps) != 0 {
 		t.Fatalf("cut on three jobs: %v", ct.caps)
+	}
+}
+
+// 2026-12-22: with the heavy repos at their least, tuna-auth was cut from 5 PRs
+// to 2 for 2 of several hundred jobs.
+func TestCITunerLeavesRepoWithFewJobsAlone(t *testing.T) {
+	ct := testCITuner(t)
+	g := &Governor{cfg: ct.cfg, tuneCI: ct}
+	loads := ciWaits(60)
+	for i := range loads {
+		loads[i].Jobs = map[string]int{"o/Big": 95, "o/small": 5}[loads[i].Repo]
+	}
+	for i := range 10 {
+		ct.used("o/Big", g.openPRCap("o/Big"))
+		ct.used("o/small", 5)
+		ct.apply(tuneT0.Add(time.Duration(i)*time.Hour), loads)
+	}
+	if b, s := g.openPRCap("o/Big"), g.openPRCap("o/small"); b != 8 || s != 5 {
+		t.Fatalf("caps %d and %d, want 8 and the configured 5", b, s)
 	}
 }
 

@@ -526,10 +526,25 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			return g.park(ctx, b, is, pr, why)
 		}
 	}
+	reviewAgain := false
+	if b.Stage == StNeedsHuman && !needsHuman && pr != nil {
+		if n := neededAt(b, pr.Head.SHA); n != nil && (b.Escalated || strings.HasPrefix(b.DecideWhy, noPushHelps) && n.edited(pr)) {
+			// A person took the label off, or edited the PR before the ruling
+			// on its text: what the review asked for may be there now, at the
+			// same head. A reviewer looks again before anyone rules. (An edit
+			// alone never unparks: the PR's author can make one.)
+			dropBlocker(b, pr)
+			b.DecideWhy = ""
+			if !b.Escalated {
+				b.Stage, b.LastError = StPROpen, ""
+			}
+			reviewAgain = true
+		}
+	}
 	// A person who takes the label off an item at the conflict cap starts it
 	// again (below) with a new round budget, which a ruling cannot give it.
 	capRetry := b.Escalated && !needsHuman && strings.Contains(b.LastError, parkConflictCap)
-	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) && !capRetry {
+	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < gc.MaxDecisions && decidable(b) && !capRetry && !reviewAgain {
 		// parked for a human before the decider existed (or by an older
 		// build): the decider takes it now
 		b.DecideWhy = "it was parked for a human: " + b.LastError
@@ -552,6 +567,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
 				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
 				b.Stage, needsHuman = StPROpen, false
+				dropBlocker(b, pr)
 				g.status(ctx, "", b, fmt.Sprintf(
 					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why), "")
 				g.queue(ctx, b, "", false)
@@ -684,7 +700,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Stage == StActionable || b.Stage == StClaimed {
 		b.Stage = StPROpen
 	}
-	if b.Stage == StMergeReady && queued(b, pr.Head.SHA) {
+	// asked at most once per step, and only before something that would push to
+	// the branch, re-run its checks or spend a round or a ruling on it
+	inQueue := sync.OnceValue(func() bool { return g.inMergeQueue(ctx, b, pr) })
+	if b.Stage == StMergeReady && queued(b, pr.Head.SHA) && inQueue() {
 		return candidate{}, false // in the merge queue at this head: GitHub merges it
 	}
 	// what a fix round wrote for the PR comes before its next review or merge
@@ -693,6 +712,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false
 	}
 	fix := func(fb *Feedback) (candidate, bool) {
+		if inQueue() {
+			return candidate{}, false // GitHub refuses a push to a queued branch
+		}
 		if metadataFixable(fb.Why) {
 			// changes were asked for after any MERGE ruling on this draft, and
 			// a round that edits only the PR's text keeps the ruled head
@@ -752,6 +774,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
 	}
 	conflictRound := func(why string) (candidate, bool) {
+		if inQueue() {
+			return candidate{}, false
+		}
 		log.Printf("%s: PR #%d conflicts with its base%s: conflict round", b.ID, pr.Number, why)
 		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
 			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
@@ -788,7 +813,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return fix(&Feedback{Why: "conflict"})
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
-		if g.awaitProof(ctx, b, pr, proof) {
+		if inQueue() || g.awaitProof(ctx, b, pr, proof) {
 			return candidate{}, false
 		}
 		return ciFix(g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names))
@@ -831,7 +856,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false
 	case "failure":
 		if b.CIHandledSHA != pr.Head.SHA {
-			if g.awaitProof(ctx, b, pr, proof) {
+			if inQueue() || g.awaitProof(ctx, b, pr, proof) {
 				return candidate{}, false
 			}
 			// a required check red only because a leg was cancelled needs a
@@ -857,13 +882,18 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 						b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
 						return g.park(ctx, b, is, pr, "CI failed again through the cluster (cancelled or timed out) after hive-lite re-ran "+strings.Join(names, ", ")+" on this head")
 					}
-				} else if g.retestPaC(ctx, b, pr, names) {
+				} else if g.retestPaC(ctx, b, pr, names, "ended by the cluster") {
 					return candidate{}, false
 				}
 			}
 			return ciFix(ci.Failed)
 		}
 		return candidate{}, false
+	}
+	if n := neededAt(b, pr.Head.SHA); n != nil {
+		if c, ok, review := g.supplyNeeds(ctx, b, is, pr, n); !review {
+			return c, ok
+		}
 	}
 	if b.ReviewSHA != pr.Head.SHA {
 		b.Stage = StPROpen
@@ -925,8 +955,32 @@ func queuedMark(sha string) string {
 	return fmt.Sprintf("in merge queue @%s since %d", sha, time.Now().Unix())
 }
 
-// queued: enqueued at this head within the last 45 min. After that it is
-// enqueued again: a queue run that failed drops the PR without telling us.
+// inMergeQueue asks GitHub whether the PR is in the merge queue, whoever put it
+// there. If so, the bead waits in StMergeReady under a queue mark; the merge
+// gate still checks everything before it merges or enqueues. A PR that merged
+// or closed since the PR list was read also waits: the next tick sees it. When
+// GitHub does not answer, hive-lite's own mark decides.
+func (g *Governor) inMergeQueue(ctx context.Context, b *Bead, pr *PRState) bool {
+	in, open, head, err := g.forge.QueueState(ctx, b.Repo, pr.Number)
+	if err != nil {
+		log.Printf("%s: is PR #%d in the merge queue: %v", b.ID, pr.Number, err)
+		return queued(b, pr.Head.SHA)
+	}
+	if !in {
+		return !open
+	}
+	if head == pr.Head.SHA {
+		b.Stage = StMergeReady
+		if !queued(b, head) {
+			b.LastError = queuedMark(head)
+		}
+	}
+	return true
+}
+
+// queued: marked as enqueued at this head within the last 45 min. After that it
+// is enqueued again: a queue run that failed drops the PR without telling us.
+// Only inMergeQueue knows whether it is in the queue now.
 func queued(b *Bead, sha string) bool {
 	var at string
 	var ts int64
@@ -1092,7 +1146,7 @@ func pacInfraOnly(failed []CheckRun, prefix string) []string {
 
 // retestPaC posts "/retest <pipeline>" for each name on the PR and marks the
 // head as re-run, so a second failure there is not re-run again.
-func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []string) bool {
+func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []string, why string) bool {
 	for _, n := range names {
 		if err := g.forge.Comment(ctx, "", b.Repo, pr.Number, "/retest "+n); err != nil {
 			log.Printf("%s: /retest %s on #%d: %v", b.ID, n, pr.Number, err)
@@ -1100,7 +1154,7 @@ func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []
 		}
 	}
 	b.CIHandledSHA = rerunMark(pr.Head.SHA)
-	log.Printf("%s: PR #%d: Pipelines-as-Code %s ended by the cluster: posted /retest", b.ID, pr.Number, strings.Join(names, ", "))
+	log.Printf("%s: PR #%d: Pipelines-as-Code %s: %s: posted /retest", b.ID, pr.Number, strings.Join(names, ", "), why)
 	return true
 }
 
@@ -2132,6 +2186,11 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				b.Stage = prevStage
 			}
 			log.Printf("%s: %s waits: %v", b.ID, c.kind(), err)
+		} else if errors.Is(err, errQueued) && c.role == "worker" && c.pr != nil {
+			// The PR entered the merge queue while the agent ran, so GitHub
+			// refused the push: wait on the queue, and do not count a try.
+			b.Stage, b.LastError, b.BackoffUntil = StMergeReady, queuedMark(c.pr.Head.SHA), 0
+			log.Printf("%s: PR #%d is in the merge queue: the %s round was not pushed", b.ID, c.pr.Number, c.kind())
 		} else if errors.Is(err, errLimit) {
 			// A subscription ran out: wait for it, and do not count a try.
 			b.LastError = err.Error()
@@ -2255,7 +2314,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if len(gs.findings) > 0 && !gs.quorum(n) {
 				b.LastError = "workflow safety check: " + strings.Join(gs.findings, "; ")
-				b.Stage, b.Verdict, b.VerdictBody = StPROpen, "REQUEST_CHANGES", wfFindingsBody(gs.findings)
+				b.Stage, b.Verdict, b.VerdictBody, b.ReviewNeeds = StPROpen, "REQUEST_CHANGES", wfFindingsBody(gs.findings), ""
 				_ = g.store.Save(b)
 				continue // never merged past the workflow gate
 			}
@@ -2285,6 +2344,10 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if headState == "failure" {
 				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
 				if len(names) > 0 {
+					if g.inMergeQueue(ctx, b, p) {
+						_ = g.store.Save(b)
+						continue // GitHub merges or drops it; a fix round could not push
+					}
 					if g.handleRefusedCheckNames(ctx, b, p, names) {
 						_ = g.store.Save(b)
 						continue

@@ -52,7 +52,7 @@ and skips any that is resting: a usage limit rests an agent until the reset time
 | Role | Agents | Sees | Answers |
 |---|---|---|---|
 | worker | claude, claude-b, agy, kiro-sonnet, kiro-ergo, muse-spark, agy-gemini; fallback muse-ember, opencode | issue, discussion, ruling, CI logs or review | a summary; the daemon commits |
-| reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES |
+| reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES, with what it `needs` when no push can supply it (a re-run, a proof, PR metadata) |
 | decider | opus, opus-b, agy-opus, kiro-opus | issue, discussion, PR, checks, why it is stuck | DIRECT, MERGE, CLOSE_ISSUE, RUN, WAIT_UNTIL or ESCALATE, with evidence |
 | triager / scanner | the decider's / the reviewer's agents | an issue, or a repo | a verdict, or findings |
 | plumber | the workers, then a reviewer | the last 6 h of clogs | a fix to hive-lite itself |
@@ -87,6 +87,7 @@ issue labelled [labels] actionable or [intake] actionable_label
   → forge CI runs
   → independent reviewer runs on the head  (verdict in SQLite)
   → CI red / REQUEST_CHANGES → worker fix round          → 040 (stuck → decider → 045 needs-human)
+  → REQUEST_CHANGES that only `needs` a re-run         → one re-run per head (once its workflow run is over), then a new review; a proof, PR metadata (its author first, on a contributor's PR) or a dispatched run → decider; an edited PR text, or the park label taken off → a new review
   → CI green + APPROVE + not draft + no hold             → 050
   → merge gate: one merge per repo per tick              → 060
 ```
@@ -188,7 +189,7 @@ first, so work spreads across every source instead of draining the first.
   - It holds a limit for an hour and counts the worker runs that succeeded. After 6 hours in which work waited for a slot, it compares that limit with the ones `step` (2) above and below. A higher limit must finish 5% more, and by more than the noise between hours, or the lower one wins. Samples older than 7 days are dropped, so it checks again as the work and the host change.
   - When the host's disk pressure (`io_pressure_high`, 60%) or memory pressure (`memory_pressure_high`, 10%) is high, it cuts the limit by a quarter at once, at most every 10 minutes, and gives it back in steps once the host has been calm for 15 minutes. The figures are "some avg60" of `/proc/pressure`.
   - It keeps its choice over a restart. Per-agent caps are not touched. `hive-lite tune` prints the results per limit; each change is logged with its reason.
-- **Open PRs, tuned (`[tune] open_prs = true`):** keeps the queue for GitHub's hosted runners short. Every 10 minutes it reads how long CI jobs waited in the repos that have PRs open. While the median is above `ci_wait_high_min` (15), the repo with the most jobs gets a fifth fewer PR slots, at most every 30 minutes. A repo always keeps a third of its cap, and at least 2. Below half of that wait, a fifth of the cap comes back every 30 minutes. `max_open_prs` and `max_open_prs_repo` stay the upper limit, and PRs already open go on. Off by default; it does not need `enabled`.
+- **Open PRs, tuned (`[tune] open_prs = true`):** keeps the queue for GitHub's hosted runners short. Every 10 minutes it reads how long CI jobs waited in the repos that have PRs open. While the median is above `ci_wait_high_min` (15), the repo with the most jobs gets a fifth fewer PR slots, at most every 30 minutes. One with under a tenth of the jobs is never cut. A repo always keeps a third of its cap, and at least 2. Below half of that wait, a fifth of the cap comes back every 30 minutes. `max_open_prs` and `max_open_prs_repo` stay the upper limit, and PRs already open go on. Off by default; it does not need `enabled`.
 - **Per-agent concurrency:** `agents.<name>.max_parallel` limits simultaneous runs of an agent; it defaults to unlimited (`0`). When a worker is at its cap, hive-lite tries the next available worker; the limit also applies across roles and probes.
 
 Two kinds of agent:
@@ -613,7 +614,8 @@ unchanged. The repository's tests run the real relay against it when `HIVE_LITE_
 - **Fix rounds:** hive-lite never pushes to the contributor's fork. A fix round goes back to the
   author as a `fix-pr` task. If the author has been gone 15 minutes, hive-lite adopts the PR into
   its own `hive-lite/<issue>` branch, with `Co-authored-by` credit, and closes the original with
-  a pointer.
+  a pointer. When a review asks only for another PR title or description, the author gets that as
+  a `fix-pr` task too; with the author gone, it goes to the decider and the PR stays as it is.
 - **Trust:** the full hive's tiers. A newcomer becomes a contributor after 5 verified PRs;
   trusted and merger are an operator's call.
 

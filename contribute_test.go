@@ -49,6 +49,18 @@ func (cr *contribRig) contributor(t *testing.T, login, tier, token string) *Cont
 	return c
 }
 
+// busy: a connected relay still has a task.
+func (cr *contribRig) busy() bool {
+	cr.h.mu.Lock()
+	defer cr.h.mu.Unlock()
+	for _, s := range cr.h.sessions {
+		if s.cur() != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (cr *contribRig) ready(t *testing.T, n int) *Bead {
 	t.Helper()
 	b, err := cr.a.store.Ensure("o/r", n, "issue", beadID("o/r", n))
@@ -719,16 +731,6 @@ func TestContributorConflictRoundsWithoutAPushAreBounded(t *testing.T) {
 	cr.contributor(t, "alice", "trusted", "tok-a")
 	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',?)`, pr.Number)
 	a, _ := dial(t, cr.url, "tok-a")
-	busy := func() bool {
-		cr.h.mu.Lock()
-		defer cr.h.mu.Unlock()
-		for _, s := range cr.h.sessions {
-			if s.cur() != nil {
-				return true
-			}
-		}
-		return false
-	}
 	assigned := func() wsMsg {
 		t.Helper()
 		for i := 0; i < 6 && !cr.a.store.Leased("o/r#7"); i++ {
@@ -755,7 +757,7 @@ func TestContributorConflictRoundsWithoutAPushAreBounded(t *testing.T) {
 		} else {
 			_ = a.WriteJSON(wsMsg{Type: end, TaskID: m.TaskID, TaskGen: 1, Reason: "no"})
 		}
-		for i := 0; i < 100 && (cr.a.store.Leased("o/r#7") || busy()); i++ {
+		for i := 0; i < 100 && (cr.a.store.Leased("o/r#7") || cr.busy()); i++ {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
@@ -805,5 +807,82 @@ func TestContribTasksGainsConflictHead(t *testing.T) {
 	defer s.db.Close()
 	if _, err := s.db.Exec(`SELECT conflict_head FROM contrib_tasks`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A contributor can edit their own PR's title and description, so a review
+// that asks only for that goes to them. Without an edit it ends with the
+// decider, and no PR is closed over its title.
+func TestContributorIsAskedToEditTheirPR(t *testing.T) {
+	for _, state := range []string{"edits", "never edits", "just left", "gone"} {
+		t.Run(state, func(t *testing.T) {
+			cr := newContribRig(t)
+			r := withDecider(cr.rig)
+			r.a.cfg.Agents["judge"].Env = map[string]string{"DECISION_JSON": `{"decision":"ESCALATE","who":"operator","rationale":"a person must do it"}`}
+			r.a.cfg.Agents["fake"].Env["VERDICT_JSON"] = `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"metadata"}`
+			pr := openedPR(t, r)
+			alice := cr.contributor(t, "alice", "contributor", "tok-a")
+			if _, err := r.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',?)`, pr.Number); err != nil {
+				t.Fatal(err)
+			}
+			var a *websocket.Conn
+			switch state {
+			case "just left":
+			case "gone":
+				alice.LastActive = time.Now().Add(-offlineAdopt - time.Minute).Unix()
+				if err := r.a.store.SaveContributor(alice); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				a, _ = dial(t, cr.url, "tok-a")
+			}
+			r.tick(t) // review
+			r.tick(t)
+			switch state {
+			case "just left":
+				if b := r.bead(t, 7); b.Decisions != 0 || b.Escalated || b.Retries != 0 {
+					t.Fatalf("did not wait for the author to come back: %+v", b)
+				}
+				return
+			case "gone":
+				if b := r.bead(t, 7); !b.Escalated || b.PR != pr.Number || pr.State == "closed" {
+					t.Fatalf("not the decider's, or the PR was replaced: %+v", b)
+				}
+				return
+			}
+			rounds := 0
+			for ; r.a.store.Leased("o/r#7"); rounds++ {
+				m := next(t, a)
+				for m.Type != "task_assign" {
+					m = next(t, a)
+				}
+				if m.Kind != "fix-pr" || !strings.Contains(m.Prompt, "title or description") || strings.Contains(m.Prompt, "Push to") ||
+					!strings.Contains(m.FixPRs[0].ReviewAsks[0], "names the wrong unit") {
+					t.Fatalf("the author was not told what to edit: %+v", m)
+				}
+				if state == "edits" {
+					r.fk.mu.Lock()
+					pr.Title = "fix: the right unit"
+					r.fk.mu.Unlock()
+					r.a.cfg.Agents["fake"].Env["VERDICT_JSON"] = `{"verdict":"APPROVE","summary":"ok"}`
+				}
+				_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: m.TaskID, TaskGen: 1})
+				for i := 0; i < 250 && (r.a.store.Leased("o/r#7") || cr.busy()); i++ {
+					time.Sleep(20 * time.Millisecond)
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			b := r.bead(t, 7)
+			if state == "edits" {
+				if rounds != 1 || b.Verdict != "APPROVE" || b.Decisions != 0 {
+					t.Fatalf("no fresh review after the edit (%d rounds): %+v", rounds, b)
+				}
+				return
+			}
+			if rounds != r.a.cfg.Governor.MaxRetries || !b.Escalated || b.PR != pr.Number {
+				t.Fatalf("%d rounds, then not the decider's: %+v", rounds, b)
+			}
+		})
 	}
 }
