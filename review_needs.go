@@ -73,9 +73,10 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 		dropBlocker(b, pr)
 		return candidate{}, false, true
 	}
+	rule := "A worker cannot clear this, so rule RUN, MERGE or ESCALATE unless files must change after all."
 	decide := func(what string) (candidate, bool, bool) {
-		c, ok := g.park(ctx, b, is, pr, fmt.Sprintf("%s: %s. A worker cannot clear this, so rule RUN, MERGE or ESCALATE unless files must change after all.\n\nLast review:\n%s",
-			noPushHelps, what, trunc(b.VerdictBody, 3000)))
+		c, ok := g.park(ctx, b, is, pr, fmt.Sprintf("%s: %s. %s\n\nLast review:\n%s",
+			noPushHelps, what, rule, trunc(b.VerdictBody, 3000)))
 		return c, ok, false
 	}
 	switch n.Kind {
@@ -85,6 +86,7 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 		if g.contrib != nil && b.Retries < g.cfg.Governor.MaxRetries && g.contrib.fix(ctx, b, pr, &Feedback{Why: "metadata", Verdict: b.VerdictBody}) {
 			return candidate{}, false, false
 		}
+		rule = "For the description, rule DIRECT and have the worker return the corrected text in \"description\". A worker cannot change the title, so for that rule MERGE or ESCALATE."
 		return decide("the PR's title or description")
 	}
 	asked := strings.Join(n.Checks, ", ")
