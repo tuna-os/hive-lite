@@ -1550,6 +1550,10 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	in := deciderInput{Repo: b.Repo, Issue: issue, Facts: facts(r.cfg, wt.Dir), Why: b.DecideWhy, Retries: b.Retries,
 		Decisions: b.Decisions, RunsUsed: b.RunsUsed, RunsTotal: b.RunsTotal, Direction: b.Direction, LastError: b.LastError,
 		Base: base, PR: pr, VerdictBody: b.VerdictBody, Now: time.Now()}
+	if refuseDirect(b, pr) && !strings.Contains(in.Why, directedNoChangeWhy(pr.Head.SHA)) {
+		// a RUN or a wait came between: say it up front, not only after a refusal
+		in.Why = directedNoChangeWhy(pr.Head.SHA) + "another DIRECT at this head is refused.\n\nSince then: " + in.Why
+	}
 	if cs, err := r.forge.IssueComments(ctx, b.Repo, issue.Number); err == nil {
 		in.Comments = cs
 	}

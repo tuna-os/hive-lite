@@ -407,7 +407,8 @@ an admin merge, retargeting a base, host or cluster access, a live test in a VM)
 Cross-repo work goes to `follow_ups`, never to a person. Evidence that does not check
 out costs no ruling: the decider is asked again with the checker's message, and three
 rejections in a row go to an operator. The same goes for a DIRECT on a PR head
-where the worker already made no change under the last DIRECT: a red check the diff
+where the worker already made no change under a DIRECT, whatever was ruled in between,
+until the head changes or a person resets the item: a red check the diff
 cannot cause needs a RUN (a `/retest` or a re-run), not another worker round.
 Rulings are passive notice, not requests: the work goes on, and the person
 reads what was decided and can overrule it. Each ruling is one public

@@ -527,6 +527,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// find the same comment "after it was queued" and loop.
 			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
+			b.DirectedNoChangeSHA = "" // the answer may be to try again
 			g.store.ForgetConflicts(b.ID)
 			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
@@ -575,6 +576,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			log.Printf("%s: %s", b.ID, why)
 			return g.park(ctx, b, is, pr, why)
 		}
+	}
+	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
+		b.DirectedNoChangeSHA = "" // a person took the label off: whoever takes the item now may try again
 	}
 	reviewAgain := false
 	if b.Stage == StNeedsHuman && !needsHuman && pr != nil {
@@ -757,7 +761,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
 		directed := ""
 		if b.DirectionPending {
-			directed = directedNoChangeWhy(pr.Head.SHA) // Decide refuses another DIRECT at this head
+			directed = directedNoChangeWhy(pr.Head.SHA)
 		}
 		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
 			// No ruling clears this cap, so none is spent on it: MERGE and
@@ -771,6 +775,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		// a failed conflict round counts in ConflictRounds, not in Retries
 		ran := b.Retries > 0 || conflictNoChange(b, pr.Head.SHA)
+		if ran && b.DirectionPending && !malformedReport && strings.Contains(b.LastError, errNoChange.Error()) {
+			b.DirectedNoChangeSHA = pr.Head.SHA // Decide refuses another DIRECT at this head
+		}
 		// A fix round that changed nothing says why: the decider rules on
 		// that instead of the worker being re-dispatched blindly. PR-body-
 		// shaped reports are the exception: they get one bounded retry.
@@ -2891,12 +2898,11 @@ func directedNoChangeWhy(sha string) string {
 // is asked again, as after evidence that does not check out.
 const directRefused = "DIRECT refused: the worker already made no change under your last DIRECT ruling at this head"
 
-// refuseDirect: the bead waits for a ruling after a no-change round under a
-// DIRECT ruling, and the head is still the one that round ran on. When GitHub
-// has refused the re-run, a new commit is the way left to start CI: then
-// DIRECT stays open.
+// refuseDirect: the worker made no change under a DIRECT ruling, and the head
+// is still the one that round ran on, whatever was ruled since (hive-lite#301:
+// a RUN between them let the next DIRECT through). When GitHub has refused the
+// re-run, a new commit is the way left to start CI: then DIRECT stays open.
 func refuseDirect(b *Bead, pr *PRState) bool {
 	rerunRefused := evidenceRejections(b.LastError) > 0 && strings.Contains(b.LastError, errRerunRefused.Error())
-	return pr != nil && !rerunRefused &&
-		strings.HasPrefix(strings.TrimPrefix(b.DecideWhy, alreadyDoneWhy), directedNoChangeWhy(pr.Head.SHA))
+	return pr != nil && !rerunRefused && b.DirectedNoChangeSHA != "" && b.DirectedNoChangeSHA == pr.Head.SHA
 }
