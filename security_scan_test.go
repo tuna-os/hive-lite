@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -337,6 +339,98 @@ func TestSecurityScanScope(t *testing.T) {
 	}
 }
 
+// bigChange is a bare repo with two commits, the second of which adds files.
+func bigChange(t *testing.T, files map[string]string) (wt *Worktree, since string) {
+	t.Helper()
+	dir := t.TempDir()
+	sh(t, dir, "git", "init", "-q", "--bare", "-b", "main", ".")
+	var in bytes.Buffer
+	who := "committer h <h@h> 1700000000 +0000\ndata 0\n"
+	in.WriteString("commit refs/heads/main\n" + who + "\ncommit refs/heads/main\n" + who)
+	for name, text := range files {
+		fmt.Fprintf(&in, "M 100644 inline %s\ndata %d\n%s\n", name, len(text), text)
+	}
+	cmd := exec.Command("git", "fast-import", "--quiet")
+	cmd.Dir, cmd.Stdin = dir, &in
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fast-import: %v: %s", err, out)
+	}
+	if text := files[".gitattributes"]; text != "" { // git reads the checkout's
+		sh(t, dir, "git", "config", "core.bare", "false")
+		sh(t, dir, "git", "config", "core.worktree", dir)
+		os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte(text), 0o600)
+	}
+	return &Worktree{g: &Git{cfg: &Config{}}, Dir: dir}, strings.TrimSpace(sh(t, dir, "git", "rev-parse", "main~1"))
+}
+
+// However much changed, the daemon must hold only what it shows the agent:
+// the limits apply while git writes, not once all of it is in memory.
+func TestSecurityScanChangeIsReadWithinItsLimits(t *testing.T) {
+	line := "a line of the change\n"
+	many, names := map[string]string{}, map[string]string{}
+	for i := range 400 {
+		many[fmt.Sprintf("f%03d.txt", i)] = strings.Repeat(line, 1000)
+	}
+	for i := range 20000 {
+		names[fmt.Sprintf("%s%05d", strings.Repeat("n", 200), i)] = ""
+	}
+	long := map[string]string{} // fewer files than the limit, with very long paths
+	for i := range securityDiffFiles - 1 {
+		long[fmt.Sprintf("%s%03d", strings.Repeat(strings.Repeat("d", 200)+"/", 2), i)] = ""
+	}
+	for name, c := range map[string]struct {
+		files map[string]string
+		ok    bool   // the changes are scanned, not the whole tree
+		want  string // in the prompt then
+	}{
+		"one big file":            {map[string]string{"big.txt": strings.Repeat(line, 300000)}, true, "The diff below is cut"},
+		"many files":              {many, true, "The diff below is cut"},
+		"too many files":          {names, false, ""},
+		"too long a list":         {long, false, ""},
+		"a file git may not load": {map[string]string{"huge.txt": strings.Repeat(line, 450000)}, true, "Binary files /dev/null and b/huge.txt differ"},
+		"attributes": {map[string]string{".gitattributes": "huge.txt diff\nhid.sh -diff\n", "hid.sh": "eval $1\n",
+			"huge.txt": strings.Repeat(line, 450000)}, true, "Binary files /dev/null and b/huge.txt differ"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wt, since := bigChange(t, c.files)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			text, ok, err := (&SecurityScan{}).change(context.Background(), wt, since)
+			runtime.ReadMemStats(&after)
+			if err != nil || ok != c.ok || !strings.Contains(text, c.want) {
+				t.Fatalf("ok %v, err %v, %d bytes:\n%.600s", ok, err, len(text), text)
+			}
+			if c.files["hid.sh"] != "" && !strings.Contains(text, "+eval $1") {
+				t.Errorf("an attribute hid a change:\n%s", text)
+			}
+			if len(text) > 3*securityDiffBytes {
+				t.Errorf("the prompt has %d bytes", len(text))
+			}
+			if got := after.TotalAlloc - before.TotalAlloc; got > 25*securityDiffBytes {
+				t.Errorf("%d bytes allocated to show at most %d", got, securityDiffBytes)
+			}
+		})
+	}
+}
+
+func TestGitRunHead(t *testing.T) {
+	wt, _ := bigChange(t, map[string]string{"a": "12345"})
+	for limit, want := range map[int]string{4: "1234", 5: "12345", 6: "12345"} {
+		if out, cut, err := wt.g.runHead(context.Background(), wt.Dir, limit, "show", "HEAD:a"); out != want || cut != (limit < 5) || err != nil {
+			t.Errorf("limit %d: %q %v %v", limit, out, cut, err)
+		}
+	}
+	// a failure is no empty change, and says what git said
+	if _, _, err := wt.g.runHead(context.Background(), wt.Dir, 9, "show", "HEAD:gone"); err == nil || !strings.Contains(err.Error(), "gone") {
+		t.Errorf("a failed command: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := wt.g.runHead(ctx, wt.Dir, 9, "show", "HEAD:a"); err == nil {
+		t.Error("a cancelled command gave no error")
+	}
+}
+
 func TestSecurityScanCap(t *testing.T) {
 	s := newScanRig(t, scanFinding("a", vecMedium), scanFinding("b", vecMedium), scanFinding("hole", vecHigh))
 	s.a.cfg.Intake.SecurityMaxFindings = 2
@@ -396,7 +490,15 @@ func TestSecurityScanWhenNotToRun(t *testing.T) {
 func TestSecurityScanBadAnswer(t *testing.T) {
 	bad := scanFinding("hole", "hole-vector")
 	for name, set := range map[string]func(s *scanRig){
-		"bad vector":       func(s *scanRig) { s.answer(bad) },
+		"bad vector": func(s *scanRig) { s.answer(bad) },
+		"too long": func(s *scanRig) {
+			long := scanFinding("hole", vecHigh)
+			long["evidence"] = strings.Repeat("x ", securityAnswerBytes/2)
+			b, _ := json.Marshal(map[string]any{"summary": "summary-of-the-scan", "findings": []any{long}})
+			f := filepath.Join(t.TempDir(), "answer") // too long for the environment
+			os.WriteFile(f, b, 0o600)
+			s.a.cfg.Agents["sec"].Cmd = []string{"sh", "-c", `cat >> "$PROMPT_LOG"; cat "$0"`, f}
+		},
 		"no JSON":          func(s *scanRig) { s.a.cfg.Agents["sec"].Env["ANSWER"] = "hole-title" },
 		"changed the tree": func(s *scanRig) { s.a.cfg.Agents["sec"].Env["TOUCH"] = "x" },
 	} {

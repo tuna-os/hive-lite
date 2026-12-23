@@ -559,7 +559,9 @@ security_max_findings = 5        # new findings one scan may file
 
 - **Scope:** the first scan reads the whole tree. Later ones read the diff since the last scanned
   commit, and an unchanged repo costs no run. The whole tree is read again every
-  `security_full_days`, after a force push, and when more than 500 files changed.
+  `security_full_days`, after a force push, and when more than 500 files changed or their
+  list is longer than 80 kB. The agent is shown the first 80 kB of the diff, without files over 8 MB,
+  and is told to read the rest in the checkout.
 - **What it looks for:** injection and path handling, authentication and authorization, secrets in the
   tree, CI workflow risks, and dependencies with known vulnerabilities. The agent does all of this by
   reading; there are no deterministic secret or dependency scanners yet.
@@ -579,7 +581,7 @@ security_max_findings = 5        # new findings one scan may file
 - **Changing the bar:** a finding not filed yet is held to the lower of the old and the new bar.
 - **Limits:** scans run one at a time, and none starts once `budget_usd_daily` is spent. If a scan finds
   more than the cap, the blocking and most severe come first, and the next scan covers the same
-  commits again. A failed scan is tried again after 6 hours, or after `security_scan_hours` if shorter.
+  commits again. An answer over 256 KiB counts as a failed scan. A failed scan is tried again after 6 hours, or after `security_scan_hours` if shorter.
 - **Logs** give counts, run ids and finding numbers, never an agent's text. The full report is in
   `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only.
 - **Advisory mode** (`autonomy_mode = "advisory"`) may file nothing, so it does not scan.

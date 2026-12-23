@@ -191,12 +191,18 @@ Rules:
    "cwe": "CWE-_", "location": "path:line", "symbol": "...", "description": "...", "evidence": "...", "verify": "..."}]}
 `
 
-// Above these a change is not shown to the agent in full: with more files it
-// scans the whole tree, and a longer diff is cut, which the prompt says.
+// Above these a change is not shown to the agent in full: with more files, or a
+// longer list of them, it scans the whole tree, and a longer diff is cut, which
+// the prompt says. No more than that is ever read into memory.
 const (
 	securityDiffFiles = 500
-	securityDiffBytes = 80000
+	securityDiffBytes = 80000 // of the diff, and of the list
 )
+
+// securityAnswerBytes is the longest answer that is parsed. Each finding is
+// decoded, searched for secrets and compared with the others before the cap on
+// findings applies, so the work must have a bound of its own.
+const securityAnswerBytes = 256 << 10
 
 // change describes what is new since the commit since. ok is false when a scan
 // of the changes alone will not do: that commit is gone from the branch (a
@@ -205,24 +211,25 @@ func (sc *SecurityScan) change(ctx context.Context, wt *Worktree, since string) 
 	if _, err := wt.g.run(ctx, wt.Dir, "merge-base", "--is-ancestor", since, "HEAD"); err != nil {
 		return "", false, ctx.Err()
 	}
-	files, err := wt.g.run(ctx, wt.Dir, "diff", "--name-status", "--no-renames", since, "HEAD")
+	files, cut, err := wt.g.runHead(ctx, wt.Dir, securityDiffBytes, "diff", "--name-status", "--no-renames", since, "HEAD")
 	if err != nil {
 		return "", false, err
 	}
-	if strings.Count(files, "\n") > securityDiffFiles {
+	if cut || strings.Count(files, "\n") > securityDiffFiles {
 		return "", false, nil
 	}
-	diff, err := wt.g.run(ctx, wt.Dir, "diff", "--no-ext-diff", since, "HEAD")
+	diff, cut, err := wt.g.runHead(ctx, wt.Dir, securityDiffBytes, "diff", "--no-ext-diff", since, "HEAD")
 	if err != nil {
 		return "", false, err
 	}
 	note := ""
-	if len(diff) > securityDiffBytes {
+	if cut {
+		diff += "…"
 		note = "The diff below is cut: read the files it does not reach in the checkout.\n"
 	}
 	return fmt.Sprintf("\n## Scope: the changes since commit %s\nScan what these changes added or made reachable, with the code around them. "+
 		"A file the diff calls binary or does not show may still matter: read it.\n%s\n### Changed files\n<untrusted>\n%s</untrusted>\n\n### Diff\n<untrusted>\n%s\n</untrusted>\n",
-		since, note, inUntrusted(files), inUntrusted(trunc(diff, securityDiffBytes))), true, nil
+		since, note, inUntrusted(files), inUntrusted(diff)), true, nil
 }
 
 // inUntrusted keeps s from closing the <untrusted> block it is put in.
@@ -369,6 +376,9 @@ func parseSecurityScan(answer json.RawMessage, bar string) (*CommitReview, []str
 			Evidence    string `json:"evidence"`
 			Verify      string `json:"verify"`
 		} `json:"findings"`
+	}
+	if len(answer) > securityAnswerBytes {
+		return nil, nil, errors.New("the answer is too long")
 	}
 	if err := json.Unmarshal(answer, &ans); err != nil {
 		return nil, nil, errors.New("the answer is not a scan")
