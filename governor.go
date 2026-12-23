@@ -221,9 +221,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			}
 		}
 	}
-	if g.cfg.mode() != "advisory" {
-		g.carryOnLeft(ctx, repo, prs, all)
-	}
+	g.carryOnLeft(ctx, repo, prs, all)
 	mainBreakages, err := g.groupMainBreakages(ctx, repo, issues, prs)
 	if err != nil {
 		log.Printf("%s: main-wide failure grouping: %v", repo, err)
