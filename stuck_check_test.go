@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -367,6 +368,215 @@ func TestRefusedClearDoesNotBlockTheOthers(t *testing.T) {
 		r.tick(t)
 		if b := r.bead(t, 8); !b.Escalated || r.count("/actions/runs/") != 1 || strings.Count(comments(r, pr), "/retest") != 1 {
 			t.Fatalf("run %s: want an escalation and no second try: %+v %v", runStatus, b, r.fk.writes)
+		}
+	}
+}
+
+// handled records that the head's CI was already acted on: a ruling, or a fix
+// round that a contributor was asked for.
+func (r *rig) handled(t *testing.T, n int, sha string) {
+	t.Helper()
+	b := r.bead(t, n)
+	b.CIHandledSHA, b.BackoffUntil = sha, 0
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A check can stick after the head's CI was ruled on (someone re-ran it, or an
+// app reported late). It gets the same one cancel and one re-run, what failed
+// is acted on, and once that is spent an operator is told, however often the
+// head is marked as handled.
+func TestStuckCheckOnAHandledHead(t *testing.T) {
+	for name, others := range map[string][]CheckRun{"alone": nil, "beside a failure": {lintRed}} {
+		t.Run(name, func(t *testing.T) {
+			r, sha := stuckRig(t, "queued", "queued", 2*time.Hour, others...)
+			r.handled(t, 8, sha)
+			r.tick(t)
+			if b := r.bead(t, 8); r.count(cancel42) != 1 || b.Escalated || b.Retries != 0 {
+				t.Fatalf("want a cancel: %+v %v", b, r.fk.writes)
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 8); r.count(rerun42) != 1 || b.Escalated || b.Retries != 0 {
+				t.Fatalf("want a re-run: %+v %v", b, r.fk.writes)
+			}
+			r.handled(t, 8, sha) // ruled on again; the check is still queued
+			r.tick(t)
+			b := r.bead(t, 8)
+			if !b.Escalated || !strings.Contains(b.LastError, `"test (rest 2/4)"`) || !gateParked(b.LastError) || b.Retries != 0 {
+				t.Fatalf("want a gate park naming the check: %+v", b)
+			}
+			if others != nil && !strings.Contains(b.LastError, "Lint") {
+				t.Fatalf("the reason hides the failed check: %s", b.LastError)
+			}
+			if r.count("/actions/runs/") != 2 || r.count("/merge") != 0 {
+				t.Fatalf("a second try, or a merge: %v", r.fk.writes)
+			}
+		})
+	}
+}
+
+// A new check on a handled head that may still run is waited on.
+func TestYoungCheckOnAHandledHeadIsWaitedOn(t *testing.T) {
+	r, sha := stuckRig(t, "queued", "queued", 10*time.Minute, lintRed)
+	r.handled(t, 8, sha)
+	r.tick(t)
+	if b := r.bead(t, 8); b.Stage != StPROpen || b.Escalated || b.Retries != 0 || r.count("/actions/runs/") != 0 {
+		t.Fatalf("want a plain wait: %+v %v", b, r.fk.writes)
+	}
+}
+
+// A refused cancel on a handled head brings no new result: the operator is
+// told at once, with no second round for the failures.
+func TestRefusedCancelOnAHandledHead(t *testing.T) {
+	r, sha := stuckRig(t, "queued", "queued", 2*time.Hour, lintRed)
+	r.fk.cancel409 = true
+	r.handled(t, 8, sha)
+	r.tick(t)
+	if b := r.bead(t, 8); !b.Escalated || b.Retries != 0 {
+		t.Fatalf("want an escalation: %+v", b)
+	}
+}
+
+// The cancel lands beside a failure the base has too, which was ruled on. The
+// jobs hive-lite cancelled get their re-run; no worker is asked to fix them.
+func TestLandedCancelBesideAFailureOnTheBase(t *testing.T) {
+	r, sha := stuckRig(t, "queued", "queued", 2*time.Hour, lintRed)
+	r.fk.required = []string{"Lint", "test (rest 2/4)"}
+	r.fk.mu.Lock()
+	r.fk.onlyPR().Base.Ref = "main"
+	r.fk.checkRuns["main"] = []CheckRun{lintRed}
+	r.fk.mu.Unlock()
+	r.handled(t, 8, sha)
+	r.tick(t)
+	r.fk.mu.Lock()
+	c := &r.fk.checkRuns[sha][0]
+	c.Status, c.Conclusion = "completed", "cancelled"
+	r.fk.jobs = map[int64][]map[string]any{42: {{"id": stuckJob, "name": c.Name, "conclusion": "cancelled"}}}
+	r.fk.mu.Unlock()
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 8); r.count(cancel42) != 1 || r.count(rerun42) != 1 || b.Retries != 0 || b.Escalated {
+		t.Fatalf("want one cancel, then one re-run: %+v %v", b, r.fk.writes)
+	}
+}
+
+// approvedStuck has an approved PR for issue 7 with its required check green
+// and the optional check of run 42 queued for age.
+func approvedStuck(t *testing.T, age time.Duration, others ...CheckRun) (*rig, string) {
+	t.Helper()
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	if pr.Merged {
+		t.Fatal("merged before the check stuck")
+	}
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	r.fk.required, r.a.forge.req = []string{"test"}, nil
+	r.fk.runs = []WorkflowRun{{ID: 42, Status: "queued", Event: "pull_request", RunAttempt: 1}}
+	r.fk.checkRuns = map[string][]CheckRun{pr.Head.SHA: append([]CheckRun{
+		{ID: 1, Name: "test", Status: "completed", Conclusion: "success"},
+		{ID: 5, Name: "lane", Status: "queued", StartedAt: time.Now().Add(-age).UTC().Format(time.RFC3339),
+			DetailsURL: "https://github.com/o/r/actions/runs/42/job/901"}}, others...)}
+	return r, pr.Head.SHA
+}
+
+// The merge gate waits for every check on the head, so a stuck one that is not
+// required holds an approved PR as well, while CI reads "success".
+func TestStuckOptionalCheckOnAnApprovedHead(t *testing.T) {
+	r, sha := approvedStuck(t, 2*time.Hour)
+	r.tick(t)
+	if b := r.bead(t, 7); r.count(cancel42) != 1 || b.Escalated {
+		t.Fatalf("want a cancel: %+v %v", b, r.fk.writes)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); r.count(rerun42) != 1 || b.Escalated {
+		t.Fatalf("want a re-run: %+v %v", b, r.fk.writes)
+	}
+	for range 3 { // the required checks are green, which must not unpark it
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || !strings.Contains(b.LastError, `"lane"`) {
+			t.Fatalf("want it parked over the check: %+v", b)
+		}
+	}
+	if r.count("/actions/runs/") != 2 || r.fk.onlyPR().Merged {
+		t.Fatalf("a second try, or a merge over a queued check: %v", r.fk.writes)
+	}
+	r.fk.mu.Lock()
+	c := &r.fk.checkRuns[sha][1]
+	c.Status, c.Conclusion = "completed", "success"
+	r.fk.mu.Unlock()
+	pr := r.fk.onlyPR()
+	for range 3 {
+		if !pr.Merged {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+	}
+	if !pr.Merged {
+		t.Fatalf("not merged once the check passed: %+v", r.bead(t, 7))
+	}
+}
+
+// Beside that stuck check, a failure the merge gate would send to a fix round
+// gets one; a commit status left pending is no failure.
+func TestStuckOptionalCheckDoesNotHideAFailure(t *testing.T) {
+	for _, red := range []bool{true, false} {
+		var others []CheckRun
+		if red {
+			others = []CheckRun{lintRed}
+		}
+		r, sha := approvedStuck(t, 2*time.Hour, others...)
+		r.fk.mu.Lock()
+		r.fk.statuses = map[string][]commitStatus{sha: {{Context: "tide", State: "pending", UpdatedAt: time.Now().Add(-7 * time.Hour).UTC().Format(time.RFC3339)}}}
+		r.fk.mu.Unlock()
+		for range 3 {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		if b := r.bead(t, 7); (b.Retries == 1) != red || b.Escalated == red || r.count("/actions/runs/") != 2 {
+			t.Fatalf("red=%v: %+v %v", red, b, r.fk.writes)
+		}
+	}
+}
+
+// Where only required checks gate, or the check may still run, nothing is
+// cancelled.
+func TestOptionalCheckThatHoldsNothingOrMayRun(t *testing.T) {
+	r, _ := approvedStuck(t, 10*time.Minute)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StMergeReady || r.count("/actions/runs/") != 0 {
+		t.Fatalf("young: want a plain wait: %+v %v", b, r.fk.writes)
+	}
+	r, _ = approvedStuck(t, 2*time.Hour)
+	r.a.cfg.Governor.RequiredChecksOnly = []string{"o/r"}
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StMerged || r.count("/actions/runs/") != 0 {
+		t.Fatalf("advisory: want a merge: %+v %v", b, r.fk.writes)
+	}
+}
+
+// A review can wait for the re-run of a check (review_needs.go), which can
+// stick like any other, itself or through a job of the same run.
+func TestStuckCheckThatAReviewWaitsFor(t *testing.T) {
+	for _, stuck := range []string{redJob, "sibling"} {
+		r, sha := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
+		r.a.cfg.Governor.RequiredChecksOnly = []string{"o/r"}
+		old := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+		cs := []CheckRun{{ID: 3, Name: stuck, Status: "queued", StartedAt: old}}
+		if stuck != redJob {
+			cs = append(cs, CheckRun{ID: 2, Name: redJob, Status: "completed", Conclusion: "failure"})
+		}
+		setCheck(r, sha, cs...)
+		for range 3 {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		if b := r.bead(t, 7); r.count(cancel42) != 1 || r.count(rerun42) != 1 || !b.Escalated || !strings.Contains(b.LastError, stuck) || b.Retries != 0 {
+			t.Fatalf("%s: want a cancel, a re-run and an escalation: %+v %v", stuck, b, r.fk.writes)
 		}
 	}
 }

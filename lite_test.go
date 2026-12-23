@@ -2332,7 +2332,7 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 
 // A database that lacks only the newest beads columns is rebuilt with them.
 func TestStoreMigratesNewestColumns(t *testing.T) {
-	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped"} {
+	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES"} {
 		t.Run(last, func(t *testing.T) { migratesFrom(t, last) })
 	}
 }
@@ -2363,12 +2363,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds = "x"
+	b.ReviewNeeds, b.StuckMark = "x", "y"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" {
-		t.Fatalf("review_needs not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" {
+		t.Fatalf("review_needs or stuck_mark not kept: %+v %v", b, err)
 	}
 }
 
