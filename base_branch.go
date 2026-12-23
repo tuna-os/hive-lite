@@ -45,10 +45,10 @@ func (s *Store) SetBase(id, branch string) error {
 
 var errBase = errors.New("base refused")
 
-// checkBase accepts only a branch that exists in repo and is not one of
-// hive-lite's work branches. It returns "" for the default branch.
+// checkBase accepts any branch that exists in repo, except one of hive-lite's
+// work branches (hive-lite/<issue>), which hive-lite pushes over. It returns "" for the default branch.
 func (f *Forge) checkBase(ctx context.Context, repo, name string) (string, error) {
-	if strings.HasPrefix(name, BranchPrefix) {
+	if _, ok := issueOfBranch(name); ok {
 		return "", fmt.Errorf("%w: %q is a work branch of hive-lite", errBase, name)
 	}
 	def, err := f.DefaultBranch(ctx, repo)
@@ -66,7 +66,7 @@ func (f *Forge) checkBase(ctx context.Context, repo, name string) (string, error
 		return "", fmt.Errorf("%w: branch %q of %s: %w", errInfra, name, repo, err)
 	}
 	// GitHub answers for a renamed branch with the new one.
-	if err != nil || br.Name != name || strings.HasPrefix(name, "-") {
+	if err != nil || br.Name != name {
 		return "", fmt.Errorf("%w: %q is not a branch of %s; name one that exists there, or leave base out for the default branch %q", errBase, name, repo, def)
 	}
 	return name, nil

@@ -61,7 +61,7 @@ An item's work starts from the default branch and its PR merges there. For a por
 branch, triage or a decider `DIRECT` ruling sets `"base": "<branch>"` in its answer:
 
 - To ask for one, name the branch and the reason in the issue or a comment. The text alone does not set it.
-- Only a branch of the same repository is accepted, and not a `hive-lite/` work branch.
+- Any existing branch of the same repository is accepted, except a `hive-lite/<issue number>` work branch.
 - A ruling cannot change it while the item has an open PR on another branch.
 - That branch's required checks gate the merge. Guarded paths and reviews apply as usual.
 - It stays set for the item's later PRs, and such an item is never bundled. Naming the default branch resets it.

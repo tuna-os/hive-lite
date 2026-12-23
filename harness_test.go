@@ -55,6 +55,7 @@ type fakeGH struct {
 	headMoved                                  int
 	queued                                     []string
 	inQueue                                    map[int]bool
+	dequeued                                   int
 	queueEvents                                []map[string]any
 	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
@@ -182,6 +183,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		f.writes = append(f.writes, r.Method+" "+p)
 	}
 	seg := strings.Split(strings.Trim(p, "/"), "/")
+	if n := len(seg); n > 3 && seg[0] == "commits" { // a branch name with a slash
+		seg = []string{"commits", strings.Join(seg[1:n-1], "/"), seg[n-1]}
+	}
 	num := func(i int) int { n, _ := strconv.Atoi(seg[i]); return n }
 	out := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	var in map[string]any
@@ -814,6 +818,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			for n, pr := range f.prs {
 				if pr.NodeID == in["variables"].(map[string]any)["id"] {
 					f.inQueue[n] = false
+					f.dequeued++
 				}
 			}
 			out(map[string]any{"data": map[string]any{"dequeuePullRequest": map[string]any{"mergeQueueEntry": map[string]any{"position": 1}}}})

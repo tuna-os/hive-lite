@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -140,11 +141,11 @@ func TestBaseSetByDecider(t *testing.T) {
 }
 
 func TestBaseUnknownIsRefused(t *testing.T) {
-	for _, base := range []string{"nope", "other/repo:main", "hive-lite/9", "-x"} {
+	for _, base := range []string{"nope", "other/repo:main", "hive-lite/9"} {
 		t.Run(base, func(t *testing.T) {
 			want := `base refused: "` + base + `"`
 			r := backlogRig(t, strings.Replace(triagedOnBluefin, `"bluefin"}`, `"`+base+`"}`, 1))
-			r.fk.branches = []string{"hive-lite/9", "-x"}
+			r.fk.branches = []string{"hive-lite/9"}
 			r.fk.issues[7] = issueNaming()
 			r.intake(t)
 			if v, why := r.a.store.TriageNote("o/r#7"); v != "FAILED" || !strings.Contains(why, want) {
@@ -158,7 +159,7 @@ func TestBaseUnknownIsRefused(t *testing.T) {
 			plog := filepath.Join(t.TempDir(), "prompts")
 			r = withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+plog,
 				`DECISION_JSON={"decision":"DIRECT","direction":"Port it.","base":"`+base+`","rationale":"x","evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}`))
-			r.fk.branches = []string{"hive-lite/9", "-x"}
+			r.fk.branches = []string{"hive-lite/9"}
 			r.fk.issues[7] = issueNaming(Label{"hive/actionable"})
 			r.tick(t)
 			r.clearBackoff(t)
@@ -171,6 +172,57 @@ func TestBaseUnknownIsRefused(t *testing.T) {
 			r.tick(t)
 			if !strings.Contains(readLog(t, plog), "Your last ruling's base was refused") {
 				t.Error("the next decider is not told why the base was refused")
+			}
+		})
+	}
+}
+
+// Every existing branch is accepted, whatever its name, and works from the checkout to the merge.
+func TestBaseWithAnUnusualNameIsUsed(t *testing.T) {
+	for i, base := range []string{"-x", "--force", "fix#1", "50%25", "hive-lite/docs"} {
+		// Not the branch name: it would go into the path of the store, where "#" and "%" have a meaning.
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r := backlogRig(t, strings.Replace(triagedOnBluefin, `"bluefin"}`, `"`+base+`"}`, 1), "PROMPT_LOG="+plog)
+			tip := withBluefin(t, r)
+			sh(t, r.remote, "git", "update-ref", "refs/heads/"+base, tip)
+			r.fk.branches = append(r.fk.branches, base)
+			pr := triagedPR(t, r)
+			if ps := parents(t, r.remote, "hive-lite/7"); pr.Base.Ref != base || !slices.Equal(ps, []string{tip}) {
+				t.Fatalf("the PR's base is %q and its branch starts from %v, want %q at %s", pr.Base.Ref, ps, base, tip)
+			}
+
+			tip = r.pushTo(t, "bluefin", "README.md", "moved")
+			sh(t, r.remote, "git", "update-ref", "refs/heads/"+base, tip)
+			r.fk.syncHeads(t, r.remote, "")
+			r.fk.conflict = true
+			for i := 0; i < 3 && len(parents(t, r.remote, pr.Head.Ref)) != 2; i++ {
+				r.tick(t)
+				r.clearBackoff(t)
+			}
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != tip {
+				t.Fatalf("parents %v, want a merge of the base's tip %s: %+v", ps, tip, r.bead(t, 7))
+			}
+
+			r.fk.conflict = false
+			r.fk.syncHeads(t, r.remote, "success")
+			red := []CheckRun{{ID: 1, Name: "lint", Status: "completed", Conclusion: "failure"}}
+			r.fk.checkRuns = map[string][]CheckRun{base: red, pr.Head.SHA: red}
+			ci, err := r.a.forge.CIState(context.Background(), "o/r", base, pr.Head.SHA)
+			if err != nil || len(ci.Failed) != 0 {
+				t.Errorf("a check that is red on the base too counts against the PR: %+v %v", ci, err)
+			}
+			r.fk.checkRuns = nil
+			os.Remove(plog)
+			for i := 0; i < 5 && !pr.Merged; i++ {
+				r.tick(t)
+				r.clearBackoff(t)
+			}
+			if !pr.Merged {
+				t.Fatalf("not merged: %+v", r.bead(t, 7))
+			}
+			if review := readLog(t, plog); !strings.Contains(review, "## Diff ("+base+"...HEAD)") || !strings.Contains(review, "+line ") {
+				t.Errorf("the reviewer did not get the diff against the base:\n%s", review)
 			}
 		})
 	}

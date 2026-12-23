@@ -67,6 +67,11 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 		f.store.Audit(runID, method, path, repo, "DENY", "advisory mode: comments only")
 		return fmt.Errorf("advisory mode forbids %s %s", method, path)
 	}
+	return f.audited(ctx, runID, method, path, repo, in, out)
+}
+
+// audited writes in any mode. Only write, after its check, and Dequeue call it.
+func (f *Forge) audited(ctx context.Context, runID, method, path, repo string, in, out any) error {
 	err := f.gh.Do(ctx, method, path, in, out)
 	reason := "ok"
 	if err != nil {
@@ -543,7 +548,8 @@ func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method stri
 	return errQueued
 }
 
-// Dequeue takes the PR out of the repo's merge queue.
+// Dequeue takes the PR out of the repo's merge queue. Advisory mode allows it, as it only stops a merge: a PR
+// without its E2E proof must not merge there either.
 func (f *Forge) Dequeue(ctx context.Context, repo string, pr int) error {
 	p, err := f.GetPR(ctx, repo, pr)
 	if err != nil {
@@ -560,7 +566,7 @@ func (f *Forge) Dequeue(ctx context.Context, repo string, pr int) error {
 	// GitHub names the PR "id" here, but "pullRequestId" in enqueuePullRequest
 	// (DequeuePullRequestInput in its public GraphQL schema).
 	q := `mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { position } } }`
-	if err := f.write(ctx, "", "POST", "/graphql", repo, map[string]any{"query": q, "variables": map[string]string{"id": p.NodeID}}, &out); err != nil {
+	if err := f.audited(ctx, "", "POST", "/graphql", repo, map[string]any{"query": q, "variables": map[string]string{"id": p.NodeID}}, &out); err != nil {
 		return fmt.Errorf("merge queue: %w", err)
 	}
 	if len(out.Errors) > 0 {

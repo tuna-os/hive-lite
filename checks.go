@@ -90,7 +90,7 @@ func (f *Forge) CheckRuns(ctx context.Context, repo, sha string) ([]CheckRun, er
 			Total     int        `json:"total_count"`
 			CheckRuns []CheckRun `json:"check_runs"`
 		}
-		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100&page=%d", repo, sha, page), nil, &pg); err != nil {
+		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100&page=%d", repo, urlPathEscape(sha), page), nil, &pg); err != nil {
 			return nil, err
 		}
 		all = append(all, pg.CheckRuns...)
@@ -125,7 +125,7 @@ func (f *Forge) CommitStatuses(ctx context.Context, repo, sha string) ([]commitS
 	var st struct {
 		Statuses []commitStatus `json:"statuses"`
 	}
-	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, sha), nil, &st); err != nil {
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, urlPathEscape(sha)), nil, &st); err != nil {
 		return nil, err
 	}
 	return st.Statuses, nil
@@ -161,7 +161,9 @@ func (f *Forge) CIState(ctx context.Context, repo, base, sha string) (CI, error)
 	ci := CI{State: "none"}
 	required, err := f.RequiredChecks(ctx, repo, base)
 	if err != nil {
-		return CI{State: "pending", HeadState: "pending"}, nil
+		// What reported is still known, and an E2E proof gate among it counts.
+		_, checks := allHeadCheckState(nil, runs.CheckRuns, st.Statuses)
+		return CI{State: "pending", HeadState: "pending", Checks: checks, HeadFailures: failedHeadChecks(checks)}, nil
 	}
 	headState, headChecks := allHeadCheckState(required, runs.CheckRuns, st.Statuses)
 	if len(required) > 0 {

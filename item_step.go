@@ -41,6 +41,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	s := &itemStep{g: g, b: b, issue: is, pr: pr, load: load}
 	s.inQueue = sync.OnceValue(func() bool { return g.inMergeQueue(ctx, b, pr) })
 	for _, phase := range []func(context.Context) *outcome{
+		s.leaveQueueUnproven,
 		s.leaveToRunOrLease,
 		s.readHumanLabels,
 		s.resumeAfterWait,
@@ -75,6 +76,14 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 	}
 	return candidate{}, false
+}
+
+// leaveQueueUnproven comes first: the step may edit the description or wait while the queue merges the PR.
+func (s *itemStep) leaveQueueUnproven(ctx context.Context) *outcome {
+	if s.pr != nil && !s.g.keepUnprovenOut(ctx, s.b, s.pr) {
+		return rest()
+	}
+	return nil
 }
 
 func (s *itemStep) leaveToRunOrLease(ctx context.Context) *outcome {
@@ -293,7 +302,7 @@ func (s *itemStep) recheckParkedGate(ctx context.Context) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	if b.Stage == StNeedsHuman && b.Escalated && s.needsHuman && pr != nil && gateParked(b.LastError) && time.Now().Unix() >= b.BackoffUntil {
 		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
-		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err == nil && ci.State == "success" &&
+		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err == nil && ci.State == "success" && !g.proofKeepsPark(b, pr, ci) &&
 			!(strings.HasPrefix(b.LastError, parkStuck+" ") && g.stuckHolds(b, pr.Head.SHA, ci)) {
 			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")

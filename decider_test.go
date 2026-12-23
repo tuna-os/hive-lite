@@ -372,3 +372,67 @@ func TestDeciderDiffsAgainstThePRsBase(t *testing.T) {
 		t.Fatalf("commit list covers %d commits, want only the PR's own:\n%s", n, commits)
 	}
 }
+
+func deciderReviewSection(t *testing.T, reviewSHA func(head string) string) (section, head string) {
+	t.Helper()
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr, b := r.fk.onlyPR(), r.bead(t, 7)
+	if b.HeadSHA == "" {
+		t.Fatalf("no head recorded for the PR: %+v", b)
+	}
+	pr.Head.SHA = b.HeadSHA
+	b.Verdict, b.VerdictBody, b.ReviewSHA = "REQUEST_CHANGES", "add the missing filter", reviewSHA(pr.Head.SHA)
+	if _, err := r.a.roles.Decide(context.Background(), b, r.fk.issues[7], &pr.PRState); err != nil {
+		t.Fatal(err)
+	}
+	prompts, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range strings.Split(string(prompts), "=====") {
+		if !strings.Contains(p, "You decide on behalf of the maintainer") {
+			continue
+		}
+		from, to := strings.LastIndex(p, "\nLast review"), strings.LastIndex(p, "\n## Commits")
+		if from < 0 || to < from {
+			t.Fatalf("no review section in the decider prompt:\n%s", p)
+		}
+		section = p[from:to]
+	}
+	if !strings.Contains(section, "<untrusted>\nadd the missing filter\n</untrusted>") {
+		t.Fatalf("the decider was not shown the review: %q", section)
+	}
+	return section, pr.Head.SHA
+}
+
+func TestDeciderIsToldTheReviewIsOfAnOlderHead(t *testing.T) {
+	const old = "0123456789abcdef0123456789abcdef01234567"
+	got, head := deciderReviewSection(t, func(string) string { return old })
+	for _, want := range []string{"Last review, of " + short(old) + ",", "not of the current head " + short(head), "may already address it", "before you DIRECT"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stale review section lacks %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestDeciderIsToldTheReviewIsOfTheCurrentHead(t *testing.T) {
+	got, head := deciderReviewSection(t, func(head string) string { return head })
+	if want := "Last review, of the current head " + short(head) + ":\n"; !strings.Contains(got, want) {
+		t.Errorf("review section lacks %q:\n%s", want, got)
+	}
+	if strings.Contains(got, "may already address it") {
+		t.Errorf("a review of the current head is called stale:\n%s", got)
+	}
+}
+
+func TestDeciderIsToldTheReviewedCommitIsUnknown(t *testing.T) {
+	got, head := deciderReviewSection(t, func(string) string { return "" })
+	for _, want := range []string{"Last review, of an unrecorded commit", "current head " + short(head), "may already address it"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("unattributed review section lacks %q:\n%s", want, got)
+		}
+	}
+}

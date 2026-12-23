@@ -277,7 +277,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	if g.cfg.bundleCap(repo) > 1 {
 		named = namedByPRs(all)
 	}
-	seen := map[string]bool{}
+	stepped := map[string]bool{}
 	for i := range issues {
 		is := &issues[i]
 		if follows[is.Number] {
@@ -304,7 +304,6 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		if err != nil {
 			return out, err
 		}
-		seen[b.ID] = true
 		if g.running(b.ID) {
 			continue
 		}
@@ -316,6 +315,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			}
 			continue
 		}
+		stepped[b.ID] = true
 		if c, ok := g.step(ctx, b, is, pr, load); ok && !g.guardedBundle(ctx, c) {
 			c.covered = named[is.Number]
 			wait := false
@@ -353,6 +353,14 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		return out, err
 	}
 	for _, b := range open {
+		// GitHub's queue does not wait for a run, a hold or a lost label. A run may own b, so only the mark is saved.
+		if pr := prs[b.Issue]; pr != nil && !stepped[b.ID] && !follows[b.Issue] {
+			if mark := b.LastError; g.keepUnprovenOut(ctx, b, pr) && b.LastError != mark {
+				if err := g.store.clearLastError(b.ID, mark); err != nil {
+					log.Printf("%s: %v", b.ID, err)
+				}
+			}
+		}
 		if g.running(b.ID) || follows[b.Issue] {
 			continue
 		}
