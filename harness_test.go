@@ -70,6 +70,7 @@ type fakeGH struct {
 	jobCode                                    int
 	suites                                     map[int64]map[string]any
 	mergeRefuse                                string
+	refuseRetest                               bool
 	commentID                                  int64
 	edits                                      int
 	behind                                     int
@@ -444,6 +445,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			f.prs[num(1)].Title = b
 		}
 		out(map[string]any{})
+	case len(seg) == 3 && seg[2] == "comments" && r.Method == "POST" && f.refuseRetest && strings.HasPrefix(fmt.Sprint(in["body"]), "/retest"):
+		http.Error(w, `{"message":"no"}`, 403)
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "comments":
 		if r.Method == "POST" {
 			f.commentID++
@@ -659,6 +662,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			c := CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"}
 			c.Output.Text = "PipelineRun tunaos-lint-x7 failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"
 			runs = append(runs, c)
+		case "pac-never-started":
+			c := CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"}
+			c.Output.Text = "<b>Namespace</b>: <a href=\"x\">pac-tuna-os</a> <b>PipelineRun:</b> <a href=\"x\">tunaos-lint-x7</a> PipelineRunTimeout"
+			runs = append(runs, c)
 		case "pac-old":
 			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
 		case "pac-new":
@@ -710,6 +717,15 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
 				"state": state, "isInMergeQueue": f.inQueue[n], "headRefOid": f.prs[n].Head.SHA}}}})
+			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "markPullRequestReadyForReview") {
+			for _, pr := range f.prs {
+				if pr.NodeID == in["variables"].(map[string]any)["id"] {
+					pr.Draft = false
+				}
+			}
+			out(map[string]any{"data": map[string]any{"markPullRequestReadyForReview": map[string]any{"pullRequest": map[string]any{"isDraft": false}}}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" {
@@ -963,12 +979,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling = "x", "y", "z", "w"
+	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.MovedHead = "x", "y", "z", "w", "v"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" {
-		t.Fatalf("review_needs, stuck_mark, done_probe or extra_ruling not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.MovedHead != "v" {
+		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling or moved_head not kept: %+v %v", b, err)
 	}
 }
 

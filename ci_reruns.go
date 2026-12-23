@@ -124,6 +124,11 @@ func (g *Governor) clearStuck(ctx context.Context, b *Bead, pr *PRState, ci CI) 
 
 var pacInfraRE = regexp.MustCompile(`PipelineRunTimeout|TaskRunCancelled|PipelineRunCancelled|TaskRunTimeout|\bEvicted\b|ExceededNodeResources`)
 
+func endedByCluster(c CheckRun) bool {
+	return c.Conclusion == "cancelled" || c.Conclusion == "timed_out" ||
+		pacInfraRE.MatchString(c.Output.Title+"\n"+c.Output.Summary+"\n"+c.Output.Text)
+}
+
 func pacInfraOnly(failed []CheckRun, prefix string) []string {
 	var names []string
 	for _, c := range failed {
@@ -131,8 +136,7 @@ func pacInfraOnly(failed []CheckRun, prefix string) []string {
 		if !ok || n == "" {
 			return nil
 		}
-		out := c.Output.Title + "\n" + c.Output.Summary + "\n" + c.Output.Text
-		if c.Conclusion != "cancelled" && !(c.Conclusion == "timed_out" || pacInfraRE.MatchString(out)) {
+		if !endedByCluster(c) {
 			return nil
 		}
 		if !slices.Contains(names, n) {
@@ -143,14 +147,19 @@ func pacInfraOnly(failed []CheckRun, prefix string) []string {
 }
 
 func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []string, why string) bool {
+	var posted []string
 	for _, n := range names {
 		if err := g.forge.Comment(ctx, "", b.Repo, pr.Number, "/retest "+n); err != nil {
 			log.Printf("%s: /retest %s on #%d: %v", b.ID, n, pr.Number, err)
-			return false
+			continue
 		}
+		posted = append(posted, n)
+	}
+	if len(posted) == 0 {
+		return false
 	}
 	markRerun(b, pr.Head.SHA)
-	log.Printf("%s: PR #%d: Pipelines-as-Code %s: %s: posted /retest", b.ID, pr.Number, strings.Join(names, ", "), why)
+	log.Printf("%s: PR #%d: Pipelines-as-Code %s: %s: posted /retest", b.ID, pr.Number, strings.Join(posted, ", "), why)
 	return true
 }
 
