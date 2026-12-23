@@ -54,11 +54,18 @@ func (g *Git) run(ctx context.Context, dir string, args ...string) (string, erro
 // netDownRE: git could not reach the forge at all.
 var netDownRE = regexp.MustCompile(`unable to access .*(Connection timed out|Could not resolve host|Failed to connect|Connection refused|Operation timed out)`)
 
+// pushQueuedRE: GitHub refuses a push to the branch of a PR in the merge queue.
+var pushQueuedRE = regexp.MustCompile(`(?i)added to a merge queue|queued for merging cannot be updated`)
+
 // pushErr marks a git network failure as the forge being down: no agent's
-// work was wrong, so it costs no try (tuna-os/ci#28's pushes timed out).
+// work was wrong, so it costs no try (tuna-os/ci#28's pushes timed out). It
+// marks a push refused because the PR is in the merge queue with errQueued.
 func pushErr(err error, out string) error {
 	if err != nil && netDownRE.MatchString(out) {
 		return fmt.Errorf("%w: %w", errForgeDown, err)
+	}
+	if err != nil && pushQueuedRE.MatchString(out) {
+		return fmt.Errorf("%w: %w", errQueued, err)
 	}
 	return err
 }

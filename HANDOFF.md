@@ -98,7 +98,7 @@ has the details. James's decisions are in the operator's memory (hive-lite-contr
 
 ## Safety controls
 
-- **Merge gate:** a merge needs the base branch's required checks green and an APPROVE on the head SHA. The merge is pinned to that SHA and goes through GitHub's native merge queue.
+- **Merge gate:** a merge needs the base branch's required checks green and an APPROVE on the head SHA. The merge is pinned to that SHA and goes through GitHub's native merge queue. While GitHub reports a PR in the queue, no fix round starts on it; a push the queue refuses costs no try.
 - **Pause:** `hive-lite pause merge|close|all [why]` and `hive-lite resume …`. The pause is stored in SQLite, so a restart doesn't lift it. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal and the item goes to a person.
 - **Decider evidence:**
   - Every ruling cites evidence that hive-lite checks. The kinds are file, commit, pr, issue, check and comment.

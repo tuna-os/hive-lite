@@ -953,6 +953,39 @@ func (f *Forge) PostReview(ctx context.Context, runID, repo string, pr int, sha,
 // queue's checks pass. Callers treat it as "merging", not as a failure.
 var errQueued = errors.New("in the merge queue")
 
+// QueueState asks GitHub whether the PR is in the merge queue now, and at
+// which head. open is false once the PR merged or closed.
+func (f *Forge) QueueState(ctx context.Context, repo string, pr int) (inQueue, open bool, head string, err error) {
+	owner, name, _ := strings.Cut(repo, "/")
+	var out struct {
+		Data struct {
+			Repository struct {
+				PullRequest *struct {
+					State          string `json:"state"`
+					IsInMergeQueue bool   `json:"isInMergeQueue"`
+					HeadRefOid     string `json:"headRefOid"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	// a read, though GraphQL takes it as a POST: not through write, which audits
+	q := `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state isInMergeQueue headRefOid } } }`
+	if err := f.gh.Do(ctx, "POST", "/graphql", map[string]any{"query": q, "variables": map[string]any{"owner": owner, "name": name, "number": pr}}, &out); err != nil {
+		return false, false, "", err
+	}
+	if len(out.Errors) > 0 {
+		return false, false, "", errors.New(out.Errors[0].Message)
+	}
+	p := out.Data.Repository.PullRequest
+	if p == nil {
+		return false, false, "", fmt.Errorf("no PR #%d in %s", pr, repo)
+	}
+	return p.IsInMergeQueue, p.State == "OPEN", p.HeadRefOid, nil
+}
+
 // errConflict: GitHub refused the merge (or the branch update) because the branch conflicts with its
 // base. Retrying cannot help; a conflict round on the worker can.
 var errConflict = errors.New("the PR has merge conflicts with its base")

@@ -654,10 +654,16 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Stage == StActionable || b.Stage == StClaimed {
 		b.Stage = StPROpen
 	}
-	if b.Stage == StMergeReady && queued(b, pr.Head.SHA) {
+	// asked at most once per step, and only before something that would push to
+	// the branch, re-run its checks or spend a round or a ruling on it
+	inQueue := sync.OnceValue(func() bool { return g.inMergeQueue(ctx, b, pr) })
+	if b.Stage == StMergeReady && queued(b, pr.Head.SHA) && inQueue() {
 		return candidate{}, false // in the merge queue at this head: GitHub merges it
 	}
 	fix := func(fb *Feedback) (candidate, bool) {
+		if inQueue() {
+			return candidate{}, false // GitHub refuses a push to a queued branch
+		}
 		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
 		directed := ""
 		if b.DirectionPending {
@@ -709,6 +715,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
 	}
 	conflictRound := func(why string) (candidate, bool) {
+		if inQueue() {
+			return candidate{}, false
+		}
 		log.Printf("%s: PR #%d conflicts with its base%s: conflict round", b.ID, pr.Number, why)
 		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
 			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
@@ -745,7 +754,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return fix(&Feedback{Why: "conflict"})
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
-		if g.awaitProof(ctx, b, pr, proof) {
+		if inQueue() || g.awaitProof(ctx, b, pr, proof) {
 			return candidate{}, false
 		}
 		return ciFix(g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names))
@@ -788,7 +797,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false
 	case "failure":
 		if b.CIHandledSHA != pr.Head.SHA {
-			if g.awaitProof(ctx, b, pr, proof) {
+			if inQueue() || g.awaitProof(ctx, b, pr, proof) {
 				return candidate{}, false
 			}
 			// a required check red only because a leg was cancelled needs a
@@ -882,8 +891,32 @@ func queuedMark(sha string) string {
 	return fmt.Sprintf("in merge queue @%s since %d", sha, time.Now().Unix())
 }
 
-// queued: enqueued at this head within the last 45 min. After that it is
-// enqueued again: a queue run that failed drops the PR without telling us.
+// inMergeQueue asks GitHub whether the PR is in the merge queue, whoever put it
+// there. If so, the bead waits in StMergeReady under a queue mark; the merge
+// gate still checks everything before it merges or enqueues. A PR that merged
+// or closed since the PR list was read also waits: the next tick sees it. When
+// GitHub does not answer, hive-lite's own mark decides.
+func (g *Governor) inMergeQueue(ctx context.Context, b *Bead, pr *PRState) bool {
+	in, open, head, err := g.forge.QueueState(ctx, b.Repo, pr.Number)
+	if err != nil {
+		log.Printf("%s: is PR #%d in the merge queue: %v", b.ID, pr.Number, err)
+		return queued(b, pr.Head.SHA)
+	}
+	if !in {
+		return !open
+	}
+	if head == pr.Head.SHA {
+		b.Stage = StMergeReady
+		if !queued(b, head) {
+			b.LastError = queuedMark(head)
+		}
+	}
+	return true
+}
+
+// queued: marked as enqueued at this head within the last 45 min. After that it
+// is enqueued again: a queue run that failed drops the PR without telling us.
+// Only inMergeQueue knows whether it is in the queue now.
 func queued(b *Bead, sha string) bool {
 	var at string
 	var ts int64
@@ -2042,6 +2075,11 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				b.Stage = prevStage
 			}
 			log.Printf("%s: %s waits: %v", b.ID, c.kind(), err)
+		} else if errors.Is(err, errQueued) && c.role == "worker" && c.pr != nil {
+			// The PR entered the merge queue while the agent ran, so GitHub
+			// refused the push: wait on the queue, and do not count a try.
+			b.Stage, b.LastError, b.BackoffUntil = StMergeReady, queuedMark(c.pr.Head.SHA), 0
+			log.Printf("%s: PR #%d is in the merge queue: the %s round was not pushed", b.ID, c.pr.Number, c.kind())
 		} else if errors.Is(err, errLimit) {
 			// A subscription ran out: wait for it, and do not count a try.
 			b.LastError = err.Error()
@@ -2168,6 +2206,10 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if headState == "failure" {
 				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
 				if len(names) > 0 {
+					if g.inMergeQueue(ctx, b, p) {
+						_ = g.store.Save(b)
+						continue // GitHub merges or drops it; a fix round could not push
+					}
 					if g.handleRefusedCheckNames(ctx, b, p, names) {
 						_ = g.store.Save(b)
 						continue
