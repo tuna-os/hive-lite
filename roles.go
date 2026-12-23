@@ -474,7 +474,7 @@ Your final message must be only this JSON object:
 
 // Feedback is why a worker is re-run on an open PR.
 type Feedback struct {
-	Why     string // ci | review | human | decision | conflict
+	Why     string // ci | review | human | decision | conflict | metadata (a contributor's PR only)
 	Checks  []CheckRun
 	Verdict string
 	Human   *Review

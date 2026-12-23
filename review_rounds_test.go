@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -259,15 +260,19 @@ func TestReviewRerunWaitsForTheRunToComplete(t *testing.T) {
 // A check that turns green without hive-lite's re-run gets a fresh review,
 // and a review that still asks for the re-run then goes to the decider.
 func TestReviewRerunNoLongerNeeded(t *testing.T) {
-	r, sha := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
-	setCheck(r, sha, CheckRun{ID: 3, Name: redJob, Status: "completed", Conclusion: "success"})
-	r.tick(t)
-	if b := r.bead(t, 7); b.Decisions != 0 || b.ReviewSHA != sha {
-		t.Fatalf("no fresh review: %+v", b)
-	}
-	r.tick(t)
-	if b := r.bead(t, 7); !b.Escalated || reruns(r) != 0 {
-		t.Fatalf("the decider did not rule on the second review: %+v", b)
+	for _, conclusion := range []string{"success", "skipped", "neutral"} {
+		t.Run(conclusion, func(t *testing.T) {
+			r, sha := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
+			setCheck(r, sha, CheckRun{ID: 3, Name: redJob, Status: "completed", Conclusion: conclusion})
+			r.tick(t)
+			if b := r.bead(t, 7); b.Decisions != 0 || b.ReviewSHA != sha {
+				t.Fatalf("no fresh review: %+v", b)
+			}
+			r.tick(t)
+			if b := r.bead(t, 7); !b.Escalated || reruns(r) != 0 {
+				t.Fatalf("the decider did not rule on the second review: %+v", b)
+			}
+		})
 	}
 }
 
@@ -311,8 +316,8 @@ func TestReviewRerunIgnoresTheOldFailure(t *testing.T) {
 					if check == redJob { // its run is still going: however long that takes, wait
 						past()
 						r.tick(t)
-						if b := r.bead(t, 7); b.Escalated {
-							t.Fatalf("did not wait for the run: %+v", b)
+						if b := r.bead(t, 7); b.Escalated || time.Since(time.Unix(neededAt(b, sha).Since, 0)) > plumbStart {
+							t.Fatalf("did not wait for the run, or not for its results after it: %+v", b)
 						}
 						setCheck(r, sha, old)
 					}
@@ -415,9 +420,13 @@ func TestEditedPRIsReviewedBeforeARuling(t *testing.T) {
 			p.Title = "fix: the right unit"
 		}
 	}
-	for _, state := range []string{"reviewed", "ruling due", "parked"} {
+	for _, state := range []string{"reviewed", "proof added", "ruling due", "parked"} {
 		t.Run(state, func(t *testing.T) {
-			r, sha := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"metadata"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
+			needs := "metadata"
+			if state == "proof added" { // to the description
+				needs = "proof"
+			}
+			r, sha := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"`+needs+`"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
 			switch state {
 			case "ruling due": // the decider's agents were resting
 				b := r.bead(t, 7)
@@ -489,5 +498,128 @@ func TestReviewWithDefectsStillGetsAFixRound(t *testing.T) {
 				t.Fatalf("no fix round for a defect: %+v", b)
 			}
 		})
+	}
+}
+
+// A run that someone dispatched by hand may publish, and never gates a PR:
+// no review re-runs one, so that ask goes to the decider.
+func TestReviewNeverRerunsADispatchedRun(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r, sha := blockedRig(t, rerunVerdict(redJob), redJob, plog)
+	r.fk.runs[0].Event = "workflow_dispatch"
+	r.tick(t)
+	if n := reruns(r); n != 0 {
+		t.Fatalf("%d re-runs of a dispatched run", n)
+	}
+	b := r.bead(t, 7)
+	data, _ := os.ReadFile(plog)
+	if !b.Escalated || rerunTried(b, sha) || !strings.Contains(string(data), "a dispatched run") {
+		t.Fatalf("the decider was not told why there is no re-run: %+v", b)
+	}
+	noFixRound(t, r, plog)
+}
+
+// settle never leaves an approval that names a blocker, and records only the
+// blockers hive-lite knows how to route, when there is no defect beside them.
+func TestSettle(t *testing.T) {
+	for _, c := range []struct{ answer, verdict, kind string }{
+		{`{"verdict":"APPROVE"}`, "APPROVE", ""},
+		{`{"verdict":"APPROVE","needs":"rerun","checks":["x"]}`, "REQUEST_CHANGES", "rerun"},
+		{`{"verdict":"APPROVE","needs":"proof"}`, "REQUEST_CHANGES", "proof"},
+		{`{"verdict":"APPROVE","needs":"metadata"}`, "REQUEST_CHANGES", "metadata"},
+		{`{"verdict":"REQUEST_CHANGES","needs":"magic"}`, "REQUEST_CHANGES", ""},
+		{`{"verdict":"REQUEST_CHANGES","needs":"proof","comments":[{"body":" "}]}`, "REQUEST_CHANGES", "proof"},
+		{`{"verdict":"APPROVE","needs":"proof","comments":[{"body":"a defect"}]}`, "REQUEST_CHANGES", ""},
+	} {
+		var v verdict
+		if err := json.Unmarshal([]byte(c.answer), &v); err != nil {
+			t.Fatal(err)
+		}
+		var n reviewNeeds
+		if s := v.settle(&PRState{}); s != "" {
+			if err := json.Unmarshal([]byte(s), &n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if v.Verdict != c.verdict || n.Kind != c.kind {
+			t.Errorf("%s: got %s needs %q, want %s needs %q", c.answer, v.Verdict, n.Kind, c.verdict, c.kind)
+		}
+	}
+}
+
+// A head whose CI was already ruled on gets no re-run through a review.
+func TestReviewRerunAfterACIRuling(t *testing.T) {
+	r, sha := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
+	b := r.bead(t, 7)
+	b.CIHandledSHA = sha
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || reruns(r) != 0 {
+		t.Fatalf("%d re-runs: %+v", reruns(r), b)
+	}
+}
+
+// When GitHub does not say what the run is, nothing is re-run: it may be
+// going still, or be a dispatched one.
+func TestReviewRerunWaitsWhenTheRunCannotBeRead(t *testing.T) {
+	r, sha := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
+	r.fk.runErr = true
+	r.tick(t)
+	if b := r.bead(t, 7); reruns(r) != 0 || rerunTried(b, sha) || b.Escalated {
+		t.Fatalf("%d re-runs of an unread run: %+v", reruns(r), b)
+	}
+	r.fk.runErr = false
+	r.clearBackoff(t)
+	r.tick(t)
+	if n := reruns(r); n != 1 {
+		t.Fatalf("%d re-runs once the run could be read, want 1", n)
+	}
+}
+
+// A blocker holds for the head it was found on, and only while it blocks.
+func TestNeededAt(t *testing.T) {
+	b := &Bead{Verdict: "REQUEST_CHANGES", ReviewSHA: "a", ReviewNeeds: reviewNeeds{Kind: "proof"}.String()}
+	if n := neededAt(b, "a"); n == nil || n.Kind != "proof" {
+		t.Fatalf("the reviewed head: %+v", n)
+	}
+	if n := neededAt(b, "b"); n != nil {
+		t.Fatalf("a new head has the old head's blocker: %+v", n)
+	}
+	b.Verdict = "APPROVE"
+	if n := neededAt(b, "a"); n != nil {
+		t.Fatalf("an approved head has a blocker: %+v", n)
+	}
+}
+
+// A run that is gone cannot be waited for: GitHub refuses its re-run, and the
+// decider hears of it.
+func TestReviewRerunOfARunThatIsGone(t *testing.T) {
+	r, _ := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
+	r.fk.runs, r.fk.rerun403 = nil, true
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated {
+		t.Fatalf("waits for a run that is gone: %+v", b)
+	}
+}
+
+// Two failed jobs of one run are one re-run, and a named check that has not
+// come back is waited for: it is not green.
+func TestReviewRerunOfTwoJobsOfOneRun(t *testing.T) {
+	const other = "Build OCI (GNOME, x86_64)"
+	v := strings.Replace(rerunVerdict(redJob), `"checks":[`, `"checks":["`+other+`",`, 1)
+	r, sha := blockedRig(t, v, redJob, filepath.Join(t.TempDir(), "prompts"))
+	setCheck(r, sha, CheckRun{ID: 2, Name: redJob, Status: "completed", Conclusion: "failure"},
+		CheckRun{ID: 3, Name: other, Status: "completed", Conclusion: "failure"})
+	r.tick(t)
+	if n := reruns(r); n != 1 {
+		t.Fatalf("%d re-runs of one run, want 1", n)
+	}
+	setCheck(r, sha, CheckRun{ID: 4, Name: redJob, Status: "completed", Conclusion: "success"})
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); neededAt(b, sha) == nil || !neededAt(b, sha).Rerun || b.Escalated {
+		t.Fatalf("a check that has not reported was read as green: %+v", b)
 	}
 }

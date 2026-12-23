@@ -83,6 +83,7 @@ type fakeGH struct {
 	updated                                    map[string]bool            // heads that are update-branch merge commits
 	removeLabelFailures                        int                        // DELETE label requests that should fail
 	repoErr, runsErr                           bool                       // reading the repository / a workflow's runs answers 403
+	runErr                                     bool                       // reading one run answers 500
 	noRuns                                     bool                       // a workflow's runs answer 404: GitHub has never run it
 	dispatchCode                               int                        // a dispatch answers this error status, and starts no run
 	checksErr                                  bool                       // reading a commit's check runs answers 502
@@ -218,6 +219,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 		}
 		w.WriteHeader(http.StatusCreated)
+	case f.runErr && len(seg) == 3 && seg[0] == "actions" && seg[1] == "runs":
+		http.Error(w, `{"message":"boom"}`, 500)
 	case len(seg) >= 3 && seg[0] == "actions" && seg[1] == "runs":
 		id, _ := strconv.ParseInt(seg[2], 10, 64)
 		for _, run := range f.runs {

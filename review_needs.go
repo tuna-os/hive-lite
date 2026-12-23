@@ -89,8 +89,9 @@ const noPushHelps = "the review found no defect in the code and blocks on someth
 
 // supplyNeeds acts on a review's non-code blocker without a worker. Checks to
 // re-run get one re-run per head, and when they pass the head is reviewed
-// again, as it is when the PR's text changed; everything else is the decider's. review reports that the caller
-// must have the head reviewed again now.
+// again, as it is when the PR's text changed. A contributor is asked to edit
+// their own PR; everything else is the decider's. review reports that the
+// caller must have the head reviewed again now.
 func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRState, n *reviewNeeds) (c candidate, ok, review bool) {
 	b.Stage = StPROpen
 	if n.edited(pr) {
@@ -106,6 +107,9 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 	case "proof":
 		return decide("a build, boot or test proof")
 	case "metadata":
+		if g.contrib != nil && b.Retries < g.cfg.Governor.MaxRetries && g.contrib.fix(ctx, b, pr, &Feedback{Why: "metadata", Verdict: b.VerdictBody}) {
+			return candidate{}, false, false
+		}
 		return decide("the PR's title or description")
 	}
 	asked := strings.Join(n.Checks, ", ")
@@ -147,8 +151,12 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 	if !pending {
 		// GitHub refuses to re-run a run whose other jobs still go, and a
 		// re-run's jobs report only as the run gets to them
-		if pending, err = g.forge.anyUnfinished(ctx, b.Repo, ids); err != nil {
+		var dispatched bool
+		if pending, dispatched, err = g.forge.runStates(ctx, b.Repo, ids); err != nil {
 			return candidate{}, false, false
+		}
+		if dispatched {
+			why = "it failed in a dispatched run (workflow_dispatch), which may publish and gates no PR: hive-lite does not repeat one for a review"
 		}
 	}
 	// spent: this head had its re-run (rerunMark), or a ruling on its CI
@@ -194,22 +202,21 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 	return candidate{}, false, false
 }
 
-// anyUnfinished: one of the Actions runs is still going. A run that is gone
-// is not.
-func (f *Forge) anyUnfinished(ctx context.Context, repo string, ids []int64) (bool, error) {
+// runStates: one of the Actions runs is still going; one was dispatched, by a
+// person or by a RUN. A run that is gone is neither.
+func (f *Forge) runStates(ctx context.Context, repo string, ids []int64) (unfinished, dispatched bool, err error) {
 	for _, id := range ids {
 		run, err := f.Run(ctx, repo, id)
 		if isNotFound(err) {
 			continue
 		}
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
-		if run.Status != "completed" {
-			return true, nil
-		}
+		unfinished = unfinished || run.Status != "completed"
+		dispatched = dispatched || run.Event == "workflow_dispatch"
 	}
-	return false, nil
+	return unfinished, dispatched, nil
 }
 
 // rerunTargets splits failed checks into the Actions runs and the
