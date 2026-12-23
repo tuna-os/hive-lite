@@ -28,6 +28,7 @@ const (
 	ciRunsCounted = 50               // runs per repo read to count its jobs, when a cut is due
 	ciRunsListed  = 60               // they are spread over this many: GitHub lists the newest first
 	ciMinJobs     = 8                // fewer jobs than this say nothing about the pool
+	ciMinShare    = 0.1              // a repo with less of the jobs than this is not the cause: never cut it
 	ciFloor       = 2                // PR slots a repo always keeps (or its cap, if lower)
 )
 
@@ -195,7 +196,14 @@ func (t *ciTuner) apply(now time.Time, loads []ciLoad) {
 	switch {
 	case wait > t.high:
 		slices.SortStableFunc(loads, func(a, b ciLoad) int { return cmp.Compare(b.Jobs, a.Jobs) })
+		all := 0
 		for _, l := range loads {
+			all += l.Jobs
+		}
+		for _, l := range loads {
+			if float64(l.Jobs) < ciMinShare*float64(all) {
+				break // sorted: the rest have even less
+			}
 			k := strings.ToLower(l.Repo)
 			most := t.cfg.openPRCap(l.Repo)
 			cur := most
