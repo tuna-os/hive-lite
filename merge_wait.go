@@ -51,6 +51,79 @@ func (b *Bead) parkedWhy() string {
 	return b.LastError
 }
 
+func (g *Governor) waitsForMergeOnly(b *Bead) bool {
+	if mergeOnly(b.parkedWhy()) {
+		return true
+	}
+	_, why, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
+	why, _, _ = strings.Cut(why, "\x00")
+	return mergeOnly(why) && strings.HasPrefix(b.LastError, why+"\n\n")
+}
+
+func (g *Governor) mergedWhileParked(ctx context.Context, b *Bead, is *Issue, labelled bool) bool {
+	if labelled && !g.waitsForMergeOnly(b) {
+		since := time.Now().Add(-g.store.InStageFor(b.ID))
+		if m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker); m.At != 0 && m.At < since.Unix() {
+			since = time.Unix(m.At, 0)
+		}
+		b.Stage = StNeedsHuman
+		if err := g.store.Save(b); err != nil {
+			log.Printf("%s: save: %v", b.ID, err)
+		} else if err := g.store.setStageSince(b.ID, since); err != nil {
+			log.Printf("%s: keep its time in the queue: %v", b.ID, err)
+		}
+		log.Printf("%s: PR #%d merged, but the item waits for another step: back in the queue", b.ID, b.PR)
+		return true
+	}
+	if labelled {
+		if err := g.unlabel(ctx, "", b, is); err != nil {
+			log.Printf("%s: PR #%d merged, but the item stays parked: remove its label: %v", b.ID, b.PR, err)
+			return true
+		}
+	}
+	g.queue(ctx, b, "", false)
+	b.Escalated, b.DoneProbe, b.LastError = false, "", ""
+	g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
+	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
+	log.Printf("%s: PR #%d merged: out of the queue", b.ID, b.PR)
+	return false
+}
+
+func (g *Governor) mergedNote(ctx context.Context, b *Bead, open *PRState) (string, error) {
+	if open != nil || b.PR == 0 || !g.deciderOn() {
+		return "", nil
+	}
+	p, err := g.forge.GetPR(ctx, b.Repo, b.PR)
+	if isNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("has PR #%d merged? %w", b.PR, err)
+	}
+	if !p.Merged {
+		return "", nil
+	}
+	return fmt.Sprintf("\n\nPR #%d of this item merged while the item waited, and the issue is still open.", b.PR), nil
+}
+
+func (b *Bead) dropMergedPR(note string) string {
+	if note != "" {
+		b.PR, b.HeadSHA = 0, ""
+		b.resetConflicts()
+	}
+	return note
+}
+
+func (g *Governor) askDecider(ctx context.Context, b *Bead, is *Issue, pr *PRState) (candidate, bool) {
+	note, err := g.mergedNote(ctx, b, pr)
+	if err != nil {
+		log.Printf("%s: the ruling waits: %v", b.ID, err)
+		return candidate{}, false
+	}
+	b.DecideWhy += b.dropMergedPR(note)
+	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+}
+
 func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PRState) (candidate, bool) {
 	sha, now := pr.Head.SHA, time.Now()
 	mw := &mergeWait{}
