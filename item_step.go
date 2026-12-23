@@ -522,3 +522,25 @@ func (g *Governor) gateConflict(ctx context.Context, b *Bead, sha string) bool {
 	g.markConflict(b, sha)
 	return true
 }
+
+const headMovedWait = time.Minute
+
+func (g *Governor) redoOnMovedHead(b *Bead, sha string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.headMoved == nil {
+		g.headMoved = map[string]headMoves{}
+	}
+	moves := g.headMoved[b.ID]
+	if moves.sha != sha {
+		moves = headMoves{sha: sha}
+	}
+	moves.times++
+	g.headMoved[b.ID] = moves
+	return moves.times <= g.cfg.Governor.MaxRetries
+}
+
+type headMoves struct {
+	sha   string
+	times int
+}

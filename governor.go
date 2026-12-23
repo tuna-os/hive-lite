@@ -28,6 +28,7 @@ type Governor struct {
 
 	triedLeft map[string]bool
 	covered   map[string]bool
+	headMoved map[string]headMoves
 
 	lastTick, tickTook time.Time
 	tickDur            time.Duration
@@ -498,6 +499,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		} else if errors.Is(err, errQueued) && c.role == "worker" && c.pr != nil {
 			b.Stage, b.LastError, b.BackoffUntil = StMergeReady, queuedMark(c.pr.Head.SHA), 0
 			log.Printf("%s: PR #%d is in the merge queue: the %s round was not pushed", b.ID, c.pr.Number, c.kind())
+		} else if errors.Is(err, errHeadMoved) && c.role == "worker" && c.pr != nil && g.redoOnMovedHead(b, c.pr.Head.SHA) {
+			b.Stage, b.LastError, b.BackoffUntil = StPROpen, err.Error(), time.Now().Add(headMovedWait).Unix()
+			log.Printf("%s: PR #%d moved past %s during the %s round: starting again on the new head", b.ID, c.pr.Number, short(c.pr.Head.SHA), c.kind())
 		} else if errors.Is(err, errLimit) {
 			b.LastError = err.Error()
 			names := g.cfg.Roles.Worker

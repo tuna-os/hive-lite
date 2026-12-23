@@ -498,3 +498,58 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 		t.Fatal("still points at .github/workflows")
 	}
 }
+
+func TestFixRoundOvertakenByAPushIsRedoneForFree(t *testing.T) {
+	for _, why := range []string{"ci", "conflict"} {
+		t.Run(why, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			head := pr.Head.SHA
+			if why == "ci" {
+				r.fk.checks[head] = "failure"
+			} else {
+				r.pushToMain(t, "README.md", "a line someone else landed")
+				b := r.bead(t, 7)
+				b.Stage, b.LastError = StPROpen, conflictMark(head)
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			agent := r.a.cfg.Agents["fake"]
+			plain := agent.Cmd
+			agent.Cmd = []string{"sh", "-c", fmt.Sprintf(`d=$(mktemp -d) && git clone -q -b %[1]s %[2]s "$d" >&2 &&
+				git -C "$d" -c user.name=c -c user.email=c@c commit -q --allow-empty -m "someone else pushed" &&
+				git -C "$d" push -q origin HEAD:%[1]s >&2
+				rm -rf "$d"; exec %[3]s "$@"`, pr.Head.Ref, r.remote, plain[0]), "agent"}
+			max := r.a.cfg.Governor.MaxRetries
+			for i := range max {
+				r.clearBackoff(t)
+				r.tick(t)
+				b := r.bead(t, 7)
+				if b.Stage != StPROpen || b.Retries != 0 || b.ConflictRounds != 0 || b.ConflictTotal != 0 || !strings.Contains(b.LastError, errHeadMoved.Error()) {
+					t.Fatalf("round %d was charged for a push it did not make: %+v", i, b)
+				}
+				if why == "conflict" {
+					b.LastError = conflictMark(head)
+					_ = r.a.store.Save(b)
+				}
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Retries+b.ConflictRounds != 1 {
+				t.Fatalf("rounds on one head are not bounded: %+v", b)
+			}
+
+			agent.Cmd = plain
+			r.fk.syncHeads(t, r.remote, "failure")
+			if pr.Head.SHA == head {
+				t.Fatal("the head did not move")
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			if log := sh(t, r.remote, "git", "log", "--oneline", pr.Head.Ref); !strings.Contains(log, "someone else pushed") || strings.Count(log, "feedback") != 1 {
+				t.Fatalf("the round was not redone on the new head: %+v\n%s", r.bead(t, 7), log)
+			}
+		})
+	}
+}
