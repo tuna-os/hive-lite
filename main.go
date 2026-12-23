@@ -671,7 +671,7 @@ needs_human = "needs-human"
 operator    = "hive-lite/needs-operator" # work a person other than the owner can do
 
 [governor]
-autonomy_mode    = "advisory"     # advisory | pr-hold | auto-merge
+autonomy_mode    = "advisory"     # advisory (comments only, but a PR without its E2E proof still leaves the merge queue) | pr-hold | auto-merge
 max_open_prs     = 3
 max_parallel     = 2
 run_timeout_sec  = 600

@@ -55,6 +55,7 @@ type fakeGH struct {
 	headMoved                                  int
 	queued                                     []string
 	inQueue                                    map[int]bool
+	dequeued                                   int
 	queueEvents                                []map[string]any
 	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
@@ -803,6 +804,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			for n, pr := range f.prs {
 				if pr.NodeID == in["variables"].(map[string]any)["id"] {
 					f.inQueue[n] = false
+					f.dequeued++
 				}
 			}
 			out(map[string]any{"data": map[string]any{"dequeuePullRequest": map[string]any{"mergeQueueEntry": map[string]any{"position": 1}}}})

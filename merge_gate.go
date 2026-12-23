@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -27,6 +28,9 @@ func (g *Governor) inMergeQueue(ctx context.Context, b *Bead, pr *PRState) bool 
 		return !open
 	}
 	if head == pr.Head.SHA {
+		if !g.queueable(ctx, b, pr) && g.leaveQueue(ctx, b, pr) {
+			return false
+		}
 		b.Stage = StMergeReady
 		if !queued(b, head) {
 			b.LastError = queuedMark(head)
@@ -110,6 +114,15 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
 			if err != nil {
+				ci = CI{}
+			}
+			if !g.mayQueue(repo, p, ci) {
+				if in := g.inMergeQueue(ctx, b, p); in || b.Stage != StMergeReady {
+					_ = g.store.Save(b)
+					continue
+				}
+			}
+			if err != nil {
 				continue
 			}
 			headState := ci.HeadState
@@ -118,6 +131,17 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if headState == "failure" {
 				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
+				if g.proofRed(repo, ci) {
+					proof := g.cfg.proofGate(repo, ci.Checks).Check
+					if !slices.Contains(names, proof) {
+						names = append(names, proof)
+					}
+					if len(names) == 1 && b.CIHandledSHA == p.Head.SHA {
+						g.parkUnproven(ctx, b, p, ci)
+						_ = g.store.Save(b)
+						continue
+					}
+				}
 				if len(names) > 0 {
 					if g.inMergeQueue(ctx, b, p) {
 						_ = g.store.Save(b)
@@ -141,17 +165,16 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if ci.State != "success" || headState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
 			}
-			if hasLabel(p.Labels, "needs-e2e") || hasLabel(p.Labels, "e2e-proof-required") {
-				passed := false
-				for _, check := range ci.Checks {
-					if check.Name == "e2e-proof-gate" && check.Status == "completed" && check.Conclusion == "success" {
-						passed = true
-						break
-					}
+			// A mark on an unproven PR is left from a queue that it is no longer in: the checks below take it, and never queue it again.
+			if g.unproven(repo, ci) && !queued(b, p.Head.SHA) {
+				if g.store.InStageFor(b.ID) > requiredGrace {
+					g.parkUnproven(ctx, b, p, ci)
+					_ = g.store.Save(b)
 				}
-				if !passed {
-					continue
-				}
+				continue
+			}
+			if labelUnproven(p.Labels, ci) {
+				continue
 			}
 			if g.holdForOwner(ctx, b) {
 				_ = g.store.Save(b)
@@ -171,7 +194,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				if parked {
 					_ = g.store.Save(b)
 				}
-				if !again {
+				if !again || g.unproven(repo, ci) {
 					continue
 				}
 			} else if parked, _ := g.leftQueue(ctx, b, p); parked {
@@ -337,7 +360,7 @@ func missingRequired(ci CI) string {
 
 func gateParked(lastErr string) bool {
 	return strings.Contains(lastErr, "(last feedback: ci)") || strings.HasPrefix(lastErr, parkNoCI) || strings.HasPrefix(lastErr, parkNoRequired+" ") ||
-		strings.HasPrefix(lastErr, parkStuck+" ") ||
+		strings.HasPrefix(lastErr, parkStuck+" ") || proofParked(lastErr) ||
 		strings.Contains(lastErr, "MERGE refused: CI is failing")
 }
 

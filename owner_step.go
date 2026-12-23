@@ -429,8 +429,9 @@ func (r *Roles) reportStep(ctx context.Context, b *Bead, by, voice string, pr *P
 // enforceHold takes PR pr out of the merge queue when a step on b's record holds
 // it. An error means that GitHub may still merge it.
 func (r *Roles) enforceHold(ctx context.Context, b *Bead, pr int) error {
-	// Not in advisory mode: hive-lite writes only comments there, so a person
-	// who enqueues a PR must check for owner steps.
+	// Not in advisory mode: hive-lite writes only comments there, and dequeues only
+	// a PR without its E2E proof, so a person who enqueues a PR must check for owner
+	// steps.
 	if b.openSteps(declaredStep.holds) == "" || r.cfg.mode() == "advisory" {
 		return nil
 	}
