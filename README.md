@@ -216,7 +216,7 @@ disable the jcode agents and restore the prior pi lane configuration.
 - A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
 - A fix round for a review fixes every point and the other cases of the same kind in the PR.
 - A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update. If GitHub refuses the update because the PR conflicts with its base, a conflict round follows instead.
-- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`. When the worker leaves the conflict untouched, the decider rules on its reason after that one round.
+- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`. A round that pushed stops counting toward it once GitHub reports a head of the PR mergeable: the round resolved its conflict, and a later one comes from a base that moved on. A round that failed keeps counting. All conflict rounds together have a hard limit of 3 x `max_retries`, which only a merge or a person resets. When the worker leaves the conflict untouched, the decider rules on its reason after that one round.
 
 **E2E proof** (off by default). Some repos require a check that passes only when the PR's description names a green end-to-end run. No agent can know that URL, so hive-lite writes the line (`e2e_proof.go`):
 
@@ -399,7 +399,7 @@ maintainer's behalf (`[roles] decider`, Opus by default in `deploy/`):
 | the worker made no change (it does not know what is wanted) | 3 blind retries, then `needs-human` | the decider rules after the first |
 | worker failed `max_retries` times | `needs-human` | ruling |
 | fix rounds did not converge | `needs-human` | ruling |
-| conflict rounds did not converge | `needs-human` | an operator at once: no ruling clears that cap |
+| conflict rounds did not converge (the cap or the hard limit) | `needs-human` | an operator at once: no ruling clears either |
 | approved PR, repo reports no CI | `needs-human` | ruling (it can merge) |
 | parked before the decider existed | stays parked | ruled on, label removed |
 

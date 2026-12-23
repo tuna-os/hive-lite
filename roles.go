@@ -1235,7 +1235,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		}
 		f := *fb
 		if f.Why == "conflict" {
-			b.ConflictRounds++ // its own budget: a moving base spends no fix round
+			b.countConflict(true) // its own budget: a moving base spends no fix round
 		} else {
 			b.Retries++
 		}
