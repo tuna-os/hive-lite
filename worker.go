@@ -341,11 +341,24 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		return err
 	}
 	if fb != nil {
+		pushed := *pr
+		pushed.Head.SHA = wt.Head(ctx)
+		// A step that holds the PR does so before the push: GitHub refuses a push
+		// to a queued PR, and may merge one that is pushed first. Any other report
+		// may lift a hold, so it waits until the change is on the PR.
+		holds := ans.OwnerStep.holds()
+		if holds {
+			if err := r.reportStep(ctx, b, byWorker, "", &pushed, ans.OwnerStep); err != nil {
+				return err
+			}
+		}
 		if err := wt.Push(ctx, b.Repo, pr.Head.Ref, false); err != nil {
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
-		b.declareStep(byWorker, "", wt.Head(ctx), ans.OwnerStep)
+		if !holds {
+			b.declareStep(byWorker, "", pushed.Head.SHA, ans.OwnerStep)
+		}
 		for _, n := range open {
 			if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
 				return err
@@ -395,15 +408,6 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if err != nil {
 		return err
 	}
-	labels := append([]string{}, r.cfg.Labels.PR...)
-	if r.cfg.mode() == "pr-hold" {
-		labels = append(labels, r.cfg.Labels.Hold)
-	}
-	if len(labels) > 0 {
-		if err := r.forge.AddLabel(ctx, runID, b.Repo, p.Number, labels...); err != nil {
-			log.Printf("%s: PR labels: %v", b.ID, err)
-		}
-	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
 	b.setOwnerSteps(b.carried())
 	b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
@@ -418,7 +422,20 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if err := r.store.syncTriageSteps(b); err != nil {
 		log.Printf("%s: owner steps from triage: %v", b.ID, err)
 	}
-	return nil
+	// The PR may be an adopted one that is in the merge queue already. Saved
+	// whole, as a tick beside the run finds the PR's steps by its number. An error
+	// must not cost the PR its labels, one of which may be the hold.
+	held := errors.Join(r.store.Save(b), r.enforceHold(ctx, b, p.Number))
+	labels := append([]string{}, r.cfg.Labels.PR...)
+	if r.cfg.mode() == "pr-hold" {
+		labels = append(labels, r.cfg.Labels.Hold)
+	}
+	if len(labels) > 0 {
+		if err := r.forge.AddLabel(ctx, runID, b.Repo, p.Number, labels...); err != nil {
+			log.Printf("%s: PR labels: %v", b.ID, err)
+		}
+	}
+	return held
 }
 
 func (r *Roles) verify(ctx context.Context, repo, dir string) error {

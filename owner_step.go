@@ -41,6 +41,12 @@ type ownerStep struct {
 	MainWorks bool   `json:"main_works_without"`
 }
 
+// holds reports whether s names a step that the default branch does not work
+// without. No report (nil) and a withdrawal (an empty step) do not.
+func (s *ownerStep) holds() bool {
+	return s != nil && !s.MainWorks && cleanStep(s.Step) != ""
+}
+
 // What became of a step that holds its PR.
 const (
 	stepAsked    = "asked"    // the owner was asked
@@ -291,7 +297,7 @@ func (g *Governor) stepsBeforeMerged(b *Bead) bool {
 // have put it back. When the steps cannot be read, one may hold it, so it leaves
 // the queue as well. It reports whether b's steps are current and no PR that
 // they hold is in the queue; if not, the caller must not go on. (In advisory
-// mode the queue is left alone, see reportStep.)
+// mode the queue is left alone, see enforceHold.)
 func (g *Governor) enforceSteps(ctx context.Context, b *Bead, pr int) bool {
 	err := g.store.syncTriageSteps(b)
 	if err != nil {
@@ -417,12 +423,18 @@ func (r *Roles) reportStep(ctx context.Context, b *Bead, by, voice string, pr *P
 	if err := r.store.saveOwnerSteps(b); err != nil {
 		return fmt.Errorf("save the owner steps: %w", err)
 	}
+	return r.enforceHold(ctx, b, pr.Number)
+}
+
+// enforceHold takes PR pr out of the merge queue when a step on b's record holds
+// it. An error means that GitHub may still merge it.
+func (r *Roles) enforceHold(ctx context.Context, b *Bead, pr int) error {
 	// Not in advisory mode: hive-lite writes only comments there, so a person
 	// who enqueues a PR must check for owner steps.
 	if b.openSteps(declaredStep.holds) == "" || r.cfg.mode() == "advisory" {
 		return nil
 	}
-	_, err := r.forge.leaveQueue(ctx, b, pr.Number)
+	_, err := r.forge.leaveQueue(ctx, b, pr)
 	return err
 }
 

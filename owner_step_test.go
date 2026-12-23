@@ -968,6 +968,129 @@ func TestOwnerStepOutlivesAFixRoundThatFailsAfterItsPush(t *testing.T) {
 	}
 }
 
+// A worker's push and the PR it opens are enforced like a report: the run saves
+// its bead only when it ends, and GitHub may merge a queued PR before that. No
+// run here is saved by a governor, so what the store says was put there by Work.
+func TestOwnerStepLeavesTheQueueWhenAWorkerPublishes(t *testing.T) {
+	id := beadID("o/r", 7)
+	held := func(t *testing.T, r *rig, pr *fakePR) {
+		t.Helper()
+		if b := r.bead(t, 7); b.PR != pr.Number || b.openSteps(declaredStep.holds) != moveSecret {
+			t.Errorf("a tick beside the run cannot see the step: PR %d, %q", b.PR, b.OwnerSteps)
+		}
+		r.fk.syncHeads(t, r.remote, "success")
+		if r.fk.runQueue(); r.fk.inQueue[pr.Number] || pr.Merged {
+			t.Errorf("in the queue = %v, merged = %v", r.fk.inQueue[pr.Number], pr.Merged)
+		}
+	}
+
+	// a fix round on a PR that is in the queue
+	fix := func(t *testing.T, step string) (*rig, *fakePR, string, func() error) {
+		r := signRig(t, "", "")
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "pending")
+		b, pr := r.bead(t, 7), r.fk.onlyPR()
+		r.fk.inQueue[pr.Number] = true
+		env := r.a.cfg.Agents["fake"].Env
+		env["SIGN"], env["WORKER_MORE"] = signEnv+"# again\n", ","+step
+		return r, pr, pr.Head.SHA, func() error {
+			return r.a.roles.Work(t.Context(), b, r.fk.issues[7], &pr.PRState, &Feedback{Why: "review", Verdict: "x"})
+		}
+	}
+	t.Run("a fix round", func(t *testing.T) {
+		r, pr, old, work := fix(t, breaksMain)
+		if err := work(); err != nil {
+			t.Fatal(err)
+		}
+		held(t, r, pr)
+		if ds := r.bead(t, 7).ownerSteps(); pr.Head.SHA == old || len(ds) != 1 || ds[0].Head != pr.Head.SHA {
+			t.Errorf("the step is not on the pushed head %s: %+v", pr.Head.SHA, ds)
+		}
+	})
+	t.Run("a fix round whose step main works without", func(t *testing.T) {
+		r, pr, old, work := fix(t, mainWorks)
+		if err := work(); err != nil {
+			t.Fatal(err)
+		}
+		r.fk.syncHeads(t, r.remote, "pending")
+		if pr.Head.SHA == old || !r.fk.inQueue[pr.Number] {
+			t.Errorf("pushed = %v, in the queue = %v", pr.Head.SHA != old, r.fk.inQueue[pr.Number])
+		}
+	})
+	// GitHub refuses a push to a queued PR: the step must hold the PR all the same.
+	t.Run("a fix round whose push is refused", func(t *testing.T) {
+		r, pr, _, work := fix(t, breaksMain)
+		hook := "#!/bin/sh\necho 'branch is queued for merging cannot be updated' >&2\nexit 1\n"
+		if err := os.WriteFile(filepath.Join(r.remote, "hooks", "pre-receive"), []byte(hook), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := work(); !errors.Is(err, errQueued) {
+			t.Fatalf("the push was not refused: %v", err)
+		}
+		held(t, r, pr)
+	})
+	t.Run("a fix round that cannot secure the hold", func(t *testing.T) {
+		r, pr, old, work := fix(t, breaksMain)
+		r.fk.dequeueErr, r.fk.draftErr = true, true
+		if err := work(); !errors.Is(err, errForgeDown) {
+			t.Fatalf("the round went on: %v", err)
+		}
+		if r.fk.syncHeads(t, r.remote, "pending"); pr.Head.SHA != old {
+			t.Error("pushed a change that needs the step to a PR that may merge")
+		}
+		r.fk.dequeueErr, r.fk.draftErr = false, false
+		r.a.gov.dequeueForSteps(t.Context(), "o/r")
+		held(t, r, pr)
+	})
+
+	// a first round whose branch has an open PR in the queue already: it is adopted
+	adopt := func(t *testing.T, worker string) (*rig, *Bead, *fakePR) {
+		r := signRig(t, worker, "")
+		r.a.cfg.Labels.Hold = "hold"
+		r.tick(t)
+		b, pr := r.bead(t, 7), r.fk.onlyPR()
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StClaimed}
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		pr.Labels = nil
+		r.fk.inQueue[pr.Number] = true
+		return r, b, pr
+	}
+	for name, by := range map[string]string{"worker": breaksMain, "triage": "", "an earlier PR": ""} {
+		t.Run("a new PR, named by "+name, func(t *testing.T) {
+			r, b, pr := adopt(t, by)
+			switch name {
+			case "triage":
+				r.triageRow(t, 7, &ownerStep{Step: moveSecret})
+			case "an earlier PR":
+				b.setOwnerSteps([]declaredStep{{ownerStep: ownerStep{Step: moveSecret}, By: byWorker}})
+			}
+			if err := r.a.roles.Work(t.Context(), b, r.fk.issues[7], nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			held(t, r, pr)
+		})
+	}
+	t.Run("a new PR that cannot be held", func(t *testing.T) {
+		r, b, pr := adopt(t, breaksMain)
+		r.a.cfg.Governor.AutonomyMode = "pr-hold"
+		r.fk.dequeueErr, r.fk.draftErr = true, true
+		if err := r.a.roles.Work(t.Context(), b, r.fk.issues[7], nil, nil); !errors.Is(err, errForgeDown) {
+			t.Fatalf("the run did not say so: %v", err)
+		}
+		if !hasLabel(pr.Labels, "hold") {
+			t.Error("the PR lost its hold label")
+		}
+		r.fk.dequeueErr, r.fk.draftErr = false, false
+		r.a.gov.dequeueForSteps(t.Context(), "o/r") // by the store: the run has not ended
+		held(t, r, pr)
+		if b := r.bead(t, 7); b.ID != id || b.Stage != StPROpen {
+			t.Errorf("the PR is not on record: %+v", b)
+		}
+	})
+}
+
 // stepBundle is a bundle of #7, #8 and #9 whose worker or reviewer (by) names
 // the owner's step on the shared PR only, and says nothing on later PRs.
 func stepBundle(t *testing.T, by string) *rig {
