@@ -16,6 +16,13 @@ func workRig(t *testing.T) *rig {
 	return r
 }
 
+// queueBehind adds actionable issue n.
+func (r *rig) queueBehind(n int) {
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	r.fk.issues[n] = &Issue{Number: n, Title: "y", Body: "please", State: "open", Labels: []Label{{"hive/actionable"}}}
+}
+
 func (r *rig) workerRuns(t *testing.T) int {
 	t.Helper()
 	runs, err := r.a.store.Runs(100)
@@ -109,18 +116,96 @@ func TestNoWorkerWhileCoverUnknown(t *testing.T) {
 	}
 }
 
-// A covered issue holds no queue slot: the next issue is admitted and worked.
+// A covered issue holds no queue slot from the tick its PR is first seen, new
+// or queued before: the next issue is admitted and worked in that same tick.
 func TestCoveredIssueHoldsNoQueueSlot(t *testing.T) {
+	for name, queued := range map[string]bool{"new": false, "queued before": true} {
+		t.Run(name, func(t *testing.T) {
+			r := workRig(t)
+			r.a.cfg.Governor.MaxQueued = 1
+			if queued {
+				if _, err := r.a.store.Ensure("o/r", 6, "x", ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.refer(20, "Closes #6", time.Hour)
+			r.queueBehind(7)
+			r.tick(t)
+			if b := r.bead(t, 7); b.PR == 0 {
+				t.Fatalf("issue 7 was not worked: %+v", b)
+			}
+			if l := r.a.status().Load["o/r"]; strings.Contains(l, "queue slot") || !strings.Contains(l, "1 waiting for an open PR that covers it") {
+				t.Fatalf("load %q", l)
+			}
+		})
+	}
+}
+
+// The slot counts again in the tick the cover ends, and an issue the forge
+// cannot answer for keeps its slot: neither lets the queue over its cap.
+func TestUncoveredIssueHoldsItsQueueSlot(t *testing.T) {
+	for name, change := range map[string]func(r *rig, pr *fakePR){
+		"stale":   func(r *rig, pr *fakePR) { r.fk.commitAt[pr.Head.SHA] = time.Now().Add(-10 * day) },
+		"unknown": func(r *rig, pr *fakePR) { pr.MergeableState = "unknown" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := workRig(t)
+			r.a.cfg.Governor.MaxQueued = 1
+			pr := r.refer(20, "Closes #6", time.Hour)
+			r.tick(t)
+			r.fk.mu.Lock()
+			change(r, pr)
+			r.fk.mu.Unlock()
+			r.queueBehind(7)
+			r.tick(t)
+			if b, err := r.a.store.Bead(beadID("o/r", 7)); err != nil || b != nil {
+				t.Fatalf("issue 7 was admitted over the cap: %+v %v", b, err)
+			}
+		})
+	}
+}
+
+// While the repo's PR slots are full no worker would start anyway; a covered
+// issue still shows as waiting for its PR and holds no queue slot.
+func TestCoveredIssueShowsWhileDraining(t *testing.T) {
 	r := workRig(t)
 	r.a.cfg.Governor.MaxQueued = 1
-	r.refer(20, "Closes #6", time.Hour)
-	r.tick(t)
+	r.a.cfg.Governor.MaxOpenPRs = 1
+	six := r.fk.issues[6]
+	delete(r.fk.issues, 6)
+	r.queueBehind(5)
+	r.tick(t) // its PR takes the only slot
 	r.fk.mu.Lock()
-	r.fk.issues[7] = &Issue{Number: 7, Title: "y", Body: "please", State: "open", Labels: []Label{{"hive/actionable"}}}
+	r.fk.issues[6] = six
 	r.fk.mu.Unlock()
+	r.refer(20, "Closes #6", time.Hour)
+	r.queueBehind(7)
 	r.tick(t)
-	if b := r.bead(t, 7); b.PR == 0 {
-		t.Fatalf("issue 7 was not worked: %+v", b)
+	l := r.a.status().Load["o/r"]
+	if !strings.HasPrefix(l, "drain") || strings.Contains(l, "queue slot") || !strings.Contains(l, "1 waiting for an open PR that covers it") {
+		t.Fatalf("load %q", l)
+	}
+	r.bead(t, 7) // admitted
+}
+
+// An issue a contributor works keeps its slot when their PR covers it.
+func TestLeasedIssueHoldsItsQueueSlot(t *testing.T) {
+	r := newContribRig(t)
+	r.a.cfg.Governor.MaxQueued = 1
+	r.a.gov.contrib = r.h
+	r.queueBehind(6)
+	r.fk.events, r.fk.commitAt = map[int][]map[string]any{6: {}}, map[string]time.Time{}
+	if _, err := r.a.store.Ensure("o/r", 6, "y", ""); err != nil {
+		t.Fatal(err)
+	}
+	if m := r.h.lease(r.contributor(t, "ann", "contributor", "tok")); m == nil {
+		t.Fatal("not leased")
+	}
+	r.refer(20, "Closes #6", time.Hour)
+	r.queueBehind(7)
+	r.tick(t)
+	if b, err := r.a.store.Bead(beadID("o/r", 7)); err != nil || b != nil {
+		t.Fatalf("issue 7 was admitted over the cap: %+v %v", b, err)
 	}
 }
 
