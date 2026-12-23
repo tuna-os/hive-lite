@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -592,5 +593,28 @@ func TestOwnerMergeWaitWithoutChecks(t *testing.T) {
 			r.look(t)
 			reviewed(t, r, reviews+want, "the first look")
 		})
+	}
+}
+
+func TestRoundsThatClearTheConflictAreNeverCappedForTheOwner(t *testing.T) {
+	r, pr := ownerMergeRig(t)
+	for i := range conflictTotalFactor*r.a.cfg.Governor.MaxRetries + 1 {
+		head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+		r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+		r.setPR(func() { r.fk.conflict, pr.MergeableState = true, "dirty" })
+		for range 4 {
+			r.look(t)
+		}
+		if head == strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) {
+			t.Fatalf("no conflict round %d: %+v", i, r.bead(t, 7))
+		}
+		r.setPR(func() { r.fk.conflict, pr.MergeableState = false, "clean" })
+		r.fk.syncHeads(t, r.remote, "success")
+		for range 4 {
+			r.look(t)
+		}
+		if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictTotal != 0 {
+			t.Fatalf("round %d worked and was charged: %+v", i, b)
+		}
 	}
 }
