@@ -450,6 +450,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		if p.Merged {
+			if b.Stage == StNeedsHuman && b.Escalated && listed[b.Issue] != nil && !g.waitsForMergeOnly(b) {
+				continue // it waits for another step of a person's, which the merge is not
+			}
 			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
 			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {
@@ -476,6 +479,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false // a contributor holds it
 	}
 	needsHuman := g.cfg.parkedFor(is.Labels)
+	if b.Stage == StMerged && b.Escalated {
+		needsHuman = g.mergedWhileParked(ctx, b, is, needsHuman)
+	}
 	if !(b.Stage == StNeedsHuman && b.Escalated && needsHuman) {
 		b.MergeWait = "" // it no longer waits for the owner's merge
 	}
@@ -542,7 +548,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.resetConflicts()
 			b.DirectedNoChangeSHA = "" // the answer may be to try again
 			g.store.ForgetConflicts(b.ID)
-			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
+			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000)) + g.dropMergedPR(ctx, b, pr)
 			b.LastError = b.DecideWhy
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			if g.deciderOn() {
@@ -562,6 +568,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
 			b.ConflictRounds, b.ConflictUnproven = 0, 0 // ConflictTotal stays: a check is no person's word
 			g.store.ForgetConflicts(b.ID)
+			why += g.dropMergedPR(ctx, b, pr)
 			b.DecideWhy, b.LastError = why, why
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			// That escalation is over: a next step gets its own comment, which
@@ -571,7 +578,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		} else if g.operatorRetryDue(b, is) {
 			// No operator came: the decider rules again on today's state. The
 			// label stays until it does, and escalating again adds no comment.
-			b.DecideWhy = unansweredWhy + "; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act. The earlier reason:\n" + trunc(b.LastError, 3000)
+			b.DecideWhy = unansweredWhy + "; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act. The earlier reason:\n" + trunc(b.LastError, 3000) + g.dropMergedPR(ctx, b, pr)
 			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0
 			b.ConflictRounds, b.ConflictUnproven = 0, 0 // ConflictTotal stays: no person came
 			g.store.ForgetConflicts(b.ID)

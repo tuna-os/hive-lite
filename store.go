@@ -477,7 +477,11 @@ func (s *Store) InStageFor(id string) time.Duration {
 // RestartStage starts the bead's time in its stage over, as if it had
 // just entered it.
 func (s *Store) RestartStage(id string) error {
-	_, err := s.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Unix(), id)
+	return s.setStageSince(id, time.Now())
+}
+
+func (s *Store) setStageSince(id string, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, at.Unix(), id)
 	return err
 }
 

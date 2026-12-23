@@ -69,6 +69,71 @@ func (b *Bead) parkedWhy() string {
 	return b.LastError
 }
 
+// waitsForMergeOnly: a parked item waits for nothing but the owner's merge.
+// Builds before #334 dropped merge_wait when the PR merged and kept what the
+// upkeep had added to last_error; the escalation's mark has the reason alone.
+func (g *Governor) waitsForMergeOnly(b *Bead) bool {
+	if mergeOnly(b.parkedWhy()) {
+		return true
+	}
+	_, why, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
+	why, _, _ = strings.Cut(why, "\x00")
+	return mergeOnly(why) && strings.HasPrefix(b.LastError, why+"\n\n")
+}
+
+// mergedWhileParked settles an item whose PR merged while it was escalated, and
+// reports whether it still waits for a person. One that waited only for that
+// merge leaves the queue, and the decider is asked what is left. Any other goes
+// back to its person: builds before #334 left those in StMerged, where nothing
+// read an answer.
+func (g *Governor) mergedWhileParked(ctx context.Context, b *Bead, is *Issue, labelled bool) bool {
+	if labelled && !g.waitsForMergeOnly(b) {
+		// Its time in the queue goes on, so an answer given meanwhile counts.
+		since := time.Now().Add(-g.store.InStageFor(b.ID))
+		if m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker); m.At != 0 && m.At < since.Unix() {
+			since = time.Unix(m.At, 0)
+		}
+		b.Stage = StNeedsHuman
+		if err := g.store.Save(b); err != nil {
+			log.Printf("%s: save: %v", b.ID, err)
+		} else if err := g.store.setStageSince(b.ID, since); err != nil {
+			log.Printf("%s: keep its time in the queue: %v", b.ID, err)
+		}
+		log.Printf("%s: PR #%d merged, but the item waits for another step: back in the queue", b.ID, b.PR)
+		return true
+	}
+	if labelled {
+		if err := g.unlabel(ctx, "", b, is); err != nil {
+			log.Printf("%s: PR #%d merged, but the item stays parked: remove its label: %v", b.ID, b.PR, err)
+			return true // the next tick tries again
+		}
+	}
+	g.queue(ctx, b, "", false)
+	b.Escalated, b.DoneProbe, b.LastError = false, "", ""
+	// That escalation is over: a next one gets its own comment, and its ping.
+	g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
+	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
+	log.Printf("%s: PR #%d merged: out of the queue", b.ID, b.PR)
+	return false
+}
+
+// dropMergedPR takes a PR that merged while its item was parked off the bead
+// when the decider gets the item back, and returns what to tell the decider.
+// With the PR still on it, the item would count as merged and lose the ruling.
+func (g *Governor) dropMergedPR(ctx context.Context, b *Bead, open *PRState) string {
+	if open != nil || b.PR == 0 || !g.deciderOn() {
+		return ""
+	}
+	p, err := g.forge.GetPR(ctx, b.Repo, b.PR)
+	if err != nil || !p.Merged {
+		return ""
+	}
+	note := fmt.Sprintf("\n\nPR #%d of this item merged while the item waited, and the issue is still open.", b.PR)
+	b.PR, b.HeadSHA = 0, ""
+	b.resetConflicts()
+	return note
+}
+
 // keepMergeable takes the next step to keep a parked PR mergeable. The bead
 // keeps its stage, its label and its place in the queue whatever happens.
 func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PRState) (candidate, bool) {

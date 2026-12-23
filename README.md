@@ -611,6 +611,9 @@ The item leaves the queue when the maintainer acts:
 - **They comment on the issue:** their comment is the answer, and the decider rules on it with
   fresh rulings.
 - **They remove the needs-human label:** hive-lite tries again from the start.
+- **They merge the PR,** if the item waited only for that. When the issue is still open 15 minutes
+  later, the decider rules on what is left. An item parked for any other step stays queued when its
+  PR merges.
 
 It also leaves when hive-lite sees that the step is done (`done_probe.go`). An ESCALATE ruling, to
 the owner or an operator, may carry one `done_probe`: a PR is merged (`pr_merged`), an issue is
