@@ -480,3 +480,111 @@ func TestDoneProbeErrorKeepsTheItemParked(t *testing.T) {
 	}
 	ownerQueued(t, r, 7)
 }
+
+// A pass whose label removal fails does not spend the probe: the item is still
+// parked, so the probe must be able to release it at its next turn.
+func TestFailedUnlabelKeepsThePassedProbe(t *testing.T) {
+	for _, who := range []string{whoOwner, whoOperator} {
+		t.Run(who, func(t *testing.T) {
+			r, rulings, _ := probeRig(t, who, `{"kind":"pr_merged","repo":"o/r","number":41}`)
+			r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "closed", Merged: true}}
+			before := r.bead(t, 7)
+			r.fk.mu.Lock()
+			r.fk.removeLabelFailures, r.fk.writes = 1, nil
+			r.fk.mu.Unlock()
+			probeDue(t, r)
+			r.tick(t)
+			b := r.bead(t, 7)
+			if rulings() != 1 || !b.Escalated || b.DoneProbe == "" || b.LastError != before.LastError || len(r.a.gov.spentProbes(b)) != 0 {
+				t.Fatalf("want it parked with its probe: %d rulings, %+v", rulings(), b)
+			}
+			if w := strings.Join(r.fk.writes, "\n"); strings.Contains(w, "/assignees") {
+				t.Fatalf("a parked item left its person's queue:\n%s", w)
+			}
+			r.tick(t) // the interval holds for the retry too
+			if n := rulings(); n != 1 {
+				t.Fatalf("%d rulings before the next turn", n)
+			}
+			probeDue(t, r)
+			r.tick(t)
+			if b := r.bead(t, 7); rulings() != 2 || len(r.a.gov.spentProbes(b)) != 1 {
+				t.Fatalf("the retry did not release it once: %d rulings, %+v", rulings(), b)
+			}
+		})
+	}
+}
+
+// Only an item with its park label is polled, so a label that could not be
+// added is added later; else its probe would never run.
+func TestFailedParkLabelIsAddedLater(t *testing.T) {
+	for _, who := range []string{whoOwner, whoOperator} {
+		t.Run(who, func(t *testing.T) {
+			r, rulings, _ := probeRig(t, who, "")
+			r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "closed", Merged: true}}
+			// The person asks for another look, and that ruling's label fails.
+			nextRuling(r, who, `{"kind":"pr_merged","repo":"o/r","number":41}`)
+			r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-time.Hour).Unix())
+			r.fk.mu.Lock()
+			r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 78, Body: "Look again.", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: time.Now()})
+			r.fk.issues[7].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			r.fk.addLabelFailures = 1
+			r.fk.mu.Unlock()
+			r.tick(t)
+			if b := r.bead(t, 7); rulings() != 2 || b.Escalated || b.DoneProbe == "" || r.a.cfg.parkedFor(r.fk.issues[7].Labels) {
+				t.Fatalf("want a ruling without its label: %d rulings, %+v", rulings(), b)
+			}
+			r.tick(t)
+			label := r.a.cfg.Labels.NeedsHuman
+			if who == whoOperator {
+				label = r.a.cfg.Labels.Operator
+			}
+			if b := r.bead(t, 7); rulings() != 2 || !b.Escalated || b.Stage != StNeedsHuman || !hasLabel(r.fk.issues[7].Labels, label) {
+				t.Fatalf("the label was not added: %+v %v", b, r.fk.issues[7].Labels)
+			}
+			probeDue(t, r)
+			r.tick(t)
+			if n := rulings(); n != 3 {
+				t.Fatalf("the probe did not run: %d rulings", n)
+			}
+		})
+	}
+}
+
+// An edit of the escalation comment that failed is made at the next interval:
+// the comment must not go on naming a check that hive-lite does not run.
+func TestFailedCommentEditIsMadeLater(t *testing.T) {
+	const pr41 = `{"kind":"pr_merged","repo":"o/r","number":41}`
+	for name, tc := range map[string]struct{ second, has, hasNot string }{
+		"another probe": {`{"kind":"pr_merged","repo":"o/r","number":42}`, "`o/r#42` is merged", "`o/r#41` is merged"},
+		"no probe":      {`{"kind":"pr_merged","repo":"x/y","number":1}`, "Only a person", "hive-lite checks about hourly"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, rulings, _ := probeRig(t, whoOperator, pr41)
+			for _, n := range []int{41, 42} {
+				r.fk.prs[n] = &fakePR{PRState: PRState{PR: PR{Number: n}, State: "open"}}
+			}
+			nextRuling(r, whoOperator, tc.second)
+			r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-25*time.Hour).Unix())
+			r.fk.mu.Lock()
+			r.fk.editFailures = 1
+			r.fk.mu.Unlock()
+			r.tick(t)
+			r.tick(t) // tried a moment ago
+			if all := comments(r, 7); rulings() != 2 || !strings.Contains(all, tc.hasNot) {
+				t.Fatalf("want the old comment after the failed edit, %d rulings:\n%s", rulings(), all)
+			}
+			r.a.store.db.Exec(`UPDATE comment_marks SET at = at - 7200 WHERE marker = ?`, escalationMarker)
+			r.tick(t)
+			all := comments(r, 7)
+			if !strings.Contains(all, tc.has) || strings.Contains(all, tc.hasNot) || strings.Count(all, escalationMarker) != 1 {
+				t.Fatalf("want %q and not %q in one comment:\n%s", tc.has, tc.hasNot, all)
+			}
+			edits := r.fk.edits
+			r.a.store.db.Exec(`UPDATE comment_marks SET at = at - 7200 WHERE marker = ?`, escalationMarker)
+			r.tick(t)
+			if rulings() != 2 || r.fk.edits != edits {
+				t.Fatalf("%d rulings, %d more edits of a correct comment", rulings(), r.fk.edits-edits)
+			}
+		})
+	}
+}

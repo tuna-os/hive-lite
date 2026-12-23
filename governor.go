@@ -508,6 +508,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 		}
 	}
+	if g.addMissedLabel(ctx, b) {
+		return candidate{}, false
+	}
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
 		// Parked for the owner or an operator: frozen until they act. Their comment is
 		// their answer, and the decider takes it from there.
@@ -520,6 +523,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				g.queue(ctx, b, whoOperator, true)
 			}
 		}
+		g.fixProbeComment(ctx, b, is)
 		if c := g.maintainerAnswer(ctx, b, is); c != nil {
 			_ = g.unlabel(ctx, "", b, is)
 			g.queue(ctx, b, "", false)
@@ -544,9 +548,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				return candidate{}, false
 			}
 			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
-		} else if why := g.probePassed(ctx, b); why != "" {
+		} else if why := g.probeReleased(ctx, b, is); why != "" {
 			// The person's step is done, and nobody had to say so (done_probe.go).
-			_ = g.unlabel(ctx, "", b, is)
 			g.queue(ctx, b, "", false)
 			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
@@ -1830,11 +1833,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		// (about 14 items re-pinged in 3 minutes on 2026-12-20)
 		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
 		if d.DoneProbe != nil || !strings.HasPrefix(b.DecideWhy, unansweredWhy) { // unanswered: the old probe still holds
-			g.setProbe(b, d.DoneProbe)
+			g.setProbe(b, d.DoneProbe, d.who())
 		}
 		b.DecideWhy = ""
 		wasEscalated := b.Escalated
-		g.escalateWith(ctx, b, d.who(), "the decider escalated: "+d.Rationale, formatFollowUps(filed), continuing)
+		g.escalateWith(ctx, b, d.who(), deciderEscalated+d.Rationale, formatFollowUps(filed), continuing)
 		if wasEscalated && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
@@ -1849,6 +1852,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	}
 	return nil
 }
+
+// deciderEscalated starts the reason of an item that an ESCALATE ruling parked.
+const deciderEscalated = "the decider escalated: "
 
 // Who an escalation is for. The owner gets only what needs him: his
 // accounts and consoles, secrets and keys, org-admin settings, a product or
@@ -1962,6 +1968,9 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		body += fmt.Sprintf("\n\n<sub>escalated again %s</sub>", time.Now().UTC().Format("2006-01-02 15:04 UTC"))
 		if id, err := g.forge.UpsertComment(ctx, "", b.Repo, b.Issue, escalationMarker, body); err == nil {
 			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{ID: id, At: time.Now().Unix(), Key: key})
+		} else if m.ID != 0 { // the comment is as it was: fixProbeComment tries again an interval from now
+			log.Printf("%s: edit the escalation comment: %v", b.ID, err)
+			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{ID: m.ID, At: time.Now().Unix(), Key: m.Key})
 		}
 	default:
 		if id, err := g.forge.post(ctx, "", b.Repo, b.Issue, body); err == nil {

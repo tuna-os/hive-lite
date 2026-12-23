@@ -89,6 +89,7 @@ type fakeGH struct {
 	updateFail                                 *HTTPError                 // update-branch answers this error instead
 	updated                                    map[string]bool            // heads that are update-branch merge commits
 	removeLabelFailures                        int                        // DELETE label requests that should fail
+	addLabelFailures, editFailures             int                        // label additions / comment edits that should fail
 	repoErr, runsErr                           bool                       // reading the repository / a workflow's runs answers 403
 	runErr                                     bool                       // reading one run answers 500
 	noRuns                                     bool                       // a workflow's runs answer 404: GitHub has never run it
@@ -389,6 +390,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(l)
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "labels":
+		if f.addLabelFailures > 0 {
+			f.addLabelFailures--
+			http.Error(w, `{"message":"temporary label failure"}`, http.StatusInternalServerError)
+			return
+		}
 		ls := f.labels(num(1))
 		for _, n := range in["labels"].([]any) {
 			if !hasLabel(*ls, n.(string)) {
@@ -464,6 +470,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(append([]Comment{}, f.comments[num(1)]...))
 	case len(seg) == 3 && seg[0] == "issues" && seg[1] == "comments" && r.Method == "PATCH":
+		if f.editFailures > 0 && strings.Contains(in["body"].(string), escalationMarker) {
+			f.editFailures--
+			http.Error(w, `{"message":"temporary edit failure"}`, http.StatusInternalServerError)
+			return
+		}
 		id, _ := strconv.ParseInt(seg[2], 10, 64)
 		for n, cs := range f.comments {
 			for i := range cs {

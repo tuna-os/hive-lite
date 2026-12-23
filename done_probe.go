@@ -65,8 +65,9 @@ type DoneProbe struct {
 // pendingProbe is a bead's probe while the item is parked.
 type pendingProbe struct {
 	DoneProbe
-	Since   int64 `json:"since"`   // the escalation: an earlier workflow run does not count
-	Checked int64 `json:"checked"` // the last check (at first, the escalation)
+	Who     string `json:"who"`     // whose step it is: whoOwner or whoOperator
+	Since   int64  `json:"since"`   // the escalation: an earlier workflow run does not count
+	Checked int64  `json:"checked"` // the last check (at first, the escalation)
 }
 
 // ghcrImageRE: owner, name, and a tag or a digest. A tag is required: a
@@ -319,7 +320,7 @@ func (p DoneProbe) key() string {
 // setProbe puts an ESCALATE ruling's probe on the bead. A probe that is refused
 // or spent is dropped, not the ruling: the item still reaches its person, and
 // waits.
-func (g *Governor) setProbe(b *Bead, p *DoneProbe) {
+func (g *Governor) setProbe(b *Bead, p *DoneProbe, who string) {
 	old := b.DoneProbe
 	b.DoneProbe = ""
 	if p == nil {
@@ -334,7 +335,7 @@ func (g *Governor) setProbe(b *Bead, p *DoneProbe) {
 		return
 	}
 	now := time.Now().Unix()
-	next := pendingProbe{DoneProbe: *p, Since: now, Checked: now}
+	next := pendingProbe{DoneProbe: *p, Who: who, Since: now, Checked: now}
 	var was pendingProbe
 	if b.Escalated && json.Unmarshal([]byte(old), &was) == nil && was.DoneProbe == *p {
 		next = was // the same escalation goes on: a run since it began still counts
@@ -353,9 +354,50 @@ func probeNote(b *Bead) string {
 	return fmt.Sprintf("hive-lite checks about hourly whether %s. Once that holds, the item leaves this queue by itself and the decider rules again.", p.DoneProbe)
 }
 
-// probePassed runs a parked item's probe when it is due. On a pass it spends
-// the probe and returns the reason for the decider's ruling, else "".
-func (g *Governor) probePassed(ctx context.Context, b *Bead) string {
+// addMissedLabel puts the park label on an item whose escalation could not add
+// it. Only a labelled item is polled and answered, so its probe would never run.
+// It reports whether the item was one: it stays parked either way.
+func (g *Governor) addMissedLabel(ctx context.Context, b *Bead) bool {
+	var p pendingProbe
+	if b.Stage != StNeedsHuman || b.Escalated || b.DecideWhy != "" || !strings.HasPrefix(b.LastError, deciderEscalated) ||
+		b.DoneProbe == "" || json.Unmarshal([]byte(b.DoneProbe), &p) != nil || g.cfg.mode() == "advisory" {
+		return false
+	}
+	label := g.cfg.Labels.NeedsHuman
+	if p.Who == whoOperator {
+		label = g.cfg.Labels.Operator
+	}
+	if err := g.forge.AddLabel(ctx, "", b.Repo, b.Issue, label); err != nil {
+		log.Printf("%s: add the park label: %v", b.ID, err)
+		return true
+	}
+	b.Escalated = true
+	return true
+}
+
+// fixProbeComment makes a parked item's escalation comment name the check that
+// hive-lite runs, when the edit that should have done so failed. It tries once
+// per probeEvery.
+func (g *Governor) fixProbeComment(ctx context.Context, b *Bead, is *Issue) {
+	m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker)
+	who, why, _ := strings.Cut(m.Key, "\x00")
+	_, named, _ := strings.Cut(why, "\x00")
+	label := g.cfg.Labels.NeedsHuman
+	if who == whoOperator {
+		label = g.cfg.Labels.Operator
+	}
+	if m.ID == 0 || named == probeNote(b) || b.DecideWhy != "" || b.LastError == parkedByLabel ||
+		!hasLabel(is.Labels, label) || time.Since(time.Unix(m.At, 0)) < probeEvery {
+		return
+	}
+	g.escalateWith(ctx, b, who, b.LastError, "", false)
+}
+
+// probeReleased runs a parked item's probe when it is due. On a pass it takes
+// the park label off, spends the probe and returns the reason for the decider's
+// ruling, else "". While the label cannot be removed the item is still parked,
+// so the probe is kept and has its next turn an interval later.
+func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue) string {
 	if b.DoneProbe == "" || !g.deciderOn() {
 		return ""
 	}
@@ -377,6 +419,10 @@ func (g *Governor) probePassed(ctx context.Context, b *Bead) string {
 		return ""
 	}
 	if !done {
+		return ""
+	}
+	if err := g.unlabel(ctx, "", b, is); err != nil {
+		log.Printf("%s: done_probe %s passed, but the item stays parked: remove its label: %v", b.ID, p.Kind, err)
 		return ""
 	}
 	b.DoneProbe = ""

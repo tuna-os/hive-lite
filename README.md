@@ -547,7 +547,8 @@ escalation succeeded (`workflow_succeeded`), an anonymous pull from `ghcr.io` wo
 (`manifest_present`, `manifest_refused`), or a PR for one of our apps in FlatPark's repository is open
 or merged (`flatpark_pr`). hive-lite runs it about hourly, read-only. A pass takes the
 item off the queue once and the decider rules on the result; a probe never closes an issue, and a
-spent one does not fire again on that item. The fields are typed, never a command or a URL, and reach
+spent one does not fire again on that item. If the park label cannot be removed, the probe is not
+spent, and hive-lite tries again at the next check. The fields are typed, never a command or a URL, and reach
 only managed repos and `ghcr.io/<owner of a managed repo>/`, plus one explicit allowlist entry:
 `org.tunaos.*` apps in `flatpark/flatpark`. The escalation comment names the check, and hive-lite edits
 it when a later ruling changes the check. hive-lite drops any other probe, and
