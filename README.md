@@ -424,7 +424,7 @@ Rulings are passive notice, not requests: the work goes on, and the person
 reads what was decided and can overrule it. Each ruling is one public
 comment on the issue (notification streams come after the PoC). A person is
 asked to act only
-after `max_decisions` rulings (default 3), when the conflict rounds run out, or when the decider escalates;
+after `max_decisions` rulings (default 3; a guarded PR gets one more for each head that its quorum approved with green CI, until such a ruling is a DIRECT), when the conflict rounds run out, or when the decider escalates;
 removing `needs-human` then resets the count.
 
 The decider's prompt states what the worker cannot do: it has no forge access

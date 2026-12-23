@@ -8,14 +8,15 @@ import (
 )
 
 // ownerMergeRig parks issue 7's approved PR for the owner's merge: its review
-// quorum approved it, and no decider ruling is left to merge it.
+// quorum approved it, and no decider ruling is left to merge it, nor the extra
+// one that an approved head gets (extraRuling).
 func ownerMergeRig(t *testing.T, env ...string) (*rig, *fakePR) {
 	t.Helper()
 	r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, env...)
 	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
 	pr := approvedPR(t, r)
 	b := r.bead(t, 7)
-	b.Decisions = r.a.cfg.Governor.MaxDecisions
+	b.Decisions, b.ExtraRuling = r.a.cfg.Governor.MaxDecisions, extraDirected
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
