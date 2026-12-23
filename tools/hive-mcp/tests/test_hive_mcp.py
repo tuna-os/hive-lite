@@ -1,4 +1,4 @@
-import json, os, stat, sys, tempfile, threading, unittest
+import json, os, stat, subprocess, sys, tempfile, threading, unittest, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["HIVE_SPOKES"] = "reef=wss://reef.example/api/contribute/ws,school=wss://school.example/api/contribute/ws"
@@ -74,6 +74,45 @@ class TestHiveMcp(unittest.TestCase):
         self.assertTrue(bad.get("isError"))
         self.assertTrue(self.call("hive_claim", {"spoke": "nope"}).get("isError"))
 
+
+class Notifications(unittest.TestCase):
+    """JSON-RPC forbids a reply to a notification (a method with no id).
+    A reply with id null can make a strict client drop the server."""
+
+    CANCELLED = {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                 "params": {"requestId": 1}}
+    UNKNOWN = {"jsonrpc": "2.0", "id": 7, "method": "no/such"}
+
+    def test_notification_gets_no_reply(self):
+        m = hive_mcp.Manager(session_factory=FakeSession)
+        for method in ("notifications/initialized", "notifications/cancelled",
+                       "no/such", "ping"):
+            self.assertIsNone(hive_mcp.handle({"jsonrpc": "2.0", "method": method},
+                                              manager=m), method)
+
+    def test_unknown_method_with_id_is_an_error(self):
+        r = hive_mcp.handle(self.UNKNOWN)
+        self.assertEqual((r["id"], r["error"]["code"]), (7, -32601))
+
+    def test_stdio(self):
+        script = os.path.join(os.path.dirname(__file__), "..", "hive_mcp.py")
+        lines = "".join(json.dumps(m) + "\n" for m in (self.CANCELLED, self.UNKNOWN))
+        out = subprocess.run([sys.executable, script], input=lines, text=True,
+                             capture_output=True, timeout=30, check=True).stdout
+        self.assertEqual([json.loads(line)["id"] for line in out.splitlines()], [7])
+
+    def test_http(self):
+        class Handler(hive_mcp.Handler):
+            token = "s3cret"
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{srv.server_port}/", data=json.dumps(self.CANCELLED).encode(),
+            headers={"Authorization": "Bearer s3cret"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            self.assertEqual((resp.status, resp.read()), (202, b""))
 
 
 class Spokes(unittest.TestCase):

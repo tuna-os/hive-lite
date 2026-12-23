@@ -270,12 +270,12 @@ def call_tool(name, a, manager=MANAGER):
 
 def handle(msg, manager=MANAGER):
     method, mid = msg.get("method"), msg.get("id")
+    if method and "id" not in msg:
+        return None  # a notification: JSON-RPC forbids any reply
     if method == "initialize":
         return {"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
             "serverInfo": {"name": "hive-lite-contributor", "version": "0.1.0"}}}
-    if method == "notifications/initialized":
-        return None
     if method == "ping":
         return {"jsonrpc": "2.0", "id": mid, "result": {}}
     if method == "tools/list":
