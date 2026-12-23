@@ -146,6 +146,25 @@ func TestOwnerStepThatMainNeedsHoldsTheMerge(t *testing.T) {
 	}
 }
 
+// The done_probe of an earlier escalation says nothing about the owner's step:
+// it neither shows in the request nor takes the item off his queue.
+func TestOwnerStepDropsAnOldProbe(t *testing.T) {
+	r := signRig(t, breaksMain, "")
+	r.tick(t) // the PR is open
+	b := r.bead(t, 7)
+	b.DoneProbe = `{"kind":"pr_merged","repo":"o/r","number":41}`
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.settle(t)
+	if b = r.bead(t, 7); !b.Escalated || !strings.HasPrefix(b.LastError, ownerStepWhy) {
+		t.Fatalf("the PR does not wait for the owner: %+v", b)
+	}
+	if c := comments(r, 7); b.DoneProbe != "" || strings.Contains(c, "checks about hourly") {
+		t.Fatalf("the old probe is still on the item: %q\n%s", b.DoneProbe, c)
+	}
+}
+
 // A step the default branch does not need holds nothing up, and outlives the
 // issue that the merge closes.
 func TestOwnerStepThatMainDoesNotNeedIsFiled(t *testing.T) {

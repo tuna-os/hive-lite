@@ -169,6 +169,9 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 		return false
 	}
 	b.moveSteps("", stepAsked)
+	if !b.Escalated {
+		b.DoneProbe = "" // of an earlier escalation
+	}
 	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("%s: PR #%d is approved and ready to merge, but the default branch does not work until this is done:\n\n%s\n\nhive-lite merges it after your answer.",
 		ownerStepWhy, b.PR, step), "", false)
 	return true

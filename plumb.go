@@ -58,6 +58,7 @@ type WorkflowRun struct {
 	Event      string `json:"event"`
 	HeadSHA    string `json:"head_sha"`
 	CreatedAt  string `json:"created_at"`
+	StartedAt  string `json:"run_started_at"` // of the latest attempt; CreatedAt stays that of the first
 	RunAttempt int    `json:"run_attempt"`
 }
 
