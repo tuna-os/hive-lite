@@ -261,6 +261,11 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		if gd := gitCommonDir(spec.Workspace); gd != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: gd, Target: gd, ReadOnly: true, Shared: true})
 		}
+		if in, err := l.s.cfg.mountedInputs(spec.Workspace); err != nil {
+			return sandbox.Result{}, err
+		} else if in != "" {
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: in, Target: in, ReadOnly: true})
+		}
 		spec.VenvEntryDir = l.cache
 		if l.readOnly {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: spec.Workspace, Target: sandbox.DefaultWorkspaceMount, ReadOnly: true})
@@ -363,6 +368,13 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 	}
 	if gd := gitCommonDir(spec.Workspace); gd != "" {
 		if err := mount(gd, true); err != nil {
+			return nil, err
+		}
+	}
+	if in, err := c.mountedInputs(spec.Workspace); err != nil {
+		return nil, err
+	} else if in != "" {
+		if err := mount(in, true); err != nil {
 			return nil, err
 		}
 	}

@@ -95,6 +95,9 @@ type fakeGH struct {
 	tokenPerms                                 map[string]string
 	dirs                                       map[string]bool
 	issueListCode                              int
+	artifacts                                  map[int64][]map[string]any
+	releases                                   map[string][]map[string]any
+	blobs                                      map[string][]byte
 	onEdit                                     func()
 	bodyEdits                                  map[int][]time.Time
 	editsErr, editsLost                        bool
@@ -221,6 +224,21 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		out([]map[string]string{{"type": "file"}})
+	case f.artifacts != nil && len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "artifacts":
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		if f.artifacts[id] == nil {
+			http.Error(w, `{"message":"Not Found"}`, 404)
+			return
+		}
+		out(map[string]any{"artifacts": paged(r.URL.Query(), f.artifacts[id])})
+	case len(seg) == 3 && seg[0] == "releases" && seg[1] == "tags" && f.releases[seg[2]] != nil:
+		out(map[string]any{"id": 77, "tag_name": seg[2]})
+	case len(seg) == 3 && seg[0] == "releases" && seg[1] == "77" && seg[2] == "assets":
+		for _, as := range f.releases {
+			out(paged(r.URL.Query(), as))
+		}
+	case f.blobs[p] != nil:
+		_, _ = w.Write(f.blobs[p])
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "artifacts" && seg[3] == "zip":
 		var buf bytes.Buffer
 		zw := zip.NewWriter(&buf)
@@ -1114,12 +1132,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.MovedHead, b.ConflictRuns, b.EditWait = "x", "y", "z", "w", "v", 4, "u"
+	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.DirectionInputs, b.MovedHead, b.ConflictRuns, b.EditWait = "x", "y", "z", "w", "v", "u", 4, "t"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.MovedHead != "v" || b.ConflictRuns != 4 || b.EditWait != "u" {
-		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling, moved_head, conflict_runs or edit_wait not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.DirectionInputs != "v" || b.MovedHead != "u" || b.ConflictRuns != 4 || b.EditWait != "t" {
+		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling, direction_inputs, moved_head, conflict_runs or edit_wait not kept: %+v %v", b, err)
 	}
 }
 
