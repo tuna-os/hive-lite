@@ -394,6 +394,11 @@ type CheckRun struct {
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	DetailsURL string `json:"details_url"`
+	// StartedAt may be "" until the check starts (GitHub sends null).
+	StartedAt string `json:"started_at"`
+	// Since is set on a stuck check (CI.Stuck) only: when it was queued or
+	// started. GitHub does not send it.
+	Since string `json:"-"`
 	// CompletedAt is "" while the check runs.
 	CompletedAt string `json:"completed_at"`
 	Output      struct {
@@ -407,6 +412,9 @@ type CheckRun struct {
 		ID   int64  `json:"id"`
 		Slug string `json:"slug"`
 	} `json:"app"`
+	CheckSuite *struct {
+		ID int64 `json:"id"`
+	} `json:"check_suite"`
 }
 
 func hasLabel(ls []Label, name string) bool {

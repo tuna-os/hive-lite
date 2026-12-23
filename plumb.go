@@ -450,6 +450,11 @@ func (f *Forge) Rerun(ctx context.Context, runID, repo string, id int64) error {
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/actions/runs/%d/rerun-failed-jobs", repo, id), repo, map[string]any{}, nil)
 }
 
+// CancelRun cancels a run that has not finished.
+func (f *Forge) CancelRun(ctx context.Context, repo string, id int64) error {
+	return f.write(ctx, "", "POST", fmt.Sprintf("/repos/%s/actions/runs/%d/cancel", repo, id), repo, map[string]any{}, nil)
+}
+
 func (f *Forge) Run(ctx context.Context, repo string, id int64) (*WorkflowRun, error) {
 	var r WorkflowRun
 	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/runs/%d", repo, id), nil, &r)
