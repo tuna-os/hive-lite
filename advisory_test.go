@@ -350,6 +350,7 @@ func TestAdvisoryAllowlist(t *testing.T) {
 		"redirecting env":  func(_ *Config, a *Agent, _ *Provider) { a.Env = map[string]string{"HTTPS_PROXY": "x"} },
 		"its own login":    func(_ *Config, a *Agent, _ *Provider) { a.HomeFiles = []string{"/x:.x"} },
 		"no sandbox":       func(c *Config, _ *Agent, _ *Provider) { c.Sandbox.Engine = "local" },
+		"pod logs":         func(c *Config, _ *Agent, _ *Provider) { c.Sandbox.Engine = "kube" },
 		"backend mismatch": func(_ *Config, a *Agent, _ *Provider) { a.Backend = "codex" },
 	} {
 		if conf(edit) == nil {

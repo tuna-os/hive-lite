@@ -30,6 +30,10 @@ Kubernetes API token. The optional `service_account` selects the workload
 identity only; it is not the controller identity and does not need an RBAC
 Role.
 
+Triage of undisclosed security advisories (`[advisories]`) is not available on
+this engine: a pod's log can be read and shipped by others, and its network is
+the cluster's. hive-lite refuses to start with both set.
+
 ## Controller RBAC
 
 Bind a namespace-scoped Role to the ServiceAccount used by the controller

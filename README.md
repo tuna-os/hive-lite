@@ -369,8 +369,7 @@ no_training = true   # your word: a paid account with training on inputs off
 
 - **Which agents:** hive-lite refuses to start with a listed agent that does not go straight to its
   vendor through the proxy: `claude` on `api.anthropic.com`, or `codex` on `api.openai.com`. So no
-  reseller, no `process` harness, no `env` or `home_files` (they can redirect the CLI), and no engine
-  `local`. Google's models are allowed by policy, but need a backend that hive-lite does not have yet.
+  reseller, no `process` harness, and no `env` or `home_files` (they can redirect the CLI). Google's models are allowed by policy, but need a backend that hive-lite does not have yet.
 - **No substitute:** if no listed agent can run, the advisory waits. No other agent gets it.
 - **What it does:** every 10 minutes it looks for advisories in the states triage and draft. An agent
   gets the report and a read-only checkout of the default branch, and answers `reproduced`, `refuted`
@@ -385,9 +384,19 @@ no_training = true   # your word: a paid account with training on inputs off
   plumber's digest skips those log lines.
 - **What waits for you:** `hive-lite status`, on the host, lists the open advisories and their state.
   hive-lite sends no reminder yet.
-- **Limits:** the sandbox has network access, which builds need, so the agent is told, not forced, to
-  send no detail out. With engine `kube`, whoever can read the pods or collects their logs can see a
-  run: keep the session pods out of log shipping.
+- **No way out of the sandbox** (`private_run.go`): the agent's container runs with `--network=none`.
+  It reaches one thing, a model endpoint on its own loopback, which the daemon serves. That endpoint
+  takes model calls only, and removes or refuses what would make the vendor contact others: web search
+  and other tools that run at the vendor, MCP servers, and URLs to fetch. If the endpoint cannot be
+  set up, the try fails; there is no fallback to a network.
+- **Builds:** before the agent's container exists, one without the report downloads the Go modules,
+  crates and npm packages that the lockfiles name, and runs no code of the repository. The agent then
+  builds offline. What needs other downloads cannot be built, and may end as `inconclusive`.
+- **No container log:** the container runs with `--log-driver=none`, so podman does not copy its output
+  to the host's journal.
+- **Engine `podman` only:** hive-lite refuses to start with `[advisories] agents` on engine `kube`,
+  where the cluster keeps the pod's log and decides on its network, or `local`, which has no sandbox.
+  The host needs `nsenter` (util-linux), and the runner image needs `bash`.
 - **Needs:** the App permission `repository_advisories: write`, and an `autonomy_mode` other than
   `advisory`. `budget_usd_daily` and `hive-lite pause all` hold it too.
 

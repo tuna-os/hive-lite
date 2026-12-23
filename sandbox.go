@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -79,12 +80,18 @@ type runMode struct {
 	// private: the prompt is undisclosed. What the run writes goes to a
 	// directory of its own that is deleted with it, transcript included, and
 	// the shared build cache, which other models' runs read, is not mounted.
+	// Under podman it has no network but the model (private_run.go); on kube
+	// it is refused, and engine local, which only tests use for it, has no
+	// walls at all.
 	private bool
 }
 
 // run is Run; m.readOnly mounts dir read-only in a container, all but .crux,
 // where crux puts the prompt and answer files.
 func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int, m runMode) StepResult {
+	if m.private && s.cfg.Sandbox.Engine == "kube" {
+		return StepResult{Err: errors.New("a private run needs engine podman: a pod's log and network are the cluster's")}
+	}
 	if m.readOnly {
 		// .crux is mounted writable: a link the repository put there would
 		// mount its target
@@ -143,22 +150,46 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	for k, v := range a.Env {
 		env[k] = v
 	}
+	// a CLI that finds its login under HOME (agy) is told where HOME is: under
+	// podman, HOME itself cannot be passed (podman would read it)
+	env["HIVE_LITE_HOME"] = homeIn
+	walled := m.private && s.cfg.Sandbox.Engine == "podman"
+	if walled { // the agent before may have left the report there, read-only
+		if err := emptyDir(filepath.Join(dir, ".crux")); err != nil {
+			return StepResult{Err: err}
+		}
+	}
+	// crux writes the prompt under <workspace>/.crux; it must be readable by
+	// the agent and must never be committed.
+	if err := os.MkdirAll(filepath.Join(dir, ".crux", "steps"), 0o755); err != nil {
+		return StepResult{Err: err}
+	}
+	_ = s.own(filepath.Join(dir, ".crux"))
+	defer func() { _ = removeTree(filepath.Join(dir, ".crux")) }()
+	if walled { // before the run's token and the prompt exist
+		if err := s.fetch(ctx, runID, dir, home, env); err != nil {
+			return StepResult{Err: err}
+		}
+	}
 	var g *grant
+	var gate http.Handler
 	if a.Provider != "" {
 		prov := s.cfg.Providers[a.Provider]
 		tok, gr, revoke := s.proxy.Grant(runID, repo, prov)
 		defer revoke()
 		g = gr
-		if err := s.credentials(a, prov, home, tok, env); err != nil {
+		base := s.proxy.BaseURL(prov)
+		if walled {
+			base = "http://" + s.privateAddr() + "/p/" + prov.Name
+			gate = privateGate(s.proxy, tok, prov.Name)
+		}
+		if err := s.credentials(a, base, home, tok, env); err != nil {
 			return StepResult{Err: err}
 		}
 	}
 	if err := copyHomeFiles(a, home); err != nil {
 		return StepResult{Err: err}
 	}
-	// a CLI that finds its login under HOME (agy) is told where HOME is: under
-	// podman, HOME itself cannot be passed (podman would read it)
-	env["HIVE_LITE_HOME"] = homeIn
 	if a.Backend == "process" && len(schema) > 0 {
 		if err := writeSchema(home, schema); err != nil {
 			return StepResult{Err: err}
@@ -168,15 +199,10 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	if err := s.own(home); err != nil {
 		return StepResult{Err: err}
 	}
-	// crux writes the prompt under <workspace>/.crux; it must be readable by
-	// the agent and must never be committed.
-	if err := os.MkdirAll(filepath.Join(dir, ".crux", "steps"), 0o755); err != nil {
-		return StepResult{Err: err}
+	if walled && gate == nil {
+		return StepResult{Err: errors.New("a private run needs a provider: nothing but the proxy can be reached")}
 	}
-	_ = s.own(filepath.Join(dir, ".crux"))
-	defer os.RemoveAll(filepath.Join(dir, ".crux"))
-
-	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: m.readOnly}
+	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: m.readOnly, gate: gate}
 	host := agentstep.Host{
 		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
 		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,
@@ -219,9 +245,9 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 // credentials wires a run token into the agent. claude reads it through an
 // apiKeyHelper in the per-run HOME (crux never passes *TOKEN*/*KEY* env names
 // into a container, and that is the point). Other backends get the base URL
-// through the env names their provider expects.
-func (s *Sandbox) credentials(a *Agent, prov *Provider, home, tok string, env map[string]string) error {
-	base := s.proxy.BaseURL(prov)
+// through the env names their provider expects. base is where the agent finds
+// the proxy.
+func (s *Sandbox) credentials(a *Agent, base, home, tok string, env map[string]string) error {
 	switch a.Backend {
 	case "claude":
 		env["ANTHROPIC_BASE_URL"] = base
@@ -270,8 +296,9 @@ type watchLauncher struct {
 	s                *Sandbox
 	g                *grant
 	home             string
-	cache            string // shared build cache, mounted at the same path
-	readOnly         bool   // the workspace is mounted read-only
+	cache            string       // shared build cache, mounted at the same path
+	readOnly         bool         // the workspace is mounted read-only
+	gate             http.Handler // a private podman run: all it can reach
 	idleKill         atomic.Bool
 	idleKillInFlight atomic.Int64
 	notStarted       error // why the last launch's container never started
@@ -307,6 +334,10 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 				}
 			}
 		}()
+	}
+	if l.gate != nil {
+		addr := strings.Replace(l.s.privateAddr(), ":", "/", 1)
+		spec.Command = append([]string{"bash", "-c", privateScript, "hive-lite-private", addr}, spec.Command...)
 	}
 	if l.sampled(spec.Command) {
 		command, done := l.sample(spec.Command)
@@ -345,6 +376,9 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		if l.readOnly {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: spec.Workspace, Target: sandbox.DefaultWorkspaceMount, ReadOnly: true})
 			spec = cruxDirOnly(spec)
+		}
+		if l.gate != nil {
+			return l.private(ctx, spec)
 		}
 		return sandbox.PodmanLauncher{Binary: "podman"}.Run(ctx, spec)
 	}

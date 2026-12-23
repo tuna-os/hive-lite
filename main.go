@@ -55,6 +55,12 @@ func main() {
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
+	if cmd == netnsListenCmd && len(args) == 1 { // hive-lite's own helper (private_run.go)
+		if err := netnsListen(args[0]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	cfgPath := fs.String("config", envDefault("HIVE_LITE_CONFIG", "hive.toml"), "config file")
 	dir := fs.String("dir", ".", "init: target directory")

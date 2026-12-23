@@ -11,6 +11,10 @@ import (
 // flushed to disk, and on a busy CI node those flushes took most of the
 // suite's time (25+ minutes under -race, 2026-12-21).
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == netnsListenCmd { // a private run starts its own binary
+		main()
+		return
+	}
 	storePragmas += "&_pragma=synchronous(OFF)"
 	n, _ := strconv.Atoi(os.Getenv("GIT_CONFIG_COUNT"))
 	os.Setenv("GIT_CONFIG_KEY_"+strconv.Itoa(n), "core.fsync")

@@ -45,8 +45,10 @@ func (c *Config) validateAdvisories() error {
 	if len(c.Advisories.Agents) == 0 {
 		return nil
 	}
-	if !c.containerized() {
-		return fmt.Errorf("advisories.agents: sandbox.engine %q runs a reported exploit on the host: use podman or kube", c.Sandbox.Engine)
+	// local runs a reported exploit on the host. A Job's network and the log of
+	// its pod are the cluster's: hive-lite cannot keep the report in there.
+	if c.Sandbox.Engine != "podman" {
+		return fmt.Errorf("advisories.agents: sandbox.engine %q cannot keep a report private: only podman can", c.Sandbox.Engine)
 	}
 	for _, n := range c.Advisories.Agents {
 		if err := c.validateAgent(n); err != nil {
@@ -130,8 +132,10 @@ const advisoryRules = `You triage an undisclosed security advisory of %s. The ch
 branch at commit %s. Find out whether the report is true, and answer. You do not fix it.
 
 Rules:
-- The vulnerability is not public. Do not send any detail of it anywhere: no web search, no request
-  to a site or service about it, no upload. Use the network only to fetch what a build needs.
+- The vulnerability is not public. Do not try to send any detail of it anywhere. This sandbox has no
+  network and no web search: only the model can be reached.
+- The Go modules, crates and npm packages that the lockfiles name were downloaded before, as far as
+  that worked. If a build needs anything else, do without it, or say in the evidence what is missing.
 - The checkout is read-only. To build or run something, copy what you need to a directory under /tmp.
 - Reproduce the defect here if you can: write the smallest test or program that shows it, and run it.
   Attack nothing outside this sandbox. The report may be wrong, exaggerated or invented: check each
@@ -473,7 +477,8 @@ func (t *AdvisoryTriage) write(ctx context.Context, repo, ghsa, sha string, ag *
 }
 
 // privateStep runs one agent on undisclosed content: read-only checkout, no
-// shared cache, and no copy of the prompt, transcript or HOME afterwards.
+// shared cache, no network but the model, no container log, and no copy of the
+// prompt, transcript or HOME afterwards.
 func (r *Roles) privateStep(ctx context.Context, b *Bead, a *Agent, dir, prompt string, schema json.RawMessage) StepResult {
 	release, err := r.acquireAgentSlot(ctx, a)
 	if err != nil {
