@@ -27,7 +27,7 @@ Rule from James: add only what an AI co-maintainer cannot do without. Don't slow
 | Logs | `~/.local/state/hive-lite/{school,reef}.log` |
 | Status page | school `127.0.0.1:3107`, reef `127.0.0.1:3109`. Or run `hive-lite status -config <hive.toml>`. |
 | Proxy | school `:3108`, reef `:3110`. It holds model keys; each sandboxed run gets only a per-run token. |
-| Runner image | `localhost/hive-lite-runner:fedora`, built from `lite/deploy/Containerfile.runner`. The previous image is tagged `:fedora-prev`. |
+| Runner image | `ghcr.io/tuna-os/hive-lite-runner@sha256:2d027d07a85b9172dd152924355ed2c3626656c4e4a4615ebcad2776d96502c8`, built from `deploy/Containerfile.runner` by the `Publish images` workflow. Roll back to `localhost/hive-lite-runner:fedora-prev` if needed. To move to a newer digest, see `deploy/IMAGES.md`. |
 | Feeder | `~/.local/share/hive-lite/feed.py`, run by `hive-lite-feed.timer` every 15 min (:08, :23, :38, :53). It keeps 16 items active per spoke; issues triage left for a decision (`stage/045-needs-decision`) get a reserved share (a third of free slots, at most 8 per run) and go to the decider first (James, 2026-12-18). Its local skip list is `~/.local/share/hive-lite/feed-skip.txt`. |
 | Cleaner | `~/.local/share/hive-lite/clean.sh`, run by `hive-lite-clean.timer` every 15 min. It keeps the build cache at 15 GB or less. Log: `clean.log`. |
 | Comparison log | `~/.local/share/hive-lite/hive-vs-hive-lite.md`, a watch log and gap list |
@@ -98,7 +98,7 @@ has the details. James's decisions are in the operator's memory (hive-lite-contr
 
 ## Safety controls
 
-- **Merge gate:** a merge needs the base branch's required checks green and an APPROVE on the head SHA. The merge is pinned to that SHA and goes through GitHub's native merge queue.
+- **Merge gate:** a merge needs the base branch's required checks green and an APPROVE on the head SHA. The merge is pinned to that SHA and goes through GitHub's native merge queue. While GitHub reports a PR in the queue, no fix round starts on it; a push the queue refuses costs no try.
 - **Pause:** `hive-lite pause merge|close|all [why]` and `hive-lite resume …`. The pause is stored in SQLite, so a restart doesn't lift it. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal and the item goes to a person.
 - **Decider evidence:**
   - Every ruling cites evidence that hive-lite checks. The kinds are file, commit, pr, issue, check and comment.
@@ -182,7 +182,7 @@ If the pilot proves out, hive-lite's sessions could move to it later. That would
 ## Deploys and CI (2026-12-19 13:35)
 
 - **Deploys are automatic again.** `hive-lite-deploy.timer` builds `main` and restarts school. `hive-lite-deploy-reef.timer` (`~/.local/share/hive-lite/deploy-reef.sh`) builds the reef image from the deployed binary, imports it, rolls `deploy/hive-lite-reef` and rolls back if the rollout fails. A change reaches both spokes within about 10 minutes of merging.
-- **CI is Pipelines-as-Code on the cluster ("PaC first", James 2026-12-19).** `.tekton/pull-request.yaml` runs gofmt, vet, the race suite and the hive-mcp tests in namespace `pac-tuna-os`. `main` requires the check "Pipelines as Code CI / hive-lite-test" (app `konflux-utah`, 6177391); `.github/workflows/ci.yml` is a manual fallback only. `OWNERS` lists the hive-lite bots so PaC runs their PRs without `/ok-to-test`. Re-run a check with a `/retest` comment.
+- **CI is GitHub Actions again (hybrid CI, James 2026-12-21).** `.github/workflows/ci.yml` runs gofmt, vet, the race suite and the hive-mcp tests on `pull_request` and pushes to `main`; `main` requires its job `hive-lite-test` (GitHub Actions). The PaC pipeline `.tekton/pull-request.yaml` (2026-12-19 to 2026-12-21) was removed: on the contended cluster the suite queued and hit its 25-minute timeout. `OWNERS` lists the hive-lite bots so PaC runs their PRs without `/ok-to-test`. Re-run a check with a `/retest` comment.
 - **Roles applied 2026-12-19 12:25:** `[roles] in_order = ["worker", "reviewer"]`, worker and reviewer lists starting claude-b, agy-gemini, muse-spark, muse-ember (James: "Claude b should fallback to Gemini then muse"), and `[contribute] public_url` on both spokes. reef's config lives in the Secret `hive-lite-reef-files`; keep `~/.config/hive-lite/reef/hive.toml` in step for `cutover-reef.sh to-host`.
 - **Cluster:** bihar joined karnataka's k3s as an agent node (hanthor/dotfiles `home-k3s/bihar/README.md`). It is tainted `tuna-os/slow-link`; Tekton pods tolerate it and prefer it. All nodes pull images through the zot cache on bihar. hive-lite's session Jobs stay on karnataka (`[sandbox.kube] node`).
 

@@ -157,6 +157,8 @@ type Options struct {
 	// Empty leaves the cluster default. The copy transport refuses to run
 	// with it empty when hive's own pod has a runtime class (copy.go).
 	RuntimeClassName string
+	// PriorityClassName selects the pod's cluster PriorityClass.
+	PriorityClassName string
 	// PodLabels and PodAnnotations are operator-configured Job metadata.
 	PodLabels      map[string]string
 	PodAnnotations map[string]string
@@ -227,6 +229,14 @@ type Options struct {
 	// OnEvent, when set, is told about scheduling and preflight-retry events
 	// so the manager can surface them (see Event). It must not block.
 	OnEvent func(Event)
+	// OnAgentStarted, when set, is called when the kick container is first
+	// seen running (or already ended), once per Job created. Unlike
+	// LaunchSpec.OnStarted, which reports the Job's creation, it comes after
+	// the pod was placed and its images were pulled. Setting it also makes
+	// the start grace cover that whole wait: PodReadyToStartContainers turns
+	// True before the images are pulled, so on its own it does not count as
+	// started. It must not block.
+	OnAgentStarted func()
 }
 
 // ActiveDeadlineSeconds returns the activeDeadlineSeconds for a Job running
@@ -670,6 +680,9 @@ func (l *Launcher) jobManifest(ns, name, subPath string, spec sandbox.LaunchSpec
 	}
 	if l.Options.ServiceAccount != "" {
 		podSpec["serviceAccountName"] = l.Options.ServiceAccount
+	}
+	if name := strings.TrimSpace(l.Options.PriorityClassName); name != "" {
+		podSpec["priorityClassName"] = name
 	}
 	if l.Options.SchedulerName != "" {
 		podSpec["schedulerName"] = l.Options.SchedulerName

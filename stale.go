@@ -2,7 +2,7 @@ package main
 
 // stale.go: hive-lite carries on PRs their authors left. An open PR in a
 // managed repo that is not on a hive-lite/ branch, has not changed for
-// leftAfter and names the issue it closes becomes that issue's item. Its
+// [governor] carry_on_after and names the issue it closes becomes that issue's item. Its
 // commits move to hive-lite/<issue> with the author credited, the original
 // closes with a pointer, and the pipeline drives the rest: rebase, CI
 // fixes, review, merge. The maintainer, 2026-12-19: "Can hive-lite drive
@@ -18,9 +18,6 @@ import (
 	"strings"
 	"time"
 )
-
-// leftAfter: how long a PR sits untouched before hive-lite takes it over.
-const leftAfter = 48 * time.Hour
 
 // leftInFlight: how many carried-on PRs a repo works at once (1: each one
 // costs a full CI run per push, and CI minutes are the scarce thing). A
@@ -51,10 +48,14 @@ func leftPRIssue(body string) (int, string) {
 
 // left says whether p is a PR its author left, one hive-lite should carry on.
 func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
-	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) || strings.HasPrefix(p.Head.Ref, BranchPrefix) {
+	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) {
 		return false // a fork's PR is the contribute module's; hive-lite's own are driven already
 	}
-	if p.UpdatedAt.IsZero() || now.Sub(p.UpdatedAt) < leftAfter || strings.HasSuffix(p.User.Login, "[bot]") || p.User.Login == "" {
+	if _, ok := issueOfBranch(p.Head.Ref); ok {
+		return false
+	}
+	after := g.cfg.carryOnAfter()
+	if after <= 0 || p.UpdatedAt.IsZero() || now.Sub(p.UpdatedAt) < after || strings.HasSuffix(p.User.Login, "[bot]") || p.User.Login == "" {
 		return false
 	}
 	for _, l := range p.Labels {
@@ -70,7 +71,7 @@ func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
 // than leftInFlight carried-on PRs are open there and the repo is under its
 // PR cap.
 func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[int]*PRState) {
-	if len(ours) >= g.cfg.openPRCap(repo) {
+	if g.cfg.carryOnAfter() <= 0 || len(ours) >= g.openPRCap(repo) {
 		return
 	}
 	busy, err := g.store.Beads("repo = ? AND author_agent LIKE 'adopted:%' AND stage IN (?, ?, ?)", repo, StPROpen, StFixing, StMergeReady)
@@ -104,7 +105,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 			continue
 		}
 		b, err := g.store.Ensure(repo, issue, is.Title, is.HTMLURL)
-		if err != nil || g.running(b.ID) || (b.PR != 0 && all[b.PR] != nil) || (g.contrib != nil && g.store.Leased(b.ID)) {
+		if err != nil || g.running(b.ID) || (b.PR != 0 && all[b.PR] != nil) || (g.contrib != nil && g.store.Leased(b.ID)) || g.store.bundleState(b.ID) == "open" {
 			continue
 		}
 		days := int(now.Sub(p.UpdatedAt).Hours() / 24)
@@ -117,7 +118,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 		ours[issue] = np // this tick's pipeline sees the continuation, not a vanished PR
 		_ = g.forge.AddLabel(ctx, "", repo, issue, g.cfg.Labels.Actionable)
 		b.PR, b.HeadSHA, b.AuthorAgent, b.Stage = np.Number, np.Head.SHA, "adopted:"+p.User.Login, StPROpen
-		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA = 0, false, "", "", ""
+		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA, b.MalformedNoChange = 0, false, "", "", "", 0
 		if err := g.store.Save(b); err != nil {
 			log.Printf("%s: save: %v", b.ID, err)
 		}

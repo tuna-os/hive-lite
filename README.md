@@ -54,9 +54,10 @@ and skips any that is resting: a usage limit rests an agent until the reset time
 | Role | Agents | Sees | Answers |
 |---|---|---|---|
 | worker | claude, claude-b, agy, kiro-sonnet, kiro-ergo, muse-spark, agy-gemini; fallback muse-ember, opencode | issue, discussion, ruling, CI logs or review | a summary; the daemon commits |
-| reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES |
+| reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES, with what it `needs` when no push can supply it (a re-run, a proof, PR metadata) |
 | decider | opus, opus-b, agy-opus, kiro-opus | issue, discussion, PR, checks, why it is stuck | DIRECT, MERGE, CLOSE_ISSUE, RUN, WAIT_UNTIL or ESCALATE, with evidence |
 | triager / scanner | the decider's / the reviewer's agents | an issue, or a repo | a verdict, or findings |
+| security | the reviewer's agents; off by default | a repo read-only, whole or what changed | findings with a CVSS vector; code decides where each is filed |
 | plumber | the workers, then a reviewer | the last 6 h of clogs | a fix to hive-lite itself |
 
 The plumber keeps the pipeline itself healthy: it finds the *cause* of a clog in hive-lite's own
@@ -89,6 +90,7 @@ issue labelled [labels] actionable or [intake] actionable_label
   → forge CI runs
   → independent reviewer runs on the head  (verdict in SQLite)
   → CI red / REQUEST_CHANGES → worker fix round          → 040 (stuck → decider → 045 needs-human)
+  → REQUEST_CHANGES that only `needs` a re-run         → one re-run per head (once its workflow run is over), then a new review; a proof, PR metadata (its author first, on a contributor's PR) or a dispatched run → decider; an edited PR text, or the park label taken off → a new review
   → CI green + APPROVE + not draft + no hold             → 050
   → merge gate: one merge per repo per tick              → 060
 ```
@@ -101,8 +103,11 @@ issue labelled [labels] actionable or [intake] actionable_label
 | Governor loop | `governor.go` | ticker + webhook kick; stage derivation, idle/busy/drain backpressure, daily budget, exponential backoff, leases |
 | Merge gate | `governor.go` (`mergeGate`) | serialized, ≤1 merge per repo per tick, checks mode, CI, verdict on the exact head sha, draft, hold |
 | State store | `store.go` | SQLite WAL: the spec's `beads` / `runs` / `audit_log`, plus internal tracking columns |
-| Sandbox launcher | `sandbox.go` | **Crux off the shelf**: `crux/agentstep` runs each step (per-CLI flags, schema-checked JSON answer with a corrective retry, output scrubbing, deadline, transcript) over `crux/sandbox.PodmanLauncher` |
+| Sandbox launcher | `sandbox.go` | **Crux off the shelf**: `crux/agentstep` runs each step over Podman by default or optional Kubernetes Jobs ([RBAC and Job template](docs/kubernetes-sessions.md)) |
+| Tuner | `tune.go` | off by default: finds how many agents at once finish the most work, and cuts the number when the host is under pressure |
+| Footprint | `footprint.go` | samples each run's memory and CPU inside its sandbox, reports them by day and agent |
 | Policy proxy | `proxy.go` | model traffic only: per-run token → real key, method/path allowlist, `audit_log`, idle-watchdog signal |
+| Review-only run | `commit_review.go` | independent security review of a fixed commit ([below](#review-only-runs-an-independent-security-review)) |
 | Roles | `roles.go` | `worker` and `reviewer`; prompts inject ≤25 bullets of `.hive/facts.md` |
 | Git broker | `workspace.go` | bare mirror per repo + fresh worktree per run; only the daemon fetches/pushes |
 
@@ -154,6 +159,10 @@ hive-lite run                  # control loop, proxy, status page
 hive-lite status               # mode, load, spend, beads (from the daemon, else the DB)
 hive-lite hold|release o/r#N   # the hold label
 hive-lite audit --tail 50
+hive-lite tune                 # what each limit on agents at once got done
+hive-lite footprint            # memory and CPU of agent runs, by day and agent
+hive-lite review -repo o/r -sha <commit> -checklist <path> -exclude claude,gemini
+                               # independent security review of a commit, JSON on stdout
 ```
 
 **Pipeline chart.** The status page (`listen`, at `/`) and `hive-lite status`
@@ -168,24 +177,210 @@ does, so retries and backoffs in one stage still count as stuck.
 **Inference.** A role lists agents; hive-lite tries them least recently used
 first, so work spreads across every source instead of draining the first.
 - **Usage limits:** an agent that hits one rests until the limit resets, read from the CLI's message ("Resets in 26h23m47s", "limit reached|<unix time>"); otherwise it rests 30 minutes. The item waits without losing a try.
+- **Run limits:** a worker whose last run on an item hit the run timeout or the idle watchdog goes after the item's other ready workers, until a later run of its own on the item ends otherwise. It still runs when no other worker can. A role in `[roles] in_order` keeps its listed order regardless.
 - **Not set up:** an agent whose provider key is not set in the daemon, or whose `home_files` are missing, is skipped and shown as "not set up".
 - **Fallbacks:** a `fallback = true` agent (a free tier) runs only when no other agent of the role can.
 - **The status page** lists every agent with its state and when it was last used.
+- **Agents at once, tuned (`[tune]`):** with `enabled = true`, hive-lite moves `max_parallel` itself between `min_parallel` and `max_parallel` of that section (default: half of `[governor].max_parallel`, and that number).
+  - It holds a limit for an hour and counts the worker runs that succeeded. After 6 hours in which work waited for a slot, it compares that limit with the ones `step` (2) above and below. A higher limit must finish 5% more, and by more than the noise between hours, or the lower one wins. Samples older than 7 days are dropped, so it checks again as the work and the host change.
+  - When the host's disk pressure (`io_pressure_high`, 60%) or memory pressure (`memory_pressure_high`, 10%) is high, it cuts the limit by a quarter at once, at most every 10 minutes, and gives it back in steps once the host has been calm for 5 minutes. The figures are "some avg60" of `/proc/pressure`.
+  - It keeps its choice over a restart. Per-agent caps are not touched. `hive-lite tune` prints the results per limit; each change is logged with its reason.
+- **Open PRs, tuned (`[tune] open_prs = true`):** keeps the queue for GitHub's hosted runners short. Every 10 minutes it reads how long CI jobs waited in the repos that have PRs open. While the median is above `ci_wait_high_min` (15), the repo with the most jobs gets a fifth fewer PR slots, at most every 30 minutes. One with under a tenth of the jobs is never cut. A repo always keeps a third of its cap, and at least 2. Below half of that wait, a fifth of the cap comes back every 30 minutes. `max_open_prs` and `max_open_prs_repo` stay the upper limit, and PRs already open go on. Off by default; it does not need `enabled`.
+- **Per-agent concurrency:** `agents.<name>.max_parallel` limits simultaneous runs of an agent; it defaults to unlimited (`0`). When a worker is at its cap, hive-lite tries the next available worker, and in the other roles an agent at its cap goes after the free ones; the limit also applies across roles and probes.
 
 Two kinds of agent:
 - **Proxied** (`backend = "claude" | "codex"`): the key stays in the daemon and the run gets a per-run token through the proxy.
-- **Process** (`backend = "process"`, `cmd`): for a CLI that holds its own login (Antigravity's `agy`, opencode). `home_files` copies that login into the run's private HOME, so the agent can read it: it is the subscription's own token, not a forge credential. `$HIVE_LITE_HOME` names that HOME inside the sandbox. The runner image ships `agy`, `opencode` and `muse` at pinned, checksummed versions, plus `pi-kiro-api` (patched to take `KIRO_BASE_URL`). Kiro and muse take API keys, so they run proxied: the agent gets `$HIVE_LITE_BASE_URL` and a per-run token in `$HIVE_LITE_HOME/hive-lite-token`, and the key stays in the daemon.
+- **Process** (`backend = "process"`, `cmd`): for a CLI that holds its own login (Antigravity's `agy`, opencode, or GitHub Copilot's `copilot`). `home_files` copies that login into the run's private HOME, so the agent can read it: it is the subscription's own token, not a forge credential. The Copilot token must be a fine-grained PAT holding only the "Copilot Requests" permission, because the agent can read it; the lane is skipped while its token or script file is missing. `$HIVE_LITE_HOME` names that HOME inside the sandbox. The runner image ships `agy`, `opencode`, `muse` and `jcode` at pinned, checksummed versions, plus `pi-kiro-api` (patched to take `KIRO_BASE_URL`). Kiro and muse take API keys, so they run proxied: the agent gets `$HIVE_LITE_BASE_URL` and a per-run token in `$HIVE_LITE_HOME/hive-lite-token`, and the key stays in the daemon.
+
+**Opt-in Kiro seats.** `deploy/kiro-agent.sh` runs Kiro's own CLI headless, one lane per paid
+seat, and is commented out in both deploy configs. Kiro's FAQ allows a subscription in Kiro CLI
+and in development automation, but not through a harness that routes requests outside Kiro's own
+interfaces, which the older `pi-kiro-api` lanes do. Setup: [docs/kiro-seats.md](docs/kiro-seats.md).
+
+**Opt-in jcode pilot (reef).** `deploy/hive.toml.reef` contains a commented
+Claude/Gemini-only `jcode run` example. The runner image pins jcode's Linux x64
+package and checksum; `jcode-run` adapts hive-lite's prompt-on-stdin process
+backend to jcode's positional message argument and disables self-updates. To
+enable it, sign in on the host with `jcode login --provider claude` or
+`jcode login --provider gemini`, uncomment the two agent definitions, replace
+the example `home_files` source paths with the accounts' `~/.jcode/auth.json`
+and `~/.jcode/gemini_oauth.json`, and replace `roles.worker` with the example
+list. Each auth file is copied into that run's private HOME. Set `max_parallel`
+per account to the desired cap; zero or omission means unlimited. No production
+role changes while the example stays commented out. To roll back, remove or
+disable the jcode agents and restore the prior pi lane configuration.
 
 **Tests first.** hive-lite is opinionated about tests:
 - The worker writes the failing test before the fix (red, then green), names it in the PR, and runs the repo's static analysis on what it changes.
 - The reviewer proves red-green by reverting the non-test part of the diff and running the new test. It requests changes when no test fails without the fix.
 
+**Few pushes.** Every push to a PR runs its repo's full CI, so a round is made to count:
+- A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
+- A fix round for a review fixes every point and the other cases of the same kind in the PR.
+- A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update. If GitHub refuses the update because the PR conflicts with its base, a conflict round follows instead.
+- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`. A round that pushed stops counting toward it once GitHub reports a head of the PR mergeable: the round resolved its conflict, and a later one comes from a base that moved on. A round that failed keeps counting. All conflict rounds together have a hard limit of 3 x `max_retries`, which only a merge or a person resets. When the worker leaves the conflict untouched, the decider rules on its reason after that one round.
+
+**E2E proof** (off by default). Some repos require a check that passes only when the PR's description names a green end-to-end run. No agent can know that URL, so hive-lite writes the line (`e2e_proof.go`):
+
+```toml
+[e2e_proof."owner/name"]
+check    = "e2e-proof"     # the required check's name
+workflow = "e2e.yml"       # the E2E workflow, in .github/workflows
+prefix   = "E2E proof:"    # what the line starts with; the run's URL follows
+dispatch = false           # true: start the workflow on a head that has no run of it
+```
+
+- **When:** that check is all that holds the PR (a check that fails on the base branch too does not count), and GitHub's API lists a successful run of the workflow at exactly the PR's head. A URL in a comment or from an agent is never used. A line that names any other run, such as one from an older head, is replaced.
+- **The check must run again when the description is edited** (`pull_request: types: [..., edited]`), and the App needs to read Actions (and write them, for `dispatch`).
+- **Meanwhile:** while a run at the head is in progress, the PR waits instead of getting a fix round. The same goes for a GitHub outage. A wait of more than 6 hours goes to the decider (or a person), like any other stalled PR.
+- **An old failed run of the check** stays on the head beside the one that passed after the edit. If GitHub refuses the merge over it, the PR takes the usual path for red CI after that one attempt.
+- **`dispatch = true`:** a head with no run gets one, once, without inputs (`workflow_dispatch`; not on a fork's branch). hive-lite reads the workflow at the PR's head first and holds it to the publish rule of a RUN: unless `governor.allow_publish` is set, a workflow with a publish input (no input is sent, so its default would apply) or with steps that publish is not started. Nor is one on a PR that changes `.github/workflows` or `.github/actions`, whatever `allow_publish` says: nobody has reviewed that change yet.
+- **Otherwise** (the run failed, the workflow may not be started, or the check fails with the right line in place) the PR takes the usual path for red CI.
+
 **Pause.** `hive-lite pause merge|close|all [why]` stops that class of write until `hive-lite resume`. While merges are paused, approved PRs wait. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal for a person. The pause is kept in SQLite, so only a person lifts it; a restart does not. The status view shows it.
 
-**Backpressure.** Three rules keep a full repo from backing up the pipeline:
+**Carry-on of stale PRs** (on by default, except in `advisory` mode). hive-lite takes over a PR that its author left, and **closes the original PR**. `[governor] carry_on_after` sets how long a PR must sit untouched first, as a Go duration (default `"48h"`). `carry_on_after = "off"` leaves such PRs open and untouched.
+- **Which PRs:** an open PR from a branch in the same repo, not opened by a bot, that names an open issue there (`Closes #N` or `Refs #N`). Neither the PR nor the issue needs a hive-lite label, so a new instance can take over a person's PR on its first tick. A hold, `needs-human` or operator label, `do-not-merge`, or one of `[intake] skip_labels` on the PR keeps it out.
+- **What happens:** its commits move to `hive-lite/<N>`, a new PR from there credits the author, the original gets a comment that points to it and is closed, and the issue gets the actionable label. At most one such PR per repo is in progress at a time, within the repo's PR cap.
+- **The startup log** says whether carry-on is on, and after how long. Turning it off does not stop PRs that were already taken over.
+
+**Backpressure.** Five rules keep a full repo from backing up the pipeline:
 - **Admission:** a repo takes at most `max_queued` issues that have not started (default `max_open_prs` + 2). `max_open_prs_repo = { "owner/name" = N }` gives one repo its own PR cap, and that repo then queues N + 2. Further labelled issues wait on the forge, outside the pipeline, and the status page counts them ("N waiting for a queue slot").
-- **Parked PRs resume:** a parked PR still holds one of its repo's PR slots. If it was parked only because the merge gate could not pass (red CI after the fix rounds, or no CI), hive-lite rechecks it every 10 minutes. Once its required checks pass, hive-lite removes `needs-human`, says so on the issue, and the PR goes back for review and the merge gate. A PR parked for a person's decision stays parked. The status page says when a repo drains because its slots wait on a person.
+- **An open PR covers it:** an actionable issue without a PR of hive-lite's gets no worker run, and is not offered to a contributor, while someone's live open PR closes it (the rule and `covered_stale_days` of [intake](#intake-the-top-of-the-funnel)). It holds no queue slot, and the status page counts it ("N waiting for an open PR that covers it"). Once that PR is closed or stale, the issue is worked, or the PR is carried on.
+- **Parked PRs resume:** a parked PR still holds one of its repo's PR slots. If it was parked only because the merge gate could not pass (red CI after the fix rounds, or no CI), hive-lite rechecks it every 10 minutes. Once its required checks pass, hive-lite removes `needs-human`, says so on the issue, and the PR goes back for review and the merge gate. A PR parked for a person's decision stays parked, and nothing touches it. The status page says when a repo drains because its slots wait on a person.
+- **A PR that waits only for the owner's merge stays mergeable** (`merge_wait.go`): the item keeps its label and its place in the queue. Meanwhile hive-lite merges the base in when the PR is stale (at most once a day, or once an hour where the branch rule requires an up-to-date branch) and runs conflict rounds, within the usual cap. Each new head needs green CI and a new review before the escalation comment calls the PR ready. In a repo without CI (the PR's last reviewed head had no checks) the review starts at once; otherwise a head without checks waits up to 30 minutes for them to register. A new head, or checks that run again, take that back until they pass. If the PR cannot be kept mergeable (the rounds ran out, the branch cannot be updated or is on a fork, CI fails, or its review refuses it), the same comment says so. The comment is edited, so nobody is pinged again.
 - **Only worked repos are counted:** the chart counts only the repos in `forge.repos`. Beads of a held repo are frozen where they were, so they are listed apart instead of showing as a clog.
+
+**Bundles** (off by default). Every PR runs its repo's full CI, however small it is. `[governor] bundle_max_repo = { "owner/name" = 3 }` lets a worker dispatched on a small issue take up to two related small ones from the same repo into its PR, which then closes them all (`bundle.go`).
+- **Which issues:** plain code picks them from the repo's queued issues. Small means at most 1,500 bytes of text and three checkboxes. Related means a shared file or directory, the same title scope (`fix(kde): ...`), or a shared area label plus a distinctive title word. A feature (`enhancement`, `feat:`), an issue about security, credentials, CI or a guarded path, one an open PR names, and one that failed or was ruled on before, is worked alone.
+- **One bead drives.** The lead's bead takes the PR through CI, review and merge; the others show the same PR and nothing else moves them. The worker can leave an issue out (`not_done`): the PR then does not close it and it is queued again.
+- **Trouble splits it.** Where a single PR would be parked or go to the decider (`max_retries` fix rounds, no change, a guarded path in the diff), and when a person holds, parks or closes one of its issues, hive-lite closes the shared PR and queues each issue afresh. Those issues are never bundled again.
+- **Counting:** merged PRs per hour falls when issues share PRs. The log says `bundle merged: PR #N closes 3 of 3 issues (...)`, so count issues from that.
+
+## Review-only runs: an independent security review
+
+`hive-lite review` has one agent review a whole repository at one fixed commit against a checklist
+kept in that repository, and changes nothing. It is for a release gate that wants a reviewer from
+another model family than the ones that wrote the code. For tuna-os/tuna-remote#14, whose code
+Claude and Gemini agents wrote:
+
+```
+hive-lite review -config ~/.config/hive-lite/<instance>/hive.toml \
+  -repo tuna-os/tuna-remote -sha <full 40-character SHA> \
+  -checklist docs/security-review-gate.md -exclude claude,gemini > review.json
+```
+
+- **Where to run it:** on the daemon's host, as its user and with its environment (the systemd
+  unit's `env` file, or `kubectl exec` into the pod), because provider keys come from there. It can
+  run beside the daemon: it serves the run's model traffic on a free port of `proxy.listen`'s
+  address, which the sandbox must be able to reach. An agent's `max_parallel` counts per process,
+  so the daemon does not see this run.
+- **The repository** must be in `forge.repos` or a peer's.
+- **Who reviews:** any agent in `[agents]`, with a role or without one, whose family is known and not
+  excluded. `anthropic` counts as claude and `google` as gemini; a family name that hive-lite does
+  not know is refused, since a misspelt one would exclude nobody. When no agent qualifies, the error
+  says for each one what is missing. When one fails, the next one that qualifies is asked, `fallback`
+  agents last.
+- **Family and model** come from the agent's settings. The family is `family`, or the one its model
+  names (`claude-sonnet-5.5`); the agent's name alone does not count. An agent whose settings name two
+  families, such as `family = "openai"` with `COPILOT_MODEL = "claude-sonnet-5.5"`, is refused. The
+  recorded model is `model`; for a `process` agent it is `HIVE_LITE_MODEL` in `env`, else the one
+  model that its `*_MODEL` variables and `--model` in `cmd` agree on. If they differ, set
+  `HIVE_LITE_MODEL`.
+- **Read-only:** in a container the checkout is a read-only mount. With engine `local` it only has
+  its write permissions removed. In both cases hive-lite compares the commit and every file's path,
+  mode and content before and after each run, and drops the review if they differ.
+- **The report** names the commit, agent, model, family and excluded families. It has a result for
+  every checklist item (`pass`, `fail`, `not_applicable`, `not_checked`, `maintainer`) and the
+  findings: title, severity, CVSS v3.1 score and vector, enforcement point, location, suggested
+  milestone. A checklist's task boxes (`- [ ]`) are its items, each with its wrapped lines and the
+  text indented under it. Boxes in code blocks and HTML comments do not count, and a block that is
+  never closed is refused. An item the agent skips shows as `not_checked`. hive-lite computes score
+  and severity from the vector.
+- **Approval** always reads `pending`: it stays with the maintainer.
+- **Keep it private:** findings may be unfixed vulnerabilities. A copy goes to
+  `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only, and `review` sends nothing
+  to the forge. If that copy cannot be saved, the report is still printed and the command fails.
+
+### Filing the findings
+
+`hive-lite review-file` files the findings of a saved report in the report's own repository. It runs
+no agent, so running it again files the same findings and creates only what is missing. For
+tuna-os/tuna-remote#14:
+
+```
+hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
+  -report review.json -gate 14 -private-from <low|medium|high|critical>
+```
+
+- **`-private-from` is the repository's blocking bar.** It has no default and must match the bar
+  recorded in that repository's `docs/security-review-gate.md`. Severity is computed again from each
+  CVSS vector; the one in the file is ignored.
+- **Below the bar,** a finding becomes a public issue, `security-review: <title>`, with its details
+  and `Refs #<gate>`. It gets no label. Mentions, issue references (`#14`, `GH-14`, issue and PR
+  URLs) and HTML comments in the agent's text are made inert with an invisible space.
+- **Secrets:** a finding whose text seems to hold one (a known token format, a private key, a value
+  given to a `password`, `token` or the like, a password in a URL, a long random string) goes to an
+  advisory whatever its severity, with the secret masked as `[REDACTED]`. When in doubt it counts as
+  a secret. Escapes (HTML entities, backslashes, `\u005f`, `%5F`) are resolved first, and a known
+  token format is also found, and every part of it masked, when it is split over lines or fields; the
+  mask may then take some words after it too. If a text is escaped over more than a few times, every
+  text of the finding is masked whole. This is pattern matching: a secret that looks like an ordinary
+  word, or that is encoded in another way, can pass. The saved report keeps the original text.
+- **At or above the bar,** it becomes a draft security advisory, plus a public issue that gives only
+  the GHSA id and `Refs #<gate>`. hive-lite never publishes the advisory.
+- **App permission:** blocking findings need `repository_advisories: write` ("Repository security
+  advisories: Read and write"). If advisories cannot be listed or created, nothing about that finding
+  is published. The other findings are still filed, and the command fails and names the finding by
+  its number in the report.
+- **No duplicates:** each item carries a hidden marker with the run id, the finding's number and its
+  kind. hive-lite looks for it in its store, then in all of its own issues and advisories, open or
+  closed. If the issues cannot be listed, it creates nothing.
+- **Another bar on a second run** does not move a finding between public and private: it reports it as
+  failed. Before it publishes a finding, hive-lite checks its store and the advisories for an earlier
+  private filing, also one that GitHub never confirmed. If it may not see draft advisories, it still
+  files findings below the bar, with a `warning`: a draft that a run on another host created without
+  its public reference would then go unnoticed. If the list fails in any way but a 403 or 404, it does
+  not publish.
+- **Whether it can see drafts** does not follow from the list: for a public repository, GitHub answers
+  200 to everyone, with the published advisories only. hive-lite reads the permissions that GitHub
+  names when it issues the App's token, and needs `repository_advisories` there (`read` is enough to
+  see drafts). GitHub does not name them for a plain token (`token_env`), so there every finding filed
+  below the bar has the `warning`.
+- **Output:** JSON on stdout: `{"findings": [...]}`, each with `number`, `private`, `issue`,
+  `ghsa_id`, `existed` (this run created nothing for it), `warning` (filed, but a check could not be
+  made) and, if it failed, `error`.
+- **The gate issue is not changed,** and the approval stays pending. Advisory mode
+  (`autonomy_mode = "advisory"`) refuses the command.
+
+## Footprint of agent runs
+
+hive-lite records what each of its own agent runs uses, so agent CLIs can be
+compared on real work (`footprint.go`). A small shell loop in the sandbox
+takes a sample at the start and every 5 seconds. A sample is the resident
+memory (`VmRSS`) summed over every process in the sandbox, and the CPU time of
+the sandbox's cgroup. When the run ends, the daemon keeps its peak and median
+memory, CPU seconds and peak CPU in `hive.db`.
+
+- **Report:** `hive-lite footprint` prints the last 21 days by UTC day and
+  agent: runs, median and p90 of peak memory, median of median memory, median
+  CPU seconds, and mean cores (CPU seconds / wall seconds). `GET /footprint`
+  serves the same as JSON on the status listener and on the public contribute
+  listener. It shows aggregates and agent names only.
+- **Reading it:** the numbers cover the whole sandbox, so builds and tests
+  count too and usually set the peak. Compare CLIs by the median memory.
+  Memory that processes share is counted once per process. A CPU figure of 0
+  means the cgroup's `cpu.stat` (cgroup v2) could not be read. The agent can
+  write the sample file, so do not use the numbers for enforcement.
+- **What is left out:** engine `local` (its `/proc` shows the whole host),
+  probes, and the `verify` command.
+- **Off switch:** `[sandbox] no_footprint = true` runs the agent's command
+  unwrapped.
+
+To cap the V8 heap of a pi lane, set it in the agent's own config:
+`env = { NODE_OPTIONS = "--max-old-space-size=<MiB>" }`. It applies to every
+Node process in that run, npm builds and tests included. `max_parallel` caps
+an agent's concurrent runs.
 
 ## Measured (karnataka, 2026-12-16)
 
@@ -207,6 +402,7 @@ maintainer's behalf (`[roles] decider`, Opus by default in `deploy/`):
 | the worker made no change (it does not know what is wanted) | 3 blind retries, then `needs-human` | the decider rules after the first |
 | worker failed `max_retries` times | `needs-human` | ruling |
 | fix rounds did not converge | `needs-human` | ruling |
+| conflict rounds did not converge (the cap or the hard limit) | `needs-human` | an operator at once: no ruling clears either |
 | approved PR, repo reports no CI | `needs-human` | ruling (it can merge) |
 | parked before the decider existed | stays parked | ruled on, label removed |
 
@@ -222,12 +418,15 @@ name) or `operator` (any other person's step: a guarded-path or workflow-securit
 an admin merge, retargeting a base, host or cluster access, a live test in a VM).
 Cross-repo work goes to `follow_ups`, never to a person. Evidence that does not check
 out costs no ruling: the decider is asked again with the checker's message, and three
-rejections in a row go to an operator.
+rejections in a row go to an operator. The same goes for a DIRECT on a PR head
+where the worker already made no change under a DIRECT, whatever was ruled in between,
+until the head changes or a person resets the item: a red check the diff
+cannot cause needs a RUN (a `/retest` or a re-run), not another worker round.
 Rulings are passive notice, not requests: the work goes on, and the person
 reads what was decided and can overrule it. Each ruling is one public
 comment on the issue (notification streams come after the PoC). A person is
 asked to act only
-after `max_decisions` rulings (default 3), or when the decider escalates;
+after `max_decisions` rulings (default 3; a guarded PR gets one more for each head that its quorum approved with green CI, until such a ruling is a DIRECT), when the conflict rounds run out, or when the decider escalates;
 removing `needs-human` then resets the count.
 
 The decider's prompt states what the worker cannot do: it has no forge access
@@ -269,14 +468,21 @@ actionable. `intake.go` adds two jobs. They run beside the governor, at most
 unless `roles.triager` or `roles.scanner` names others.
 
 **Triage** (`[intake] triage = true`) takes an open issue that has no stage
-label. It also takes issues marked `stage/040-covered-by-pr` once no open PR
-refers to them, and issues marked `stage/045-needs-decision` after they change.
+label. It also takes issues marked `stage/040-covered-by-pr` once no live PR
+covers them, and issues marked `stage/045-needs-decision` after they change.
+A PR is live only if it closes the issue (by a closing keyword in its
+description) or is hive-lite's own PR for it, does not conflict with its base,
+and has had a commit or a person's comment or review in the last 3 days.
+`[intake] covered_stale_days` changes the number of days (default 3); -1
+restores the old rule, under which any open PR that refers to the issue counts,
+however old. The check only reads: it does not take over, comment on or close
+the stale PR.
 The agent reads the issue against a checkout of the default branch and returns
 one of four verdicts:
 
 | Verdict | What hive-lite does |
 |---|---|
-| ACTIONABLE | Puts a "Done when" a reviewer can check in the issue's one status comment (an edit notifies nobody), and labels the issue with `[intake] actionable_label` (default `stage/010-actionable`). The feeder picks up an issue that carries either that label or `[labels] actionable` (once, when it carries both). A good but vague issue gets a sharpened done-when. |
+| ACTIONABLE | Puts a "Done when" a reviewer can check in the issue's one status comment (an edit notifies nobody), and labels the issue with `[intake] actionable_label` (default `stage/010-actionable`; with triage and scans both off, `[labels] actionable`). The feeder picks up an issue that carries either that label or `[labels] actionable` (once, when it carries both). A good but vague issue gets a sharpened done-when. |
 | NEEDS_DECISION | Comments the question, its options and a recommendation, and labels the issue `stage/045-needs-decision`. Only for a step that is the owner's under the decider's (a)-(g) test, or an operator's hands. It asks only once. When someone answers, the issue is triaged again. |
 | CLOSE | Posts one close comment with the reason and evidence, then closes, but only on evidence that hive-lite checks, the same check as a decider's close. |
 | SKIP | Writes nothing on GitHub. Used for trackers, epics and discussions. |
@@ -320,12 +526,72 @@ A scan files at most `max_findings` (default 3) issues, labelled
 fingerprint is kept in SQLite (`findings`) and in a marker in the issue body.
 Scans skip anything an open issue already names.
 
+**Security findings are left to a person.** Triage never judges an issue that a
+security review or scan filed, so it never becomes actionable by itself. To have
+the agents work one, put the actionable label on it. hive-lite knows such an issue
+by its own record of filing it, or by the marker that starts it, which counts only
+in an issue written by hive-lite's own account.
+
 `hive-lite status` shows a 24-hour count of verdicts and filed findings, and
-every verdict kept per repo, a CLOSE split by category (a)-(e).
+every verdict kept per repo, a CLOSE split by category (a)-(e). It also counts
+the open issues marked covered by a PR: how many have a live PR, how many are
+skipped or held, and how many have no live PR confirmed and wait for triage.
+`/api/status` carries these as `covered`. The count comes from the lists intake
+last fetched, so it is missing when the daemon is not running.
 
 The triage eval (`triage_eval_test.go`, `testdata/triage-eval/`) holds real
 tunaOS and tuna-desktop issues judged by hand; it runs a real agent in a
 checkout when `HIVE_LITE_TRIAGE_EVAL=1` and `HIVE_LITE_EVAL_AGENT` are set.
+
+## Scheduled security scan (off by default)
+
+A standing security review of each listed repo, whatever the size of its backlog
+(`security_scan.go`). **Before you turn it on for a real repo, a person must review the disclosure
+path, and the App needs `repository_advisories: write`** (#281).
+
+```toml
+[roles]
+security = ["opus"]              # default: the reviewer's agents
+
+[intake]
+security_scan_hours   = 24       # between two scans of a repo; 0 (default): off
+security_repos        = ["owner/name"]  # only these are scanned; each must be in forge.repos
+security_private_from = "high"   # the blocking bar: low | medium | high | critical; no default
+security_full_days    = 30       # between two scans of the whole tree
+security_max_findings = 5        # new findings one scan may file
+```
+
+- **Scope:** the first scan reads the whole tree. Later ones read the diff since the last scanned
+  commit, and an unchanged repo costs no run. The whole tree is read again every
+  `security_full_days`, after a force push, and when more than 500 files changed or their
+  list is longer than 80 kB. The agent is shown the first 80 kB of the diff, without files over 8 MB,
+  and is told to read the rest in the checkout.
+- **What it looks for:** injection and path handling, authentication and authorization, secrets in the
+  tree, CI workflow risks, and dependencies with known vulnerabilities. The agent does all of this by
+  reading; there are no deterministic secret or dependency scanners yet.
+- **Sandbox:** as in a [review-only run](#review-only-runs-an-independent-security-review): a
+  read-only checkout, no forge credentials, and an answer that is dropped if the checkout changed.
+- **At or above the bar,** a finding becomes a draft security advisory and nothing else. Unlike
+  `review-file`, there is no public reference to it. If the advisory cannot be created, nothing is
+  published and hive-lite tries again every 6 hours.
+- **Below the bar,** it becomes an issue, `security-scan: <title>`, without a label. One that names
+  the file or title of a blocking finding from the same scan goes to a draft advisory too, as do all
+  findings of the scan when that file or title is escaped too deeply to compare.
+- **Secrets are private at any severity:** a finding classified as a credential weakness, or as a
+  stored, logged or exposed secret (by its CWE, such as CWE-798, CWE-522 or CWE-200), or whose text
+  seems to hold a secret, goes to a draft advisory only. A secret filed under an unrelated CWE is
+  recognised only by the pattern matching on the text. Secrets that code recognises are masked in the
+  advisory too; see [Filing the findings](#filing-the-findings) for what it can miss.
+- **No duplicates:** the fingerprint is the CWE, the file and the symbol, not the line or the wording.
+  A known finding is not filed again, also when its issue was closed. The exception: one filed as an
+  issue that a later scan rates as blocking gets an advisory. The issue stays: look at it.
+- **Changing the bar:** a finding not filed yet is held to the lower of the old and the new bar.
+- **Limits:** scans run one at a time, and none starts once `budget_usd_daily` is spent. If a scan finds
+  more than the cap, the blocking and most severe come first, and the next scan covers the same
+  commits again. An answer over 256 KiB counts as a failed scan. A failed scan is tried again after 6 hours, or after `security_scan_hours` if shorter.
+- **Logs** give counts, run ids and finding numbers, never an agent's text. The full report is in
+  `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only.
+- **Advisory mode** (`autonomy_mode = "advisory"`) may file nothing, so it does not scan.
 
 ## The maintainer's queue: what truly needs you
 
@@ -342,8 +608,23 @@ The item leaves the queue when the maintainer acts:
   fresh rulings.
 - **They remove the needs-human label:** hive-lite tries again from the start.
 
+It also leaves when hive-lite sees that the step is done (`done_probe.go`). An ESCALATE ruling, to
+the owner or an operator, may carry one `done_probe`: a PR is merged (`pr_merged`), an issue is
+closed (`issue_closed`), the latest default-branch run of a workflow that started after the
+escalation succeeded (`workflow_succeeded`), an anonymous pull from `ghcr.io` works or is refused
+(`manifest_present`, `manifest_refused`), or a PR for one of our apps in FlatPark's repository is open
+or merged (`flatpark_pr`). hive-lite runs it about hourly, read-only. A pass takes the
+item off the queue once and the decider rules on the result; a probe never closes an issue, and a
+spent one does not fire again on that item. If the park label cannot be removed, the probe is not
+spent, and hive-lite tries again at the next check. The fields are typed, never a command or a URL, and reach
+only managed repos and `ghcr.io/<owner of a managed repo>/`, plus one explicit allowlist entry:
+`org.tunaos.*` apps in `flatpark/flatpark`. The escalation comment names the check, and hive-lite edits
+it when a later ruling changes the check. hive-lite drops any other probe, and
+the item waits for the person as before. An error or a timeout counts as not done, and
+"refused" takes a real 401, 403 or 404.
+
 Only owner escalations reach that queue. hive-lite's own mechanical stops (the
-round cap, a required check that never reports, a MERGE the workflow safety check refuses, a
+round cap, a required check that never reports, a check that stays queued, a MERGE the workflow safety check refuses, a
 decider that keeps failing) and a decider's ESCALATE with `"who": "operator"` get the operator
 label instead, `labels.operator` (default `hive-lite/needs-operator`, created on first use): no
 assignment, no @-mention, and no board unless `governor.operator_project` names one. Any
@@ -351,7 +632,11 @@ maintainer's comment answers it, and removing the label retries it. Without a de
 tells owner from operator, so every escalation goes to the owner as before. Any ruling that
 moves an item (DIRECT, MERGE, RUN, WAIT_UNTIL, CLOSE_ISSUE) takes either label off, whoever
 put it there. An agent's comment posted from the owner's account (the board's "Deliberated on
-James's behalf ...") is never his answer.
+James's behalf ...") is never his answer. An agent that comments from a person's account must put
+`<!-- hive-lite:agent-note -->` in the comment. The item then stays in the queue, and no ruling may
+credit the comment to the maintainer. hive-lite also recognises Hive's own signatures, a comment that
+starts with "Owner-action sweep:", and Claude Code's footer on a line of its own ("Generated by" or
+"Generated with [Claude Code]"). Quoting such a comment in a reply does not make the reply an agent's.
 
 ## Workflow edits and their safety check
 
@@ -373,18 +658,22 @@ The merge gate re-runs the deterministic gate before merging, and a decider MERG
 
 ## RUN and the plumber: the pipeline unclogs itself
 
-**RUN** is a ruling for items whose next step is a CI run no agent can start or wait for. The decider names a workflow, a ref (the default branch or the PR's head) and inputs. hive-lite refuses a run that would publish: an input that publishes and isn't set to "false", a value that publishes, or publish steps in a workflow that has no input to turn them off (local workflows it calls are checked too). With `governor.allow_publish = true` (karnataka's spokes: James, 2026-12-18) a RUN may publish, and the decider is told to prefer a testing or pre-release target. It then dispatches the run, or waits for the next one GitHub starts (a nightly, say), and gives the decider the run's conclusion, jobs, failed-job log tails and artifact names to rule on again (`plumb.go`).
+**RUN** is a ruling for items whose next step is a CI run no agent can start or wait for. The decider names a workflow, a ref (the default branch or the PR's head) and inputs. hive-lite refuses a run that would publish: an input that publishes and isn't set to "false", a value that publishes, or publish steps in a workflow that has no input to turn them off (local workflows it calls are checked too). With `governor.allow_publish = true` (karnataka's spokes: James, 2026-12-18) a RUN may publish, and the decider is told to prefer a testing or pre-release target. It then dispatches the run, or waits for the one in progress or the next one GitHub starts (a nightly, say; on a PR's head, where only a push starts the next one, a wait with no run in progress is refused), and gives the decider the run's conclusion, jobs, failed-job log tails and artifact names to rule on again (`plumb.go`).
 
-**WAIT_UNTIL** is a ruling for items that need time to pass, such as a 7- or 14-day before/after comparison. The decider gives `{"until": "<RFC 3339, at most 30 days ahead>", "then": "<what to check>"}`. The item rests in `046-waiting`: it is not escalated, not on the maintainer's board, uses no ruling, and the stall sweep ignores it. Nothing dispatches it before the date. After the date it goes back to the decider with the note, often for a RUN that takes the measurement. A date past 30 days, or a missing `until` or `then`, is refused.
+**WAIT_UNTIL** is a ruling for items that need time to pass, such as a 7- or 14-day before/after comparison. The decider gives `{"until": "<RFC 3339, at most 30 days ahead>", "then": "<what to check>"}`. The item rests in `046-waiting`: it is not escalated, not on the maintainer's board, uses no ruling, and the stall sweep ignores it. Nothing dispatches it before the date. After the date it goes back to the decider with the note, often for a RUN that takes the measurement. A date past 30 days, or a missing `until` or `then`, is refused. `"waits_on": ["owner/repo#123"]` names the open issues it waits for: hive-lite adds the intake actionable label to each that has no admission label, so that an agent takes it, but not to one that is on hold or waiting on a person. An issue that is closed or outside the managed rosters is refused.
+
+**Before the owner is asked** for a secret, setting or account, the decider directs the change that will use it (when it fails safely without it), and waits on any open issue that blocks his step. The escalation then lists his steps in order and says what, if anything, is needed after them.
 
 **The stall sweep** sends any item that has sat over 6 hours in a PR stage, with nothing running, to the decider (or to a person once its rulings are spent). No item stays in a stage forever.
+
+**A stuck check** does not hold a PR in "pending". GitHub can leave a check queued for good. When every unfinished check on the head has been queued for over an hour (or running for over 6; a check that never started counts from its creation) and nothing else there ran or finished within the hour, hive-lite cancels the workflow runs that are still open, then re-runs what stays stuck (`/retest` for a Pipelines-as-Code check), each once per head. If that does not clear it, the checks that failed get their usual fix round or ruling; with none, or when this head already had that, an operator is told which check is stuck. The same goes for a check that is not required when it holds an approved PR at the merge gate, or that a review waits for. It never counts as green.
 
 **The plumber** is hive-lite's self-improvement loop (`plumber.go`), run hourly by one spoke (`[plumber] repo = "tuna-os/hive-lite"`). It diagnoses; the pipeline fixes:
 1. It reads the clogs of the last 6 hours: recurring failures from every spoke's log (counted once per kind), and items stuck or parked, from every spoke's database.
 2. An agent (the decider's model) reads hive-lite's own source and picks the one recurring clog with the most impact whose cause is in hive-lite.
 3. It files an issue in hive-lite's repo with the symptom (counts, items, log lines), the evidence (file:line), the root-cause hypothesis and a "done when" naming the regression test. A fingerprint marker means it never files the same cause twice.
 4. The issue is labelled actionable, and the normal pipeline fixes it: a worker's PR, CI (vet, gofmt, the race suite), an independent review, fix rounds, the merge gate.
-5. A change to a guarded path (`governor.guarded_paths`: the proxy, sandbox, publish and workflow gates, the plumber, the GitHub client), or a workflow change the safety check flags, merges by **review quorum** (`quorum.go`): green CI, approvals of its exact head from `governor.guarded_reviews` (default 2) reviewers of distinct model families (an agent's `family`, else guessed from its name, model, command and provider), each told what is guarded and why and asked to check for weakened guardrails, exposed secrets and new permissions, and then a decider MERGE ruling. With only one family free it waits; it never counts a family twice. Paths in `governor.guarded_paths_owner_only` (good candidates: `tuna-os/hive-lite:proxy.go`, `tuna-os/cluster:.sops.yaml`) still go to the owner. `guarded_reviews = -1` turns the quorum off.
+5. A change to a guarded path (`governor.guarded_paths`: the proxy, sandbox, publish and workflow gates, the plumber, the GitHub client), or a workflow change the safety check flags, merges by **review quorum** (`quorum.go`): green CI, approvals of its exact head from `governor.guarded_reviews` (default 2) independent reviews (a model may repeat, since its runs differ; a family that has not reviewed the head yet is tried first), each told what is guarded and why and asked to check for weakened guardrails, exposed secrets and new permissions, and then a decider MERGE ruling. Each run is its own approval: one free reviewer can fill the quorum alone. Paths in `governor.guarded_paths_owner_only` (good candidates: `tuna-os/hive-lite:proxy.go`, `tuna-os/cluster:.sops.yaml`) still go to the owner. `guarded_reviews = -1` turns the quorum off.
    A PR whose item is escalated to a person (needs-human or needs-operator) holds no `max_open_prs` slot.
 6. `deploy/hive-lite-deploy.sh` runs every 10 minutes from a user timer. It builds whatever lands on `main`, restarts the spokes and rolls back if one doesn't stay up.
 
@@ -416,7 +705,8 @@ unchanged. The repository's tests run the real relay against it when `HIVE_LITE_
 - **Fix rounds:** hive-lite never pushes to the contributor's fork. A fix round goes back to the
   author as a `fix-pr` task. If the author has been gone 15 minutes, hive-lite adopts the PR into
   its own `hive-lite/<issue>` branch, with `Co-authored-by` credit, and closes the original with
-  a pointer.
+  a pointer. When a review asks only for another PR title or description, the author gets that as
+  a `fix-pr` task too; with the author gone, it goes to the decider and the PR stays as it is.
 - **Trust:** the full hive's tiers. A newcomer becomes a contributor after 5 verified PRs;
   trusted and merger are an operator's call.
 
@@ -536,6 +826,9 @@ every agent (triage, review, planning), not only PR authors.
   `--internal` podman network with a dual-homed proxy.
 - **Idle watchdog** uses model traffic seen by the proxy (5 s poll), not
   stdout: `claude -p --output-format json` prints nothing until it finishes.
+  With `engine = "kube"` it counts from the start of the agent's container; a
+  pod that never gets there fails with its own reason (`waiting_for_node`,
+  `job_never_started`, `job_start_stalled`).
 - **Agents**: one table per agent and `[roles]` fallback lists, rather than
   `[agents.worker]`/`[agents.reviewer]`; a quota error cools an agent for 30 min.
   A usage limit is not the item's fault: the item waits for the agent to cool
@@ -548,7 +841,9 @@ every agent (triage, review, planning), not only PR authors.
   Python, headless LibreOffice and xvfb-run. Fedora rather than Debian because
   gtk-office-suite needs GTK 4.20+ and libadwaita 1.8+. It has no podman and
   no KVM; the worker prompt says so and asks for the part it can do, with CI
-  confirming the rest.
+  confirming the rest. The `Publish images` workflow builds the GHCR daemon
+  and runner images; see [`deploy/IMAGES.md`](deploy/IMAGES.md) for digest
+  handling.
 - **Build cache** (`[sandbox] cache_dir`): one host directory shared by every
   run, holding rustup toolchains, cargo crates and a target dir per repo, so a
   toolchain pin installs once and later builds are incremental. crux mounts it
@@ -568,7 +863,7 @@ container.
 ```
 GOWORK=off go test -race ./...                                  # fake forge, local git remote
 LITE_REAL_CLAUDE=1 CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudeThroughProxy
-LITE_REAL_PODMAN_IMAGE=localhost/hive-lite-runner:poc CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudePodman
+LITE_REAL_PODMAN_IMAGE=ghcr.io/tuna-os/hive-lite-runner:testing CLAUDE_CODE_OAUTH_TOKEN=... go test -run RealClaudePodman
 ```
 
 The suite asserts the exact list of forge writes on the happy path (one PR,

@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+prompt=$(cat)
+exec jcode --no-update "$@" run "$prompt"

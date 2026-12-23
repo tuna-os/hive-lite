@@ -483,7 +483,11 @@ func TestPSTableAndJSONFromConfig(t *testing.T) {
 	}
 
 	h2 := newHarness(t)
-	h2.rt.procs["zed"] = &crux.Process{Name: "zed", ID: "z", State: crux.StateRunning, Paused: true, ModelOverride: "m2", BackendOverride: "bob"}
+	h2.rt.procs["zed"] = &crux.Process{
+		Name: "zed", ID: "z", State: crux.StateRunning, Paused: true,
+		ModelOverride: "m2", BackendOverride: "bob",
+		SessionPeakRSSMB: 1536, SessionPeakCPUPercent: 72.5,
+	}
 	h2.rt.procs["nil"] = nil
 	if code := h2.run("--local", "ps", "--json"); code != ExitOK {
 		t.Fatalf("code %d, stderr %q", code, h2.stderr)
@@ -492,8 +496,16 @@ func TestPSTableAndJSONFromConfig(t *testing.T) {
 		t.Fatalf("expected the empty-runtime hint, got %q", h2.stderr)
 	}
 	js := h2.stdout.String()
-	if !strings.Contains(js, `"name": "zed"`) || !strings.Contains(js, `"backend": "bob"`) || !strings.Contains(js, `"model": "m2"`) || !strings.Contains(js, `"paused": true`) {
+	if !strings.Contains(js, `"name": "zed"`) || !strings.Contains(js, `"backend": "bob"`) || !strings.Contains(js, `"model": "m2"`) || !strings.Contains(js, `"paused": true`) ||
+		!strings.Contains(js, `"session_peak_rss_mb": 1536`) || !strings.Contains(js, `"session_peak_cpu_percent": 72.5`) {
 		t.Fatalf("json = %s", js)
+	}
+	h2.stdout.Reset()
+	if code := h2.run("--local", "ps"); code != ExitOK ||
+		!strings.Contains(h2.stdout.String(), "PEAK RSS") ||
+		!strings.Contains(h2.stdout.String(), "1536") ||
+		!strings.Contains(h2.stdout.String(), "72.5%") {
+		t.Fatalf("footprint table: code %d out %q", code, h2.stdout)
 	}
 
 	h3 := newHarness(t)

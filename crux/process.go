@@ -70,9 +70,12 @@ type Process struct {
 	StallNudges            int
 	StallRecoveries        int
 	// SessionRSSMB is the resident memory of the CLI process tree under the
-	// agent's tmux pane, in MiB, as of the last health tick (#14842). 0 when
-	// never sampled. SessionRecycles counts policy recycles since boot.
+	// agent's tmux pane, in MiB, as of the last health tick (#14842). The peak
+	// fields are high-water marks for the current CLI session; CPU percent is
+	// percent of one core. SessionRecycles counts policy recycles since boot.
 	SessionRSSMB              int
+	SessionPeakRSSMB          int
+	SessionPeakCPUPercent     float64
 	SessionRecycles           int
 	CIPollNudges              int
 	AwaitingCI                bool

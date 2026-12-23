@@ -1,8 +1,16 @@
 name: CI
-# PR and push checks run on the tuna-os cluster through Pipelines-as-Code
-# (.tekton/pull-request.yaml, check "Pipelines as Code CI / hive-lite-test").
-# This GitHub-hosted copy is a manual fallback for when the cluster is down.
+# PR and push checks run here, on GitHub-hosted runners (hybrid CI, James
+# 2026-12-21: fast gates on GitHub, heavy builds on the cluster). From
+# 2026-12-19 to 2026-12-21 they ran on the tuna-os cluster through
+# Pipelines-as-Code as "Pipelines as Code CI / hive-lite-test", where the
+# race suite queued behind image builds and reached its 25-minute timeout.
 on:
+  pull_request:
+  # The merge queue tests a PR on top of main and the PRs ahead of it: #261 and
+  # #263 each passed alone and broke the build together (2026-12-22).
+  merge_group:
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,12 +19,15 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
-    name: test
+    # main's required check.
+    name: hive-lite-test
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -31,3 +42,7 @@ jobs:
         run: go test -race -count=1 -timeout 25m ./...
       - name: hive-mcp tests (Python, stdlib only)
         run: python3 -m unittest discover -s tools/hive-mcp/tests
+      - name: speed script tests (Python, stdlib only)
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: deploy image tests (Python, stdlib only)
+        run: python3 -m unittest deploy.test_images

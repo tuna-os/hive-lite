@@ -197,8 +197,11 @@ func (p *Plumber) ownerBead() (*Bead, error) {
 }
 
 var (
-	clogRE  = regexp.MustCompile(`failed:|made no change|evidence does not check out|refused|escalated|needs a human|did not converge|watchdog|timeout|closed without merge|conflict`)
-	quietRE = regexp.MustCompile(`usage limit|cooling until`)
+	clogRE = regexp.MustCompile(`failed:|made no change|evidence does not check out|refused|escalated|needs a human|did not converge|watchdog|timeout|closed without merge|conflict`)
+	// "security scan": the digest feeds public issues, which must not tell that
+	// a repo has an undisclosed hole. Only the scan's own lines start so: a title
+	// in another line cannot hide it.
+	quietRE = regexp.MustCompile(`usage limit|cooling until|^\S+ \S+ (?:[\w.-]+/[\w.-]+: )?security scan\b`)
 	normRE  = regexp.MustCompile(`[0-9a-f]{7,40}|\d+`)
 )
 
@@ -254,6 +257,10 @@ func (p *Plumber) Digest(since time.Time) string {
 	stores := append([]string{filepath.Join(p.cfg.DataDir, "hive.db")}, p.cfg.Plumber.Stores...)
 	var stuck, parked []string
 	for _, path := range stores {
+		if _, err := os.Stat(path); err != nil {
+			log.Printf("plumber: a store is not readable, its items are not looked at: %v", err)
+			continue
+		}
 		db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(5000)")
 		if err != nil {
 			continue

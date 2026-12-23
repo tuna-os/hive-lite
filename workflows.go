@@ -324,6 +324,30 @@ func (r *Roles) WorkflowGate(ctx context.Context, repo string, pr *PRState) (tou
 	return touched, findings, nil
 }
 
+// workflowsAt reads the workflow files at sha, by file name.
+func (r *Roles) workflowsAt(ctx context.Context, repo, sha string) (map[string]string, error) {
+	mirror, err := r.git.mirror(ctx, repo)
+	if err != nil {
+		return nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
+	}
+	const dir = ".github/workflows/"
+	ls, err := r.git.run(ctx, mirror, "ls-tree", "-z", "--name-only", sha, "--", dir)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, p := range strings.Split(ls, "\x00") {
+		name := strings.TrimPrefix(p, dir)
+		if !workflowFileRE.MatchString(name) {
+			continue
+		}
+		if out[name], err = r.git.run(ctx, mirror, "show", sha+":"+p); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // wfFindingsBody is the review body of a refused workflow change.
 func wfFindingsBody(findings []string) string {
 	var s strings.Builder

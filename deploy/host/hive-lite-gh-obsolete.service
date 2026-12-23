@@ -1,0 +1,6 @@
+[Unit]
+Description=Cancel obsolete queued GitHub Actions runs (tuna-os)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/hive-lite/gh-obsolete-runs.sh
