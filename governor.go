@@ -28,12 +28,15 @@ type Governor struct {
 
 	triedLeft map[string]bool
 	covered   map[string]bool
+	movedAt   map[string]string
 
 	lastTick, tickTook time.Time
 	tickDur            time.Duration
 	load               map[string]string
 	tickErr            string
 }
+
+const movedHeadWait = 30 * time.Second
 
 type Job struct {
 	Bead    string    `json:"bead"`
@@ -42,9 +45,19 @@ type Job struct {
 	Started time.Time `json:"started"`
 }
 
+func (g *Governor) firstMoveAt(id, sha string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.movedAt[id] == sha {
+		return false
+	}
+	g.movedAt[id] = sha
+	return true
+}
+
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
-		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{},
+		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{}, movedAt: map[string]string{},
 		tune: newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
 	if g.tune != nil {
 		g.tuned = g.tune.limit
@@ -498,6 +511,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		} else if errors.Is(err, errQueued) && c.role == "worker" && c.pr != nil {
 			b.Stage, b.LastError, b.BackoffUntil = StMergeReady, queuedMark(c.pr.Head.SHA), 0
 			log.Printf("%s: PR #%d is in the merge queue: the %s round was not pushed", b.ID, c.pr.Number, c.kind())
+		} else if errors.Is(err, errHeadMoved) && c.role == "worker" && c.fb != nil && g.firstMoveAt(b.ID, c.pr.Head.SHA) {
+			b.LastError, b.BackoffUntil = err.Error(), time.Now().Add(movedHeadWait).Unix()
+			log.Printf("%s: PR #%d moved past %s during the %s round: it runs again on the new head", b.ID, c.pr.Number, short(c.pr.Head.SHA), c.kind())
 		} else if errors.Is(err, errLimit) {
 			b.LastError = err.Error()
 			names := g.cfg.Roles.Worker
