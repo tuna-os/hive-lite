@@ -334,3 +334,121 @@ func TestQuorumApprovalWithABlockerDoesNotCount(t *testing.T) {
 		})
 	}
 }
+
+// spentOnDirects drives a guarded PR through DIRECT rulings, each on a
+// quorum-approved head, until max_decisions is spent and the worker has
+// pushed the last direction's change.
+func spentOnDirects(t *testing.T) (*rig, *fakePR) {
+	t.Helper()
+	r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}) // the decider rules DIRECT
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	pr := openedPR(t, r)
+	spent := func() bool {
+		b := r.bead(t, 7)
+		return b.Decisions >= r.a.cfg.Governor.MaxDecisions && !b.DirectionPending
+	}
+	for i := 0; i < 30 && !spent(); i++ {
+		directTick(t, r)
+	}
+	if b := r.bead(t, 7); !spent() || b.Escalated || pr.Merged {
+		t.Fatalf("the rulings were not spent on DIRECTs: %+v", b)
+	}
+	return r, pr
+}
+
+// directTick is one tick, with green CI on whatever head it pushed.
+func directTick(t *testing.T, r *rig) {
+	t.Helper()
+	r.clearBackoff(t)
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+}
+
+func judgeRules(r *rig, decision string) {
+	env := maps.Clone(r.a.cfg.Agents["judge"].Env)
+	env["DECISION_JSON"] = strings.TrimPrefix(decision, "DECISION_JSON=")
+	r.a.cfg.Agents["judge"].Env = env
+}
+
+// #104 and #19 (2026-12-21) had green CI and an approving quorum, but went to
+// the owner because DIRECT rulings had used up max_decisions: the quorum's
+// approval of a head brings the one ruling that merges it.
+func TestQuorumApprovalGetsAMergeRulingPastTheBudget(t *testing.T) {
+	r, pr := spentOnDirects(t)
+	judgeRules(r, quorumMerge)
+	for i := 0; i < 8 && !pr.Merged; i++ {
+		directTick(t, r)
+		if b := r.bead(t, 7); b.Escalated {
+			t.Fatalf("a converged PR went to a person: %+v", b)
+		}
+	}
+	if !pr.Merged {
+		t.Fatalf("not merged: %+v", r.bead(t, 7))
+	}
+	if n := roleRuns(t, r, "decider"); n != r.a.cfg.Governor.MaxDecisions+1 {
+		t.Fatalf("%d decider runs, want the budget and one more", n)
+	}
+}
+
+// A DIRECT as the extra ruling is the last one: the head it leads to goes to
+// the owner, even with its quorum. A person's reset allows an extra again.
+func TestExtraQuorumRulingDirectEndsTheBudget(t *testing.T) {
+	r, pr := spentOnDirects(t)
+	for i := 0; i < 16 && !r.bead(t, 7).Escalated; i++ {
+		directTick(t, r)
+	}
+	b := r.bead(t, 7)
+	if !b.Escalated || pr.Merged || !strings.Contains(b.LastError, "no decider ruling is left") {
+		t.Fatalf("DIRECTs past the budget are not bounded: %+v", b)
+	}
+	ownerQueued(t, r, 7)
+	want := r.a.cfg.Governor.MaxDecisions + 1
+	if n := roleRuns(t, r, "decider"); n != want {
+		t.Fatalf("%d decider runs, want %d", n, want)
+	}
+
+	r.fk.mu.Lock()
+	r.fk.issues[7].Labels = []Label{{"hive/actionable"}} // the owner says go on
+	r.fk.mu.Unlock()
+	for i := 0; i < 40 && (i == 0 || !r.bead(t, 7).Escalated); i++ {
+		directTick(t, r)
+	}
+	if n := roleRuns(t, r, "decider"); n != 2*want {
+		t.Fatalf("%d decider runs after a person's reset, want %d", n, 2*want)
+	}
+}
+
+// The extra ruling is one per head, and only for a head whose CI is green.
+func TestExtraQuorumRulingIsOncePerGreenHead(t *testing.T) {
+	r, pr := spentOnDirects(t)
+	ctx, n := context.Background(), r.a.cfg.Governor.MaxDecisions
+	b, sha := r.bead(t, 7), pr.Head.SHA
+	for _, a := range []string{"rev-claude", "rev-gemini"} {
+		if err := r.a.store.AddApproval(b.ID, sha, a, "claude"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gs := gateState{hit: "README.md"}
+	ready := func(ci string) bool {
+		r.fk.mu.Lock()
+		r.fk.checks[sha] = ci
+		r.fk.mu.Unlock()
+		b.Stage, b.DecideWhy, b.Verdict, b.ReviewSHA = StMergeReady, "", "APPROVE", sha
+		return r.a.gov.quorumReady(ctx, b, &pr.PRState, gs)
+	}
+	if ready("pending") || b.DecideWhy != "" || b.Escalated || b.Decisions != n {
+		t.Fatalf("pending CI: want a wait, no ruling and no person: %+v", b)
+	}
+	if ready("success") || b.DecideWhy == "" || b.Escalated {
+		t.Fatalf("green CI: want a ruling: %+v", b)
+	}
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	b = r.bead(t, 7) // a restart does not forget it
+	b.Decisions = n  // the ruling is used
+	if ready("success") || b.DecideWhy != "" || !b.Escalated {
+		t.Fatalf("a second extra ruling at one head: %+v", b)
+	}
+	ownerQueued(t, r, 7)
+}

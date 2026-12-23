@@ -2377,7 +2377,7 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 
 // A database that lacks only the newest beads columns is rebuilt with them.
 func TestStoreMigratesNewestColumns(t *testing.T) {
-	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES", ",            -- the head whose stuck runs"} {
+	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES", ",            -- the head whose stuck runs", ",            -- the check that tells"} {
 		t.Run(last, func(t *testing.T) { migratesFrom(t, last) })
 	}
 }
@@ -2408,12 +2408,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds, b.StuckMark, b.DoneProbe = "x", "y", "z"
+	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling = "x", "y", "z", "w"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" {
-		t.Fatalf("review_needs, stuck_mark or done_probe not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" {
+		t.Fatalf("review_needs, stuck_mark, done_probe or extra_ruling not kept: %+v %v", b, err)
 	}
 }
 

@@ -1592,6 +1592,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if b.DecideWhy == triageDecision && d.Decision != "ESCALATE" {
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
+	if b.Decisions == 0 && b.ExtraRuling == extraDirected {
+		b.ExtraRuling = "" // the budget was reset since
+	}
 	b.Decisions++
 	rejectedBefore := b.LastError
 	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" && d.Decision != "RUN" && d.Decision != "WAIT_UNTIL" {
@@ -1852,6 +1855,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage, b.DirectionPending = StPROpen, true
+			if b.ExtraRuling == pr.Head.SHA && b.Decisions >= g.cfg.Governor.MaxDecisions {
+				b.ExtraRuling = extraDirected
+			}
 		}
 	}
 	return nil
@@ -2903,8 +2909,18 @@ func (g *Governor) quorumReady(ctx context.Context, b *Bead, pr *PRState, gs gat
 	if deciderMerged(g.store, b, pr.Head.SHA) {
 		return true
 	}
+	extra := false
+	if g.deciderOn() && b.Decisions >= g.cfg.Governor.MaxDecisions {
+		var wait bool
+		if extra, wait = g.extraRuling(ctx, b, pr); wait {
+			return false
+		}
+	}
 	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 		why := quorumWhy(pr, gs, n)
+		if extra {
+			why += ". The item's rulings were used up; this is one more, for this approved head only"
+		}
 		b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, why
 		return false
 	}
@@ -2914,6 +2930,33 @@ func (g *Governor) quorumReady(ctx context.Context, b *Bead, pr *PRState, gs gat
 	}
 	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("PR #%d changes %s and its review quorum approved it, but no decider ruling is left to merge it; the owner reviews and merges it", pr.Number, what), "", false)
 	return false
+}
+
+// extraDirected in Bead.ExtraRuling: the extra ruling was a DIRECT, so the
+// item gets no other until its budget is reset.
+const extraDirected = "directed"
+
+// extraRuling gives an item that used up max_decisions one ruling back for a
+// head its quorum approved and CI passed: the budget stops loops, and this PR
+// has converged (hive-lite#305). Each head gets one, and none follows an extra
+// ruling that was a DIRECT. The ruling is given back in b.Decisions, so what
+// uses a ruling, and what does not (RUN, WAIT_UNTIL), stays as for any other.
+// wait: CI has not settled, so the PR stages act on it before this is asked again.
+func (g *Governor) extraRuling(ctx context.Context, b *Bead, pr *PRState) (given, wait bool) {
+	if b.ExtraRuling == extraDirected || b.ExtraRuling == pr.Head.SHA {
+		return false, false
+	}
+	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+	if err != nil {
+		return false, true
+	}
+	if ci.State != "success" {
+		// a failure already acted on at this head has nothing left to wait for
+		return false, ci.State != "failure" || b.CIHandledSHA != pr.Head.SHA
+	}
+	b.ExtraRuling, b.Decisions = pr.Head.SHA, g.cfg.Governor.MaxDecisions-1
+	log.Printf("%s: rulings used up, but the quorum approved %s and CI is green: one more ruling", b.ID, short(pr.Head.SHA))
+	return true, false
 }
 
 // errGuarded: a MERGE ruling on a PR that only the owner may merge.
