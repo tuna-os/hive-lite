@@ -72,6 +72,9 @@ func reviewMarker(run string, n int, kind string) string {
 	return fmt.Sprintf("<!-- hive-lite:security-review run=%s finding=%d kind=%s -->", run, n, kind)
 }
 
+// filedMarkerRE is the first line of an issue that createIssue made.
+var filedMarkerRE = regexp.MustCompile(`^<!-- hive-lite:security-review run=[0-9A-Za-z._-]+ finding=[0-9]+ kind=(?:` + kindIssue + `|` + kindReference + `) -->\s*(?:\n|$)`)
+
 // reviewFP is the same key in the store's follow_ups table.
 func reviewFP(run string, n int, kind string) string {
 	return fmt.Sprintf("security-review:%s:%d:%s", run, n, kind)
@@ -166,8 +169,8 @@ func (f *Forge) fileFindings(ctx context.Context, rep *CommitReview, gate int, b
 		if only != nil && !slices.Contains(only, i+1) {
 			continue
 		}
-		filed := FiledFinding{Number: i + 1, Private: fd.Private || slices.Index(severityRank, fd.Severity) >= limit || fd.holdsSecret()}
-		fd = fd.withoutSecrets() // nothing below sees them
+		fd, secret := fd.withoutSecrets() // nothing below sees them
+		filed := FiledFinding{Number: i + 1, Private: fd.Private || slices.Index(severityRank, fd.Severity) >= limit || secret}
 		if filed.Private {
 			err = rf.private(ctx, fd, &filed)
 		} else {

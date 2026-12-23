@@ -319,8 +319,10 @@ hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
 - **Secrets:** a finding whose text seems to hold one (a known token format, a private key, a value
   given to a `password`, `token` or the like, a password in a URL, a long random string) goes to an
   advisory whatever its severity, with the secret masked as `[REDACTED]`. When in doubt it counts as
-  a secret. This is pattern matching: a secret that looks like an ordinary word, or that the agent
-  encoded, can pass. The saved report keeps the original text.
+  a secret. Escapes (HTML entities, backslashes, `\u005f`, `%5F`) are resolved first, and a known
+  token format is also found, and every part of it masked, when it is split over lines or fields; the
+  mask may then take some words after it too. This is pattern matching: a secret that looks like an
+  ordinary word, or that is encoded in another way, can pass. The saved report keeps the original text.
 - **At or above the bar,** it becomes a draft security advisory, plus a public issue that gives only
   the GHSA id and `Refs #<gate>`. hive-lite never publishes the advisory.
 - **App permission:** blocking findings need `repository_advisories: write` ("Repository security
@@ -522,7 +524,9 @@ Scans skip anything an open issue already names.
 
 **Security findings are left to a person.** Triage never judges an issue that a
 security review or scan filed, so it never becomes actionable by itself. To have
-the agents work one, put the actionable label on it.
+the agents work one, put the actionable label on it. hive-lite knows such an issue
+by its own record of filing it, or by the marker that starts it, which counts only
+in an issue written by hive-lite's own account.
 
 `hive-lite status` shows a 24-hour count of verdicts and filed findings, and
 every verdict kept per repo, a CLOSE split by category (a)-(e). It also counts

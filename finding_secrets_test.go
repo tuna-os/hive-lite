@@ -86,21 +86,104 @@ func TestSecurityScanKeepsSecretWeaknessesPrivate(t *testing.T) {
 	}
 }
 
-// Split over two fields, or hidden by an escape, a secret is still seen.
-func TestSecurityScanSeesAHiddenSecret(t *testing.T) {
-	for name, edit := range map[string]func(map[string]string){
-		"two fields": func(f map[string]string) { f["evidence"], f["verify"] = fakeGitHubToken[:9], fakeGitHubToken[9:] },
-		"two lines":  func(f map[string]string) { f["evidence"] = fakeGitHubToken[:9] + "\n" + fakeGitHubToken[9:] },
-		"backslash":  func(f map[string]string) { f["evidence"] = strings.Replace(fakeGitHubToken, "_", `\_`, 1) },
-		"entity":     func(f map[string]string) { f["evidence"] = strings.Replace(fakeGitHubToken, "_", "&#95;", 1) },
-	} {
+// hiddenSecrets: ways to escape or split a secret in a finding's texts, and
+// what must not get out, whatever escapes are resolved.
+func hiddenSecrets() map[string]struct {
+	texts map[string]string
+	parts []string
+} {
+	type hidden = struct {
+		texts map[string]string
+		parts []string
+	}
+	tok := fakeGitHubToken
+	head, tail := tok[:22], tok[22:]
+	enc := func(with string) string { return tok[:3] + with + tok[4:20] + with + tok[20:] }
+	encParts := []string{tok[4:20], tok[20:]}
+	one := func(text string, parts ...string) hidden { return hidden{map[string]string{"evidence": text}, parts} }
+	var entities strings.Builder
+	for _, r := range tok {
+		fmt.Fprintf(&entities, "&#%d;", r)
+	}
+	deep := "&" + strings.Repeat("#38;", 40) + "#95;"
+	return map[string]struct {
+		texts map[string]string
+		parts []string
+	}{
+		"backslash":            one("t "+enc(`\_`)+" end", encParts...),
+		"entity":               one("t "+enc("&#95;")+" end", encParts...),
+		"hex entity":           one("t "+enc("&#x5f;")+" end", encParts...),
+		"named entity":         one("t "+enc("&lowbar;")+" end", encParts...),
+		"entity twice":         one("t "+enc("&amp;#95;")+" end", encParts...),
+		"entity many times":    one("t "+enc(deep)+" end", encParts...),
+		"all entities":         one("t "+entities.String()+" end", tok, entities.String()[10:40]),
+		"backslash and entity": one("t "+enc(`&\#95;`)+" end", encParts...),
+		"unicode escape":       one("t "+enc(`\u005f`)+" end", encParts...),
+		"hex escape":           one("t "+enc(`\x5f`)+" end", encParts...),
+		"percent":              one("t "+enc("%5F")+" end", encParts...),
+		"invisible entity":     one("t "+head+"&#8203;"+tail+" end", head, tail),
+		"variation selector":   one("t "+head+"\ufe0f"+tail+" end", head, tail),
+		"two lines":            one("t "+head+"\n"+tail+" end", head, tail),
+		"escaped line break":   one("t "+head+`\n`+tail+" end", head, tail),
+		"joined strings":       one(`t "`+head+`" + "`+tail+`" end`, head, tail),
+		"split and escaped":    one("t "+strings.Replace(head, "_", "&#95;", 1)+"\n"+tail, head[4:], tail),
+		"aws key":              one("id "+fakeAWSKey[:9]+"\n"+fakeAWSKey[9:]+" is live", fakeAWSKey[:9], fakeAWSKey[9:]),
+		"escaped quote":        one(`password = "corr\"ect-horse"`, "corr", "ect-horse"),
+		"entity quotes":        one("password=&quot;correct-horse&quot;", "correct-horse"),
+		"cut quote":            one(`password = "correct horse`, "correct", "horse"),
+		"url password":         one("postgres://admin:sword&#47;fish@db/x", "sword", "fish"),
+		"two fields":           {map[string]string{"evidence": head, "verify": tail}, []string{head, tail}},
+		"two fields, escaped":  {map[string]string{"evidence": strings.Replace(head, "_", `\_`, 1), "verify": tail}, []string{head[4:], tail}},
+		"after a whole one":    one("it prints "+tok+" "+strings.Replace(head, "a1", "c3", 1)+"\n"+tail+" end", tok, strings.Replace(head, "a1", "c3", 1), tail),
+		"title and location":   {map[string]string{"title": "x " + head, "location": tail}, []string{head, tail}},
+		"three fields":         {map[string]string{"description": tok[:6], "evidence": tok[6:22], "verify": tail}, []string{tok[6:22], tail}},
+		"key over two fields":  {map[string]string{"evidence": "-----BEGIN RSA " + "PRIVATE KEY-----", "verify": fakePEMBody}, []string{fakePEMBody}},
+	}
+}
+
+// Escaped, or split over lines or fields, a secret is seen, and no part of it
+// is in the advisory: masking looks at the text as detection does.
+func TestSecurityScanMasksAHiddenSecret(t *testing.T) {
+	for name, c := range hiddenSecrets() {
 		t.Run(name, func(t *testing.T) {
 			f := scanFinding("med", vecMedium)
-			edit(f)
+			for k, v := range c.texts {
+				f[k] = v
+			}
 			s := newScanRig(t, f)
 			s.scan(t)
 			s.counts(t, 0, 1)
+			for _, part := range c.parts {
+				s.noSecret(t, part, s.log)
+			}
+			if d := fmt.Sprint(s.fk.advisories[0]); !strings.Contains(d, secretMask) || !strings.Contains(d, "-description") && c.texts["description"] == "" {
+				t.Errorf("advisory: %s", d)
+			}
 		})
+	}
+}
+
+// The same in review-file, over fields that only it has.
+func TestReviewFileMasksAHiddenSecret(t *testing.T) {
+	head, tail := fakeGitHubToken[:22], fakeGitHubToken[22:]
+	f := fileFinding("med", vecMedium)
+	f.EnforcementPoint, f.Location, f.TargetMilestone = strings.Replace(head, "_", "&#95;", 1), tail, fakeAWSKey[:8]+`\`+fakeAWSKey[8:]
+	r, rep := fileRig(t, f)
+	got, err := fileReview(r, rep, "high")
+	if err != nil || !got[0].Private || got[0].GHSA == "" {
+		t.Fatalf("%+v %v", got, err)
+	}
+	for _, part := range []string{head[4:], tail, fakeAWSKey[:8], fakeAWSKey[8:]} {
+		r.noSecret(t, part, got)
+	}
+}
+
+// A token that is whole does not take the words after it with it.
+func TestMaskingKeepsTheText(t *testing.T) {
+	fd := SecurityFinding{Title: "a \\d+ title", Evidence: "it prints " + fakeGitHubToken + " to the log", Verify: `run "make\tlog" &amp; look`}
+	got, found := fd.withoutSecrets()
+	if !found || got.Title != fd.Title || got.Evidence != "it prints "+secretMask+" to the log" || got.Verify != fd.Verify {
+		t.Errorf("%v %+v", found, got)
 	}
 }
 
@@ -141,6 +224,7 @@ func TestMaskSecretsLeavesCodeAlone(t *testing.T) {
 		"no check of the token: anyone can read it", "https://user:${PASSWORD}@host/x", "token: \"\"", "password: <your password>",
 		"uses: actions/checkout@" + strings.Repeat("3d3c42e5aa", 4), "sha256:" + strings.Repeat("0a1b2c3d", 8),
 		"src/components/Auth/LoginHandler2.go:14", "password = [REDACTED]", vecMedium, fileRunID,
+		`re := "^\\d+\\n\\x41"`, "a &amp;&amp; b &lt;div&gt; 100%25", "password=&quot;&quot;", "a ghost_writer\nand more", "https://x/?token=$TOKEN&amp;user=1",
 	} {
 		if got, found := maskSecrets(s); found || got != s {
 			t.Errorf("%q became %q", s, got)

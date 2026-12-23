@@ -13,22 +13,75 @@ import (
 	"time"
 )
 
+// triageRig is a rig with triage on, whose agent finds everything actionable.
+func triageRig(t *testing.T) *rig {
+	r := newRig(t, "auto-merge", "FAKE_TOKEN=gh-hive-lite[bot]", `TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"d","rationale":"r"}`)
+	r.a.cfg.Intake.Triage = true
+	return r
+}
+
 // Triage must not hand a security finding to the agents: a person decides
 // whether it is worked in public, by labelling it.
 func TestTriageLeavesSecurityFindingsToAPerson(t *testing.T) {
-	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"d","rationale":"r"}`)
-	r.a.cfg.Intake.Triage = true
+	r := triageRig(t)
+	self := User{"hive-lite[bot]"}
 	body := reviewMarker(fileRunID, 1, kindIssue) + "\ntext"
-	r.fk.issues[5] = &Issue{Number: 5, Title: "security-scan: x", Body: body, UpdatedAt: "t1"}
-	r.fk.issues[6] = &Issue{Number: 6, Title: "security-review: y", Body: body, UpdatedAt: "t1", Labels: []Label{{"stage/040-covered-by-pr"}}}
-	r.fk.issues[7] = &Issue{Number: 7, Title: "security-review: z", Body: body, UpdatedAt: "t1", Labels: []Label{{"stage/020-other"}}}
-	for range 3 {
+	r.fk.issues[5] = &Issue{Number: 5, Title: "security-scan: x", Body: body, User: self, UpdatedAt: "t1"}
+	r.fk.issues[6] = &Issue{Number: 6, Title: "security-review: y", Body: body, User: self, UpdatedAt: "t1", Labels: []Label{{"stage/040-covered-by-pr"}}}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "security-review: z", Body: body, User: self, UpdatedAt: "t1", Labels: []Label{{"stage/020-other"}}}
+	// filed by this host, and the marker was edited out since
+	r.fk.issues[8] = &Issue{Number: 8, Title: "security-scan: w", Body: "text", User: self, UpdatedAt: "t1"}
+	r.a.store.SetFollowUp("O/R", reviewFP(fileRunID, 2, kindIssue), 8, "o/r", 0)
+	for range 4 {
 		r.intake(t)
 	}
-	for n := 5; n <= 7; n++ {
+	for n := 5; n <= 8; n++ {
 		if hasLabel(r.fk.issues[n].Labels, "stage/010-actionable") || len(r.fk.comments[n]) != 0 {
 			t.Errorf("triage took #%d: %v %v", n, r.fk.issues[n].Labels, r.fk.comments[n])
 		}
+	}
+}
+
+// Anyone can write the marker into an issue. Only hive-lite's own issue, that
+// starts with a whole one, is a finding; the others are triaged as any issue.
+func TestTriageIgnoresASpoofedSecurityMarker(t *testing.T) {
+	marker, self := reviewMarker(fileRunID, 1, kindIssue), User{"hive-lite[bot]"}
+	for name, is := range map[string]Issue{
+		"a person's":         {Body: marker + "\ntext", User: User{"drive-by"}},
+		"another bot's":      {Body: marker + "\ntext", User: User{"other[bot]"}},
+		"no author":          {Body: marker + "\ntext"},
+		"quoted by hive":     {Body: "an issue says:\n" + marker, User: self},
+		"prefix only":        {Body: "<!-- hive-lite:security-review x -->\ntext", User: self},
+		"an advisory's mark": {Body: reviewMarker(fileRunID, 1, kindAdvisory) + "\ntext", User: self},
+	} {
+		for path, labels := range map[string][]Label{"new": nil, "backlog": {{"stage/020-other"}}} {
+			t.Run(name+", "+path, func(t *testing.T) {
+				r := triageRig(t)
+				is.Number, is.Title, is.UpdatedAt, is.Labels = 5, "add a parser", "t1", labels
+				r.fk.issues[5] = &is
+				// the row of an advisory holds the gate's number, not an issue filed
+				r.a.store.SetFollowUp("o/r", reviewFP(fileRunID, 1, kindAdvisory), 5, "o/r", 5)
+				r.a.store.SetFollowUp("o/r", reviewFP(fileRunID, 1, kindIntent), 5, "o/r", 5)
+				r.a.store.SetFollowUp("o/other", reviewFP(fileRunID, 1, kindIssue), 5, "o/other", 0)
+				for range 3 {
+					r.intake(t)
+				}
+				if !hasLabel(r.fk.issues[5].Labels, "stage/010-actionable") {
+					t.Errorf("not triaged: %+v", r.fk.issues[5])
+				}
+			})
+		}
+	}
+}
+
+// While hive-lite cannot tell its own login, an issue with a marker waits.
+func TestTriageWaitsWhenItCannotTellItsLogin(t *testing.T) {
+	r := triageRig(t)
+	t.Setenv("FAKE_TOKEN", "t0k")
+	r.fk.issues[5] = &Issue{Number: 5, Title: "x", Body: reviewMarker(fileRunID, 1, kindIssue), User: User{"hive-lite[bot]"}, UpdatedAt: "t1"}
+	r.intake(t)
+	if len(r.fk.issues[5].Labels) != 0 || len(r.fk.comments[5]) != 0 {
+		t.Errorf("triaged: %+v", r.fk.issues[5])
 	}
 }
 
@@ -37,10 +90,12 @@ func TestPlumberDigestSkipsSecurityScans(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	path := filepath.Join(t.TempDir(), "log")
 	now := time.Now().UTC().Format("2006/01/02 15:04:05")
-	os.WriteFile(path, []byte(now+" o/r: security scan: finding 1 is not filed: timeout\n"+now+" o/r: scan failed: other\n"), 0o600)
+	os.WriteFile(path, []byte(now+" o/r: security scan: finding 1 is not filed: timeout\n"+now+" o/r: scan failed: other\n"+
+		now+" security scan: failed: every repo\n"+now+" o/r#7: worker failed: the title says security scan: x\n"), 0o600)
 	r.a.cfg.Plumber.Logs = []string{path}
 	d := (&Plumber{cfg: r.a.cfg, store: r.a.store}).Digest(time.Now().Add(-time.Hour))
-	if strings.Contains(d, "security scan") || !strings.Contains(d, "scan failed: other") {
+	if strings.Contains(d, "not filed") || strings.Contains(d, "every repo") || !strings.Contains(d, "scan failed: other") ||
+		!strings.Contains(d, "the title says") { // a title cannot hide a clog
 		t.Errorf("digest:\n%s", d)
 	}
 }
@@ -221,11 +276,13 @@ func TestSecurityScanMakesNoSecondAdvisory(t *testing.T) {
 // give it away.
 func TestSecurityScanKeepsATellingFindingPrivate(t *testing.T) {
 	byFile, byTitle, bare := scanFinding("one", vecMedium), scanFinding("two", vecMedium), scanFinding("three", vecMedium)
+	escaped := scanFinding("four", vecMedium)
+	escaped["verify"] = `look at hole\/src&#46;rs`
 	byFile["evidence"] = "see also HOLE/src.rs, line 1"
 	byTitle["description"] = "as bad as hole-title"
-	s := newScanRig(t, byFile, byTitle, bare, scanFinding("hole", vecCritical))
+	s := newScanRig(t, byFile, byTitle, escaped, bare, scanFinding("hole", vecCritical))
 	s.scan(t)
-	s.counts(t, 1, 3)
+	s.counts(t, 1, 4)
 	if is := s.filedIssues()[0]; is.Title != "security-scan: three-title" {
 		t.Errorf("issue: %+v", is)
 	}

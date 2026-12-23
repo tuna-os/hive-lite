@@ -405,9 +405,9 @@ func parseSecurityScan(answer json.RawMessage, bar string) (*CommitReview, []str
 	}
 	for i := range all {
 		f := &all[i]
-		text := strings.ToLower(strings.Join([]string{f.Title, f.Location, f.Description, f.Evidence, f.Verify}, "\n"))
+		text := strings.Join([]string{f.Title, f.Location, f.Description, f.Evidence, f.Verify}, "\n")
 		f.Private = f.Private || slices.ContainsFunc(blocking, func(b SecurityFinding) bool {
-			return strings.Contains(text, strings.ToLower(locationPath(b.Location))) || strings.Contains(text, strings.ToLower(strings.TrimSpace(b.Title)))
+			return names(text, locationPath(b.Location)) || names(text, strings.TrimSpace(b.Title))
 		})
 	}
 	slices.SortStableFunc(all, func(a, b scored) int {

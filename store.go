@@ -763,6 +763,15 @@ func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue
 	return err
 }
 
+// SecurityIssue: hive-lite filed the issue for a finding of a security review
+// or scan. The rows of an advisory hold no number of an issue it filed.
+func (s *Store) SecurityIssue(repo string, issue int) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM follow_ups WHERE repo = ? AND issue = ? AND (fp LIKE 'security-review:%:'||? OR fp LIKE 'security-review:%:'||?)`,
+		strings.ToLower(repo), issue, kindIssue, kindReference).Scan(&n)
+	return n > 0, err
+}
+
 // CommentMark is hive-lite's own marked comment on an item: the living status
 // comment or the current escalation. Edits do not notify subscribers; a new
 // comment notifies every one of them (tunaOS#4154 got nine in ten hours).

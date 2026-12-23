@@ -1,6 +1,7 @@
 package logscrub
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -82,6 +83,31 @@ func TestHeuristicShapesStillScrubbed(t *testing.T) {
 		}
 		if got := ScrubString(sample); !strings.Contains(got, redacted) {
 			t.Fatalf("ScrubString(%q) = %q, want %s", sample, got, redacted)
+		}
+	}
+}
+
+// Cutting the spans out must leave what ScrubString leaves.
+func TestSecretSpansMatchesScrubString(t *testing.T) {
+	key := "s" + "k-test-key-123"
+	for text, exact := range map[string]int{
+		"plain text": 0,
+		"a " + fakeSlackBotToken + " b " + fakeSlackBotToken: 2,
+		"use " + key + " here":                               0, // heuristic
+		"example xox" + "b-abcdefghijklmnop":                 0, // skipped
+		"id AK" + "IAIOSFODNN7EXAMPLE and " + key + ".":      1,
+	} {
+		got, last := "", 0
+		spans := SecretSpans(text, false)
+		slices.SortFunc(spans, func(a, b [2]int) int { return a[0] - b[0] })
+		for _, sp := range spans {
+			got, last = got+text[last:sp[0]]+redacted, sp[1]
+		}
+		if got += text[last:]; got != ScrubString(text) {
+			t.Errorf("%q: spans give %q, ScrubString %q", text, got, ScrubString(text))
+		}
+		if n := len(SecretSpans(text, true)); n != exact {
+			t.Errorf("%q: %d exact spans, want %d", text, n, exact)
 		}
 	}
 }
