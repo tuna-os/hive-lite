@@ -376,6 +376,58 @@ func TestOwnerStepWithdrawnOnTheSameHead(t *testing.T) {
 	}
 }
 
+// Another agent may review the same head again, after a failed security review
+// for one. Its empty step does not lift the hold of the agent before it, in
+// either review; only that agent's own does.
+func TestOwnerStepOfAnotherReviewerOnTheSameHead(t *testing.T) {
+	const rotate = "Rotate the signing key."
+	const none = `{"step":""}`
+	r := signRig(t, "", "")
+	r.a.cfg.Governor.MaxParallel = 1
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr, b := &r.fk.onlyPR().PRState, r.bead(t, 7)
+	// review has one agent for each review; a step of "" makes its agent fail
+	review := func(reviewer, step, security, securityStep string) error {
+		t.Helper()
+		for name, st := range map[string]string{reviewer: step, security: securityStep} {
+			a := *r.a.cfg.Agents["fake"]
+			a.Name, a.Cmd = name, []string{"false"}
+			if st != "" {
+				a.Cmd = []string{"sh", "-c", `cat >/dev/null; echo "$ANSWER"`}
+				a.Env = map[string]string{"ANSWER": `{"verdict":"APPROVE","summary":"fine","owner_step":` + st + `}`}
+			}
+			r.a.cfg.Agents[name] = &a
+		}
+		r.a.cfg.Roles.Reviewer, r.a.cfg.Roles.Decider = []string{reviewer}, []string{security}
+		return r.a.roles.Review(t.Context(), b, r.fk.issues[7], pr)
+	}
+	holds := func(when, want string) {
+		t.Helper()
+		if got := b.openSteps(declaredStep.holds); got != want {
+			t.Fatalf("%s: holding steps = %q, want %q: %s", when, got, want, b.OwnerSteps)
+		}
+	}
+
+	if err := review("A", `{"step":"`+moveSecret+`","main_works_without":false}`, "sec1", ""); err == nil {
+		t.Fatal("the security review did not fail")
+	}
+	holds("A reported", moveSecret)
+	for _, c := range []struct{ when, reviewer, security, securityStep, want string }{
+		{"B reported none", "B", "sec1", none, moveSecret},
+		{"A withdrew its own", "A", "sec1", none, ""},
+		{"sec1 reported", "A", "sec1", `{"step":"` + rotate + `","main_works_without":false}`, rotate},
+		{"sec2 reported none", "A", "sec2", none, rotate},
+		{"sec1 as the reviewer reported none", "sec1", "sec2", none, rotate},
+		{"sec1 withdrew its own", "A", "sec1", none, ""},
+	} {
+		if err := review(c.reviewer, none, c.security, c.securityStep); err != nil {
+			t.Fatalf("%s: %v", c.when, err)
+		}
+		holds(c.when, c.want)
+	}
+}
+
 // A worker that finds nothing to change still reports, for the head it saw.
 func TestOwnerStepFromAWorkerThatChangedNothing(t *testing.T) {
 	r := signRig(t, breaksMain, "")

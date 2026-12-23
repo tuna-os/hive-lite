@@ -62,8 +62,9 @@ const (
 	byWorker   = "worker"
 	byReviewer = "reviewer"
 
-	// securityVoice is the workflow security review's. A quorum's reviews have
-	// one each; the worker and a review of its own have none.
+	// securityVoice, with ":" and the agent's name, is a workflow security
+	// reviewer's voice; any other reviewer's is made from its agent's name.
+	// Only the worker has none.
 	securityVoice = "security"
 )
 

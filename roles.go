@@ -1548,7 +1548,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
-		r.reportStep(ctx, b, byReviewer, "", pr, v.OwnerStep)
+		r.reportStep(ctx, b, byReviewer, name, pr, v.OwnerStep)
 		needs := v.settle(pr)
 		body := formatVerdict(v, name)
 		if touched && v.Verdict == "APPROVE" {
@@ -1558,7 +1558,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			if err != nil {
 				return err
 			}
-			r.reportStep(ctx, b, byReviewer, securityVoice, pr, sv.OwnerStep)
+			r.reportStep(ctx, b, byReviewer, securityVoice+":"+sname, pr, sv.OwnerStep)
 			needs = sv.settle(pr) // may change sv.Verdict
 			v.Verdict = sv.Verdict
 			body += "\n\n---\n" + strings.Replace(formatVerdict(*sv, sname), "hive-lite review", "hive-lite workflow security review", 1)
