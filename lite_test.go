@@ -2334,7 +2334,7 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 
 // A database that lacks only the newest beads columns is rebuilt with them.
 func TestStoreMigratesNewestColumns(t *testing.T) {
-	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES"} {
+	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES", ",            -- the head whose stuck"} {
 		t.Run(last, func(t *testing.T) { migratesFrom(t, last) })
 	}
 }

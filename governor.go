@@ -172,6 +172,7 @@ func (g *Governor) Tick(ctx context.Context) {
 		g.mu.Unlock()
 	}
 	g.mergeGate(ctx)
+	g.fileOwnerSteps(ctx)
 	g.mu.Lock()
 	g.lastTick, g.tickDur = start, time.Since(start)
 	g.tickErr = ""
@@ -449,6 +450,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			b.Stage, b.WaitUntil, b.WaitThen, b.ConflictRounds = StMerged, 0, "", 0
 		} else if p.State == "closed" || p.Head.SHA == "" {
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
+			b.OwnerSteps = ""
 		}
 		_ = g.store.Save(b)
 	}
@@ -529,13 +531,19 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
 			b.DirectedNoChangeSHA = "" // the answer may be to try again
 			g.store.ForgetConflicts(b.ID)
-			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
+			b.moveSteps(stepAsked, stepAnswered)
+			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); %srule on that answer:\n%s", c.User.Login, c.ID, b.answeredStepNote(), trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			if g.deciderOn() {
 				return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 			}
 			needsHuman = false
+			if pr != nil && b.answeredStepNote() != "" {
+				// nobody else reads the answer: the request said that it merges the PR
+				b.moveSteps(stepAnswered, stepSettled)
+				b.Stage, b.DecideWhy, b.LastError = StPROpen, "", ""
+			}
 		} else if strings.HasPrefix(b.DecideWhy, unansweredWhy) && g.deciderOn() {
 			// The retry below did not get its ruling yet (a usage limit, a restart).
 			if time.Now().Unix() < b.BackoffUntil {
@@ -632,7 +640,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
 		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0, 0
-		b.MergedOpenRounds = 0 // a person said go on: a multi-part issue gets its phases again
+		b.MergedOpenRounds = 0     // a person said go on: a multi-part issue gets its phases again
+		b.moveSteps(stepAsked, "") // anyone may take a label off: it does not answer for the owner
 		g.store.ForgetConflicts(b.ID)
 		b.Direction, b.DirectionPending = "", false
 		if assigned(is, g.cfg.Governor.Maintainer) {
@@ -650,6 +659,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		log.Printf("%s: reopened: starting again", b.ID)
 		totalRuns := b.RunsTotal
 		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns}
+	}
+	if b.Stage == StMerged && b.OwnerSteps != "" {
+		return candidate{}, false // fileOwnerSteps files them first
 	}
 	if b.Stage == StMerged && !needsHuman && b.PR != 0 {
 		// The PR merged but the issue is still open (a partial PR, or one
@@ -704,7 +716,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		if b.Stage != StActionable && b.Stage != StClaimed {
 			b.Stage = StActionable // PR gone (closed/deleted branch): start over
-			b.PR, b.HeadSHA = 0, ""
+			b.PR, b.HeadSHA, b.OwnerSteps = 0, "", ""
 		}
 		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
 		// "No change" normally needs a ruling, but a PR-description-shaped
@@ -1575,6 +1587,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
 	b.Decisions++
+	switch d.Decision { // the decider has read the owner's answer about his step
+	case "MERGE":
+		b.moveSteps(stepAnswered, stepSettled)
+	case "ESCALATE":
+		b.moveSteps(stepAnswered, stepAsked)
+	case "DIRECT":
+		b.moveSteps(stepAnswered, "")
+	}
 	rejectedBefore := b.LastError
 	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" && d.Decision != "RUN" && d.Decision != "WAIT_UNTIL" {
 		// (RUN and WAIT_UNTIL give their ruling back below)
@@ -1679,6 +1699,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				b.Stage = StPROpen // the merge gate merges it once CI is green
 				return nil
 			}
+			if g.holdForOwner(ctx, b) {
+				return nil
+			}
 			if g.store.Paused("merge") {
 				b.Stage, b.LastError = StMergeReady, "merges are paused"
 				return nil
@@ -1715,6 +1738,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		unpark()
 		if ci.State == "pending" {
 			b.Stage = StPROpen // the merge gate merges it once CI is green
+			return nil
+		}
+		if g.holdForOwner(ctx, b) {
 			return nil
 		}
 		if g.store.Paused("merge") {
@@ -1885,6 +1911,14 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		label = g.cfg.Labels.Operator
 	}
 	body := fmt.Sprintf("🐝 hive-lite needs a human here: %s\n\nRemove the `%s` label to let it try again.", why, label)
+	act := fmt.Sprintf("**comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", label)
+	if strings.HasPrefix(why, ownerStepWhy) {
+		act = fmt.Sprintf("**comment when it is done**, or say what you want instead. Taking the `%s` label off does not answer it.", label)
+		if !g.deciderOn() {
+			act = fmt.Sprintf("**comment when it is done**: any comment of yours merges the PR. Taking the `%s` label off does not answer it.", label)
+		}
+		body = fmt.Sprintf("🐝 hive-lite needs a human here: %s\n\nTo go on, %s", why, act)
+	}
 	if who == whoOperator {
 		body = fmt.Sprintf("🐝 hive-lite needs an operator here: %s\n\nAny maintainer with write access can do this; it is not the owner's call.", why)
 		if g.cfg.mode() != "advisory" {
@@ -1899,7 +1933,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		if board != "" {
 			body += " ([" + g.cfg.Governor.QueueProject + "](" + board + "))"
 		}
-		body += fmt.Sprintf(". No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", label)
+		body += ". No agent touches it until you act: " + act
 	}
 	if extra != "" {
 		body += extra
@@ -2178,11 +2212,15 @@ func (g *Governor) fileFollowUps(ctx context.Context, b *Bead, d *Decision) ([]f
 			continue
 		}
 
-		body := fmt.Sprintf("%s\n\n---\n🐝 Follow-up from %s#%d (filed by hive-lite decider `%s`).\n"+followUpMarker,
-			strings.TrimSpace(f.Body), b.Repo, b.Issue, d.Agent, fp)
-		var labels []string
+		by := "hive-lite"
+		if d.Agent != "" {
+			by += " decider `" + d.Agent + "`"
+		}
+		body := fmt.Sprintf("%s\n\n---\n🐝 Follow-up from %s#%d (filed by %s).\n"+followUpMarker,
+			strings.TrimSpace(f.Body), b.Repo, b.Issue, by, fp)
+		labels := slices.Clone(f.labels)
 		if f.Actionable && g.cfg.Intake.Actionable != "" {
-			labels = []string{g.cfg.Intake.Actionable}
+			labels = append(labels, g.cfg.Intake.Actionable)
 		}
 		n, err := g.forge.CreateIssue(ctx, d.RunID, targetRepo, title, body, labels)
 		var he *HTTPError
@@ -2580,6 +2618,10 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if queued(b, p.Head.SHA) {
 				continue // in the merge queue at this head: GitHub merges it
+			}
+			if g.holdForOwner(ctx, b) {
+				_ = g.store.Save(b)
+				continue
 			}
 			if g.store.Paused("merge") {
 				continue // a person paused merges: approved PRs wait here

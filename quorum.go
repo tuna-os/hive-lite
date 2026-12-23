@@ -232,6 +232,7 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
+		b.declareStep(byReviewer, sha, v.OwnerStep)
 		needs := v.settle(pr)
 		body := formatVerdict(v, name)
 		log.Printf("%s: quorum reviewer %s (%s): %s", b.ID, name, fam, v.Verdict)

@@ -551,6 +551,18 @@ moves an item (DIRECT, MERGE, RUN, WAIT_UNTIL, CLOSE_ISSUE) takes either label o
 put it there. An agent's comment posted from the owner's account (the board's "Deliberated on
 James's behalf ...") is never his answer.
 
+## Owner steps a PR declares
+
+A PR can be right and still need a step only the owner can do, such as moving a secret into the
+environment a workflow now reads. The worker, the reviewers and the workflow security review report it
+as data: `"owner_step": {"step": "...", "main_works_without": true | false}` (`owner_step.go`).
+- **The default branch does not work without it** (or the answer does not say): the PR is finished and
+  reviewed, and then waits. The owner is asked once, with the PR ready. His comment goes to the decider,
+  whose MERGE then merges it. An agent's comment and a label taken off do not count as his answer, and a
+  decider's MERGE before his answer asks him first. Without a decider, his next comment merges the PR.
+- **It works without it:** the PR merges as usual, and hive-lite files the step once, as an issue of its
+  own with the needs-human label. A step still open when a person merges the PR is filed too.
+
 ## Workflow edits and their safety check
 
 By default agents may not change `.github/workflows/`, so CI work goes to a person. With `governor.allow_workflows = true`, agents may change workflows and composite actions (James, 2026-12-18). Every PR that touches `.github/workflows/` or `.github/actions/` then passes two extra checks on its exact head SHA, besides the normal review (`workflows.go`).

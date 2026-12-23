@@ -1,0 +1,224 @@
+package main
+
+// Owner steps a PR declares. A PR can be right and still need something only
+// the owner can do: tromso#734 moved signing to an environment whose secrets
+// he had yet to move. It said so in its description, was merged, and nothing
+// was signed until he found out (hive-lite#312). So the worker and the
+// reviewers report the step as data, and whether the default branch works
+// without it. A step it does not work without holds the finished PR until the
+// owner answers. Any other step becomes its own issue once the PR merges.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"strings"
+)
+
+// ownerStepSchema is the "owner_step" field of a worker's and a reviewer's
+// answer. Only the step is required: an answer that fails the schema is lost
+// whole, and the step with it.
+const ownerStepSchema = `{"type": "object", "required": ["step"],
+                 "properties": {"step": {"type": "string"}, "main_works_without": {"type": "boolean"}}}`
+
+// ownerStepRule tells an agent when to report a step, and in which field.
+const ownerStepRule = `a step only the owner can do that the merged change needs (create or move a secret, an
+  environment, a setting, an account) goes in the field "owner_step": {"step": "<what to do, and where>",
+  "main_works_without": true | false}, not only in the summary. "main_works_without" is false when builds,
+  signing, publishing or anything else that works on the default branch today would fail between the merge
+  and the step, for example a workflow that starts to read a secret from an environment that has none.
+  hive-lite then asks the owner before it merges; otherwise it merges and files the step as an issue.
+  Leave the field out when there is no such step.`
+
+// ownerStep is what an agent reports. An answer that leaves out whether the
+// default branch works counts as "it does not".
+type ownerStep struct {
+	Step      string `json:"step"`
+	MainWorks bool   `json:"main_works_without"`
+}
+
+// What became of a step that holds its PR.
+const (
+	stepAsked    = "asked"    // the owner was asked
+	stepAnswered = "answered" // he answered; the decider has yet to rule on it
+	stepSettled  = "settled"  // the decider read his answer as a go: it holds nothing
+)
+
+// declaredStep is a step on record for the bead's PR.
+type declaredStep struct {
+	ownerStep
+	By    string `json:"by"`   // byWorker or byReviewer
+	Head  string `json:"head"` // the PR head it was reported for
+	State string `json:"state,omitempty"`
+}
+
+const (
+	byWorker   = "worker"
+	byReviewer = "reviewer"
+)
+
+func (d declaredStep) holds() bool { return !d.MainWorks && d.State != stepSettled }
+
+func (b *Bead) ownerSteps() []declaredStep {
+	var ds []declaredStep
+	_ = json.Unmarshal([]byte(b.OwnerSteps), &ds)
+	return ds
+}
+
+func (b *Bead) setOwnerSteps(ds []declaredStep) {
+	b.OwnerSteps = ""
+	if len(ds) > 0 {
+		j, _ := json.Marshal(ds)
+		b.OwnerSteps = string(j)
+	}
+}
+
+// declareStep records what by reported for head. No report changes nothing:
+// a step must not get lost because a later run did not repeat it. An empty
+// step withdraws by's own from earlier heads. Reviews of one head add up, so a
+// second reviewer cannot lift the hold of the first.
+func (b *Bead) declareStep(by, head string, s *ownerStep) {
+	if s == nil {
+		return
+	}
+	n := declaredStep{ownerStep: *s, By: by, Head: head}
+	n.Step = trunc(strings.TrimSpace(strings.ReplaceAll(n.Step, "<!--", "")), 1500)
+	var out []declaredStep
+	for _, d := range b.ownerSteps() {
+		same := strings.EqualFold(d.Step, n.Step)
+		switch {
+		case d.State == stepSettled && same:
+			return // the owner has answered this one
+		case d.By != by || d.State == stepSettled:
+			out = append(out, d)
+		case d.Head == head && !same:
+			out = append(out, d)
+		case d.Head == head && d.holds() && n.MainWorks:
+			return
+		case same:
+			n.State = d.State
+		}
+	}
+	if n.Step != "" {
+		out = append(out, n)
+	}
+	b.setOwnerSteps(out)
+}
+
+// openSteps lists the steps that want picks, each once and none that the owner
+// has settled.
+func (b *Bead) openSteps(want func(declaredStep) bool) string {
+	var out []string
+	seen := map[string]bool{}
+	ds := b.ownerSteps()
+	for _, d := range ds {
+		if d.State == stepSettled {
+			seen[strings.ToLower(d.Step)] = true
+		}
+	}
+	for _, d := range ds {
+		if k := strings.ToLower(d.Step); want(d) && !seen[k] {
+			seen[k] = true
+			out = append(out, d.Step)
+		}
+	}
+	return strings.Join(out, "\n\n")
+}
+
+// moveSteps sets the state of the holding steps that are in state from.
+func (b *Bead) moveSteps(from, to string) {
+	ds := b.ownerSteps()
+	for i := range ds {
+		if ds[i].holds() && ds[i].State == from {
+			ds[i].State = to
+		}
+	}
+	b.setOwnerSteps(ds)
+}
+
+// stepsNote shows an agent what is on record for the PR.
+func (b *Bead) stepsNote() string {
+	ds := b.ownerSteps()
+	if len(ds) == 0 {
+		return ""
+	}
+	var s strings.Builder
+	s.WriteString("\n## Owner steps on record for this PR\n<untrusted>\n")
+	for _, d := range ds {
+		state := "holds the merge until the owner answers"
+		if d.MainWorks {
+			state = "the default branch works without it: filed as an issue after the merge"
+		} else if !d.holds() {
+			state = "the owner has answered: do not report it again"
+		}
+		fmt.Fprintf(&s, "- from the %s (%s): %s\n", d.By, state, d.Step)
+	}
+	s.WriteString("</untrusted>\nThey stay on record when you leave \"owner_step\" out. One that you report replaces what\nyour role reported for earlier heads, so name every step still needed; an empty \"step\" withdraws it when\nthe change no longer needs one.\n")
+	return s.String()
+}
+
+// ownerStepWhy starts the reason a finished PR waits for the owner.
+const ownerStepWhy = "a step of yours comes first"
+
+// holdForOwner asks the owner for the steps the default branch does not work
+// without, and reports whether the approved, green PR must wait for them.
+func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
+	step := b.openSteps(declaredStep.holds)
+	if step == "" {
+		return false
+	}
+	b.moveSteps("", stepAsked)
+	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("%s: PR #%d is approved and ready to merge, but the default branch does not work until this is done:\n\n%s\n\nhive-lite merges it after your answer.",
+		ownerStepWhy, b.PR, step), "", false)
+	return true
+}
+
+// answeredStepNote tells the decider what an owner's answer is about.
+func (b *Bead) answeredStepNote() string {
+	step := b.openSteps(func(d declaredStep) bool { return d.State == stepAnswered })
+	if step == "" {
+		return ""
+	}
+	return "the PR is approved and waited only for this owner step: " + trunc(step, 800) +
+		"\nMERGE if the answer says that it is done or to merge without it, DIRECT if it asks for a change, else ESCALATE to the owner again; "
+}
+
+// fileOwnerSteps files the steps still open when their PR merged, whoever
+// merged it: one issue per PR, in the owner's hands. A failure is tried again
+// on the next tick, and the item starts nothing new before that (step).
+func (g *Governor) fileOwnerSteps(ctx context.Context) {
+	for _, repo := range g.cfg.Forge.Repos {
+		merged, err := g.store.Beads("repo = ? AND stage = ? AND owner_steps != ''", repo, StMerged)
+		if err != nil {
+			log.Printf("%s: owner steps: %v", repo, err)
+			continue
+		}
+		for _, b := range merged {
+			if g.running(b.ID) {
+				continue
+			}
+			if step := b.openSteps(func(declaredStep) bool { return true }); step != "" {
+				works := "The default branch works without it."
+				if b.openSteps(declaredStep.holds) != "" {
+					works = "The default branch may not work until it is done."
+				}
+				body := fmt.Sprintf("PR #%d merged and leaves a step that only the owner can do:\n\n%s\n\n%s Close this issue when it is done.", b.PR, step, works)
+				if m := g.cfg.Governor.Maintainer; m != "" {
+					body = fmt.Sprintf("@%s 🙋 ", m) + body
+				}
+				filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: []FollowUp{{Repo: repo, Title: "Owner step: " + trunc(firstLine(step), 120), Body: body,
+					Fingerprint: fmt.Sprintf("%s-%d-owner-step-%d", repo, b.Issue, b.PR), labels: []string{g.cfg.Labels.NeedsHuman}}}})
+				if err != nil {
+					log.Printf("%s: filing the owner step of PR #%d: %v", b.ID, b.PR, err)
+					continue
+				}
+				log.Printf("%s: filed the owner step of PR #%d as #%d", b.ID, b.PR, filed[0].Number)
+			}
+			b.OwnerSteps = ""
+			if err := g.store.Save(b); err != nil {
+				log.Printf("%s: save: %v", b.ID, err)
+			}
+		}
+	}
+}
