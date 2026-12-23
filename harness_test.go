@@ -1062,12 +1062,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.MovedHead = "x", "y", "z", "w", "v"
+	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.MovedHead, b.ConflictRuns = "x", "y", "z", "w", "v", 4
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.MovedHead != "v" {
-		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling or moved_head not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.MovedHead != "v" || b.ConflictRuns != 4 {
+		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling, moved_head or conflict_runs not kept: %+v %v", b, err)
 	}
 }
 

@@ -718,6 +718,48 @@ func TestOvertakenConflictRoundsDoNotReachTheCap(t *testing.T) {
 	}
 }
 
+func TestProvenConflictRoundsOnAMovingBaseAreBounded(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	pr := approvedPR(t, r)
+	limit := conflictRunsFactor * r.a.cfg.Governor.MaxRetries
+	for i := 1; i <= limit; i++ {
+		if !overtaken(t, r, pr, i, "clean") {
+			t.Fatalf("conflict round %d of %d was not dispatched: %+v", i, limit, r.bead(t, 7))
+		}
+		if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictTotal != 0 || b.ConflictRuns != i || b.Escalated {
+			t.Fatalf("after proven conflict round %d: %+v", i, b)
+		}
+	}
+	if overtaken(t, r, pr, limit+1, "clean") {
+		t.Fatalf("a conflict round ran past the limit of %d: %+v", limit, r.bead(t, 7))
+	}
+	parked := func() {
+		t.Helper()
+		b := r.bead(t, 7)
+		if b.Stage != StNeedsHuman || !b.Escalated || roleRuns(t, r, "decider") != 0 ||
+			!strings.Contains(b.LastError, fmt.Sprintf("%d %s", limit, parkConflictCap)) || !strings.Contains(b.LastError, "the base keeps moving") {
+			t.Fatalf("not with a person because the base keeps moving: %+v", b)
+		}
+	}
+	parked()
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-operatorRetryMax-time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	parked()
+
+	r.fk.mu.Lock()
+	r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+	r.fk.mu.Unlock()
+	if !overtaken(t, r, pr, limit+2, "clean") {
+		t.Fatalf("removing the label did not start the PR again: %+v", r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); b.ConflictRuns != 1 {
+		t.Fatalf("no fresh budget after the label came off: %+v", b)
+	}
+}
+
 func TestOvertakenConflictRoundsHaveAHardLimit(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	pr := approvedPR(t, r)
@@ -831,6 +873,9 @@ func TestConflictRoundsAreBoundedAcrossOperatorRetries(t *testing.T) {
 		}
 	}
 	parked()
+	if b := r.bead(t, 7); b.ConflictRuns != pushed {
+		t.Fatalf("%d conflict rounds on record after %d pushed and %d operator retries", b.ConflictRuns, pushed, retries)
+	}
 	rulings, said := roleRuns(t, r, "decider"), comments(r, 7)
 	for range 3 {
 		unanswered()
