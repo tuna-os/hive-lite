@@ -642,7 +642,7 @@ type AgentState struct {
 func (r *Roles) Agents() []AgentState {
 	roles := map[string][]string{}
 	for role, names := range map[string][]string{"worker": r.cfg.Roles.Worker, "reviewer": r.cfg.Roles.Reviewer, "decider": r.cfg.Roles.Decider,
-		"triager": r.cfg.Roles.Triager, "scanner": r.cfg.Roles.Scanner} {
+		"triager": r.cfg.Roles.Triager, "scanner": r.cfg.Roles.Scanner, "security": r.cfg.Roles.Security} {
 		for _, n := range names {
 			roles[n] = append(roles[n], role)
 		}
@@ -1235,7 +1235,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		}
 		f := *fb
 		if f.Why == "conflict" {
-			b.ConflictRounds++ // its own budget: a moving base spends no fix round
+			b.countConflict(true) // its own budget: a moving base spends no fix round
 		} else {
 			b.Retries++
 		}

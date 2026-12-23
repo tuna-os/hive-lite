@@ -80,6 +80,12 @@ func TestDoneProbePassTakesTheItemOffTheQueue(t *testing.T) {
 			if n := rulings(); n != 1 {
 				t.Fatalf("polled before the interval passed: %d rulings", n)
 			}
+			b := r.bead(t, 7)
+			b.countConflict(true)
+			b.countConflict(false)
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
 			probeDue(t, r)
 			r.tick(t)
 			if n := rulings(); n != 2 {
@@ -98,6 +104,10 @@ func TestDoneProbePassTakesTheItemOffTheQueue(t *testing.T) {
 			// The decider escalated with the same probe again: it is spent.
 			if b := r.bead(t, 7); !b.Escalated || b.DoneProbe != "" {
 				t.Fatalf("want it parked without the spent probe: %+v", b)
+			}
+			// A stale unproven count would forgive later rounds that failed.
+			if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictUnproven != 0 || b.ConflictTotal != 2 {
+				t.Fatalf("conflict rounds %d, unproven %d, total %d; want 0, 0, 2", b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal)
 			}
 			r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-3*probeEvery).Unix())
 			r.tick(t)
