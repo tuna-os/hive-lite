@@ -565,8 +565,12 @@ security_max_findings = 5        # new findings one scan may file
   list is longer than 80 kB. The agent is shown the first 80 kB of the diff, without files over 8 MB,
   and is told to read the rest in the checkout.
 - **What it looks for:** injection and path handling, authentication and authorization, secrets in the
-  tree, CI workflow risks, and dependencies with known vulnerabilities. The agent does all of this by
-  reading; there are no deterministic secret or dependency scanners yet.
+  tree, CI workflow risks, and dependencies with known vulnerabilities. The agent does this by
+  reading, with help from code for secrets only; there is no deterministic dependency scanner yet.
+- **Secret search:** code searches the files in scope for secrets of known exact shapes (such as GitHub
+  and Slack tokens, AWS access keys and private keys) and gives the agent up to 100 places as path, line
+  and kind, never the value. The agent triages them: only what it reports is filed. The search reads the
+  current files, not the git history, and skips links, submodules, binary files and files over 8 MB.
 - **Sandbox:** as in a [review-only run](#review-only-runs-an-independent-security-review): a
   read-only checkout, no forge credentials, and an answer that is dropped if the checkout changed.
 - **At or above the bar,** a finding becomes a draft security advisory and nothing else. Unlike

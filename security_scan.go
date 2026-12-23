@@ -4,11 +4,12 @@ package main
 // review of each repo in intake.security_repos, on its own schedule, however
 // long the repo's backlog is. It is off by default. A scan reads what changed
 // since the last scanned commit, or the whole tree every security_full_days.
-// The agent gets a read-only checkout and answers with findings; code
-// scores them, drops the ones found before, and files the rest through the
-// path of `hive-lite review-file` (commit_review_file.go): a finding at or above
-// the blocking bar, or with a secret in it, only as a draft security advisory,
-// any other as an issue without a label.
+// Code first searches the files in scope for secrets (security_secrets.go). The
+// agent gets a read-only checkout and the places found, and answers with
+// findings; code scores them, drops the ones found before, and files the rest
+// through the path of `hive-lite review-file` (commit_review_file.go): a finding
+// at or above the blocking bar, or with a secret in it, only as a draft security
+// advisory, any other as an issue without a label.
 //
 // Nothing an agent wrote is logged here. A log is read by more people than an
 // advisory, and by the plumber, which files public issues.
@@ -270,7 +271,18 @@ func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState)
 			scope = text
 		}
 	}
-	prompt := fmt.Sprintf(securityScanRules, repo, wt.Base, sc.cfg.Intake.SecurityMaxFindings) + sc.roles.envNote() + scope
+	since := st.sha
+	if full {
+		since = ""
+	}
+	secrets, err := findSecrets(ctx, wt, since)
+	if err != nil {
+		return err
+	}
+	// the counts alone: where a secret may be is not for the log
+	log.Printf("%s: security scan: code found %d possible secrets; %d files too large and %d unreadable were not searched",
+		repo, len(secrets.shown)+secrets.more, secrets.large, secrets.unread)
+	prompt := fmt.Sprintf(securityScanRules, repo, wt.Base, sc.cfg.Intake.SecurityMaxFindings) + sc.roles.envNote() + scope + secrets.prompt()
 	rep, fps, err := sc.ask(ctx, repo, wt, order, prompt)
 	if err != nil {
 		return err
