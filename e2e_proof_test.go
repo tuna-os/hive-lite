@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -190,8 +191,127 @@ func TestE2EProofDeciderCannotMergeOverARedGate(t *testing.T) {
 		r.clearBackoff(t)
 		r.tick(t)
 	}
-	if !strings.Contains(r.bead(t, 8).LastError, "MERGE refused: CI is failing") || pr.Merged || r.wrote("PUT /pulls/") != 0 {
+	if !strings.Contains(r.bead(t, 8).LastError, `MERGE refused: the E2E proof check "`+proofCheck+`" has not passed`) || pr.Merged || r.wrote("PUT /pulls/") != 0 {
 		t.Fatalf("merged %v over a red gate: %+v", pr.Merged, r.bead(t, 8))
+	}
+}
+
+var unprovenGates = map[string]*CheckRun{
+	"never reported": nil,
+	"queued":         {ID: 2, Name: proofCheck, Status: "queued"},
+	"cancelled":      {ID: 2, Name: proofCheck, Status: "completed", Conclusion: "cancelled"},
+	"skipped":        {ID: 2, Name: proofCheck, Status: "completed", Conclusion: "skipped"},
+	"neutral":        {ID: 2, Name: proofCheck, Status: "completed", Conclusion: "neutral"},
+}
+
+var gateRules = map[string][]string{
+	"required":        {"test", proofCheck},
+	"not required":    {"test"},
+	"no rules at all": nil,
+}
+
+// setRules also drops the governor's cached copy of the old rules.
+func setRules(r *rig, required []string) {
+	r.fk.mu.Lock()
+	r.fk.required = required
+	r.fk.mu.Unlock()
+	f := r.a.gov.forge
+	f.reqMu.Lock()
+	defer f.reqMu.Unlock()
+	f.req = nil
+}
+
+func replaceGate(r *rig, pr *fakePR, gate *CheckRun) {
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	runs := []CheckRun{{ID: 1, Name: "test", Status: "completed", Conclusion: "success"}}
+	if gate != nil {
+		runs = append(runs, *gate)
+	}
+	r.fk.checkRuns[pr.Head.SHA] = runs
+}
+
+func TestE2EProofDeciderMergeNeedsAPassingGate(t *testing.T) {
+	merge := &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}
+	for rule, required := range gateRules {
+		for name, gate := range unprovenGates {
+			t.Run(rule+", "+name, func(t *testing.T) {
+				r, pr := proofRig(t, "failure")
+				setRules(r, required)
+				replaceGate(r, pr, gate)
+				b := r.bead(t, 8)
+				err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, merge)
+				if err == nil || !strings.Contains(err.Error(), proofCheck) || pr.Merged || b.Verdict == "APPROVE" {
+					t.Fatalf("err %v, merged %v, verdict %q", err, pr.Merged, b.Verdict)
+				}
+				setGate(r, pr, "success")
+				if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, merge); err != nil || !pr.Merged {
+					t.Fatalf("not merged over a passing gate: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestE2EProofParkOutlastsAGateWithoutAPass(t *testing.T) {
+	refused := fmt.Sprintf("decider: "+proofRefused+" %q has not passed at this head", proofCheck)
+	for rule, required := range gateRules {
+		for name, gate := range unprovenGates {
+			for _, why := range []string{"", refused} {
+				t.Run(fmt.Sprintf("%s, %s, refused ruling: %v", rule, name, why != ""), func(t *testing.T) {
+					r, pr := proofRig(t, "failure")
+					r.tick(t)
+					wantProofPark(t, r)
+					setRules(r, required)
+					if why != "" {
+						b := r.bead(t, 8)
+						b.LastError = why
+						if err := r.a.store.Save(b); err != nil {
+							t.Fatal(err)
+						}
+					}
+					replaceGate(r, pr, gate)
+					for range 4 {
+						r.clearBackoff(t)
+						r.tick(t)
+					}
+					if b := r.bead(t, 8); b.Stage != StNeedsHuman || !b.Escalated || pr.Merged || r.wrote("DELETE /issues/8/labels/") != 0 {
+						t.Fatalf("released without a passing gate: %+v", b)
+					}
+					setGate(r, pr, "success")
+					for i := 0; i < 6 && !pr.Merged; i++ {
+						r.clearBackoff(t)
+						r.tick(t)
+					}
+					if !pr.Merged {
+						t.Fatalf("not merged once the gate passed: %+v", r.bead(t, 8))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestE2EProofOtherParksDoNotWaitForAnAbsentGate(t *testing.T) {
+	r, pr := proofRig(t, "failure")
+	r.tick(t)
+	wantProofPark(t, r)
+	setRules(r, []string{"test"})
+	b := r.bead(t, 8)
+	b.LastError = parkNoRequired + ` "test" never reported`
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 8); !b.Escalated {
+		t.Fatalf("released over a red gate: %+v", b)
+	}
+	replaceGate(r, pr, nil)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 8); b.Escalated {
+		t.Fatalf("a park for another reason was not released: %+v", b)
 	}
 }
 

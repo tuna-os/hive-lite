@@ -45,6 +45,8 @@ const (
 
 const parkProof = "only the E2E proof gate"
 
+const proofRefused = "MERGE refused: the E2E proof check"
+
 func (p *E2EProof) split(failed []CheckRun) (others []CheckRun, found bool) {
 	if p == nil {
 		return failed, false
@@ -59,22 +61,44 @@ func (p *E2EProof) split(failed []CheckRun) (others []CheckRun, found bool) {
 	return others, found
 }
 
-func (p *E2EProof) notPassing(ci CI) bool {
-	return slices.ContainsFunc(ci.Checks, func(c CheckRun) bool {
-		return c.Name == p.Check && c.Status != "expected" &&
-			(c.Status != "completed" || c.Conclusion != "success" && c.Conclusion != "skipped" && c.Conclusion != "neutral")
-	})
+// passes wants a success at the head. A gate that is missing, running, skipped or neutral has proved nothing.
+func (p *E2EProof) passes(ci CI) bool {
+	found := false
+	for _, c := range ci.Checks {
+		if c.Name != p.Check {
+			continue
+		}
+		if c.Status != "completed" || c.Conclusion != "success" {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
-func (g *Governor) proofRed(repo string, ci CI) bool {
+func (g *Governor) unproven(repo string, ci CI) bool {
 	p := g.cfg.e2eProof(repo)
-	return p != nil && !g.cfg.requiredChecksOnly(repo) && p.notPassing(ci)
+	return p != nil && !g.cfg.requiredChecksOnly(repo) && !p.passes(ci)
+}
+
+func proofParked(lastErr string) bool {
+	return strings.HasPrefix(lastErr, parkProof+" ") || strings.Contains(lastErr, proofRefused+" ")
+}
+
+// proofKeepsPark: only a pass ends a park over the gate. Any other park waits only while the gate is red,
+// because the gate need not run on every PR.
+func (g *Governor) proofKeepsPark(b *Bead, ci CI) bool {
+	if !g.unproven(b.Repo, ci) {
+		return false
+	}
+	_, red := g.cfg.e2eProof(b.Repo).split(ci.HeadFailures)
+	return red || proofParked(b.LastError)
 }
 
 func (g *Governor) proofNeeds(ctx context.Context, p *E2EProof, repo string, pr *PRState) string {
 	sha, prefix := short(pr.Head.SHA), strings.TrimSpace(p.Prefix)
-	if ci, err := g.forge.CIState(ctx, repo, pr.Head.SHA); err == nil && !p.notPassing(ci) {
-		return fmt.Sprintf("an old failed run of the E2E proof gate %q blocks the merge at %s, though its latest run does not fail: re-run the old one. The gate reads a green run of %s and the %q line in the PR description, so a code change cannot fix it", p.Check, sha, p.Workflow, prefix)
+	if ci, err := g.forge.CIState(ctx, repo, pr.Head.SHA); err == nil && p.passes(ci) {
+		return fmt.Sprintf("an old failed run of the E2E proof gate %q blocks the merge at %s, though its latest run passes: re-run the old one. The gate reads a green run of %s and the %q line in the PR description, so a code change cannot fix it", p.Check, sha, p.Workflow, prefix)
 	}
 	need := fmt.Sprintf("it needs a green run of %s at this head, and hive-lite then adds the %q line to the PR description", p.Workflow, prefix)
 	if runs, err := g.forge.RunsAt(ctx, repo, p.Workflow, pr.Head.SHA); err == nil {
