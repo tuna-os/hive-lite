@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"regexp"
 	"slices"
@@ -17,39 +16,57 @@ func (r *Roles) ownPR(b *Bead, pr *PRState) bool {
 	return pr != nil && pr.Head.Ref == branchFor(b.Issue) && pr.Head.Repo != nil && strings.EqualFold(pr.Head.Repo.FullName, b.Repo)
 }
 
+func (r *Roles) mayEditText(b *Bead, pr *PRState, fb *Feedback) bool {
+	return fb != nil && metadataFixable(fb.Why) && r.ownPR(b, pr) && r.cfg.mode() != "advisory"
+}
+
 func (r *Roles) editsPR(b *Bead, pr *PRState, fb *Feedback, ans workerAnswer) bool {
-	return fb != nil && metadataFixable(fb.Why) && r.ownPR(b, pr) && r.cfg.mode() != "advisory" &&
-		!ans.AlreadyDone && strings.TrimSpace(ans.Summary) != "" &&
+	return r.mayEditText(b, pr, fb) && !ans.AlreadyDone && ans.prText() != "" &&
 		(ans.EditPR || fb.Why == "metadata" && strings.TrimSpace(ans.Title) != "")
 }
 
-func (r *Roles) editPR(ctx context.Context, runID string, b *Bead, pr *PRState, others []int, agent string, ans workerAnswer) error {
-	now, err := r.forge.GetPR(ctx, b.Repo, pr.Number)
-	if err != nil {
-		return err
+func (a workerAnswer) prText() string {
+	if _, text, _ := splitDescription(a.Description); text != "" {
+		return text
 	}
+	return strings.TrimSpace(a.Summary)
+}
+
+func (r *Roles) newPRText(b *Bead, pr *PRState, others []int, fb *Feedback, agent string, ans workerAnswer) func(title, body string) (string, string) {
 	open := leftOpen(b, others, ans)
-	for _, n := range append([]int{b.Issue}, others...) {
-		if !slices.Contains(open, n) && !closingRE(n).MatchString(now.Body) {
-			open = append(open, n)
+	nums := append([]int{b.Issue}, others...)
+	if !r.editsPR(b, pr, fb, ans) {
+		text := ans.Description
+		if !r.mayEditText(b, pr, fb) {
+			text = ""
 		}
-	}
-	title := now.Title
-	if t := strings.Join(strings.Fields(agentPRText(ans.Title)), " "); t != "" {
-		title = trunc(t, 100)
+		return func(title, old string) (string, string) {
+			return title, r.correctedBody(b.Repo, agent, old, text, nums, open)
+		}
 	}
 	if b.AuthorAgent != "" && !strings.Contains(b.AuthorAgent, ":") {
 		agent = b.AuthorAgent
 	}
-	body := continuedCredit(now.Body) + r.prBody(b, others, open, ans.NotDone, agentPRText(trunc(ans.Summary, 50000)), agent)
-	if p := r.cfg.e2eProof(b.Repo); p != nil {
-		body = p.carry(now.Body, body)
+	return func(title, old string) (string, string) {
+		open := slices.Clone(open)
+		for _, n := range nums {
+			if !slices.Contains(open, n) && !closingRE(n).MatchString(old) {
+				open = append(open, n)
+			}
+		}
+		if t := strings.Join(strings.Fields(agentPRText(ans.Title)), " "); t != "" {
+			title = trunc(t, 100)
+		}
+		body := continuedCredit(old) + r.prBody(b, others, open, ans.NotDone, agentPRText(trunc(ans.prText(), 50000)), agent)
+		return title, r.carryProof(b.Repo, old, body)
 	}
-	if err := r.forge.UpdatePR(ctx, runID, b.Repo, pr.Number, title, body); err != nil {
-		return err
+}
+
+func (r *Roles) carryProof(repo, old, body string) string {
+	if p := r.cfg.e2eProof(repo); p != nil {
+		return p.carry(old, body)
 	}
-	r.freeNotDone(b, others, ans)
-	return nil
+	return body
 }
 
 func (r *Roles) prBody(b *Bead, others, open, skip []int, summary, agent string) string {
@@ -64,8 +81,7 @@ func (r *Roles) prBody(b *Bead, others, open, skip []int, summary, agent string)
 			links = append(links, fmt.Sprintf("Closes #%d", n))
 		}
 	}
-	return fmt.Sprintf("%s\n\n%s\n\n---\n🐝 hive-lite · worker `%s` · an independent reviewer runs next; CI and %s gate the merge.",
-		strings.Join(links, "\n"), summary, agent, map[string]string{"pr-hold": "a human (remove `" + r.cfg.Labels.Hold + "`)", "auto-merge": "the reviewer's approval"}[r.cfg.mode()])
+	return fmt.Sprintf("%s\n\n%s\n\n%s", strings.Join(links, "\n"), summary, r.cfg.prFooter(agent))
 }
 
 var anyClosingRE = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(` + issueRef + `|GH-\d+)`)

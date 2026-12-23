@@ -410,6 +410,7 @@ func TestFixRoundWithoutDiffRewritesClosesToRefs(t *testing.T) {
 		t.Fatalf("still closes: %s (bead %+v)", r.fk.onlyPR().Body, r.bead(t, 7))
 	}
 	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat); case "$p" in *"independent reviewer"*) echo '{"verdict":"APPROVE","summary":"ok"}';; *) echo '{"summary":"x"}';; esac`}
+	r.clearBackoff(t)
 	r.tick(t)
 	if b := r.bead(t, 7); b.Verdict != "APPROVE" || strings.Contains(b.LastError, "no change") {
 		t.Fatalf("not re-reviewed: %+v", b)
