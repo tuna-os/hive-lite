@@ -17,6 +17,9 @@ func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
 		t := checkText(c.Output.Text, 12000)
 		if isPaCCheck(c, "", f.cfg.PaC()) && !showsFailure(t) {
+			if f.pacNeverStarted(ctx, repo, c) {
+				return neverStartedNote
+			}
 			lg, err := pacClusterLog(ctx, c.Output.Text)
 			if err != nil {
 				f.pacLogFailed(repo, c, err)
