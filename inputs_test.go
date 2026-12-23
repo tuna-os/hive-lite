@@ -41,8 +41,34 @@ func makeZip(t *testing.T, entries ...zipEntry) []byte {
 	return buf.Bytes()
 }
 
-func serveInputs(t *testing.T, f *fakeGH) {
+func podmanRig(t *testing.T, r *rig) string {
 	t.Helper()
+	bin := t.TempDir()
+	args := filepath.Join(bin, "args")
+	script := `#!/bin/sh
+[ "$1" = run ] || exit 0
+printf '%s\n' "$@" >> '` + args + `'
+while [ $# -gt 0 ]; do
+  case $1 in
+    -v) case $2 in *:` + sandbox.DefaultWorkspaceMount + `:*) ws=${2%%:*} ;; esac; shift 2 ;;
+    runner:x) shift; break ;;
+    *) shift ;;
+  esac
+done
+cd "$ws" && exec "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "podman"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	s := &r.a.cfg.Sandbox
+	s.Engine, s.Image, s.NoFootprint = "podman", "runner:x", true
+	return args
+}
+
+func serveInputs(t *testing.T, r *rig) string {
+	t.Helper()
+	f := r.fk
 	shell := makeZip(t, zipEntry{name: "shots/a.png", body: "PNG-new"})
 	f.artifacts = map[int64][]map[string]any{42: {
 		{"id": 5, "name": "gtk-shell", "size_in_bytes": len(shell), "expired": false},
@@ -60,6 +86,7 @@ func serveInputs(t *testing.T, f *fakeGH) {
 		"/releases/assets/9":       []byte("{}"),
 		"/releases/assets/10":      []byte("no"),
 	}
+	return podmanRig(t, r)
 }
 
 func directWith(inputs string) string {
@@ -103,7 +130,7 @@ func read(t *testing.T, elem ...string) string {
 
 func TestRulingInputsReachTheWorker(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
-	serveInputs(t, r.fk)
+	podmanArgs := serveInputs(t, r)
 	dir := inputWorker(t, r, "echo compared >> README.md")
 	r.tick(t)
 	r.clearBackoff(t)
@@ -115,6 +142,10 @@ func TestRulingInputsReachTheWorker(t *testing.T) {
 	}
 	if got, want := read(t, dir, "seen"), "./shots/a.png=PNG-new\n./a.png=PNG-old\n./manifest.json={}\n"; got != want {
 		t.Fatalf("the worker saw\n%s\nwant\n%s", got, want)
+	}
+	in := r.a.cfg.inputsDir(filepath.Join(r.a.cfg.DataDir, "work", "o_r-7"))
+	if got := read(t, podmanArgs); !strings.Contains(got, in+":"+in+":ro,") {
+		t.Errorf("the worker's inputs are not mounted read-only:\n%s", got)
 	}
 	prompt := read(t, dir, "prompt")
 	for _, want := range []string{"## Input files", `artifact "gtk-shell" of run 42 in o/r`, `release "baseline" of o/r`, "untrusted"} {
@@ -143,7 +174,7 @@ func TestRulingInputsReachTheWorker(t *testing.T) {
 
 func TestInputFileIsNotCommitted(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
-	serveInputs(t, r.fk)
+	serveInputs(t, r)
 	dir := inputWorker(t, r, `printf PNG-new > 'a copy.png'; echo x >> README.md`)
 	r.tick(t)
 	r.clearBackoff(t)
@@ -158,7 +189,7 @@ func TestRefusedInputsGoBackToTheRuling(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log,
 		"DECISION_JSON="+directWith(`{"artifacts":[{"repo":"o/r","run_id":42,"names":["old-shots"]}]}`)))
-	serveInputs(t, r.fk)
+	serveInputs(t, r)
 	inputWorker(t, r, "echo x >> README.md")
 	r.tick(t)
 	r.clearBackoff(t)
@@ -177,7 +208,7 @@ func TestRefusedInputsGoBackToTheRuling(t *testing.T) {
 
 func TestInputsThatExpireAfterTheRulingGoBackToIt(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
-	serveInputs(t, r.fk)
+	serveInputs(t, r)
 	inputWorker(t, r, "echo x >> README.md")
 	r.tick(t)
 	r.clearBackoff(t)
@@ -195,7 +226,7 @@ func TestInputsThatExpireAfterTheRulingGoBackToIt(t *testing.T) {
 
 func TestCheckInputsRefuses(t *testing.T) {
 	r := newRig(t, "auto-merge")
-	serveInputs(t, r.fk)
+	serveInputs(t, r)
 	art := func(repo string, run int64, names ...string) *InputSpec {
 		return &InputSpec{Artifacts: []ArtifactInput{{Repo: repo, RunID: run, Names: names}}}
 	}
@@ -232,6 +263,7 @@ func TestCheckInputsRefuses(t *testing.T) {
 
 func TestForgeOutageDoesNotRefuseInputs(t *testing.T) {
 	r := newRig(t, "auto-merge")
+	podmanRig(t, r)
 	r.a.gh.api = "http://127.0.0.1:1"
 	_, err := r.a.forge.resolveInputs(context.Background(), &InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 42, Names: []string{"x"}}}}, defaultInputLimits)
 	if !errors.Is(err, errForgeDown) || errors.Is(err, errInputs) {
@@ -246,17 +278,17 @@ func TestUnzipRefusesUnsafeArchives(t *testing.T) {
 		lim     inputLimits
 		want    string
 	}{
-		"parent path":   {[]zipEntry{ok, {name: "../out.txt", body: "x"}}, inputLimits{100, 10}, "unsafe path"},
-		"inner parent":  {[]zipEntry{{name: "a/../../out.txt", body: "x"}}, inputLimits{100, 10}, "unsafe path"},
-		"absolute path": {[]zipEntry{{name: "/tmp/out.txt", body: "x"}}, inputLimits{100, 10}, "unsafe path"},
-		"backslash":     {[]zipEntry{{name: `..\out.txt`, body: "x"}}, inputLimits{100, 10}, "unsafe path"},
-		"symlink":       {[]zipEntry{{name: "l", body: "/etc/passwd", mode: fs.ModeSymlink}}, inputLimits{100, 10}, "link"},
-		"device":        {[]zipEntry{{name: "d", mode: fs.ModeDevice}}, inputLimits{100, 10}, "link"},
-		"same twice":    {[]zipEntry{ok, ok}, inputLimits{100, 10}, "ok.txt"},
-		"file as dir":   {[]zipEntry{ok, {name: "ok.txt/x", body: "x"}}, inputLimits{100, 10}, "ok.txt/x"},
-		"too many":      {[]zipEntry{{name: "a"}, {name: "b"}, {name: "c"}}, inputLimits{100, 2}, "2 files"},
-		"too large":     {[]zipEntry{{name: "a", body: strings.Repeat("0", 60)}, {name: "b", body: strings.Repeat("0", 60)}}, inputLimits{100, 10}, "limit"},
-		"no files":      {nil, inputLimits{100, 10}, "no files"},
+		"parent path":   {[]zipEntry{ok, {name: "../out.txt", body: "x"}}, inputLimits{bytes: 100, files: 10}, "unsafe path"},
+		"inner parent":  {[]zipEntry{{name: "a/../../out.txt", body: "x"}}, inputLimits{bytes: 100, files: 10}, "unsafe path"},
+		"absolute path": {[]zipEntry{{name: "/tmp/out.txt", body: "x"}}, inputLimits{bytes: 100, files: 10}, "unsafe path"},
+		"backslash":     {[]zipEntry{{name: `..\out.txt`, body: "x"}}, inputLimits{bytes: 100, files: 10}, "unsafe path"},
+		"symlink":       {[]zipEntry{{name: "l", body: "/etc/passwd", mode: fs.ModeSymlink}}, inputLimits{bytes: 100, files: 10}, "link"},
+		"device":        {[]zipEntry{{name: "d", mode: fs.ModeDevice}}, inputLimits{bytes: 100, files: 10}, "link"},
+		"same twice":    {[]zipEntry{ok, ok}, inputLimits{bytes: 100, files: 10}, "ok.txt"},
+		"file as dir":   {[]zipEntry{ok, {name: "ok.txt/x", body: "x"}}, inputLimits{bytes: 100, files: 10}, "ok.txt/x"},
+		"too many":      {[]zipEntry{{name: "a"}, {name: "b"}, {name: "c"}}, inputLimits{bytes: 100, files: 2}, "2 files"},
+		"too large":     {[]zipEntry{{name: "a", body: strings.Repeat("0", 60)}, {name: "b", body: strings.Repeat("0", 60)}}, inputLimits{bytes: 100, files: 10}, "limit"},
+		"no files":      {nil, inputLimits{bytes: 100, files: 10}, "no files"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -280,28 +312,82 @@ func TestUnzipRefusesUnsafeArchives(t *testing.T) {
 
 func TestInputLimitsSpanAllSources(t *testing.T) {
 	r := newRig(t, "auto-merge")
-	serveInputs(t, r.fk)
-	for i := range r.fk.releases["baseline"] {
-		r.fk.releases["baseline"][i]["size"] = 0
-	}
-	r.fk.artifacts[42][0]["size_in_bytes"] = 0
-	spec := &InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 42, Names: []string{"gtk-shell"}}},
-		Releases: []ReleaseInput{{Repo: "o/r", Tag: "baseline", Patterns: []string{"*.png"}}}}
+	serveInputs(t, r)
+	art := InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 42, Names: []string{"gtk-shell"}}}}
+	both := InputSpec{Artifacts: art.Artifacts, Releases: []ReleaseInput{{Repo: "o/r", Tag: "baseline", Patterns: []string{"*.png"}}}}
+	twice := InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 42, Names: []string{"gtk-shell", "gtk-shell"}}}}
 	zipped := int64(len(r.fk.blobs["/actions/artifacts/5/zip"]))
-	r.fk.blobs["/releases/assets/8"] = bytes.Repeat([]byte("x"), int(zipped))
-	for name, tc := range map[string]struct {
-		lim  inputLimits
-		fail bool
-	}{
-		"fits":  {inputLimits{zipped + 7, 2}, false},
-		"bytes": {inputLimits{zipped + 6, 2}, true},
-		"files": {inputLimits{zipped + 7, 1}, true},
-	} {
-		dir := filepath.Join(t.TempDir(), "in")
-		_, err := r.a.forge.fetchInputs(context.Background(), spec, dir, tc.lim)
-		if tc.fail != errors.Is(err, errInputs) || !tc.fail && err != nil {
-			t.Errorf("%s: err = %v", name, err)
+	if zipped <= 14 {
+		t.Fatalf("the archive of %d bytes is not larger than its contents", zipped)
+	}
+	for _, listed := range []bool{true, false} {
+		if !listed {
+			r.fk.artifacts[42][0]["size_in_bytes"] = 0
+			r.fk.releases["baseline"][0]["size"] = 0
 		}
+		for name, tc := range map[string]struct {
+			spec InputSpec
+			lim  inputLimits
+			want string
+		}{
+			"fits":              {both, inputLimits{bytes: 14, files: 2, zipped: zipped}, ""},
+			"unpacked bytes":    {both, inputLimits{bytes: 13, files: 2, zipped: zipped}, "13 bytes in total"},
+			"files":             {both, inputLimits{bytes: 14, files: 1, zipped: zipped}, "limit of 1 files"},
+			"one archive":       {art, inputLimits{bytes: 1000, files: 2, zipped: zipped - 1}, "compressed"},
+			"archives together": {twice, inputLimits{bytes: 1000, files: 2, zipped: 2*zipped - 1}, "compressed"},
+			"archives that fit": {twice, inputLimits{bytes: 14, files: 2, zipped: 2 * zipped}, ""},
+		} {
+			_, err := r.a.forge.fetchInputs(context.Background(), &tc.spec, filepath.Join(t.TempDir(), "in"), tc.lim)
+			if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, errInputs) || !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("%s (sizes listed: %v): err = %v, want %q", name, listed, err, tc.want)
+			}
+		}
+	}
+}
+
+func TestDirectoryEntriesAreNotCountedAsFiles(t *testing.T) {
+	root := t.TempDir()
+	src, dst := filepath.Join(root, "a.zip"), filepath.Join(root, "in")
+	if err := os.WriteFile(src, makeZip(t, zipEntry{name: "a/", mode: fs.ModeDir}, zipEntry{name: "a/b/", mode: fs.ModeDir}, zipEntry{name: "a/b/c.txt", body: "x"}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lim := inputLimits{bytes: 1, files: 1}
+	left := lim
+	if n, err := unzipInput(src, dst, lim, &left); n != 1 || err != nil {
+		t.Fatalf("unpacked %d files: %v", n, err)
+	}
+	if got := read(t, dst, "a", "b", "c.txt"); got != "x" {
+		t.Fatalf("c.txt holds %q", got)
+	}
+}
+
+func TestLocalEngineRefusesInputs(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+	serveInputs(t, r)
+	r.a.cfg.Sandbox.Engine = "local"
+	inputWorker(t, r, "echo x >> README.md")
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Decisions != 0 || b.Direction != "" || !strings.Contains(b.LastError, "read-only") || roleRuns(t, r, "worker") != 1 {
+		t.Fatalf("the ruling was not refused: %+v", b)
+	}
+}
+
+func TestInputsRuledBeforeALocalEngineGoBackToTheRuling(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+	serveInputs(t, r)
+	inputWorker(t, r, "echo x >> README.md")
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Decisions != 1 {
+		t.Fatalf("no ruling: %+v", b)
+	}
+	r.a.cfg.Sandbox.Engine = "local"
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !strings.Contains(b.DecideWhy, "read-only") || roleRuns(t, r, "worker") != 1 {
+		t.Fatalf("the worker started on files it can write: %+v", b)
 	}
 }
 

@@ -37,7 +37,9 @@ A ruling can give the worker files from CI runs and releases of managed reposito
 The worker gets their paths, read-only and outside the checkout. It gets no token.
 
 - An artifact is unpacked. A release asset stays as it is, also when it is an archive.
-- The limit is 512 MiB and 5000 files for each ruling.
+- It needs `sandbox.engine` `podman` or `kube`. `local` cannot keep the files read-only, so hive-lite refuses the ruling.
+- The limit for each ruling is 512 MiB and 5000 files, counted unpacked. The artifact downloads have their own limit of 576 MiB compressed.
+- Empty directories in an artifact are left out.
 - `claude` agents can open the PNG files as images. For other agents it depends on their file tool.
 
 ## Find it

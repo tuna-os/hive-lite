@@ -131,13 +131,15 @@ Rule exactly one way:
   to compare with), name them: "input_files": {"artifacts": [{"repo": "owner/name",
   "run_id": 123456, "names": ["<artifact name>"]}], "releases": [{"repo": "owner/name",
   "tag": "<tag>", "patterns": ["*.png", "manifest.json"]}]}. Give either list or both, from managed
-  repositories only, at most 20 artifacts and releases, 512 MiB and 5000 files in total.
+  repositories only, at most 20 artifacts and releases, 512 MiB and 5000 files in total
+  once unpacked, and 576 MiB of compressed artifacts.
   hive-lite downloads them before each worker run and gives the worker their paths, read-only and
   outside the checkout: each artifact unpacked in its own directory, and the assets of a release
   as they are, in one directory. Say in "direction" what to do with them. They can never be
   committed to the PR. Artifacts expire (often after 14 days), so name a recent finished run; the
   ruling comes back to you with the reason when one is missing, expired, unsafe or too large.
-  Never ESCALATE, and never tell the worker to download, because it lacks such files.
+  Never tell the worker to download such files, and never ESCALATE because it lacks them, unless
+  hive-lite refused input_files because its sandbox engine cannot keep them read-only.
 - MERGE: there is an open PR, you have read its diff, and you would merge it now as the
   maintainer: for example the repo reports no CI and the change is sound, or the reviewer's
   remaining objections are not worth another round. Never with failing or pending CI.

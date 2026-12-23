@@ -35,8 +35,9 @@ type ReleaseInput struct {
 }
 
 type inputLimits struct {
-	bytes int64
-	files int
+	bytes  int64
+	files  int
+	zipped int64
 }
 
 type inputSource struct {
@@ -52,7 +53,7 @@ type inputPart struct {
 	size       int64
 }
 
-var defaultInputLimits = inputLimits{bytes: 512 << 20, files: 5000}
+var defaultInputLimits = inputLimits{bytes: 512 << 20, files: 5000, zipped: (512 + 64) << 20}
 
 const (
 	maxInputSources = 20
@@ -153,6 +154,9 @@ func (f *Forge) checkInputs(ctx context.Context, d *Decision) error {
 }
 
 func (f *Forge) resolveInputs(ctx context.Context, spec *InputSpec, lim inputLimits) ([]inputSource, error) {
+	if !f.cfg.containerized() {
+		return nil, refuseInputs("sandbox.engine = %q cannot give a worker read-only files, only podman and kube can", f.cfg.Sandbox.Engine)
+	}
 	var out []inputSource
 	add := func(from, name string) (*inputSource, error) {
 		if len(out) == maxInputSources {
@@ -200,15 +204,23 @@ func (f *Forge) resolveInputs(ctx context.Context, spec *InputSpec, lim inputLim
 			return nil, err
 		}
 	}
-	var size int64
+	var size, zipped int64
 	files := 0
 	for _, s := range out {
 		for _, p := range s.parts {
-			size, files = size+p.size, files+1
+			files++
+			if s.zip != "" {
+				zipped += p.size
+			} else {
+				size += p.size
+			}
 		}
 	}
+	if zipped > lim.zipped {
+		return nil, overZipped(fmt.Sprintf("%d bytes of artifacts", zipped), lim)
+	}
 	if size > lim.bytes || files > lim.files {
-		return nil, refuseInputs("%d downloads of %d bytes are over the limit of %d files and %d bytes in total: name fewer", files, size, lim.files, lim.bytes)
+		return nil, refuseInputs("at least %d files, with %d bytes of release assets, are over the limit of %d files and %d bytes in total: name fewer", files, size, lim.files, lim.bytes)
 	}
 	return out, nil
 }
@@ -326,11 +338,13 @@ func (f *Forge) fetchInputs(ctx context.Context, spec *InputSpec, dir string, li
 
 func (f *Forge) fetchArtifact(ctx context.Context, s *inputSource, tmp string, lim inputLimits, left *inputLimits) error {
 	defer os.Remove(tmp)
-	if _, err := f.downloadInput(ctx, s.zip, "", tmp, os.O_TRUNC, lim.bytes); errors.Is(err, errTooLarge) {
-		return overLimit(s.from, lim)
+	zipped, err := f.downloadInput(ctx, s.zip, "", tmp, os.O_TRUNC, left.zipped)
+	if errors.Is(err, errTooLarge) {
+		return overZipped(s.from, lim)
 	} else if err != nil {
 		return f.inputErr(err, s.from)
 	}
+	left.zipped -= zipped
 	n, err := unzipInput(tmp, s.dir, lim, left)
 	if err != nil {
 		return fmt.Errorf("%w (%s)", err, s.from)
@@ -360,6 +374,10 @@ func overLimit(from string, lim inputLimits) error {
 	return refuseInputs("%s takes the input files over the limit of %d files and %d bytes in total: name fewer", from, lim.files, lim.bytes)
 }
 
+func overZipped(from string, lim inputLimits) error {
+	return refuseInputs("%s would take the downloads over the limit of %d compressed bytes in total: name fewer artifacts", from, lim.zipped)
+}
+
 func (f *Forge) downloadInput(ctx context.Context, from, accept, to string, flag int, most int64) (int64, error) {
 	w, err := os.OpenFile(to, os.O_CREATE|os.O_WRONLY|flag, 0o644)
 	if err != nil {
@@ -384,16 +402,13 @@ func unzipInput(src, dst string, lim inputLimits, left *inputLimits) (int, error
 		if kind != 0 && kind != fs.ModeDir {
 			return n, refuseInputs("the archive entry %q is a link or a special file", e.Name)
 		}
+		if kind == fs.ModeDir {
+			continue
+		}
 		if left.files--; left.files < 0 {
 			return n, overLimit("the archive", lim)
 		}
 		to := filepath.Join(dst, filepath.FromSlash(e.Name))
-		if kind == fs.ModeDir {
-			if err := os.MkdirAll(to, 0o755); err != nil {
-				return n, unpackErr(e.Name, err)
-			}
-			continue
-		}
 		wrote, err := unzipEntry(e, to, left.bytes)
 		if errors.Is(err, errTooLarge) {
 			return n, overLimit("the archive", lim)
