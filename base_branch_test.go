@@ -318,3 +318,48 @@ func TestBaseForContributor(t *testing.T) {
 		t.Fatalf("the task does not name the base: %+v", m)
 	}
 }
+
+// GitHub takes pull_request workflows from the PR merged into its base, but pull_request_target
+// workflows always from the default branch, whatever the PR's base is.
+func TestBaseEditedRunsComeFromTheRightBranch(t *testing.T) {
+	r := backlogRig(t, triagedOnBluefin)
+	target := strings.Replace(gateWF, "pull_request:", "pull_request_target:", 1)
+	withBluefin(t, r)
+	setWorkflows(t, r, "main", map[string]string{"main-pull.yml": gateWF, "main-target.yml": target})
+	setWorkflows(t, r, "bluefin", map[string]string{"bluefin-pull.yml": gateWF, "bluefin-target.yml": target})
+	pr := triagedPR(t, r)
+	r.fk.syncHeads(t, r.remote, "success")
+	if _, err := r.a.roles.git.PRRef(context.Background(), "o/r", &pr.PRState); err != nil {
+		t.Fatal(err)
+	}
+	runs, _, err := r.a.roles.expectEdited(context.Background(), "o/r", &pr.PRState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range runs {
+		got = append(got, e.Event+" "+e.Workflow)
+	}
+	if want := []string{"pull_request bluefin-pull.yml", "pull_request_target main-target.yml"}; !slices.Equal(got, want) {
+		t.Fatalf("after an edit of a PR into bluefin, waits for %q, want %q", got, want)
+	}
+}
+
+func TestBaseOfThePRGatesTheStatusComment(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	withBluefin(t, r)
+	r.fk.issues[7] = issueNaming(Label{"hive/actionable"})
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.syncHeads(t, r.remote, "success")
+	pr.Base.Ref = "bluefin" // a person retargeted it, so the item has no base on record
+	r.fk.requiredOn = map[string][]string{"bluefin": {"image"}}
+	red := []CheckRun{{ID: 1, Name: "image", Status: "completed", Conclusion: "failure"}}
+	r.fk.checkRuns = map[string][]CheckRun{"main": red, pr.Head.SHA: red}
+	b := r.bead(t, 7)
+	b.HeadSHA = pr.Head.SHA
+	r.a.gov.status(context.Background(), "", b, "x", "")
+	if c := comments(r, 7); !strings.Contains(c, "CI `failure` on") {
+		t.Fatalf("the status does not read CI by the rules of the PR's own base:\n%s", c)
+	}
+}

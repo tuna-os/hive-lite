@@ -239,6 +239,8 @@ func (r *Roles) expectEdited(ctx context.Context, repo string, pr *PRState) (out
 	if out, err := r.git.run(ctx, mirror, "merge-tree", "--write-tree", "--no-messages", "refs/heads/"+pr.Base.Ref, pr.Head.SHA); err == nil {
 		merged = strings.TrimSpace(out)
 	}
+	// Since December 2025 GitHub takes a pull_request_target workflow from the default branch, whatever
+	// the PR's base: https://docs.github.com/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target
 	branch, err := r.forge.DefaultBranch(ctx, repo)
 	if err != nil {
 		return nil, headAt, err
