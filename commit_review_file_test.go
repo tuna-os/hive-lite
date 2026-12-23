@@ -15,13 +15,12 @@ import (
 )
 
 const (
-	vecCritical = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" // 9.8
-	vecHigh     = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N" // 7.5
-	vecMedium   = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N" // 5.3
+	vecCritical = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+	vecHigh     = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+	vecMedium   = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
 	fileRunID   = "20261222-150405-0123456789ab"
 )
 
-// fileFinding is a finding whose every text is recognisable by name.
 func fileFinding(name, vector string) SecurityFinding {
 	f := SecurityFinding{Title: name + "-title", Severity: "none", EnforcementPoint: name + "-point", Location: name + "/src.rs:1",
 		TargetMilestone: name + "-milestone", Description: name + "-description"}
@@ -37,8 +36,6 @@ var testAppKey = sync.OnceValue(func() *rsa.PrivateKey {
 	return key
 })
 
-// fileRig is a rig with gate issue #14 and a saved report of fs. hive-lite is
-// an App with every permission it needs.
 func fileRig(t *testing.T, fs ...SecurityFinding) (*rig, *CommitReview) {
 	t.Helper()
 	r := newRig(t, "auto-merge", "FAKE_TOKEN=gh-hive-lite[bot]")
@@ -49,8 +46,6 @@ func fileRig(t *testing.T, fs ...SecurityFinding) (*rig, *CommitReview) {
 		Findings: fs, Approval: approvalPending}
 }
 
-// auth makes hive-lite's next installation token one that grants perms; nil
-// is an answer that does not name them.
 func (r *rig) auth(perms map[string]string) {
 	r.fk.tokenPerms, r.a.gh.tok = perms, ""
 }
@@ -59,7 +54,6 @@ func fileReview(r *rig, rep *CommitReview, bar string) ([]FiledFinding, error) {
 	return r.a.forge.FileCommitReview(context.Background(), rep, 14, bar)
 }
 
-// filedIssues are the issues on the fake forge other than the gate.
 func (r *rig) filedIssues() []*Issue {
 	var out []*Issue
 	for n, is := range r.fk.issues {
@@ -70,8 +64,6 @@ func (r *rig) filedIssues() []*Issue {
 	return out
 }
 
-// noLeak fails if text of the blocking finding called name is anywhere public,
-// in the audit log or in msgs.
 func (r *rig) noLeak(t *testing.T, name string, msgs ...any) {
 	t.Helper()
 	b, _ := json.Marshal(r.filedIssues())
@@ -106,12 +98,11 @@ func TestReviewFileBelowTheBar(t *testing.T) {
 			t.Errorf("the body lacks %q:\n%s", s, is.Body)
 		}
 	}
-	if fmt.Sprint(r.fk.writes) != "[POST /issues]" { // so the gate is untouched
+	if fmt.Sprint(r.fk.writes) != "[POST /issues]" {
 		t.Errorf("writes: %v", r.fk.writes)
 	}
 }
 
-// 7.5 is exactly "high"; the file says "none", which is ignored.
 func TestReviewFileAtTheBarIsPrivate(t *testing.T) {
 	r, rep := fileRig(t, fileFinding("hole", vecHigh))
 	got, err := fileReview(r, rep, "high")
@@ -141,7 +132,7 @@ func TestReviewFileAtTheBarIsPrivate(t *testing.T) {
 func TestReviewFileFailsClosedWithoutAdvisories(t *testing.T) {
 	for _, c := range []struct {
 		list, post int
-		hidden     bool // a public repository: the list answers 200, without the drafts
+		hidden     bool
 	}{{0, 403, false}, {0, 422, false}, {403, 0, false}, {404, 0, false}, {500, 0, false}, {0, 0, true}} {
 		r, rep := fileRig(t, fileFinding("hole", vecCritical), fileFinding("med", vecMedium))
 		if r.fk.advisoryHidden = c.hidden; c.hidden {
@@ -157,7 +148,7 @@ func TestReviewFileFailsClosedWithoutAdvisories(t *testing.T) {
 		}
 		r.fk.mu.Lock()
 		is := r.filedIssues()
-		if c.list == 500 { // it may well hold the other finding: a retry can tell
+		if c.list == 500 {
 			if len(is) != 0 || got[1].Error == "" {
 				t.Errorf("%+v: published without the list: %+v", c, got[1])
 			}
@@ -183,7 +174,6 @@ func TestReviewFileTwiceCreatesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.fk.advisories[0]["state"] = "closed"
-	// push hive-lite's items off the first page of both lists
 	var older []map[string]any
 	for i := range 150 {
 		older = append(older, map[string]any{"ghsa_id": "GHSA-zzzz-zzzz-zzzz", "description": "x", "state": "published", "author": nil})
@@ -214,13 +204,12 @@ func TestReviewFileTwiceCreatesNothing(t *testing.T) {
 
 func TestReviewFileRetryCompletesAPartialRun(t *testing.T) {
 	r, rep := fileRig(t, fileFinding("hole", vecCritical))
-	r.fk.archived = true // the advisory is created, the public reference is not
+	r.fk.archived = true
 	got, err := fileReview(r, rep, "high")
 	if err == nil || got[0].GHSA == "" || got[0].Issue != 0 || len(r.fk.advisories) != 1 {
 		t.Fatalf("%+v %v", got, err)
 	}
 	r.noLeak(t, "hole", err)
-	// a higher bar on the retry must not publish what is already private
 	r.fk.archived = false
 	rep.Findings[0].CVSS.Vector = vecHigh
 	if _, err := fileReview(r, rep, "critical"); err == nil || len(r.filedIssues()) != 0 {
@@ -234,12 +223,10 @@ func TestReviewFileRetryCompletesAPartialRun(t *testing.T) {
 	}
 }
 
-// A finding that an advisory holds is not published under a higher bar,
-// whatever the store and the public reference say about it.
 func TestReviewFileHigherBarNeverPublishesAnAdvisory(t *testing.T) {
 	for name, c := range map[string]struct {
-		lost, forget bool // the advisory's POST answers an error; the store is emptied
-		listCode     int  // of the retry
+		lost, forget bool
+		listCode     int
 	}{
 		"empty store":                      {forget: true},
 		"lost answer":                      {lost: true},
@@ -264,7 +251,6 @@ func TestReviewFileHigherBarNeverPublishesAnAdvisory(t *testing.T) {
 				t.Errorf("published a finding that is tracked privately: %+v %v", got, err)
 			}
 			r.noLeak(t, "hole", err)
-			// the bar it was filed under completes it, with the same advisory
 			r.fk.advisoryListCode = 0
 			got, err = fileReview(r, rep, "high")
 			if err != nil || got[0].GHSA != "GHSA-aaaa-bbbb-0001" || got[0].Issue == 0 || fmt.Sprint(r.fk.writes) != "[POST /issues]" {
@@ -274,14 +260,12 @@ func TestReviewFileHigherBarNeverPublishesAnAdvisory(t *testing.T) {
 	}
 }
 
-// A public repository's list answers 200 also to a caller that cannot see the
-// drafts. It counts as complete only if the token is known to grant them.
 func TestReviewFileListWithoutDraftsIsNotTrusted(t *testing.T) {
 	for name, c := range map[string]struct {
 		perms map[string]string
-		plain bool // a token from the environment, not an App
+		plain bool
 		sees  bool
-		want  string // in the warning
+		want  string
 	}{
 		"no permission":       {perms: map[string]string{"issues": "write"}, want: "repository_advisories: write"},
 		"permissions unknown": {want: "does not say"},
@@ -290,7 +274,7 @@ func TestReviewFileListWithoutDraftsIsNotTrusted(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, rep := fileRig(t, fileFinding("hole", vecHigh))
-			r.fk.archived = true // the draft is created, the public reference is not
+			r.fk.archived = true
 			if _, err := fileReview(r, rep, "high"); err == nil || len(r.fk.advisories) != 1 {
 				t.Fatalf("%v, advisories %v", err, r.fk.advisories)
 			}
@@ -299,11 +283,9 @@ func TestReviewFileListWithoutDraftsIsNotTrusted(t *testing.T) {
 			if c.plain {
 				r.a.gh.key = nil
 			}
-			// this host's store knows about the draft
 			if got, err := fileReview(r, rep, "critical"); err == nil || len(r.fk.writes) != 0 {
 				t.Errorf("published against the store: %+v", got)
 			}
-			// another host's does not
 			if _, err := r.a.store.db.Exec(`DELETE FROM follow_ups`); err != nil {
 				t.Fatal(err)
 			}
@@ -328,8 +310,6 @@ func TestReviewFileListWithoutDraftsIsNotTrusted(t *testing.T) {
 	}
 }
 
-// A clear refusal creates no advisory, so it does not bind the finding to the
-// bar of that run.
 func TestReviewFileRefusedAdvisoryLeavesTheBarOpen(t *testing.T) {
 	r, rep := fileRig(t, fileFinding("med", vecMedium))
 	r.fk.advisoryPostCode = 403
@@ -341,8 +321,6 @@ func TestReviewFileRefusedAdvisoryLeavesTheBarOpen(t *testing.T) {
 	}
 }
 
-// Without a store that remembers it, no advisory is created and nothing is
-// published.
 func TestReviewFileBrokenStoreCreatesNothing(t *testing.T) {
 	for _, sql := range []string{
 		`DROP TABLE follow_ups`,
@@ -373,7 +351,6 @@ func TestReviewFileListingFailureCreatesNothing(t *testing.T) {
 	}
 }
 
-// Somebody else's item with the marker must not suppress a finding.
 func TestReviewFileIgnoresForgedMarkers(t *testing.T) {
 	r, rep := fileRig(t, fileFinding("hole", vecCritical), fileFinding("med", vecMedium))
 	r.fk.issues[50] = &Issue{Number: 50, User: User{"mallory"}, Body: reviewMarker(fileRunID, 2, kindIssue)}
@@ -469,14 +446,13 @@ func TestInertText(t *testing.T) {
 		"github.com/o/r/pulls/1 /o/r/discussions/2":       "github.com/o/r/pulls/" + z + "1 /o/r/discussions/" + z + "2",
 		`[x](https://github.com/o/r\/issues\/14)`:         `[x](https://github.com/o/r\/issues\/` + z + "14)",
 		"&#64;a &#x40;a &commat;a &num;1":                 "&" + z + "#" + z + "64;a &" + z + "#x40;a &" + z + "commat;a &" + z + "num;1",
-		"<b>&#64octocat</b>":                              "<b>&" + z + "#" + z + "64octocat</b>", // HTML needs no semicolon
+		"<b>&#64octocat</b>":                              "<b>&" + z + "#" + z + "64octocat</b>",
 		"GH&#45;14 &#71;H-14 github.com/o/r/issues&#47;1": "GH&" + z + "#" + z + "45;14 &" + z + "#" + z + "71;H-14 github.com/o/r/issues&" + z + "#" + z + "47;1",
 	} {
 		if got := inertText(in); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
 		}
 	}
-	// ordinary code must survive a copy and paste
 	for _, code := range []string{
 		"fn f(&self, x: &mut T) -> &'a str { a && b }", "?a=1&b=2", "let y = &self; g(&x, &notify);", "p = &buf[0]; n = a &0x1f;",
 		"high-14 utf-8 SIGH-1", "https://github.com/o/r/blob/main/src/a.rs", `import "github.com/o/r/issues"`, "# Title", "#[derive(Debug)]", "#define X",
@@ -487,8 +463,6 @@ func TestInertText(t *testing.T) {
 	}
 }
 
-// The command reads the saved report and prints what it filed, also when a
-// finding failed.
 func TestCmdReviewFile(t *testing.T) {
 	r, sha, prompts := reviewRig(t, answerReview, "luna:openai")
 	t.Setenv("REVIEW_KEY", "real-key")

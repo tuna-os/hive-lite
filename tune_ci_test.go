@@ -35,7 +35,7 @@ func TestCITunerCutsTheHeaviestRepoAndGivesBack(t *testing.T) {
 	g := &Governor{cfg: ct.cfg, tuneCI: ct}
 	now := tuneT0
 	ct.apply(now, ciWaits(25))
-	if got := g.openPRCap("o/big"); got != 16 { // 4/5 of the 20 in use, not of 25
+	if got := g.openPRCap("o/big"); got != 16 {
 		t.Fatalf("cap %d, want 16", got)
 	}
 	if g.openPRCap("o/small") != 5 || g.openPRCap("o/idle") != 5 {
@@ -49,7 +49,7 @@ func TestCITunerCutsTheHeaviestRepoAndGivesBack(t *testing.T) {
 		t.Fatalf("not kept over a restart: %v", again.caps)
 	}
 	now = now.Add(time.Hour)
-	ct.apply(now, ciWaits(10)) // between the two thresholds: hold
+	ct.apply(now, ciWaits(10))
 	if got := g.openPRCap("o/Big"); got != 16 {
 		t.Fatalf("moved to %d at a middling wait", got)
 	}
@@ -73,14 +73,12 @@ func TestCITunerFloorThenNextRepo(t *testing.T) {
 	if b, s := g.openPRCap("o/Big"), g.openPRCap("o/small"); b != 8 || s != ciFloor {
 		t.Fatalf("caps %d and %d, want a third of 25 and the floor %d", b, s, ciFloor)
 	}
-	ct.cfg.Governor.MaxOpenPRsRepo["o/small"] = 1 // lower than the floor: it stays the most
+	ct.cfg.Governor.MaxOpenPRsRepo["o/small"] = 1
 	if g.openPRCap("o/small") != 1 {
 		t.Fatal("the floor raised a configured cap")
 	}
 }
 
-// 2026-12-22: tuna-desktop sat at 2 of 25 for hours, and one slot per half hour
-// would have taken it most of a day to come back.
 func TestCITunerRecoversFromAnOldDeepCut(t *testing.T) {
 	ct := testCITuner(t)
 	ct.store.setTuneCap("o/big", 2)
@@ -90,7 +88,7 @@ func TestCITunerRecoversFromAnOldDeepCut(t *testing.T) {
 		t.Fatalf("cap %d after a restart, want at least a third of 25", got)
 	}
 	for i := 1; i <= 4; i++ {
-		ct.apply(tuneT0.Add(time.Duration(i)*ciChangeEvery), ciWaits(6)) // under half of 15
+		ct.apply(tuneT0.Add(time.Duration(i)*ciChangeEvery), ciWaits(6))
 	}
 	if got := g.openPRCap("o/Big"); got != 25 {
 		t.Fatalf("cap %d two hours into a short queue, want 25", got)
@@ -105,8 +103,6 @@ func TestCITunerIgnoresAHandfulOfJobs(t *testing.T) {
 	}
 }
 
-// 2026-12-22: with the heavy repos at their least, tuna-auth was cut from 5 PRs
-// to 2 for 2 of several hundred jobs.
 func TestCITunerLeavesRepoWithFewJobsAlone(t *testing.T) {
 	ct := testCITuner(t)
 	g := &Governor{cfg: ct.cfg, tuneCI: ct}
@@ -149,8 +145,8 @@ func TestHostedLoadCountsOnlyGitHubsRunners(t *testing.T) {
 			fmt.Fprintf(w, `{"jobs":[%s]}`, strings.Join([]string{
 				job("queued", "ubuntu-24.04", -30, -30, 0),
 				job("in_progress", "ubuntu-latest", -30, -10, 7),
-				job("completed", "ubuntu-latest", -300, -290, 7), // long ago
-				job("in_progress", "ubuntu-latest", -5, -400, 7), // a re-run
+				job("completed", "ubuntu-latest", -300, -290, 7),
+				job("in_progress", "ubuntu-latest", -5, -400, 7),
 				job("queued", "self-hosted", -99, -99, 0),
 				job("queued", "runs-on=1/runner=kvm-amd64", -99, -99, 0),
 			}, ","))
@@ -163,7 +159,7 @@ func TestHostedLoadCountsOnlyGitHubsRunners(t *testing.T) {
 	defer srv.Close()
 	r := newRig(t, "pr-hold")
 	r.a.gh.api = srv.URL
-	l, err := r.a.forge.hostedLoad(t.Context(), []string{"o/gone", "o/r"}, now) // o/gone cannot be read
+	l, err := r.a.forge.hostedLoad(t.Context(), []string{"o/gone", "o/r"}, now)
 	if err != nil {
 		t.Fatal(err)
 	}

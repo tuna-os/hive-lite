@@ -1,22 +1,5 @@
 package main
 
-// The triage eval set: real open issues of tuna-os/tunaOS and
-// tuna-os/tuna-desktop (bad ones as they stood just before the 2026-12-20
-// backlog sweep closed them), each judged good or bad by hand. A fake agent
-// cannot test a model's judgement, so the eval runs a real agent in a
-// checkout of the issue's repository and costs model calls: it is off
-// unless HIVE_LITE_TRIAGE_EVAL=1. TestTriageEvalFixtures, always on, checks
-// that every case loads and builds a prompt with the rules it tests.
-//
-//	HIVE_LITE_TRIAGE_EVAL=1 HIVE_LITE_EVAL_AGENT='claude -p --model claude-opus-5-5' \
-//	  go test -run TestTriageEval$ -v -timeout 90m
-//
-// HIVE_LITE_EVAL_AGENT is a shell command that reads the prompt on stdin
-// and prints the agent's final message. HIVE_LITE_EVAL_CHECKOUTS names a
-// directory of checkouts named owner_repo; without it each repository is
-// cloned (shallow) from GitHub. HIVE_LITE_EVAL_ONLY runs only the cases
-// whose names it lists (comma-separated).
-
 import (
 	"bytes"
 	"context"
@@ -35,14 +18,14 @@ import (
 type triageCase struct {
 	Name     string    `json:"name"`
 	Repo     string    `json:"repo"`
-	Why      string    `json:"why"` // the hand judgement
+	Why      string    `json:"why"`
 	Backlog  bool      `json:"backlog"`
 	Issue    Issue     `json:"issue"`
 	Comments []Comment `json:"comments"`
 	Others   []Issue   `json:"others"`
 	Expect   struct {
 		Verdicts   []string `json:"verdicts"`
-		Categories []string `json:"categories"` // for a CLOSE: the categories that count
+		Categories []string `json:"categories"`
 	} `json:"expect"`
 }
 
@@ -75,7 +58,6 @@ func (c triageCase) prompt() string {
 
 func (c triageCase) good() bool { return !slices.Contains(c.Expect.Verdicts, "CLOSE") }
 
-// grade says why a verdict misses the case, or "".
 func (c triageCase) grade(v *triageVerdict) string {
 	if !slices.Contains(c.Expect.Verdicts, v.Verdict) {
 		return fmt.Sprintf("%s, want one of %v", v.Verdict, c.Expect.Verdicts)

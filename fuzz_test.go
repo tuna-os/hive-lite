@@ -48,8 +48,6 @@ func FuzzAllowed(f *testing.F) {
 		if got != literal {
 			t.Fatalf("allowed=%v but literal match=%v", got, literal)
 		}
-		// A path with a ".." segment is never canonical, so the proxy
-		// rejects it before the allowlist can match across it.
 		for _, seg := range strings.Split(path, "/") {
 			if seg == ".." && canonical(path, path) {
 				t.Fatalf("canonical accepted %q", path)
