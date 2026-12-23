@@ -383,6 +383,9 @@ func (h *ContributeHub) offerable() []*Bead {
 // lease hands the contributor the longest-waiting ready item.
 func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 	for _, b := range h.offerable() {
+		if covered, err := h.forge.OpenPRCovers(context.Background(), b.Repo, b.Issue); covered || err != nil {
+			continue // someone's open PR works it already, or GitHub could not say
+		}
 		now := time.Now()
 		id := "hl_" + randomHex(8)
 		res, err := h.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at)

@@ -357,7 +357,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case p == "/issues" && r.Method == "GET":
 		l := []Issue{}
 		want := r.URL.Query().Get("labels")
-		for n, is := range f.issues {
+		for _, n := range slices.Sorted(maps.Keys(f.issues)) {
+			is := f.issues[n]
 			if _, gone := f.closed[n]; !gone && (want == "" || hasLabel(is.Labels, want)) {
 				l = append(l, *is)
 			}
