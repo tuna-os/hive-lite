@@ -55,6 +55,7 @@ type fakeGH struct {
 	headMoved                                  int
 	queued                                     []string
 	inQueue                                    map[int]bool
+	queueEvents                                []map[string]any
 	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
 	timeline                                   map[int]string
@@ -751,6 +752,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
 				"userContentEdits": map[string]any{"totalCount": len(all), "nodes": nodes}}}}})
+			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "REMOVED_FROM_MERGE_QUEUE_EVENT") {
+			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+				"timelineItems": map[string]any{"nodes": append([]map[string]any{}, f.queueEvents...)}}}}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "isInMergeQueue") {

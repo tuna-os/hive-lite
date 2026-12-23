@@ -91,6 +91,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 			in.Checks = latestRuns(runs)
 		}
+		in.FailLogs += r.queueFailLogs(ctx, b)
 	}
 	prompt := deciderPrompt(r.cfg, in)
 	var errs []string
