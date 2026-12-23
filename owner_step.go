@@ -47,6 +47,20 @@ func (s *ownerStep) holds() bool {
 	return s != nil && !s.MainWorks && cleanStep(s.Step) != ""
 }
 
+// joinSteps is the report of two runs that made one push. The second run does
+// not know what the first reported, so it cannot withdraw or replace it.
+func joinSteps(first, second *ownerStep) *ownerStep {
+	switch {
+	case second == nil:
+		return first
+	case first == nil || cleanStep(first.Step) == "":
+		return second
+	case cleanStep(second.Step) == "":
+		return first
+	}
+	return &ownerStep{Step: first.Step + "\n\n" + second.Step, MainWorks: first.MainWorks && second.MainWorks}
+}
+
 // What became of a step that holds its PR.
 const (
 	stepAsked    = "asked"    // the owner was asked

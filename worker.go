@@ -107,6 +107,11 @@ type Feedback struct {
 	Merged    bool // the round brought the base in
 }
 
+var errBaseMoved = errors.New("the base moved during the run")
+
+// maxBaseMoves bounds how often one round merges a base that keeps moving.
+const maxBaseMoves = 5
+
 const errBaseMerged = "GitHub reports a conflict but the base is already merged in"
 
 func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback) error {
@@ -300,7 +305,109 @@ func (r *Roles) mergeBase(ctx context.Context, b *Bead, pr *PRState, fb *Feedbac
 	if len(conflicts) > 0 {
 		return nil
 	}
-	return wt.CommitMerge(ctx, fmt.Sprintf("Merge %s into %s\n\nRefs: #%d\nHive-Lite-Agent: hive-lite\n", pr.Base.Ref, pr.Head.Ref, b.Issue))
+	return wt.CommitMerge(ctx, mergeMessage(b, pr, "hive-lite"))
+}
+
+// followBase merges the base into the round's commit until the commit holds the
+// base's tip: an agent run takes long enough for the base to move, and the head
+// would then conflict as soon as it is pushed. The worker gets new conflicts
+// once; when the base conflicts again after that, the round ends without a push.
+// It returns the owner step that the worker reported while it resolved them.
+func (r *Roles) followBase(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree) (*ownerStep, error) {
+	var step *ownerStep
+	resolved := false
+	for moves := 1; ; moves++ {
+		conflicts, err := wt.MergeMoved(ctx, b.Repo, pr.Base.Ref)
+		if errors.Is(err, errAlreadyMerged) {
+			return step, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("%s: PR #%d: %s moved during the %s round: merged it in again, %d files conflict", b.ID, pr.Number, pr.Base.Ref, fb.Why, len(conflicts))
+		fb.Merged = true
+		fb.Conflicts = append(fb.Conflicts, conflicts...)
+		if moves > maxBaseMoves || resolved && len(conflicts) > 0 {
+			return nil, fmt.Errorf("%w %d times, so nothing was pushed", errBaseMoved, moves)
+		}
+		agent := "hive-lite"
+		if len(conflicts) > 0 {
+			resolved = true
+			if agent, step, err = r.resolveMoved(ctx, b, issue, pr, conflicts, wt); err != nil {
+				return nil, fmt.Errorf("%w: %w", errBaseMoved, err)
+			}
+		} else if err := r.verify(ctx, b.Repo, wt.Dir); err != nil {
+			return nil, fmt.Errorf("%w: %w", errBaseMoved, err)
+		}
+		if err := wt.CommitMerge(ctx, mergeMessage(b, pr, agent)); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// resolveMoved has a worker resolve the conflicts that MergeMoved left in wt,
+// under the same checks as any other worker run.
+func (r *Roles) resolveMoved(ctx context.Context, b *Bead, issue *Issue, pr *PRState, conflicts []string, wt *Worktree) (string, *ownerStep, error) {
+	prompt, err := r.workerPrompt(ctx, b, issue, pr, &Feedback{Why: "conflict", Conflicts: conflicts}, wt.Dir)
+	if err != nil {
+		return "", nil, err
+	}
+	spec, err := b.inputs()
+	if err != nil {
+		return "", nil, err
+	}
+	others, err := r.bundled(b)
+	if err != nil {
+		return "", nil, err
+	}
+	schema := workerSchema
+	if len(others) > 0 {
+		schema = bundleWorkerSchema
+	}
+	order, err := r.workerOrder(b)
+	if err != nil {
+		return "", nil, err
+	}
+	var errs []string
+	limited := true
+	for _, name := range order {
+		if r.cooling(name) {
+			continue
+		}
+		res, _, acquired := r.tryStep(ctx, b, "worker", r.cfg.Agents[name], wt.Dir, prompt, schema)
+		if err := ctx.Err(); err != nil {
+			return "", nil, err
+		}
+		if !acquired {
+			continue
+		}
+		if res.Err == nil {
+			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
+		}
+		if res.Err == nil && !spec.empty() {
+			res.Err = wt.copiedInput(ctx, r.cfg.inputsDir(wt.Dir))
+		}
+		if res.Err == nil {
+			res.Err = r.verify(ctx, b.Repo, wt.Dir)
+		}
+		if res.Err == nil {
+			var ans workerAnswer
+			_ = json.Unmarshal(res.Answer, &ans)
+			return name, ans.OwnerStep, nil
+		}
+		errs = append(errs, name+": "+res.Err.Error())
+		limited = limited && errors.Is(res.Err, errLimit)
+		log.Printf("%s: worker %s: %v", b.ID, name, res.Err)
+		if res.Idle || res.NotStarted {
+			return "", nil, res.Err
+		}
+		wt.Reset(ctx)
+	}
+	return "", nil, limitedErr(errs, limited, "every worker agent is cooling down or at max_parallel")
+}
+
+func mergeMessage(b *Bead, pr *PRState, agent string) string {
+	return fmt.Sprintf("Merge %s into %s\n\nRefs: #%d\nHive-Lite-Agent: %s\n", pr.Base.Ref, pr.Head.Ref, b.Issue, agent)
 }
 
 func metadataFixable(why string) bool {
@@ -403,6 +510,13 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		return err
 	}
 	if fb != nil {
+		if fb.Why == "conflict" || mergesBase(fb.Why) {
+			step, err := r.followBase(ctx, b, issue, pr, fb, wt)
+			if err != nil {
+				return err
+			}
+			ans.OwnerStep = joinSteps(ans.OwnerStep, step)
+		}
 		pushed := *pr
 		pushed.Head.SHA = wt.Head(ctx)
 		// A step that holds the PR does so before the push: GitHub refuses a push

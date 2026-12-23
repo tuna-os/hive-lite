@@ -1126,3 +1126,171 @@ func TestAcceptSeesADeniedBaseFileTakenOutOfAMerge(t *testing.T) {
 		t.Fatalf("Accept = %v, want a denied path", err)
 	}
 }
+
+// baseMovesDuringRun lands a change of file on main while the worker's nth run
+// is under way, and returns the shell script that does it and the new main tip.
+func baseMovesDuringRun(t *testing.T, r *rig, file, text string, nth int) (script, tip string) {
+	t.Helper()
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "moved")
+	sh(t, tmp, "git", "clone", "-q", r.remote, dir)
+	if err := os.WriteFile(filepath.Join(dir, file), []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "base moved")
+	runs := filepath.Join(tmp, "runs")
+	script = fmt.Sprintf("echo run >> '%s'\n[ $(wc -l < '%s') -ne %d ] || git -C '%s' push -q origin HEAD:main || exit 1\n", runs, runs, nth, dir)
+	return script, strings.TrimSpace(sh(t, dir, "git", "rev-parse", "HEAD"))
+}
+
+// movedBaseRound runs one round of kind why on a PR that conflicts with main
+// in README.md. script makes the lines of the worker's script.
+func movedBaseRound(t *testing.T, why string, script func(r *rig) string) (r *rig, pr *fakePR, oldHead string, out *syncBuf) {
+	t.Helper()
+	r = newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr = r.fk.onlyPR()
+	oldHead = pr.Head.SHA
+	b := r.bead(t, 7)
+	switch why {
+	case "conflict":
+		r.fk.syncHeads(t, r.remote, "")
+		delete(r.fk.checks, oldHead)
+	case "review":
+		b.ReviewSHA, b.Verdict, b.VerdictBody = oldHead, "REQUEST_CHANGES", "add a test"
+	case "decision":
+		b.Direction, b.DirectionPending = "Add a test.", true
+	case "human":
+		pr.reviews = append(pr.reviews, Review{ID: 5, State: "CHANGES_REQUESTED", Body: "add a test", User: User{"boss"}, AuthorAssociation: "OWNER"})
+	}
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.pushToMain(t, "README.md", "landed before the run")
+	conflictWorker(t, r, script(r), "Fixed.")
+	r.fk.conflict = true
+	out = &syncBuf{}
+	log.SetOutput(out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	r.tick(t)
+	if !strings.Contains(out.String(), "dispatch fix "+why) {
+		t.Fatalf("no %s round:\n%s", why, out)
+	}
+	return r, pr, oldHead, out
+}
+
+func TestRoundMergesABaseThatMovedDuringTheRun(t *testing.T) {
+	for _, why := range []string{"conflict", "review", "decision", "human"} {
+		for _, c := range []struct {
+			name, file, text string
+			runs             int
+		}{
+			{"same lines", "README.md", "hello\nmoved line\n", 2},
+			{"another file", "OTHER.md", "moved line\n", 1},
+		} {
+			t.Run(why+" "+c.name, func(t *testing.T) {
+				var tip string
+				before := 0
+				r, pr, oldHead, out := movedBaseRound(t, why, func(r *rig) string {
+					var move string
+					move, tip = baseMovesDuringRun(t, r, c.file, c.text, 1)
+					before = roleRuns(t, r, "worker")
+					return move + keepBothSides + "\necho fixed >> FIX.md"
+				})
+				if commits := sh(t, r.remote, "git", "rev-list", pr.Head.Ref); !strings.Contains(commits, tip) || !strings.Contains(commits, oldHead) {
+					t.Fatalf("the pushed head lacks main's tip %s or the old head:\n%s\n%s", short(tip), commits, out)
+				}
+				if got := sh(t, r.remote, "git", "show", pr.Head.Ref+":"+c.file); !strings.Contains(got, "moved line") || strings.Contains(got, "<<<<<<<") {
+					t.Fatalf("%s:\n%s", c.file, got)
+				}
+				if n := roleRuns(t, r, "worker") - before; n != c.runs {
+					t.Fatalf("%d worker runs, want %d:\n%s", n, c.runs, out)
+				}
+				if !strings.Contains(out.String(), "main moved during the "+why+" round") {
+					t.Fatalf("the log does not say that the base moved:\n%s", out)
+				}
+				retries := 1
+				if why == "conflict" {
+					retries = 0
+				}
+				if b := r.bead(t, 7); b.LastError != "" || b.Retries != retries || b.ConflictRounds != 1 || b.ConflictRuns != 1 || b.ConflictUnproven != 1 {
+					t.Fatalf("want one pushed round counted: %+v", b)
+				}
+			})
+		}
+	}
+}
+
+func TestRoundPushesNoHeadItCannotMergeWithTheMovedBase(t *testing.T) {
+	const moved = "hello\nmoved line\n"
+	once := func(t *testing.T, what string) string {
+		return fmt.Sprintf("if [ ! -e '%[1]s' ]; then touch '%[1]s'; %[2]s; else :; fi", filepath.Join(t.TempDir(), "done"), what)
+	}
+	for _, why := range []string{"conflict", "review"} {
+		for _, c := range []struct {
+			name, want string
+			script     func(t *testing.T, r *rig) string
+		}{
+			{"markers left", "conflict markers left in: README.md", func(t *testing.T, r *rig) string {
+				move, _ := baseMovesDuringRun(t, r, "README.md", moved, 1)
+				return move + once(t, keepBothSides)
+			}},
+			{"verify fails on the merge", "verify exited", func(t *testing.T, r *rig) string {
+				move, _ := baseMovesDuringRun(t, r, "OTHER.md", moved, 1)
+				r.a.cfg.Verify = map[string][]string{"o/r": {"sh", "-c", "test ! -e OTHER.md"}}
+				return move + keepBothSides + "\necho fixed >> FIX.md"
+			}},
+			{"denied path", "denied path", func(t *testing.T, r *rig) string {
+				move, _ := baseMovesDuringRun(t, r, "README.md", moved, 1)
+				return move + keepBothSides + "\n" + "[ ! -e FIX.md ] || { mkdir -p .github/workflows; echo x > .github/workflows/x.yml; }\necho fixed >> FIX.md"
+			}},
+		} {
+			t.Run(why+" "+c.name, func(t *testing.T) {
+				r, pr, oldHead, out := movedBaseRound(t, why, func(r *rig) string { return c.script(t, r) })
+				if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != oldHead {
+					t.Fatalf("pushed %s:\n%s", now, out)
+				}
+				if b := r.bead(t, 7); !strings.Contains(b.LastError, c.want) || b.ConflictUnproven != 0 || b.ConflictRounds != 1 {
+					t.Fatalf("want %q and a failed round: %+v", c.want, b)
+				}
+			})
+		}
+	}
+}
+
+func TestRoundEndsWhenTheBaseConflictsAgain(t *testing.T) {
+	r, pr, oldHead, out := movedBaseRound(t, "conflict", func(r *rig) string {
+		first, _ := baseMovesDuringRun(t, r, "README.md", "hello\nmoved line\n", 1)
+		// The second move builds on the first, so it is made in the second run.
+		dir := filepath.Join(t.TempDir(), "again")
+		second := fmt.Sprintf("if [ -e FIX.md ]; then git clone -q '%[1]s' '%[2]s' && printf 'hello\\nother words\\n' > '%[2]s/README.md' && git -C '%[2]s' -c user.name=h -c user.email=h@h commit -qam again && git -C '%[2]s' push -q origin HEAD:main || exit 1; fi\n", r.remote, dir)
+		return first + second + keepBothSides + "\necho fixed >> FIX.md"
+	})
+	if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != oldHead {
+		t.Fatalf("pushed %s:\n%s", now, out)
+	}
+	if b := r.bead(t, 7); !strings.Contains(b.LastError, errBaseMoved.Error()) || b.ConflictRounds != 1 || b.ConflictUnproven != 0 {
+		t.Fatalf("want a failed round because the base moved: %+v\n%s", b, out)
+	}
+}
+
+// Git resolves the first merge alone; the base moves while verify runs.
+func TestCleanConflictRoundFollowsABaseThatMovesDuringVerify(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	r.pushToMain(t, "OTHER.md", "unrelated")
+	move, tip := baseMovesDuringRun(t, r, "README.md", "hello\nmoved line\n", 1)
+	r.a.cfg.Verify = map[string][]string{"o/r": {"sh", "-c", move}}
+	conflictWorker(t, r, keepBothSides, "Fixed.")
+	r.fk.conflict = true
+	old := pr.Head.SHA
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == old; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != tip {
+		t.Fatalf("parents %v, want main's tip %s; bead %+v", ps, tip, r.bead(t, 7))
+	}
+}

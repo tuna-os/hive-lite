@@ -1702,3 +1702,15 @@ func TestOwnerStepOfAPRMergedWhileParked(t *testing.T) {
 		})
 	}
 }
+
+func TestJoinStepsLosesNoReport(t *testing.T) {
+	works, holds, none := &ownerStep{Step: "a", MainWorks: true}, &ownerStep{Step: "b"}, &ownerStep{}
+	for _, c := range []struct{ first, second, want *ownerStep }{
+		{nil, nil, nil}, {works, nil, works}, {nil, holds, holds}, {none, holds, holds}, {holds, none, holds}, {nil, none, none},
+		{works, holds, &ownerStep{Step: "a\n\nb"}},
+	} {
+		if got := joinSteps(c.first, c.second); (got == nil) != (c.want == nil) || got != nil && *got != *c.want {
+			t.Errorf("joinSteps(%v, %v) = %v, want %v", c.first, c.second, got, c.want)
+		}
+	}
+}
