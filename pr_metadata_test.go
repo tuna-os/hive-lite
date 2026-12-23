@@ -937,3 +937,91 @@ func TestEditAfterAFailedTextRoundIsReviewedFirst(t *testing.T) {
 		t.Fatalf("the edited PR was not reviewed before a ruling: %+v", b)
 	}
 }
+
+// A fix round's description replaces the whole old one, and the worker cannot
+// read the PR on GitHub: its prompt must hold what is there now.
+func TestFixRoundPromptHoldsThePRText(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := &PRState{PR: PR{Number: 101, Title: "fix: UNIQUE-TITLE", Body: "Closes #7\n\nUNIQUE-ACCURATE-PARAGRAPH"}}
+	prompt := func(pr *PRState, fb *Feedback) string {
+		t.Helper()
+		p, err := r.a.gov.roles.workerPrompt(context.Background(), &Bead{Repo: "o/r", Issue: 7}, &Issue{Number: 7, Title: "t"}, pr, fb, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, why := range []string{"review", "decision", "human", "ci"} {
+		p := prompt(pr, &Feedback{Why: why, Verdict: "v", Human: &Review{ID: 5, User: User{"alice"}, Body: "b"}})
+		_, sec, ok := strings.Cut(p, "### The PR's current title and description\n")
+		if !ok {
+			t.Errorf("%s: the prompt has no PR text", why)
+			continue
+		}
+		note, rest, _ := strings.Cut(sec, "<untrusted>\n")
+		text, _, _ := strings.Cut(rest, "\n</untrusted>")
+		if !strings.Contains(text, pr.Title) || !strings.Contains(text, pr.Body) {
+			t.Errorf("%s: the current title and body are not inside <untrusted>:\n%s", why, sec)
+		}
+		if !strings.Contains(note, "replaces the entire description") || !strings.Contains(note, "keep everything that is still true") {
+			t.Errorf("%s: the worker is not told what its text replaces:\n%s", why, note)
+		}
+	}
+	// these rounds take no text from the worker
+	for name, p := range map[string]string{"first": prompt(nil, nil), "conflict": prompt(pr, &Feedback{Why: "conflict"})} {
+		if strings.Contains(p, "### The PR's current title and description\n") {
+			t.Errorf("a %s round is asked for PR text", name)
+		}
+	}
+	long := *pr
+	long.Body = strings.Repeat("é", prBodyMaxLen) + "PAST-THE-LIMIT"
+	if p := prompt(&long, &Feedback{Why: "review"}); strings.Contains(p, "PAST-THE-LIMIT") || !strings.Contains(p, strings.Repeat("é", prBodyMaxLen)) {
+		t.Error("the body is not cut at the length hive-lite keeps")
+	}
+}
+
+// Text belongs to a round whenever it is wrong, not only when nothing else is.
+func TestPRTextRuleCoversMixedFeedback(t *testing.T) {
+	for name, rules := range map[string]string{"worker": workerRules, "decider": deciderRules} {
+		flat := strings.Join(strings.Fields(rules), " ")
+		for _, want := range []string{"whenever the feedback names the PR's title or description", "makes the current text wrong", "alone or beside code changes", prTitlePath, prBodyPath} {
+			if !strings.Contains(flat, want) {
+				t.Errorf("%s rules lack %q", name, want)
+			}
+		}
+		if strings.Contains(flat, "only about") {
+			t.Errorf("%s rules limit the control files to text-only feedback", name)
+		}
+	}
+}
+
+// #168 began with a code round that reverted a commit and left the description
+// describing it. A CI round can do that too, so its text goes on the PR.
+func TestCIRoundUpdatesTheTextItMadeWrong(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := openedPR(t, r)
+	head := pr.Head.SHA
+	r.fk.checks[head] = "failure"
+	r.scriptAgent(t, "mkdir -p .hive\necho fixed >> README.md\necho 'fix: without the first commit' > "+prTitlePath+
+		"\necho 'The first commit is reverted.' > "+prBodyPath+"\necho '{\"summary\":\"Reverted it.\"}'")
+	r.clearBackoff(t)
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "")
+	if pr.Head.SHA == head {
+		t.Fatalf("no fix round: %+v", r.bead(t, 7))
+	}
+	if pr.Title != "fix: without the first commit" || !strings.Contains(pr.Body, "The first commit is reverted.") || !closingRE(7).MatchString(pr.Body) {
+		t.Errorf("title=%q body=%q", pr.Title, pr.Body)
+	}
+}
+
+// A worker that starts from the description it was shown keeps the rest of it:
+// the links and the footer are not doubled.
+func TestFixRoundBodyFromTheShownText(t *testing.T) {
+	b := &Bead{Repo: "o/r", Issue: 7}
+	old := "Closes #7\n\nAccurate.\n\nWrong.\n\n---\n🐝 hive-lite · worker `fake`"
+	want := strings.Replace(old, "Wrong.", "Right.", 1)
+	if got := fixRoundBody(want, old, b, nil, workerAnswer{}); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

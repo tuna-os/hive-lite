@@ -51,7 +51,7 @@ and skips any that is resting: a usage limit rests an agent until the reset time
 
 | Role | Agents | Sees | Answers |
 |---|---|---|---|
-| worker | claude, claude-b, agy, kiro-sonnet, kiro-ergo, muse-spark, agy-gemini; fallback muse-ember, opencode | issue, discussion, ruling, CI logs or review | a summary; the daemon commits |
+| worker | claude, claude-b, agy, kiro-sonnet, kiro-ergo, muse-spark, agy-gemini; fallback muse-ember, opencode | issue, discussion, ruling, CI logs or review, and on a fix round the PR's title and description | a summary; the daemon commits |
 | reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES, with what it `needs` when the code has no defect (a re-run, a proof, or new PR metadata, which on hive-lite's own PR a worker writes) |
 | decider | opus, opus-b, agy-opus, kiro-opus | issue, discussion, PR, checks, why it is stuck | DIRECT, MERGE, CLOSE_ISSUE, RUN, WAIT_UNTIL or ESCALATE, with evidence |
 | triager / scanner | the decider's / the reviewer's agents | an issue, or a repo | a verdict, or findings |
@@ -221,6 +221,7 @@ disable the jcode agents and restore the prior pi lane configuration.
 **Few pushes.** Every push to a PR runs its repo's full CI, so a round is made to count:
 - A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
 - A fix round for a review fixes every point and the other cases of the same kind in the PR.
+- A fix round (other than a conflict round) sees the PR's current title and description. It rewrites them when the feedback names them or its own change makes them wrong, alone or beside code changes. For failing CI, new text goes on the PR only together with a fix.
 - A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update. If GitHub refuses the update because the PR conflicts with its base, a conflict round follows instead.
 - A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`.
 
