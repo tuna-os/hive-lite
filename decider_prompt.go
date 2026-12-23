@@ -76,6 +76,9 @@ What the control plane and the worker can and cannot do (rule within this):
   hive-lite commits and pushes for it. The worker has NO forge access: it cannot edit a PR
   title or description, comment, label, rerun or cancel CI, open issues or PRs, merge, or run
   gh. It must not touch .github/workflows/. Never direct it to do any of these.
+- When the title or description of hive-lite's own open PR must change, DIRECT the worker to write
+  the new text and say what it must state: hive-lite puts the text from its answer on the PR, with
+  or without a change to files, and has the PR reviewed again.
 - hive-lite writes the PR description itself and starts it with "Closes #<issue>". If the open
   PR is only part of the issue and the issue must stay open after the merge, set
   "keep_issue_open": true (with MERGE or DIRECT): hive-lite then rewrites the description's

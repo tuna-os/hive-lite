@@ -176,7 +176,11 @@ func (s *itemStep) neverStarted(ctx context.Context, failed []CheckRun) string {
 func (s *itemStep) supplyMissingNeeds(ctx context.Context) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	if n := neededAt(b, pr.Head.SHA); n != nil {
-		if c, ok, review := g.supplyNeeds(ctx, b, is, pr, n); !review {
+		fix := func(fb *Feedback) (candidate, bool) {
+			o := s.fix(ctx, fb)
+			return o.next, o.act
+		}
+		if c, ok, review := g.supplyNeeds(ctx, b, is, pr, n, fix); !review {
 			return decided(c, ok)
 		}
 	}
