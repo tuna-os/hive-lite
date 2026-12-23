@@ -76,6 +76,7 @@ type fakeGH struct {
 	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
 	readyRefuse                                int                        // the next "mark ready for review" calls fail
 	patchPRRefuse                              int                        // the next PR edits (PATCH) fail
+	readyChecks                                string                     // if set, marking a PR ready turns its head's checks to this
 	mergeRefuse                                string                     // if set, merges are refused over this required check
 	commentID                                  int64                      // the last comment id handed out
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
@@ -632,6 +633,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			for _, pr := range f.prs {
 				if pr.NodeID == v["id"].(string) {
 					pr.Draft = false
+					if f.readyChecks != "" {
+						f.checks[pr.Head.SHA] = f.readyChecks
+					}
 				}
 			}
 			out(map[string]any{"data": map[string]any{"markPullRequestReadyForReview": map[string]any{"pullRequest": map[string]any{"isDraft": false}}}})
@@ -989,10 +993,8 @@ func TestDraftMergeRefreshesMetadataAndMarksReady(t *testing.T) {
 	pr.Draft = true
 	pr.Title, pr.Body = "ci(ohio): experiment (#302)", "Do not merge\n\nCloses #7"
 
-	if err := r.a.gov.applyDecision(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState,
-		&Decision{Decision: "MERGE", Rationale: "The proof change is approved.", Agent: "judge"}); err != nil {
-		t.Fatal(err)
-	}
+	carryOut(t, r, pr, &Decision{Decision: "MERGE", Rationale: "The proof change is approved.", Agent: "judge"})
+	drive(t, r, pr, 3) // the merge gate, on CI read after the PR was ready
 
 	if pr.Draft || !pr.Merged {
 		t.Fatalf("draft PR was not marked ready and merged: draft=%v merged=%v", pr.Draft, pr.Merged)

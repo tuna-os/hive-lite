@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // Governor is the deterministic control loop (spec §7). Plain code selects,
@@ -229,8 +230,16 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		return nil, err
 	}
 	for _, b := range ruled {
-		if pr := prs[b.Issue]; pr == nil || !pr.Draft {
-			if err := g.store.DropDraftRuling(b.ID); err != nil {
+		pr := prs[b.Issue]
+		if pr != nil && pr.Draft {
+			continue
+		}
+		if err := g.store.DropDraftRuling(b.ID); err != nil {
+			return nil, err
+		}
+		if pr != nil && !g.running(b.ID) {
+			awaitReadyChecks(b)
+			if err := g.store.Save(b); err != nil {
 				return nil, err
 			}
 		}
@@ -1302,6 +1311,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if b.DecideWhy == triageDecision && d.Decision != "ESCALATE" {
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
+	decisionsBefore := b.Decisions
 	b.Decisions++
 	rejectedBefore := b.LastError
 	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" && d.Decision != "RUN" && d.Decision != "WAIT_UNTIL" {
@@ -1409,8 +1419,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			if err := g.recordDraftRuling(b, pr, d.KeepOpen); err != nil {
 				return err
 			}
-			if !g.readyRuledDraft(ctx, b, pr, d.KeepOpen) {
-				b.Stage = StPROpen // the merge gate tries again
+			if pr.Draft {
+				g.readyRuledDraft(ctx, b, pr, d.KeepOpen)
+				b.Stage = StPROpen // the merge gate merges it, on CI read after this
 				return nil
 			}
 			if ci.State != "success" {
@@ -1462,8 +1473,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if err := g.recordDraftRuling(b, pr, d.KeepOpen); err != nil {
 			return err
 		}
-		if !g.readyRuledDraft(ctx, b, pr, d.KeepOpen) {
-			b.Stage = StPROpen // the merge gate tries again
+		if pr.Draft {
+			g.readyRuledDraft(ctx, b, pr, d.KeepOpen)
+			b.Stage = StPROpen // the merge gate merges it, on CI read after this
+			if ci.State == "none" && !pr.Draft {
+				// if no check starts now either, the decider is asked again
+				// about the ready PR: together they use one ruling
+				b.Decisions = decisionsBefore
+			}
 			return nil
 		}
 		if ci.State == "pending" {
@@ -2218,7 +2235,9 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					continue
 				}
 				if strings.HasPrefix(b.LastError, draftHoldMark) {
-					b.LastError = ""
+					awaitReadyChecks(b) // a draft until now
+					_ = g.store.Save(b)
+					continue
 				}
 			}
 			if b.Verdict != "APPROVE" || b.ReviewSHA != p.Head.SHA {
@@ -2251,11 +2270,9 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					g.holdDraft(b, p, "it merges once the decider rules MERGE or a person marks it ready")
 					continue
 				}
-				ready := g.readyRuledDraft(ctx, b, p, keepOpen)
+				g.readyRuledDraft(ctx, b, p, keepOpen)
 				_ = g.store.Save(b)
-				if !ready {
-					continue
-				}
+				continue // a later pass reads CI and merges it
 			}
 			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
 			if err != nil {
@@ -2370,25 +2387,34 @@ func (g *Governor) recordDraftRuling(b *Bead, p *PRState, keepOpen bool) error {
 	return g.store.AddApproval(b.ID, p.Head.SHA, agent, "")
 }
 
-// readyRuledDraft prepares a draft the decider ruled MERGE on. The ruling is
-// spent once the PR is ready, so a later draft state holds the PR again. On
-// a failure the ruling stays and the merge gate retries after a wait.
-func (g *Governor) readyRuledDraft(ctx context.Context, b *Bead, p *PRState, keepOpen bool) bool {
-	if !p.Draft {
-		return true
+// draftReadyWait is how long a PR that was just marked ready waits before its
+// CI is read: GitHub needs a moment to register the checks that starts.
+const draftReadyWait = 2 * time.Minute
+
+// awaitReadyChecks holds b, whose PR just left draft, for draftReadyWait.
+// Being ready can start checks (ready_for_review, or jobs that skip drafts and
+// so report "skipped"), and a CI result from before it says nothing of them.
+func awaitReadyChecks(b *Bead) {
+	if strings.HasPrefix(b.LastError, draftHoldMark) {
+		b.LastError = ""
 	}
+	b.BackoffUntil = max(b.BackoffUntil, time.Now().Add(draftReadyWait).Unix())
+}
+
+// readyRuledDraft marks a draft the decider ruled MERGE on ready. It never
+// merges: the caller leaves that to a later pass (awaitReadyChecks). The
+// ruling is spent once the PR is ready, so a later draft state holds the PR
+// again. On a failure the ruling stays and the merge gate retries after a wait.
+func (g *Governor) readyRuledDraft(ctx context.Context, b *Bead, p *PRState, keepOpen bool) {
 	if err := g.prepareDraftPRForMerge(ctx, b, p, keepOpen); err != nil {
 		log.Printf("%s: %v", b.ID, err)
 		b.LastError, b.BackoffUntil = draftHoldMark+err.Error(), time.Now().Add(mergeRetryWait).Unix()
-		return false
+		return
 	}
 	if err := g.store.DropDraftRuling(b.ID); err != nil {
 		log.Printf("%s: drop the draft ruling: %v", b.ID, err) // the next poll sees the PR ready and drops it
 	}
-	if strings.HasPrefix(b.LastError, draftHoldMark) {
-		b.LastError = ""
-	}
-	return true
+	awaitReadyChecks(b)
 }
 
 func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, p *PRState, keepOpen bool) error {
@@ -2407,18 +2433,30 @@ func (g *Governor) prepareDraftPRForMerge(ctx context.Context, b *Bead, p *PRSta
 	return nil
 }
 
-// staleDraftBodyRE: a line that opens with "Do not merge".
-var staleDraftBodyRE = regexp.MustCompile(`(?im)^\W*do not merge\b`)
+// draftHoldNoticeRE: a line that opens with "Do not merge" as a notice to hold
+// the PR: alone, or followed by punctuation or by until/before/yet/unless. A
+// sentence that goes on ("Do not merge units with the same name") is not one.
+var draftHoldNoticeRE = regexp.MustCompile(`(?im)^[\W_]*do not merge(?:[ \t]+this(?:[ \t]+(?:pr|pull request|branch))?)?` +
+	`(?:[*_]*[ \t\r]*$|[*_]*[.,:;!]|[*_]*[ \t]*[–—]|[*_]*[ \t]+[-(]|[*_]*[ \t]+[*_]*(?:until|before|yet|unless)\b)`)
+
+// draftWordRE: a title that calls the PR an experiment or a draft.
+var draftWordRE = regexp.MustCompile(`(?i)experiment|draft`)
 
 // refreshDraftPRText replaces a draft's clearly stale title or body with text
 // taken from its branch: the commits and the files the diff changes. An
-// experiment's title means the body is the experiment's too.
+// experiment's title means the body is the experiment's too, and a body that
+// says to hold the PR means a title that calls it a draft is out of date.
 func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState, keepOpen bool) error {
 	if !p.Draft {
 		return nil
 	}
-	staleTitle := staleDraftPRTitle(p.Title, b.Issue)
-	if !staleTitle && !staleDraftBodyRE.MatchString(p.Body) {
+	others, err := g.roles.bundled(b)
+	if err != nil {
+		return err
+	}
+	nums := append([]int{b.Issue}, others...)
+	staleTitle := staleDraftPRTitle(p.Title, nums...)
+	if !staleTitle && !draftHoldNoticeRE.MatchString(p.Body) {
 		return nil
 	}
 	files, commits, err := g.roles.git.PRChange(ctx, b.Repo, p)
@@ -2429,38 +2467,54 @@ func (g *Governor) refreshDraftPRText(ctx context.Context, b *Bead, p *PRState, 
 		return errors.New("the branch changes no files")
 	}
 	title := p.Title
-	if staleTitle {
-		title = truncatePRText(neutralizeClosing(branchTitle(files, commits, b.Issue), b.Repo, 0), prTitleMaxLen)
+	if staleTitle || draftWordRE.MatchString(title) {
+		title = truncatePRText(neutralizeClosing(branchTitle(files, commits), b.Repo, 0), prTitleMaxLen)
 	}
-	link := fmt.Sprintf("Closes #%d", b.Issue)
-	if keepOpen = keepOpen || prRefsIssueOnly(p.Body, b.Issue); keepOpen {
-		link = fmt.Sprintf("Refs #%d", b.Issue)
+	// each issue keeps its link; a companion without one was left out of the PR
+	old := neutralizeClosing(p.Body, b.Repo, nums...)
+	keepOpen = keepOpen || prRefsIssueOnly(old, b.Issue)
+	var links []string
+	for _, n := range nums {
+		lead := n == b.Issue
+		if lead && keepOpen || prRefsIssueOnly(old, n) {
+			links = append(links, fmt.Sprintf("Refs #%d", n))
+		} else if lead || closingRE(n).MatchString(old) {
+			links = append(links, fmt.Sprintf("Closes #%d", n))
+		}
 	}
-	// a commit must not close anything: the link above is the only one
-	body := link + "\n\n" + neutralizeClosing(branchSummary(files, commits, b.Issue), b.Repo, 0)
-	return g.forge.UpdatePRText(ctx, "", b.Repo, p, title, sanitizePRBody(body, b.Repo, b.Issue, keepOpen, hiveLitePRFooter(p.Body)))
+	// a commit must not close anything: the links above are the only ones
+	body := strings.Join(links, "\n") + "\n\n" + neutralizeClosing(branchSummary(files, commits, nums...), b.Repo, 0)
+	return g.forge.UpdatePRText(ctx, "", b.Repo, p, title, sanitizePRBody(body, b.Repo, b.Issue, keepOpen, hiveLitePRFooter(p.Body), others...))
 }
 
 // fixRoundSubjectRE matches the subjects publish gives fix rounds: they say
 // nothing about the change.
 var fixRoundSubjectRE = regexp.MustCompile(`^(?:fix: address \w+ feedback|Merge \S+ into \S+)$`)
 
-// branchTitle is the subject of the newest commit that describes the change,
-// or else the files the diff changes.
-func branchTitle(files []string, commits []prCommit, issue int) string {
+// branchTitle is the subject of the newest commit that describes the change
+// and does not call it a draft, or else the files the diff changes.
+func branchTitle(files []string, commits []prCommit) string {
 	for _, c := range commits {
-		if !fixRoundSubjectRE.MatchString(c.Subject) && !staleDraftPRTitle(c.Subject, issue) {
+		if !fixRoundSubjectRE.MatchString(c.Subject) && !draftWordRE.MatchString(c.Subject) {
 			return c.Subject
 		}
 	}
 	if len(files) == 1 {
-		return "Update " + files[0]
+		return "Update " + pathText(files[0])
 	}
-	return fmt.Sprintf("Update %s and %d more", files[0], len(files)-1)
+	return fmt.Sprintf("Update %s and %d more", pathText(files[0]), len(files)-1)
+}
+
+// pathText is a path as the PR's text shows it: on one line.
+func pathText(path string) string {
+	if strings.ContainsFunc(path, unicode.IsControl) {
+		return strconv.Quote(path)
+	}
+	return path
 }
 
 // branchSummary lists what the diff changes and the commits that did it.
-func branchSummary(files []string, commits []prCommit, issue int) string {
+func branchSummary(files []string, commits []prCommit, issues ...int) string {
 	const most = 50
 	var s strings.Builder
 	s.WriteString("hive-lite replaced this PR's stale draft description with what its branch holds.\n\nFiles changed:\n\n")
@@ -2469,7 +2523,7 @@ func branchSummary(files []string, commits []prCommit, issue int) string {
 			fmt.Fprintf(&s, "- and %d more\n", len(files)-most)
 			break
 		}
-		fmt.Fprintf(&s, "- `%s`\n", f)
+		fmt.Fprintf(&s, "- `%s`\n", pathText(f))
 	}
 	var lines []string
 	for _, c := range commits {
@@ -2477,7 +2531,7 @@ func branchSummary(files []string, commits []prCommit, issue int) string {
 		if fixRoundSubjectRE.MatchString(line) {
 			line, _, _ = strings.Cut(c.Body, "\n") // the worker's summary
 		}
-		if line = strings.TrimSpace(line); line != "" && !staleDraftPRTitle(line, issue) && len(lines) < most {
+		if line = strings.TrimSpace(line); line != "" && !staleDraftPRTitle(line, issues...) && len(lines) < most {
 			lines = append(lines, "- "+truncatePRText(line, prTitleMaxLen))
 		}
 	}
@@ -2487,14 +2541,15 @@ func branchSummary(files []string, commits []prCommit, issue int) string {
 	return s.String()
 }
 
-func staleDraftPRTitle(title string, issue int) bool {
-	lower := strings.ToLower(title)
-	if !strings.Contains(lower, "experiment") && !strings.Contains(lower, "draft") {
+// staleDraftPRTitle: a title that calls the PR an experiment or a draft of an
+// issue that is not one of the PR's own.
+func staleDraftPRTitle(title string, issues ...int) bool {
+	if !draftWordRE.MatchString(title) {
 		return false
 	}
 	for _, match := range regexp.MustCompile(`#([0-9]+)`).FindAllStringSubmatch(title, -1) {
 		number, err := strconv.Atoi(match[1])
-		if err == nil && number != issue {
+		if err == nil && !slices.Contains(issues, number) {
 			return true
 		}
 	}

@@ -321,11 +321,13 @@ What the control plane and the worker can and cannot do (rule within this):
   Never direct it to use the forge.
 - Before carrying out a MERGE of its own draft PR (head branch hive-lite/<issue>),
   hive-lite replaces only a clearly stale draft title or body (an experiment/draft title linked to
-  a different issue, or a body with a line beginning "Do not merge") with text taken from the
-  branch's commits and changed files, then marks the PR ready for review. It preserves all other
-  PR text. A draft state or stale description alone is not a reason to escalate or direct a worker
-  to edit the PR through the forge. A contributor's draft (any other head branch) is its author's:
-  hive-lite refuses to MERGE it until they mark it ready, so rule WAIT_UNTIL for that.
+  a different issue, or a body with a "Do not merge" notice and any experiment/draft title above
+  it) with text taken from the branch's commits and changed files, keeps the links to the PR's
+  issues, then marks the PR ready for review. It preserves all other PR text. Being ready can start
+  CI, so the merge follows once CI is green after that. A draft state or stale description alone is
+  not a reason to escalate or direct a worker to edit the PR through the forge. A contributor's
+  draft (any other head branch) is its author's: hive-lite refuses to MERGE it until they mark it
+  ready, so rule WAIT_UNTIL for that.
 - hive-lite writes the PR description itself and starts it with "Closes #<issue>". If the open
   PR is only part of the issue and the issue must stay open after the merge, set
   "keep_issue_open": true (with MERGE or DIRECT): hive-lite then rewrites the description's

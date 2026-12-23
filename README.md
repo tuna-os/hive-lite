@@ -93,7 +93,8 @@ issue labelled [labels] actionable or [intake] actionable_label
 
 A draft PR on hive-lite's own branch merges once the decider rules MERGE on its head: hive-lite
 replaces a stale experiment title or "Do not merge" body with one built from the branch's commits
-and changed files, then marks it ready. A later ruling, a request for changes, or the PR being made
+and changed files, then marks it ready. That can start CI (`ready_for_review`, jobs that skip
+drafts), so the merge gate waits two minutes, reads CI again and merges on green. A later ruling, a request for changes, or the PR being made
 ready or closed ends that ruling, so a draft made after it stays on hold. Any other approved draft
 waits, and its `last_error` says why.
 

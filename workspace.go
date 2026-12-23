@@ -184,11 +184,11 @@ func (g *Git) PRChange(ctx context.Context, repo string, pr *PRState) (files []s
 		return nil, nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
 	base, head := "refs/heads/"+pr.Base.Ref, pr.Head.SHA
-	out, err := g.run(ctx, mirror, "diff", "--name-only", "--no-renames", base+"..."+head)
+	out, err := g.run(ctx, mirror, "diff", "--name-only", "-z", "--no-renames", base+"..."+head)
 	if err != nil {
 		return nil, nil, err
 	}
-	files = strings.FieldsFunc(out, func(r rune) bool { return r == '\n' })
+	files = strings.FieldsFunc(out, func(r rune) bool { return r == 0 })
 	args := []string{"--literal-pathspecs", "log", "--no-merges", "--full-history", "--format=%s%x1f%b%x1e", base + ".." + head, "--"}
 	if out, err = g.run(ctx, mirror, append(args, files[:min(len(files), 500)]...)...); err != nil {
 		return nil, nil, err

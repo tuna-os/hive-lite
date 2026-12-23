@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func TestDraftWithoutARulingSaysWhyItWaits(t *testing.T) {
 		t.Fatalf("the wait has no visible reason: %+v", b)
 	}
 	pr.Draft = false // a person marks it ready
-	r.tick(t)
+	drive(t, r, pr, 2)
 	if b := r.bead(t, 7); !pr.Merged || b.LastError != "" {
 		t.Fatalf("not merged once ready, or the reason stayed: %+v", b)
 	}
@@ -545,4 +546,264 @@ func TestPendingPRTextBlocksReviewAndMerge(t *testing.T) {
 			t.Fatalf("merged=%v title=%q", pr.Merged, pr.Title)
 		}
 	})
+}
+
+// Marking a draft ready can start CI (ready_for_review, or jobs that skip
+// drafts), so no path merges on a CI result from before: a later pass reads
+// CI again and merges only on green.
+func TestReadiedDraftWaitsForTheChecksItStarts(t *testing.T) {
+	merge := &Decision{Decision: "MERGE", Rationale: "x", Agent: "judge"}
+	gate := func(t *testing.T, r *rig) {
+		b := r.bead(t, 7)
+		b.Stage, b.BackoffUntil = StMergeReady, 0
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.a.gov.mergeGate(context.Background())
+	}
+	for name, ready := range map[string]func(*testing.T) (*rig, *fakePR){
+		"the ruling": func(t *testing.T) (*rig, *fakePR) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			pr.Draft, r.fk.readyChecks = true, "pending"
+			carryOut(t, r, pr, merge)
+			return r, pr
+		},
+		"the ruling on a guarded PR": func(t *testing.T) (*rig, *fakePR) {
+			r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
+			r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+			pr := openedPR(t, r)
+			pr.Draft, r.fk.readyChecks = true, "pending"
+			r.tick(t) // the review quorum
+			carryOut(t, r, pr, merge)
+			return r, pr
+		},
+		"the merge gate": func(t *testing.T) (*rig, *fakePR) {
+			r := newRig(t, "auto-merge")
+			pr := ruledDraft(t, r)
+			r.fk.readyChecks = "pending"
+			gate(t, r)
+			return r, pr
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := ready(t)
+			if pr.Draft || pr.Merged {
+				t.Fatalf("draft=%v merged=%v bead=%+v", pr.Draft, pr.Merged, r.bead(t, 7))
+			}
+			if b := r.bead(t, 7); b.BackoffUntil <= time.Now().Unix() {
+				t.Fatalf("no wait for the new checks to register: %+v", b)
+			}
+			drive(t, r, pr, 3)
+			if pr.Merged {
+				t.Fatal("merged while the checks that ready_for_review started still run")
+			}
+			r.fk.checks[pr.Head.SHA] = "success"
+			drive(t, r, pr, 3)
+			if !pr.Merged {
+				t.Fatalf("not merged on green CI: %+v", r.bead(t, 7))
+			}
+		})
+	}
+	// the new checks may not be registered yet when the PR turns ready
+	t.Run("nothing merges before the wait is over", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		pr := approvedPR(t, r)
+		pr.Draft = true
+		carryOut(t, r, pr, merge)
+		r.tick(t)
+		r.tick(t)
+		if pr.Draft || pr.Merged {
+			t.Fatalf("draft=%v merged=%v", pr.Draft, pr.Merged)
+		}
+	})
+	for name, hold := range map[string]func(*testing.T, *rig, *fakePR){
+		"a person marks a held draft ready": func(t *testing.T, r *rig, pr *fakePR) {
+			pr.Draft = true
+			r.tick(t) // held: no ruling
+		},
+		"a person marks a ruled draft ready": func(t *testing.T, r *rig, pr *fakePR) {
+			pr.Draft = true
+			if err := r.a.gov.recordDraftRuling(r.bead(t, 7), &pr.PRState, false); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			hold(t, r, pr)
+			pr.Draft = false // GitHub has not registered the new checks yet
+			r.tick(t)
+			if pr.Merged {
+				t.Fatal("merged in the pass that first saw the PR ready")
+			}
+			drive(t, r, pr, 2)
+			if !pr.Merged {
+				t.Fatalf("not merged after the wait: %+v", r.bead(t, 7))
+			}
+		})
+	}
+}
+
+// A repo with no CI merges on the ruling alone. For a draft that shows only
+// after it is ready, so the decider is asked once more, at no ruling's cost.
+func TestReadiedDraftWithoutCIKeepsItsRuling(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	pr.Draft = true
+	delete(r.fk.checks, pr.Head.SHA)
+	before := r.bead(t, 7).Decisions
+	merge := &Decision{Decision: "MERGE", Rationale: "x", Agent: "judge"}
+	r.fk.readyRefuse = 1
+	carryOut(t, r, pr, merge)
+	if b := r.bead(t, 7); !pr.Draft || b.Decisions != before+1 {
+		t.Fatalf("a ruling that could not ready the draft must count, or it repeats for ever: %+v", b)
+	}
+	before++
+	carryOut(t, r, pr, merge)
+	if b := r.bead(t, 7); pr.Draft || pr.Merged || b.Decisions != before {
+		t.Fatalf("draft=%v merged=%v bead=%+v", pr.Draft, pr.Merged, b)
+	}
+	carryOut(t, r, pr, merge)
+	if !pr.Merged {
+		t.Fatalf("the ruling on the ready PR did not merge it: %+v", r.bead(t, 7))
+	}
+}
+
+// Refreshing a bundle's draft keeps the PR's link to each issue it works.
+func TestBundleDraftRefreshKeepsEveryLink(t *testing.T) {
+	const title = "ci: experiment (draft, #302)"
+	for _, tc := range []struct {
+		name, title, body string
+		keepOpen          bool
+		closes, refs      []int
+	}{
+		{"all closed", title, "Do not merge\n\nCloses #7\nCloses #8\nCloses #9", false, []int{7, 8, 9}, nil},
+		{"one only referred to", title, "Do not merge\n\nCloses #7\nCloses o/r#8\nRefs #9 (part of it)", false, []int{7, 8}, []int{9}},
+		{"one left out", title, "Do not merge\n\nCloses #7\nCloses #8", false, []int{7, 8}, nil},
+		{"the ruling keeps the lead open", title, "Do not merge\n\nCloses #7\nCloses #8\nCloses #9", true, []int{8, 9}, []int{7}},
+		// a companion's number does not make the title another issue's
+		{"titled after a companion", "fix(kde): drop the draft banner (#8)", "All three.\n\nCloses #7\nCloses #8\nCloses #9", false, []int{7, 8, 9}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := bundleRig(t)
+			pr := bundledPR(t, r)
+			r.fk.syncHeads(t, r.remote, "success")
+			r.tick(t) // review
+			pr.Draft, pr.Title, pr.Body = true, tc.title, tc.body
+			carryOut(t, r, pr, &Decision{Decision: "MERGE", Rationale: "x", Agent: "judge", KeepOpen: tc.keepOpen})
+			drive(t, r, pr, 3)
+			if !pr.Merged {
+				t.Fatalf("not merged: %+v", r.bead(t, 7))
+			}
+			if (tc.title == title) == strings.Contains(pr.Body, "All three.") || (tc.title == title) == (pr.Title == tc.title) {
+				t.Errorf("title %q, body:\n%s", pr.Title, pr.Body)
+			}
+			for _, n := range []int{7, 8, 9} {
+				if got, want := closingRE(n).MatchString(pr.Body), slices.Contains(tc.closes, n); got != want {
+					t.Errorf("closes #%d: %v, want %v:\n%s", n, got, want, pr.Body)
+				}
+				if got, want := prRefsIssueOnly(pr.Body, n), slices.Contains(tc.refs, n); got != want {
+					t.Errorf("only refers to #%d: %v, want %v:\n%s", n, got, want, pr.Body)
+				}
+			}
+		})
+	}
+}
+
+func TestStaleDraftText(t *testing.T) {
+	const good = "docs: append a line"
+	for name, tc := range map[string]struct {
+		title, body         string
+		newTitle, newerBody bool
+	}{
+		"draft title without a number, hold body": {"ci: experiment with pruning (draft)", "Do not merge", true, true},
+		"draft title with its own number":         {"ci: experiment with pruning (#7)", "Do not merge until it ran", true, true},
+		"good title, hold body":                   {good, "**Do not merge.** An experiment.", false, true},
+		"draft title, current body":               {"fix: keep the draft banner", "Keeps the banner.\n\nCloses #7", false, false},
+		"a bullet about merging": {good, "Joins the units.\n\n- Do not merge units with the same name; keep both.\n\nCloses #7",
+			false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			pr.Draft, pr.Title, pr.Body = true, tc.title, tc.body
+			carryOut(t, r, pr, &Decision{Decision: "MERGE", Rationale: "x", Agent: "judge"})
+			drive(t, r, pr, 3)
+			if !pr.Merged || (pr.Title != tc.title) != tc.newTitle || (pr.Body != tc.body) != tc.newerBody {
+				t.Fatalf("merged=%v title=%q body=%q", pr.Merged, pr.Title, pr.Body)
+			}
+			if tc.newTitle && draftWordRE.MatchString(pr.Title) {
+				t.Errorf("still a draft's title: %q", pr.Title)
+			}
+		})
+	}
+}
+
+// The branch's own commit often carries the draft title: it is no better.
+func TestBranchTitleSkipsDraftSubjects(t *testing.T) {
+	commits := []prCommit{{Subject: "fix: address review feedback"}, {Subject: "ci: experiment with pruning (draft)"}, {Subject: "ci: prune images"}}
+	if got := branchTitle([]string{"a"}, commits); got != "ci: prune images" {
+		t.Errorf("title %q", got)
+	}
+	if got := branchTitle([]string{"a", "b"}, commits[:2]); got != "Update a and 1 more" {
+		t.Errorf("title %q", got)
+	}
+}
+
+func TestDraftHoldNotice(t *testing.T) {
+	for line, want := range map[string]bool{
+		"Do not merge":                                        true,
+		"Text.\r\n\r\nDo not merge\r\n\r\nMore":               true,
+		"> **DO NOT MERGE**":                                  true,
+		"Do not merge: an experiment":                         true,
+		"- Do not merge — an experiment":                      true,
+		"Do not merge (experiment)":                           true,
+		"_Do not merge_ yet":                                  true,
+		"Do not merge until I tested it":                      true,
+		"Do not merge before #302":                            true,
+		"Do not merge this PR.":                               true,
+		"- Do not merge units with the same name; keep both.": false,
+		"- Do not merge `a` and `b`.":                         false,
+		"Do not merge this unit into that one.":               false,
+		"Do not merge-sort the list.":                         false,
+		"Do not merged":                                       false,
+		"We do not merge drafts.":                             false,
+	} {
+		if got := draftHoldNoticeRE.MatchString(line); got != want {
+			t.Errorf("%q: %v, want %v", line, got, want)
+		}
+	}
+}
+
+// Git quotes an unusual path unless asked not to; the PR's text and the
+// search for its commits need the real one.
+func TestPRChangeReadsUnusualPaths(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	dir := filepath.Join(t.TempDir(), "pr")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", pr.Head.Ref, r.remote, dir)
+	for _, name := range []string{"café.md", "a \"b\".md", "two\nlines.md"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "docs: add the café page")
+	sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/"+pr.Head.Ref)
+	r.fk.syncHeads(t, r.remote, "success")
+	files, commits, err := r.a.gov.roles.git.PRChange(context.Background(), "o/r", &pr.PRState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"README.md", "a \"b\".md", "café.md", "two\nlines.md"}; !slices.Equal(files, want) {
+		t.Errorf("files %q, want %q", files, want)
+	}
+	if len(commits) != 2 || commits[0].Subject != "docs: add the café page" {
+		t.Errorf("commits %+v", commits)
+	}
+	if s := branchSummary(files, commits, 7); !strings.Contains(s, "- `café.md`\n") || strings.Contains(s, "two\nlines") {
+		t.Errorf("summary:\n%s", s)
+	}
 }
