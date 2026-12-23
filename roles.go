@@ -336,7 +336,7 @@ What the control plane and the worker can and cannot do (rule within this):
 - When remaining work belongs in another managed repository (listed below), include
   "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": true | false}]
   (at most 10, on DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE). Set "actionable": true only when an
-  agent can do that follow-up in that repository (it gets stage/010-actionable); otherwise omit it
+  agent can do that follow-up in that repository (it gets the actionable label); otherwise omit it
   or set false. hive-lite links each new issue back to this issue, deduplicates retries, and
   comments here with what was filed; it refuses any repo outside the managed rosters. If nothing
   is left in this repo once the follow-ups are filed, rule CLOSE_ISSUE (or MERGE without

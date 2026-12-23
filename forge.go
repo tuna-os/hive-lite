@@ -158,13 +158,19 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 	return err
 }
 
+// admissionLabels: an open issue that carries any of these is admitted.
+func (c *Config) admissionLabels() []string {
+	names := []string{c.Labels.Actionable}
+	if l := c.Intake.Actionable; l != "" && l != names[0] {
+		names = append(names, l)
+	}
+	return names
+}
+
 // ActionableIssues returns open issues that carry labels.actionable or
 // intake.actionable_label (what triage sets), each once.
 func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, error) {
-	names := []string{f.cfg.Labels.Actionable}
-	if l := f.cfg.Intake.Actionable; l != "" && l != names[0] {
-		names = append(names, l)
-	}
+	names := f.cfg.admissionLabels()
 	var out []Issue
 	seen := map[int]bool{}
 	var firstErr error
