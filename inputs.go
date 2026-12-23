@@ -2,7 +2,6 @@ package main
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -422,28 +421,34 @@ func (f *Forge) downloadInput(ctx context.Context, from, accept, to string, flag
 }
 
 const (
-	zipEndSpan    = 65 << 10
-	zipEndLen     = 22
-	zip64LocLen   = 20
 	zip64EndLen   = 56
+	zip64EndSig   = "PK\x06\x06"
 	zipDirSpare   = 1 << 20
 	zipEntryBytes = 512
 )
 
 // archive/zip reads the whole entry list on opening, so this caps what it can read until then.
+// It also allocates room for the count in the zip64 end record as soon as it has read that record,
+// so the count is checked in that same read: a second search for the record could find another one.
 type cappedReaderAt struct {
 	r    io.ReaderAt
 	left int64
+	most int
 	open bool
 }
 
 func (c *cappedReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if !c.open {
-		if c.left -= int64(len(p)); c.left < 0 {
-			return 0, errTooLarge
-		}
+	if c.open {
+		return c.r.ReadAt(p, off)
 	}
-	return c.r.ReadAt(p, off)
+	if c.left -= int64(len(p)); c.left < 0 {
+		return 0, errTooLarge
+	}
+	n, err := c.r.ReadAt(p, off)
+	if n == zip64EndLen && string(p[:4]) == zip64EndSig && binary.LittleEndian.Uint64(p[32:]) > uint64(c.most) {
+		return 0, errTooLarge
+	}
+	return n, err
 }
 
 func openZip(f *os.File, most int) (*zip.Reader, error) {
@@ -451,11 +456,7 @@ func openZip(f *os.File, most int) (*zip.Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	// archive/zip allocates room for the count that a zip64 archive declares.
-	if zip64Count(f, fi.Size()) > uint64(most) {
-		return nil, errTooLarge
-	}
-	c := &cappedReaderAt{r: f, left: zipDirSpare + int64(most)*zipEntryBytes}
+	c := &cappedReaderAt{r: f, left: zipDirSpare + int64(most)*zipEntryBytes, most: most}
 	zr, err := zip.NewReader(c, fi.Size())
 	if err != nil {
 		return nil, err
@@ -465,26 +466,6 @@ func openZip(f *os.File, most int) (*zip.Reader, error) {
 	}
 	c.open = true
 	return zr, nil
-}
-
-func zip64Count(r io.ReaderAt, size int64) uint64 {
-	tail := make([]byte, min(size, zipEndSpan))
-	if n, _ := r.ReadAt(tail, size-int64(len(tail))); n != len(tail) || n < zipEndLen {
-		return 0
-	}
-	end := bytes.LastIndex(tail[:len(tail)-zipEndLen+4], []byte("PK\x05\x06"))
-	if end < 0 {
-		return 0
-	}
-	var loc [zip64LocLen]byte
-	if n, _ := r.ReadAt(loc[:], size-int64(len(tail)-end)-zip64LocLen); n != len(loc) || string(loc[:4]) != "PK\x06\x07" {
-		return 0
-	}
-	var rec [zip64EndLen]byte
-	if n, _ := r.ReadAt(rec[:], int64(binary.LittleEndian.Uint64(loc[8:]))); n != len(rec) || string(rec[:4]) != "PK\x06\x06" {
-		return 0
-	}
-	return binary.LittleEndian.Uint64(rec[32:])
 }
 
 func newDirs(seen map[string]bool, dir string, most int) int {

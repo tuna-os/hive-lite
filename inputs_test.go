@@ -464,11 +464,27 @@ func TestUnzipBoundsTheArchiveDirectory(t *testing.T) {
 	binary.LittleEndian.PutUint64(declared[at+40:], 0)
 	binary.LittleEndian.PutUint64(declared[at+48:], uint64(at))
 	binary.LittleEndian.PutUint64(declared[at+56+8:], uint64(at))
+	// The same count behind a comment that holds a second end signature.
+	commented := func(comment string) []byte {
+		b := append(bytes.Clone(declared), comment...)
+		binary.LittleEndian.PutUint16(b[len(declared)-2:], uint16(len(comment)))
+		return b
+	}
+	const sig = "PK\x05\x06"
 	lim := inputLimits{bytes: 100, files: 10, dirs: 10}
 	for name, tc := range map[string]struct {
-		zip []byte
-		max uint64
-	}{"many entries": {many, 1 << 20}, "a wrong count": {lying, 24 << 20}, "a count alone": {declared, 256 << 10}} {
+		zip  []byte
+		max  uint64
+		want string
+	}{
+		"many entries":                    {many, 1 << 20, "10 directories"},
+		"a wrong count":                   {lying, 24 << 20, "10 directories"},
+		"a count alone":                   {declared, 256 << 10, "10 directories"},
+		"a signature too late to be real": {commented(sig + strings.Repeat("x", endLen-len(sig)-1)), 256 << 10, "10 directories"},
+		"a signature with a wrong length": {commented(sig + strings.Repeat("\xff", 100)), 256 << 10, "cannot be read"},
+		"a second end record":             {commented(sig + strings.Repeat("\x00", endLen-len(sig))), 256 << 10, "no files"},
+		"a second end far from the last":  {commented(sig + strings.Repeat("\xff", 2000)), 256 << 10, "cannot be read"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			src := filepath.Join(t.TempDir(), "a.zip")
 			if err := os.WriteFile(src, tc.zip, 0o644); err != nil {
@@ -479,13 +495,38 @@ func TestUnzipBoundsTheArchiveDirectory(t *testing.T) {
 			runtime.ReadMemStats(&before)
 			_, err := unzipInput(src, t.TempDir(), lim, &left)
 			runtime.ReadMemStats(&after)
-			if !errors.Is(err, errInputs) || !strings.Contains(err.Error(), "10 directories") {
-				t.Errorf("err = %v, want a refusal naming the limit", err)
+			if !errors.Is(err, errInputs) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want a refusal naming %q", err, tc.want)
 			}
 			if got := after.TotalAlloc - before.TotalAlloc; got > tc.max {
 				t.Errorf("allocated %d bytes before the refusal, want at most %d", got, tc.max)
 			}
 		})
+	}
+}
+
+func TestUnzipIgnoresAZip64CountTheReaderIgnores(t *testing.T) {
+	b := makeZip(t, zipEntry{name: "a.txt", body: "x"})
+	const endLen = 22
+	at := len(b) - endLen
+	zip64 := make([]byte, 56+20)
+	copy(zip64, "PK\x06\x06")
+	binary.LittleEndian.PutUint64(zip64[32:], 1<<40)
+	copy(zip64[56:], "PK\x06\x07")
+	binary.LittleEndian.PutUint64(zip64[56+8:], uint64(at))
+	binary.LittleEndian.PutUint32(zip64[56+16:], 1)
+	src, dst := filepath.Join(t.TempDir(), "a.zip"), t.TempDir()
+	// The end record gives a plain count, so the zip64 record before it does not apply.
+	if err := os.WriteFile(src, bytes.Join([][]byte{b[:at], zip64, b[at:]}, nil), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lim := inputLimits{bytes: 1, files: 1, dirs: 1}
+	left := lim
+	if n, err := unzipInput(src, dst, lim, &left); n != 1 || err != nil {
+		t.Fatalf("unpacked %d files: %v", n, err)
+	}
+	if got := read(t, dst, "a.txt"); got != "x" {
+		t.Fatalf("a.txt holds %q", got)
 	}
 }
 
