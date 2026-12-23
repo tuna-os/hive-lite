@@ -106,11 +106,20 @@ func pushErr(err error, out string) error {
 
 func (g *Git) remote(repo string) string { return g.cfg.Forge.GitURL + "/" + repo + ".git" }
 
-func (g *Git) mirror(ctx context.Context, repo string) (string, error) {
-	m, _ := g.mu.LoadOrStore(repo, &sync.Mutex{})
+func (g *Git) lockMirror(dir string) (unlock func()) {
+	m, _ := g.mu.LoadOrStore(dir, &sync.Mutex{})
 	m.(*sync.Mutex).Lock()
-	defer m.(*sync.Mutex).Unlock()
+	return m.(*sync.Mutex).Unlock
+}
+
+func (g *Git) runInMirror(ctx context.Context, dir string, args ...string) (string, error) {
+	defer g.lockMirror(dir)()
+	return g.run(ctx, dir, args...)
+}
+
+func (g *Git) mirror(ctx context.Context, repo string) (string, error) {
 	dir := filepath.Join(g.cfg.DataDir, "mirrors", repo+".git")
+	defer g.lockMirror(dir)()
 	if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 			return "", err
@@ -143,9 +152,9 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	if err := removeTree(dir); err != nil {
 		return nil, fmt.Errorf("clear the old worktree: %w", err)
 	}
-	_, _ = g.run(ctx, mirror, "worktree", "unlock", dir)
-	_, _ = g.run(ctx, mirror, "worktree", "prune")
-	if _, err := g.run(ctx, mirror, "worktree", "add", "--force", "--detach", dir, ref); err != nil {
+	_, _ = g.runInMirror(ctx, mirror, "worktree", "unlock", dir)
+	_, _ = g.runInMirror(ctx, mirror, "worktree", "prune")
+	if _, err := g.runInMirror(ctx, mirror, "worktree", "add", "--force", "--detach", dir, ref); err != nil {
 		return nil, err
 	}
 	w := &Worktree{g: g, Dir: dir, mirror: mirror}
@@ -160,7 +169,7 @@ func (g *Git) CheckoutCommit(ctx context.Context, repo, sha, name string) (*Work
 		return nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
 	if _, err := g.run(ctx, mirror, "cat-file", "-e", sha+"^{commit}"); err != nil {
-		if _, err := g.run(ctx, mirror, "fetch", g.remote(repo), sha); err != nil {
+		if _, err := g.runInMirror(ctx, mirror, "fetch", g.remote(repo), sha); err != nil {
 			return nil, fmt.Errorf("commit %s is not in %s: %w", sha, repo, err)
 		}
 	}
@@ -184,14 +193,14 @@ func (g *Git) PRRef(ctx context.Context, repo string, pr *PRState) (string, erro
 		return "", fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
 	ref := fmt.Sprintf("refs/pull/%d/head", pr.Number)
-	if _, err := g.run(ctx, mirror, "fetch", "--force", g.remote(repo), "+"+ref+":"+ref); err != nil {
+	if _, err := g.runInMirror(ctx, mirror, "fetch", "--force", g.remote(repo), "+"+ref+":"+ref); err != nil {
 		return "", fmt.Errorf("%w: fetch %s: %w", errForgeDown, ref, err)
 	}
 	return ref, nil
 }
 
 func (w *Worktree) Remove() {
-	_, _ = w.g.run(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
+	_, _ = w.g.runInMirror(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
 	_ = removeTree(w.Dir)
 }
 
