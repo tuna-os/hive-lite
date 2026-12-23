@@ -57,6 +57,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		s.workWithoutPR,
 		s.followHead,
 		s.leaveInMergeQueue,
+		s.awaitEditedChecks,
 		s.resolveConflict,
 		s.fixRefusedChecks,
 		s.followDirections,
@@ -89,7 +90,10 @@ func (s *itemStep) leaveToRunOrLease(ctx context.Context) *outcome {
 	if pr != nil && !g.enforceSteps(ctx, b, pr.Number) {
 		return rest()
 	}
-	s.proof = g.e2eProof(ctx, b, pr)
+	s.proof = proofNone
+	if b.Stage != StPROpen || pr == nil || b.editedAt(pr.Head.SHA) == nil {
+		s.proof = g.e2eProof(ctx, b, pr)
+	}
 	if s.proof == proofAdded {
 		return rest()
 	}
@@ -469,6 +473,22 @@ func (s *itemStep) leaveInMergeQueue(ctx context.Context) *outcome {
 		return rest()
 	}
 	return nil
+}
+
+func (s *itemStep) awaitEditedChecks(ctx context.Context) *outcome {
+	g, b, pr := s.g, s.b, s.pr
+	w := b.editedAt(pr.Head.SHA)
+	if w == nil {
+		return nil
+	}
+	if s.inQueue() {
+		return rest()
+	}
+	b.Stage = StPROpen
+	if lost := g.awaitEdited(ctx, b, pr, w); lost != "" {
+		return decided(g.park(ctx, b, s.issue, pr, lost))
+	}
+	return rest()
 }
 
 func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead) bool {

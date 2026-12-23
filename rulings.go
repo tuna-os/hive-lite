@@ -87,6 +87,8 @@ func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, wh
 	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 }
 
+const heldReason = "approved: waits for a person to remove the hold label"
+
 func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PRState, d *Decision) error {
 	if why := checkFollowUps(g.cfg, d); why != "" {
 		return errors.New("follow_ups refused: " + why)
@@ -246,6 +248,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			if g.holdForOwner(ctx, b) {
 				return nil
 			}
+			if hasHold(g.cfg, pr.Labels) {
+				b.Stage, b.LastError = StMergeReady, heldReason
+				return nil
+			}
 			if g.store.Paused("merge") {
 				b.Stage, b.LastError = StMergeReady, "merges are paused"
 				return nil
@@ -287,6 +293,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return nil
 		}
 		if g.holdForOwner(ctx, b) {
+			return nil
+		}
+		// a ruling is not a person lifting the hold: the merge gate merges this
+		// approved head once the label is gone.
+		if hasHold(g.cfg, pr.Labels) {
+			b.Stage, b.LastError = StMergeReady, heldReason
 			return nil
 		}
 		if g.store.Paused("merge") {

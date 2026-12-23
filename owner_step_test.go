@@ -948,9 +948,9 @@ func TestOwnerStepHoldsAPRThatCannotLeaveTheQueue(t *testing.T) {
 	})
 }
 
-// A fix round that fails after its push has changed the PR all the same: the
-// step its worker reported for the new head must not get lost.
-func TestOwnerStepOutlivesAFixRoundThatFailsAfterItsPush(t *testing.T) {
+// The PR's text is edited before the push, so a fix round whose edit fails pushes
+// nothing. The step its worker reported before that must not get lost.
+func TestOwnerStepOutlivesAFixRoundWhoseEditFails(t *testing.T) {
 	r := signRig(t, "", "")
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "pending")
@@ -963,8 +963,8 @@ func TestOwnerStepOutlivesAFixRoundThatFailsAfterItsPush(t *testing.T) {
 	}
 	old := pr.Head.SHA
 	r.fk.syncHeads(t, r.remote, "pending")
-	if ds := b.ownerSteps(); pr.Head.SHA == old || len(ds) != 1 || !ds[0].holds() || ds[0].Head != pr.Head.SHA {
-		t.Fatalf("pushed = %v, but the step is not on record: %+v", pr.Head.SHA != old, ds)
+	if ds := r.bead(t, 7).ownerSteps(); pr.Head.SHA != old || len(ds) != 1 || !ds[0].holds() {
+		t.Fatalf("pushed = %v, want the step on record and no push: %+v", pr.Head.SHA != old, ds)
 	}
 }
 

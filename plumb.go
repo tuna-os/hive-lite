@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -158,11 +159,20 @@ func checkDispatch(spec RunSpec, src []byte, local func(name string) string, all
 
 const noRunToWait = "there is nothing to wait for on the PR's head: "
 
-func (f *Forge) runToWait(ctx context.Context, repo string, spec RunSpec, base string, pac pacConf) (id int64, why string, err error) {
+func (f *Forge) runToWait(ctx context.Context, repo string, spec RunSpec, base string, pr *PRState, pac pacConf) (id int64, why string, err error) {
 	if spec.Dispatch || spec.Rerun || isPaC(spec.Workflow, pac.Prefix) {
 		return 0, "", nil
 	}
-	run, err := f.FindRun(ctx, repo, plumbing{RunSpec: spec, Since: time.Now().Unix()})
+	p := plumbing{RunSpec: spec, Since: time.Now().Unix()}
+	if spec.Ref != base && pr != nil {
+		// The branch may have moved while the decider ruled.
+		now, err := f.GetPR(ctx, repo, pr.Number)
+		if err != nil {
+			return 0, "", err
+		}
+		p.SHA = now.Head.SHA
+	}
+	run, err := f.FindRun(ctx, repo, p)
 	switch {
 	case err != nil:
 		return 0, "", err
@@ -171,7 +181,7 @@ func (f *Forge) runToWait(ctx context.Context, repo string, spec RunSpec, base s
 	case spec.Ref == base:
 		return 0, "", nil
 	}
-	return 0, noRunToWait + fmt.Sprintf(`no run of %s is in progress on %s, and a new one starts there only with a new push. To run a failed check again, give "rerun": true for an Actions run, or "workflow": ".tekton/<file>.yaml" for a Pipelines-as-Code check`, spec.Workflow, spec.Ref), nil
+	return 0, noRunToWait + fmt.Sprintf(`no run of %s is in progress on %s at its head commit %.10s, and a new one starts there only with a new push. To run a failed check again, give "rerun": true for an Actions run, or "workflow": ".tekton/<file>.yaml" for a Pipelines-as-Code check`, spec.Workflow, spec.Ref, p.SHA), nil
 }
 
 func runRefRefusal(ref, base string, pr *PRState) string {
@@ -301,6 +311,7 @@ func (f *Forge) Dispatch(ctx context.Context, runID, repo string, s RunSpec) err
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/actions/workflows/%s/dispatches", repo, url.PathEscape(s.Workflow)), repo, in, nil)
 }
 
+// FindRun finds the run p waits for. With p.SHA set, a wait counts only runs of that commit.
 func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*WorkflowRun, error) {
 	q := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=30&branch=%s", repo, url.PathEscape(p.Workflow), url.QueryEscape(p.Ref))
 	if p.Dispatch {
@@ -317,6 +328,9 @@ func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*Workflow
 		return nil, err
 	}
 	if !p.Dispatch {
+		if p.SHA != "" {
+			r.Runs = slices.DeleteFunc(r.Runs, func(w WorkflowRun) bool { return w.HeadSHA != p.SHA })
+		}
 		for i := range r.Runs {
 			if r.Runs[i].Status != "completed" {
 				return &r.Runs[i], nil
@@ -373,6 +387,10 @@ func reusedNote(run *WorkflowRun, ref, head string) string {
 		at = fmt.Sprintf("commit %.10s, while %s was at %.10s when you ruled", run.HeadSHA, ref, head)
 	}
 	return fmt.Sprintf("No new run was started: this one, dispatched at %s for another ruling, is of %s. If it cannot answer your question (it lacks a change that merged later, or you need a second measurement), give the same RUN again and a new one starts.", run.CreatedAt, at)
+}
+
+func supersededNote(run *WorkflowRun, ref, head string) string {
+	return fmt.Sprintf("This run tested commit %.10s, which is no longer the PR's head: %s is now at %.10s. Its result does not show what the current head does; read the head's code and checks before you rule on it.", run.HeadSHA, ref, head)
 }
 
 func (f *Forge) LatestRun(ctx context.Context, repo, workflow, ref string) (*WorkflowRun, error) {
@@ -619,7 +637,11 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 		}
 		g.status(ctx, "", b, fmt.Sprintf("🐝 hive-lite: the `%s` re-run the decider asked for finished. The decider rules again with its result.", p.Workflow), "the decider rules again with its result.")
 	} else if p.RunID == 0 {
-		run, err := g.forge.FindRun(ctx, b.Repo, p)
+		find := p
+		if pr != nil && p.Ref == pr.Head.Ref && g.onPRHead(ctx, b.Repo, p.Ref, pr) {
+			find.SHA = pr.Head.SHA
+		}
+		run, err := g.forge.FindRun(ctx, b.Repo, find)
 		switch {
 		case err != nil:
 			return candidate{}, false
@@ -655,6 +677,9 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 			result = g.forge.RunReport(ctx, b.Repo, run)
 			failed = runConclusionFailed(run.Conclusion)
 			g.status(ctx, "", b, fmt.Sprintf("🐝 hive-lite: the `%s` run the decider asked for finished: **%s** (%s). The decider rules again with its result.", p.Workflow, run.Conclusion, run.HTMLURL), "the decider rules again with its result.")
+		}
+		if pr != nil && p.Ref == pr.Head.Ref && run.HeadSHA != "" && run.HeadSHA != pr.Head.SHA && g.onPRHead(ctx, b.Repo, p.Ref, pr) {
+			result = supersededNote(run, p.Ref, pr.Head.SHA) + " " + result
 		}
 	}
 	if p.Reused != "" {
