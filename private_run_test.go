@@ -399,10 +399,11 @@ func TestPrivateRunIsClosedToOtherUsers(t *testing.T) {
 			}
 			found := 0
 			r.during = func() {
-				// nor put a directory of theirs in the place of one of these
-				for d, want := range map[string]os.FileMode{data: 0o755, filepath.Join(data, "work"): 0o700, filepath.Join(data, advisoryRunsDir): 0o700} {
-					if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != want {
-						t.Errorf("%s: %v %v, want %v", d, fi.Mode(), err, want)
+				// nor read the ids in hive.db, nor put a directory of theirs in
+				// the place of one of these
+				for _, d := range []string{data, filepath.Join(data, "work"), filepath.Join(data, advisoryRunsDir)} {
+					if m := modeOf(t, d); m != 0o700 {
+						t.Errorf("%s has mode %v", d, m)
 					}
 				}
 				var walk func(dir string, open bool)
@@ -436,6 +437,75 @@ func TestPrivateRunIsClosedToOtherUsers(t *testing.T) {
 			if found == 0 || len(r.patches) != 1 {
 				t.Errorf("%d copies of the report seen, patches %v\n%s", found, r.patches, r.logs)
 			}
+		})
+	}
+}
+
+func modeOf(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode().Perm()
+}
+
+// hive.db has the ids of undisclosed advisories, also while triage is off and
+// nothing closes data_dir: no other user can read it or its side files, whether
+// this build made them or an earlier one left them open.
+func TestStoreIsClosedToOtherUsers(t *testing.T) {
+	old := syscall.Umask(0o022)
+	t.Cleanup(func() { syscall.Umask(old) })
+	use := func(t *testing.T, path string) {
+		t.Helper()
+		st, err := openStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		if err := st.SetAdvisory("o/r", advGHSA, advTriaged, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := func(path string) []string { return []string{path, path + "-wal", path + "-shm"} }
+	closed := func(t *testing.T, path string) {
+		t.Helper()
+		for _, f := range files(path) {
+			if m := modeOf(t, f); m != 0o600 {
+				t.Errorf("%s has mode %v", f, m)
+			}
+		}
+	}
+	dir := func(t *testing.T) string {
+		d := t.TempDir()
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	t.Run("new", func(t *testing.T) {
+		db := filepath.Join(dir(t), "hive.db")
+		use(t, db)
+		closed(t, db)
+	})
+	for name, linked := range map[string]bool{"left open": false, "left open, behind a link": true} {
+		t.Run(name, func(t *testing.T) {
+			db := filepath.Join(dir(t), "hive.db")
+			use(t, db) // stays in use, and so keeps its side files
+			for _, f := range files(db) {
+				if err := os.Chmod(f, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			at := db
+			if linked { // SQLite keeps the side files with the link's target
+				at = filepath.Join(dir(t), "hive.db")
+				if err := os.Symlink(db, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			use(t, at)
+			closed(t, db)
 		})
 	}
 }
@@ -499,7 +569,7 @@ func TestPrivateRunTrustsNoDirectoryItFinds(t *testing.T) {
 		if fi, err := os.Stat(tmp); err != nil || os.Geteuid() == 0 || int(fi.Sys().(*syscall.Stat_t).Uid) == os.Geteuid() || fi.Mode().Perm()&0o022 == 0 {
 			t.Skip("needs an open directory of another user")
 		}
-		if err := closeDir(tmp, 0o755); err == nil {
+		if err := closeDir(tmp); err == nil {
 			t.Errorf("%s passes as private", tmp)
 		}
 	})

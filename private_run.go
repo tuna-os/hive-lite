@@ -99,32 +99,32 @@ func (s *Sandbox) privateBase(runID string) (string, error) {
 		return "", err
 	}
 	all := filepath.Join(s.cfg.DataDir, advisoryRunsDir)
-	if err := closeDir(all, 0o700); err != nil {
+	if err := closeDir(all); err != nil {
 		return "", err
 	}
 	base := filepath.Join(all, runID)
 	return base, os.Mkdir(base, 0o700)
 }
 
-// closeDataDir takes data_dir's write bits from other users, who could put a
-// directory of theirs in the place of a private one, and closes work, which has
-// the checkouts. The order counts: once data_dir is closed, nobody else can
-// change what is in it.
+// closeDataDir closes data_dir to other users, who could read there which
+// advisories exist, or put a directory of theirs in the place of a private one,
+// and closes work, which has the checkouts. The order counts: once data_dir is
+// closed, nobody else can change what is in it.
 func closeDataDir(c *Config) error {
 	data, err := filepath.EvalSymlinks(c.DataDir) // the operator may use a link
 	if err != nil {
 		return err
 	}
-	if err := closeDir(data, 0o755); err != nil {
+	if err := closeDir(data); err != nil {
 		return err
 	}
-	return closeDir(filepath.Join(data, "work"), 0o700)
+	return closeDir(filepath.Join(data, "work"))
 }
 
-// closeDir makes dir unless it is there, and takes from its mode the
-// permissions that are not in allow. It refuses a link, and a directory of
-// another user, who could open it again.
-func closeDir(dir string, allow fs.FileMode) error {
+// closeDir makes dir unless it is there, and takes all permissions on it from
+// other users. It refuses a link, and a directory of another user, who could
+// open it again.
+func closeDir(dir string) error {
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
 	}
@@ -140,11 +140,10 @@ func closeDir(dir string, allow fs.FileMode) error {
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Geteuid() && st.Uid != 0 {
 		return fmt.Errorf("%s belongs to another user", dir)
 	}
-	excess := fi.Mode().Perm() &^ allow
-	if excess == 0 {
+	if fi.Mode()&0o077 == 0 {
 		return nil
 	}
-	return f.Chmod(fi.Mode() &^ excess)
+	return f.Chmod(fi.Mode() &^ 0o077)
 }
 
 // emptyDir deletes all in dir and closes dir to other users. It does not

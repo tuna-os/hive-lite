@@ -4,6 +4,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -266,6 +269,9 @@ type Bead struct {
 var storePragmas = "?_pragma=busy_timeout(5000)"
 
 func openStore(path string) (*Store, error) {
+	if err := closeStoreFiles(path); err != nil {
+		return nil, fmt.Errorf("store: closing it to other users: %w", err)
+	}
 	db, err := sql.Open("sqlite", "file:"+path+storePragmas)
 	if err != nil {
 		return nil, err
@@ -304,6 +310,35 @@ func openStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("store: backfill stage_since: %w", err)
 	}
 	return &Store{db}, nil
+}
+
+// closeStoreFiles makes the database, unless it is there, and takes all
+// permissions on it and its side files from other users: it has the ids of
+// undisclosed advisories, and data_dir may be open. SQLite gives a side file
+// that it makes the mode of the database.
+func closeStoreFiles(path string) error {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real // the side files are next to it
+	}
+	// An existing database is not opened here: closing it again would drop the
+	// locks that this process may have on it.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		return f.Close()
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	for _, p := range []string{path, path + "-wal", path + "-shm", path + "-journal"} {
+		fi, err := os.Stat(p)
+		if err == nil && fi.Mode()&0o077 != 0 {
+			err = os.Chmod(p, fi.Mode()&^0o077)
+		}
+		if err != nil && (p == path || !errors.Is(err, fs.ErrNotExist)) {
+			return err
+		}
+	}
+	return nil
 }
 
 // migrate rebuilds beads and runs when an earlier build created them:
