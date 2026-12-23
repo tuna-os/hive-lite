@@ -233,7 +233,7 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 	if step == "" {
 		return false
 	}
-	if !g.leaveQueue(ctx, b, b.PR) {
+	if !g.forge.leaveQueue(ctx, b, b.PR) {
 		b.Stage = StMergeReady
 		return true
 	}
@@ -252,10 +252,10 @@ func (d declaredStep) unasked() bool { return d.holds() && d.State == "" }
 // leaveQueue takes PR pr out of GitHub's merge queue, whoever put it there, and
 // reports whether it is open and outside the queue now. When GitHub does not
 // say so, the caller must not go on as if it were.
-func (g *Governor) leaveQueue(ctx context.Context, b *Bead, pr int) bool {
-	in, open, _, err := g.forge.QueueState(ctx, b.Repo, pr)
+func (f *Forge) leaveQueue(ctx context.Context, b *Bead, pr int) bool {
+	in, open, _, err := f.QueueState(ctx, b.Repo, pr)
 	if err == nil && in {
-		if err = g.forge.Dequeue(ctx, b.Repo, pr); err == nil {
+		if err = f.Dequeue(ctx, b.Repo, pr); err == nil {
 			log.Printf("%s: PR #%d taken out of the merge queue: it needs a step of the owner first", b.ID, pr)
 		}
 	}
@@ -267,6 +267,37 @@ func (g *Governor) leaveQueue(ctx context.Context, b *Bead, pr int) bool {
 		b.LastError = ""
 	}
 	return open
+}
+
+// reportStep records what an agent reported for pr, and takes the PR out of the
+// merge queue at once when the step holds it: the run may go on for long, and
+// GitHub would merge the PR meanwhile. The owner is asked when it is ready. A
+// failure is tried again by the merge gate.
+func (r *Roles) reportStep(ctx context.Context, b *Bead, by, voice string, pr *PRState, s *ownerStep) {
+	b.declareStep(by, voice, pr.Head.SHA, s)
+	if s != nil && b.openSteps(declaredStep.unasked) != "" && r.cfg.mode() != "advisory" {
+		r.forge.leaveQueue(ctx, b, pr.Number)
+	}
+}
+
+// dequeueForSteps takes the repo's PRs that a step holds out of the merge
+// queue, ready or not: GitHub does not wait for our merge gate, so nothing that
+// makes the gate skip a PR may keep it in the queue. A run may own the bead, so
+// this saves nothing; holdForOwner asks the owner and records it.
+func (g *Governor) dequeueForSteps(ctx context.Context, repo string) {
+	bs, err := g.store.Beads("repo = ? AND pr_number > 0 AND stage NOT IN (?, ?)", repo, StMerged, StClosed)
+	if err != nil {
+		log.Printf("%s: owner steps: %v", repo, err)
+		return
+	}
+	for _, b := range bs {
+		if err := g.store.syncTriageSteps(b); err != nil {
+			log.Printf("%s: owner steps from triage: %v", b.ID, err)
+		}
+		if b.openSteps(declaredStep.unasked) != "" {
+			g.forge.leaveQueue(ctx, b, b.PR)
+		}
+	}
 }
 
 // answersStep reports whether login's comment is the owner's word on his step.

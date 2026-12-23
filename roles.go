@@ -1056,7 +1056,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
 			if errors.Is(res.Err, errNoChange) && fb != nil {
-				b.declareStep(byWorker, "", pr.Head.SHA, ans.OwnerStep) // else publish does
+				r.reportStep(ctx, b, byWorker, "", pr, ans.OwnerStep) // else publish does
 			}
 			var wrong []int // issues the PR says it closes and must not
 			if pr != nil {
@@ -1548,7 +1548,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
-		b.declareStep(byReviewer, "", pr.Head.SHA, v.OwnerStep)
+		r.reportStep(ctx, b, byReviewer, "", pr, v.OwnerStep)
 		needs := v.settle(pr)
 		body := formatVerdict(v, name)
 		if touched && v.Verdict == "APPROVE" {
@@ -1558,7 +1558,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			if err != nil {
 				return err
 			}
-			b.declareStep(byReviewer, securityVoice, pr.Head.SHA, sv.OwnerStep)
+			r.reportStep(ctx, b, byReviewer, securityVoice, pr, sv.OwnerStep)
 			needs = sv.settle(pr) // may change sv.Verdict
 			v.Verdict = sv.Verdict
 			body += "\n\n---\n" + strings.Replace(formatVerdict(*sv, sname), "hive-lite review", "hive-lite workflow security review", 1)

@@ -512,7 +512,21 @@ func TestOwnerStepTriagedAgain(t *testing.T) {
 		r.a.store.db.Exec(`UPDATE triage SET verdict = 'FAILED', at = 0 WHERE id = ?`, id)
 		r.triaged(t, "ACTIONABLE", more)
 	}
+	poked := func() bool { // a tick starts at once: the PR may be in the merge queue
+		select {
+		case <-r.a.gov.kick:
+			return true
+		default:
+			return false
+		}
+	}
+	if !poked() {
+		t.Fatal("triage's step waits for the next poll")
+	}
 	again("")
+	if poked() {
+		t.Fatal("a triage without a step started a tick")
+	}
 	if p, _ := os.ReadFile(r.a.cfg.Agents["fake"].Env["TRIAGE_PROMPT"]); !strings.Contains(string(p), moveSecret) {
 		t.Fatal("the triager is not told of the step on record")
 	}
@@ -670,6 +684,106 @@ func TestOwnerStepTakesThePROutOfTheMergeQueue(t *testing.T) {
 			t.Fatalf("taken out of the queue: %+v", r.bead(t, 7))
 		}
 	})
+}
+
+// While a check of the head is pending, or anything else keeps the merge gate
+// from asking the owner, GitHub may still merge a queued PR as soon as its own
+// checks pass. So the gate takes it out of the queue first, and asks later.
+func TestOwnerStepLeavesTheQueueBeforeThePRIsReady(t *testing.T) {
+	for name, block := range map[string]func(r *rig, b *Bead, pr *fakePR){
+		"CI is pending":              func(r *rig, _ *Bead, pr *fakePR) { r.fk.checks[pr.Head.SHA] = "pending" },
+		"a refused merge backs off":  func(_ *rig, b *Bead, _ *fakePR) { b.BackoffUntil = time.Now().Add(time.Hour).Unix() },
+		"the review asks for a fix":  func(_ *rig, b *Bead, _ *fakePR) { b.Stage, b.Verdict = StPROpen, "REQUEST_CHANGES" },
+		"the PR has the hold label":  func(_ *rig, _ *Bead, pr *fakePR) { pr.Labels = append(pr.Labels, Label{"hold"}) },
+		"a run on the item is going": func(r *rig, b *Bead, _ *fakePR) { r.a.gov.jobs[b.ID] = &Job{Bead: b.ID, Role: "decider"} },
+		"it waits for a ruling":      func(_ *rig, b *Bead, _ *fakePR) { b.Stage = StNeedsHuman },
+	} {
+		for _, by := range []string{byReviewer, byTriage} {
+			t.Run(name+", named by the "+by, func(t *testing.T) {
+				r := signRig(t, "", "")
+				r.fk.mq = true
+				r.a.cfg.Labels.Hold = "hold"
+				r.tick(t)
+				r.fk.syncHeads(t, r.remote, "success")
+				r.a.store.SetTriageCat(beadID("o/r", 7), "o/r", 7, "t1", "ACTIONABLE", "", "d")
+				r.settle(t)
+				b, pr := r.bead(t, 7), r.fk.onlyPR()
+				if !r.fk.inQueue[pr.Number] {
+					t.Fatalf("not in the merge queue: %+v", b)
+				}
+				step := &ownerStep{Step: moveSecret}
+				if by == byTriage {
+					if err := r.a.store.setTriageStep(b.ID, step); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					b.declareStep(by, "", pr.Head.SHA, step)
+				}
+				block(r, b, pr)
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				r.a.cfg.Governor.AutonomyMode = "advisory" // changes nothing on the forge
+				r.a.gov.mergeGate(t.Context())
+				if !r.fk.inQueue[pr.Number] {
+					t.Fatal("taken out of the queue in advisory mode")
+				}
+				r.a.cfg.Governor.AutonomyMode = "auto-merge"
+				r.a.gov.mergeGate(t.Context())
+				if r.fk.inQueue[pr.Number] {
+					t.Fatal("GitHub may still merge it from the queue")
+				}
+				if b := r.bead(t, 7); b.Escalated || strings.Contains(comments(r, 7), "@boss") {
+					t.Fatalf("the owner was asked before the PR is ready: %+v", b)
+				}
+				if name == "CI is pending" { // he is asked once it is green
+					r.settle(t)
+					if b := r.bead(t, 7); !b.Escalated || strings.Count(comments(r, 7), "@boss") != 1 {
+						t.Fatalf("the owner was not asked once: %+v", b)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The report itself takes the PR out of the queue: the run that made it may go
+// on for long (a security review, the rest of a quorum), and no tick sees the
+// step before the run ends.
+func TestOwnerStepLeavesTheQueueWhenReported(t *testing.T) {
+	r := signRig(t, "", breaksMain)
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pending")
+	b, pr := r.bead(t, 7), r.fk.onlyPR()
+	for name, rep := range map[string]struct {
+		mode string
+		step *ownerStep
+		in   bool
+	}{
+		"main breaks without it": {"auto-merge", &ownerStep{Step: moveSecret}, false},
+		"main works without it":  {"auto-merge", &ownerStep{Step: moveSecret, MainWorks: true}, true},
+		"no step":                {"auto-merge", nil, true},
+		"advisory mode":          {"advisory", &ownerStep{Step: moveSecret}, true},
+	} {
+		c := *b
+		r.a.cfg.Governor.AutonomyMode = rep.mode
+		r.fk.inQueue[pr.Number] = true
+		r.a.roles.reportStep(t.Context(), &c, byWorker, "", &pr.PRState, rep.step)
+		if r.fk.inQueue[pr.Number] != rep.in {
+			t.Errorf("%s: in the queue = %v, want %v", name, !rep.in, rep.in)
+		}
+	}
+	// a review whose second half, the security review, fails: nothing of it
+	// but the step counts
+	r.a.cfg.Governor.AutonomyMode = "auto-merge"
+	r.fk.inQueue[pr.Number] = true
+	r.a.cfg.Agents["judge"].Cmd = []string{"false"}
+	if err := r.a.roles.Review(t.Context(), b, r.fk.issues[7], &pr.PRState); err == nil {
+		t.Fatal("the security review did not fail")
+	}
+	if r.fk.inQueue[pr.Number] || b.openSteps(declaredStep.unasked) == "" {
+		t.Fatalf("in the queue = %v after the reviewer's report: %s", r.fk.inQueue[pr.Number], b.OwnerSteps)
+	}
 }
 
 // stepBundle is a bundle of #7, #8 and #9 whose worker or reviewer (by) names

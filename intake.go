@@ -47,6 +47,7 @@ type Intake struct {
 	covered map[string][]coveredIssue // repo -> its issues marked covered when last listed; forget keeps it
 	rr      int
 	self    string // the login hive-lite writes as, once known
+	kick    func() // starts a governor tick
 }
 
 type prList struct {
@@ -967,7 +968,11 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 	in.store.SetTriageCat(id, repo, is.Number, updated, verdict, v.Category,
 		trunc(firstNonEmpty(why, v.DoneWhen, v.Question, v.Rationale), 500))
 	if verdict == "ACTIONABLE" || verdict == "NEEDS_DECISION" {
-		return in.store.setTriageStep(id, v.OwnerStep) // the PR to come carries it
+		err := in.store.setTriageStep(id, v.OwnerStep) // the PR to come carries it
+		if v.OwnerStep != nil && in.kick != nil {
+			in.kick() // an open PR may have to leave the merge queue now
+		}
+		return err
 	}
 	return nil
 }

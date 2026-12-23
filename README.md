@@ -646,7 +646,8 @@ as data: `"owner_step": {"step": "...", "main_works_without": true | false}` (`o
   whose MERGE then merges it. Only a comment by `governor.maintainer` answers: not an agent's, not another
   person's with write access (unless no maintainer is configured), and not a label taken off. A decider's
   MERGE before his answer asks him first. Without a decider, his next comment merges the PR. A PR that is in
-  GitHub's merge queue when the step comes on record is taken out of it, whoever enqueued it.
+  GitHub's merge queue when the step comes on record is taken out of it at once, whoever enqueued it and also
+  when CI or a review is still pending. The owner is asked only when the PR is ready.
 - **It works without it:** the PR merges as usual, and hive-lite files the step once, as an issue of its
   own with the needs-human label. A step still open when a person merges the PR is filed too.
 

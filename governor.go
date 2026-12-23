@@ -470,7 +470,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			log.Printf("%s: owner steps from triage: %v", b.ID, err)
 			return candidate{}, false // holdForOwner reads it again before a merge
 		}
-		if b.openSteps(declaredStep.unasked) != "" && g.cfg.mode() != "advisory" && !g.leaveQueue(ctx, b, pr.Number) {
+		if b.openSteps(declaredStep.unasked) != "" && g.cfg.mode() != "advisory" && !g.forge.leaveQueue(ctx, b, pr.Number) {
 			return candidate{}, false // GitHub would merge it from the queue, whatever our merge gate says
 		}
 	}
@@ -2644,6 +2644,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 		return
 	}
 	for _, repo := range g.cfg.Forge.Repos {
+		g.dequeueForSteps(ctx, repo) // before anything below can skip a PR
 		ready, err := g.store.Beads("repo = ? AND stage = ?", repo, StMergeReady)
 		if err != nil || len(ready) == 0 {
 			continue
@@ -2728,7 +2729,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					continue
 				}
 			}
-			if g.holdForOwner(ctx, b) { // before the next line: it also takes the PR out of the queue
+			if g.holdForOwner(ctx, b) { // before the next line: a PR it holds is no longer in the queue
 				_ = g.store.Save(b)
 				continue
 			}
