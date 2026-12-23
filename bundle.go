@@ -528,3 +528,13 @@ func leftOpen(b *Bead, others []int, ans workerAnswer) []int {
 	}
 	return out
 }
+
+func (r *Roles) freeNotDone(b *Bead, others []int, ans workerAnswer) {
+	for _, n := range others {
+		if slices.Contains(ans.NotDone, n) {
+			if err := r.store.splitOff(beadID(b.Repo, n)); err != nil {
+				log.Printf("%s: leaving #%d out of the bundle: %v", b.ID, n, err)
+			}
+		}
+	}
+}
