@@ -418,37 +418,103 @@ func TestExtraQuorumRulingDirectEndsTheBudget(t *testing.T) {
 	}
 }
 
-// The extra ruling is one per head, and only for a head whose CI is green.
-func TestExtraQuorumRulingIsOncePerGreenHead(t *testing.T) {
+// approvedAndSpent is a guarded PR at the merge gate with its quorum's approval
+// and no ruling left; gate runs the merge gate on it with the given checks.
+func approvedAndSpent(t *testing.T) (r *rig, sha string, gate func(checks string) *Bead) {
+	t.Helper()
 	r, pr := spentOnDirects(t)
-	ctx, n := context.Background(), r.a.cfg.Governor.MaxDecisions
 	b, sha := r.bead(t, 7), pr.Head.SHA
 	for _, a := range []string{"rev-claude", "rev-gemini"} {
 		if err := r.a.store.AddApproval(b.ID, sha, a, "claude"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	gs := gateState{hit: "README.md"}
-	ready := func(ci string) bool {
+	return r, sha, func(checks string) *Bead {
+		t.Helper()
 		r.fk.mu.Lock()
-		r.fk.checks[sha] = ci
+		r.fk.checks[sha] = checks
 		r.fk.mu.Unlock()
-		b.Stage, b.DecideWhy, b.Verdict, b.ReviewSHA = StMergeReady, "", "APPROVE", sha
-		return r.a.gov.quorumReady(ctx, b, &pr.PRState, gs)
+		b := r.bead(t, 7)
+		b.Stage, b.DecideWhy, b.LastError, b.BackoffUntil = StMergeReady, "", "", 0
+		b.Verdict, b.HeadSHA, b.ReviewSHA = "APPROVE", sha, sha
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.a.gov.mergeGate(context.Background())
+		if pr.Merged {
+			t.Fatal("merged without a MERGE ruling")
+		}
+		return r.bead(t, 7)
 	}
-	if ready("pending") || b.DecideWhy != "" || b.Escalated || b.Decisions != n {
+}
+
+// The extra ruling is one per head, and only for a head whose CI is green.
+func TestExtraQuorumRulingIsOncePerGreenHead(t *testing.T) {
+	r, _, gate := approvedAndSpent(t)
+	n := r.a.cfg.Governor.MaxDecisions
+	if b := gate("pending"); b.Stage != StMergeReady || b.DecideWhy != "" || b.Escalated || b.Decisions != n {
 		t.Fatalf("pending CI: want a wait, no ruling and no person: %+v", b)
 	}
-	if ready("success") || b.DecideWhy == "" || b.Escalated {
+	b := gate("success")
+	if b.Stage != StNeedsHuman || b.DecideWhy == "" || b.Escalated {
 		t.Fatalf("green CI: want a ruling: %+v", b)
 	}
+	b.Decisions = n // the ruling is used
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	b = r.bead(t, 7) // a restart does not forget it
-	b.Decisions = n  // the ruling is used
-	if ready("success") || b.DecideWhy != "" || !b.Escalated {
+	if b = gate("success"); b.DecideWhy != "" || !b.Escalated {
 		t.Fatalf("a second extra ruling at one head: %+v", b)
+	}
+	ownerQueued(t, r, 7)
+}
+
+// Red CI on a quorum-approved head with no ruling left takes the merge gate's
+// usual way to a fix round. It neither waits at the gate nor uses the extra
+// ruling, also when the red check is not a required one.
+func TestExtraQuorumRulingLeavesRedCIToAFixRound(t *testing.T) {
+	for name, c := range map[string]struct {
+		required []string
+		checks   string
+	}{
+		"every check gates":           {nil, "failure"},
+		"a check beside the required": {[]string{"Lint"}, "matrix"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, sha, gate := approvedAndSpent(t)
+			r.fk.mu.Lock()
+			r.fk.required = c.required
+			r.fk.mu.Unlock()
+			r.a.forge.reqMu.Lock()
+			clear(r.a.forge.req) // the required checks were read before
+			r.a.forge.reqMu.Unlock()
+			b := gate(c.checks)
+			if b.Stage != StPROpen || len(refusedChecks(b, sha)) == 0 || b.ExtraRuling != "" || b.Escalated {
+				t.Fatalf("red CI did not leave the merge gate for a fix round: %+v", b)
+			}
+			rulings, workers := roleRuns(t, r, "decider"), roleRuns(t, r, "worker")
+			r.tick(t)
+			if n := roleRuns(t, r, "worker"); n != workers+1 {
+				t.Fatalf("%d worker runs, want a fix round after %d: %+v", n, workers, r.bead(t, 7))
+			}
+			if n := roleRuns(t, r, "decider"); n != rulings {
+				t.Fatalf("red CI used a ruling: %d, had %d", n, rulings)
+			}
+		})
+	}
+}
+
+// Red CI that was acted on at this head already gets no fix round, so with no
+// ruling left the PR goes to the owner instead of circling at the merge gate.
+func TestExtraQuorumRulingHandledRedCIGoesToTheOwner(t *testing.T) {
+	r, sha, gate := approvedAndSpent(t)
+	b := r.bead(t, 7)
+	b.CIHandledSHA = sha
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if b = gate("failure"); !b.Escalated || b.ExtraRuling != "" || !strings.Contains(b.LastError, "no decider ruling is left") {
+		t.Fatalf("want the owner: %+v", b)
 	}
 	ownerQueued(t, r, 7)
 }
