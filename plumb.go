@@ -744,7 +744,7 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 		return candidate{}, false
 	}
 	b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
-	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+	return g.askDecider(ctx, b, is, pr)
 }
 
 // onPRHead: a RUN's ref is the default branch or the PR's head (checkRun), so

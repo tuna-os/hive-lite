@@ -117,21 +117,47 @@ func (g *Governor) mergedWhileParked(ctx context.Context, b *Bead, is *Issue, la
 	return false
 }
 
-// dropMergedPR takes a PR that merged while its item was parked off the bead
-// when the decider gets the item back, and returns what to tell the decider.
-// With the PR still on it, the item would count as merged and lose the ruling.
-func (g *Governor) dropMergedPR(ctx context.Context, b *Bead, open *PRState) string {
+// mergedNote is what to tell the decider about the PR of an item that it gets
+// back: "" unless that PR merged while the item was parked. On an error nobody
+// knows. The item must then stay as it is until a later tick: ruled on with a
+// merged PR still on it, it would count as merged and lose the ruling.
+func (g *Governor) mergedNote(ctx context.Context, b *Bead, open *PRState) (string, error) {
 	if open != nil || b.PR == 0 || !g.deciderOn() {
-		return ""
+		return "", nil
 	}
 	p, err := g.forge.GetPR(ctx, b.Repo, b.PR)
-	if err != nil || !p.Merged {
-		return ""
+	if isNotFound(err) {
+		return "", nil // no such PR, and a later look will not find it either
 	}
-	note := fmt.Sprintf("\n\nPR #%d of this item merged while the item waited, and the issue is still open.", b.PR)
-	b.PR, b.HeadSHA = 0, ""
-	b.resetConflicts()
+	if err != nil {
+		return "", fmt.Errorf("has PR #%d merged? %w", b.PR, err)
+	}
+	if !p.Merged {
+		return "", nil
+	}
+	return fmt.Sprintf("\n\nPR #%d of this item merged while the item waited, and the issue is still open.", b.PR), nil
+}
+
+// dropMergedPR takes the PR off the bead if mergedNote found it merged, and
+// returns the note.
+func (b *Bead) dropMergedPR(note string) string {
+	if note != "" {
+		b.PR, b.HeadSHA = 0, ""
+		b.resetConflicts()
+	}
 	return note
+}
+
+// askDecider hands a parked item to the decider. While GitHub does not say
+// whether its PR merged, the question waits in decide_why for the next tick.
+func (g *Governor) askDecider(ctx context.Context, b *Bead, is *Issue, pr *PRState) (candidate, bool) {
+	note, err := g.mergedNote(ctx, b, pr)
+	if err != nil {
+		log.Printf("%s: the ruling waits: %v", b.ID, err)
+		return candidate{}, false
+	}
+	b.DecideWhy += b.dropMergedPR(note)
+	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 }
 
 // keepMergeable takes the next step to keep a parked PR mergeable. The bead

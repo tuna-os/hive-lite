@@ -90,6 +90,7 @@ type fakeGH struct {
 	updated                                    map[string]bool            // heads that are update-branch merge commits
 	removeLabelFailures                        int                        // DELETE label requests that should fail
 	addLabelFailures, editFailures             int                        // label additions / comment edits that should fail
+	prErr                                      int                        // reading this PR answers 502
 	repoErr, runsErr                           bool                       // reading the repository / a workflow's runs answers 403
 	runErr                                     bool                       // reading one run answers 500
 	noRuns                                     bool                       // a workflow's runs answer 404: GitHub has never run it
@@ -549,6 +550,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			l = append(l, map[string]string{"filename": name})
 		}
 		out(l)
+	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET" && f.prErr != 0 && num(1) == f.prErr:
+		http.Error(w, `{"message":"bad gateway"}`, 502)
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
 		fp := f.prs[num(1)]
 		if fp == nil {

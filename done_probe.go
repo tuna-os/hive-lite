@@ -405,9 +405,10 @@ func (g *Governor) fixProbeComment(ctx context.Context, b *Bead, is *Issue) {
 
 // probeReleased runs a parked item's probe when it is due. On a pass it takes
 // the park label off, spends the probe and returns the reason for the decider's
-// ruling, else "". While the label cannot be removed the item is still parked,
-// so the probe is kept and has its next turn an interval later.
-func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue) string {
+// ruling, else "". While the label cannot be removed, or GitHub does not say
+// whether the item's own PR merged, the item is still parked, so the probe
+// is kept and has its next turn an interval later.
+func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue, pr *PRState) string {
 	if b.DoneProbe == "" || !g.deciderOn() {
 		return ""
 	}
@@ -431,6 +432,11 @@ func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue) string
 	if !done {
 		return ""
 	}
+	note, err := g.mergedNote(ctx, b, pr)
+	if err != nil {
+		log.Printf("%s: done_probe %s passed, but the item stays parked: %v", b.ID, p.Kind, err)
+		return ""
+	}
 	if err := g.unlabel(ctx, "", b, is); err != nil {
 		log.Printf("%s: done_probe %s passed, but the item stays parked: remove its label: %v", b.ID, p.Kind, err)
 		return ""
@@ -440,5 +446,5 @@ func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue) string
 		CommentMark{At: time.Now().Unix(), Key: strings.Join(append(g.spentProbes(b), p.key()), " ")})
 	log.Printf("%s: done_probe %s passed: out of the queue", b.ID, p.Kind)
 	return fmt.Sprintf("%s: %s (%s). Rule on what is left. The check covers that one step only, so verify the issue's done-when before CLOSE_ISSUE. This probe is spent: hive-lite does not run it again on this item. The escalation was:\n%s",
-		doneProbeWhy, p.DoneProbe, detail, trunc(b.LastError, 3000))
+		doneProbeWhy, p.DoneProbe, detail, trunc(b.LastError, 3000)) + b.dropMergedPR(note)
 }

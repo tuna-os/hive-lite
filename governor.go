@@ -517,7 +517,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				return candidate{}, false
 			}
 			b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
-			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+			return g.askDecider(ctx, b, is, pr)
 		}
 	}
 	if g.addMissedLabel(ctx, b) {
@@ -537,6 +537,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		g.fixProbeComment(ctx, b, is)
 		if c := g.maintainerAnswer(ctx, b, is); c != nil {
+			note, err := g.mergedNote(ctx, b, pr)
+			if err != nil {
+				log.Printf("%s: %s answered, but the item stays parked: %v", b.ID, c.User.Login, err)
+				g.forge.queue.unsee(b.ID) // the next tick reads the answer again
+				return candidate{}, false
+			}
 			_ = g.unlabel(ctx, "", b, is)
 			g.queue(ctx, b, "", false)
 			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
@@ -548,7 +554,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.resetConflicts()
 			b.DirectedNoChangeSHA = "" // the answer may be to try again
 			g.store.ForgetConflicts(b.ID)
-			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000)) + g.dropMergedPR(ctx, b, pr)
+			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000)) + b.dropMergedPR(note)
 			b.LastError = b.DecideWhy
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			if g.deciderOn() {
@@ -560,15 +566,14 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			if time.Now().Unix() < b.BackoffUntil {
 				return candidate{}, false
 			}
-			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
-		} else if why := g.probeReleased(ctx, b, is); why != "" {
+			return g.askDecider(ctx, b, is, pr)
+		} else if why := g.probeReleased(ctx, b, is, pr); why != "" {
 			// The person's step is done, and nobody had to say so (done_probe.go).
 			g.queue(ctx, b, "", false)
 			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
 			b.ConflictRounds, b.ConflictUnproven = 0, 0 // ConflictTotal stays: a check is no person's word
 			g.store.ForgetConflicts(b.ID)
-			why += g.dropMergedPR(ctx, b, pr)
 			b.DecideWhy, b.LastError = why, why
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			// That escalation is over: a next step gets its own comment, which
@@ -578,11 +583,11 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		} else if g.operatorRetryDue(b, is) {
 			// No operator came: the decider rules again on today's state. The
 			// label stays until it does, and escalating again adds no comment.
-			b.DecideWhy = unansweredWhy + "; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act. The earlier reason:\n" + trunc(b.LastError, 3000) + g.dropMergedPR(ctx, b, pr)
+			b.DecideWhy = unansweredWhy + "; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act. The earlier reason:\n" + trunc(b.LastError, 3000)
 			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0
 			b.ConflictRounds, b.ConflictUnproven = 0, 0 // ConflictTotal stays: no person came
 			g.store.ForgetConflicts(b.ID)
-			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+			return g.askDecider(ctx, b, is, pr)
 		} else if pr != nil && quorumParked(b.parkedWhy()) && g.unparkForQuorum(ctx, b, is, pr) {
 			needsHuman = false
 		} else if pr != nil && (b.MergeWait != "" || mergeOnly(b.LastError)) {
@@ -643,7 +648,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if time.Now().Unix() < b.BackoffUntil {
 			return candidate{}, false
 		}
-		return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+		return g.askDecider(ctx, b, is, pr)
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman && pr != nil && gateParked(b.LastError) && time.Now().Unix() >= b.BackoffUntil {
 		// Parked only because the merge gate could not pass. The PR still
@@ -732,7 +737,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if b.PR != 0 {
 			// merged outside the merge gate (from the merge queue) before
 			// GitHub closed the issue: done, not "start over"
-			if p, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil && p.Merged {
+			p, err := g.forge.GetPR(ctx, b.Repo, b.PR)
+			if err != nil && !isNotFound(err) {
+				log.Printf("%s: has PR #%d merged? %v", b.ID, b.PR, err)
+				return candidate{}, false // no worker starts over on work that may have merged
+			}
+			if err == nil && p.Merged {
 				b.Stage = StMerged
 
 				b.resetConflicts()

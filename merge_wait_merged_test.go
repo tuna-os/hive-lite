@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -201,4 +202,117 @@ func TestMergedPRKeepsAnotherOwnerStepQueued(t *testing.T) {
 			t.Fatalf("a closed issue stays in the queue: %+v", b)
 		}
 	})
+}
+
+// While GitHub does not say whether the item's PR merged, nobody rules and no
+// worker starts: with the merged PR still on the item, the ruling would be lost.
+// What asked for the ruling is kept until GitHub answers.
+func TestMergedPRLookupFailureKeepsTheRuling(t *testing.T) {
+	const direct = `{"decision":"DIRECT","direction":"do the second half","rationale":"The secret is set.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme"}]}`
+	for _, tc := range []struct {
+		name, who string
+		probe     *DoneProbe
+		rulings   bool // the decider has rulings left
+		ask       func(t *testing.T, r *rig)
+		why       string // what the decider is told; "" if a ruling is only asked for
+	}{
+		{name: "comment", who: whoOwner, why: "the secret is set", ask: func(t *testing.T, r *rig) {
+			at := time.Now().Add(-time.Hour)
+			r.setPR(func() {
+				r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 9900, Body: "the secret is set", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: at})
+				r.fk.issues[7].UpdatedAt = at.UTC().Format(time.RFC3339)
+			})
+		}},
+		{name: "probe", who: whoOwner, why: doneProbeWhy, probe: &DoneProbe{Kind: probePRMerged, Repo: "o/r", Number: 41}, ask: func(t *testing.T, r *rig) {
+			r.setPR(func() {
+				r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "closed", Merged: true}}
+			})
+			probeDue(t, r)
+		}},
+		{name: "no operator answered", who: whoOperator, why: unansweredWhy, ask: func(t *testing.T, r *rig) {
+			parkedFor(t, r, 2*operatorRetryAfter)
+		}},
+		{name: "no operator answered, and an earlier try got no ruling", who: whoOperator, why: unansweredWhy, ask: func(t *testing.T, r *rig) {
+			b := r.bead(t, 7)
+			b.DecideWhy = unansweredWhy + "; the decider hit a usage limit"
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "label removed", who: whoOwner, why: "it was parked for a human", rulings: true, ask: func(t *testing.T, r *rig) {
+			r.setPR(func() { r.fk.issues[7].Labels = []Label{{"hive/actionable"}} })
+		}},
+		{name: "wait ended", who: whoOwner, why: "check the second half", rulings: true, ask: func(t *testing.T, r *rig) {
+			r.setPR(func() { r.fk.issues[7].Labels = []Label{{"hive/actionable"}} })
+			b := r.bead(t, 7)
+			b.Stage, b.Escalated, b.LastError = StWaiting, false, ""
+			b.WaitUntil, b.WaitThen = time.Now().Add(-time.Minute).Unix(), "check the second half"
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "run ended", who: whoOwner, why: "started no run", rulings: true, ask: func(t *testing.T, r *rig) {
+			r.setPR(func() { r.fk.issues[7].Labels = []Label{{"hive/actionable"}} })
+			b := r.bead(t, 7)
+			j, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: "e2e.yml", Ref: "main", Dispatch: true}, Since: time.Now().Add(-2 * plumbStart).Unix()})
+			b.Escalated, b.LastError, b.Plumb = false, "", string(j)
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "label removed, no ruling left", who: whoOwner, ask: func(t *testing.T, r *rig) {
+			r.setPR(func() { r.fk.issues[7].Labels = []Label{{"hive/actionable"}} })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+t.TempDir()+"/prompts"))
+			r.a.cfg.Governor.Maintainer = "boss"
+			pr := approvedPR(t, r)
+			b := r.bead(t, 7)
+			if !tc.rulings {
+				b.Decisions = r.a.cfg.Governor.MaxDecisions
+			}
+			r.a.gov.setProbe(b, tc.probe, tc.who)
+			r.a.gov.escalateWith(context.Background(), b, tc.who, deciderEscalated+"set the secret", "", false)
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			ownerMergesPR(t, r, pr)
+			r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = direct
+			parkedFor(t, r, 3*time.Hour)
+			deciders, workers := roleRuns(t, r, "decider"), roleRuns(t, r, "worker")
+
+			tc.ask(t, r)
+			r.setPR(func() { r.fk.prErr = pr.Number })
+			for range 3 {
+				r.look(t)
+			}
+			if d, w := roleRuns(t, r, "decider")-deciders, roleRuns(t, r, "worker")-workers; d != 0 || w != 0 {
+				t.Fatalf("%d rulings and %d workers while nobody knows whether the PR merged: %+v", d, w, r.bead(t, 7))
+			}
+
+			r.setPR(func() { r.fk.prErr = 0 })
+			if tc.probe != nil {
+				probeDue(t, r) // it has its next turn an interval later
+			}
+			for i := 0; i < 5 && roleRuns(t, r, "decider") == deciders; i++ {
+				r.look(t)
+			}
+			if b := r.bead(t, 7); b.Escalated || b.PR != 0 || b.Direction != "do the second half" {
+				t.Fatalf("the ruling was lost: %+v", b)
+			}
+			if tc.why != "" {
+				prompts, _ := os.ReadFile(r.a.cfg.Agents["judge"].Env["PROMPT_LOG"])
+				for _, want := range []string{tc.why, "merged while the item waited"} {
+					if !strings.Contains(string(prompts), want) {
+						t.Fatalf("the decider was not told %q", want)
+					}
+				}
+			}
+			r.look(t)
+			if d, w := roleRuns(t, r, "decider")-deciders, roleRuns(t, r, "worker")-workers; d != 1 || w != 1 {
+				t.Fatalf("%d rulings and %d workers, want the one ruling to reach a worker: %+v", d, w, r.bead(t, 7))
+			}
+		})
+	}
 }
