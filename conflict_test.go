@@ -701,13 +701,20 @@ func TestConflictRoundsStayBoundedByRetries(t *testing.T) {
 func TestOvertakenConflictRoundsDoNotReachTheCap(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
-	for i := 1; i <= r.a.cfg.Governor.MaxRetries+1; i++ {
+	for i := 1; i <= conflictTotalFactor*r.a.cfg.Governor.MaxRetries+1; i++ {
 		if !overtaken(t, r, pr, i, "clean") {
 			t.Fatalf("conflict round %d was not dispatched: %+v", i, r.bead(t, 7))
 		}
-	}
-	if b := r.bead(t, 7); b.Escalated || b.ConflictRounds != 0 || b.ConflictTotal != r.a.cfg.Governor.MaxRetries+1 {
-		t.Fatalf("after the overtaken conflict rounds: %+v", b)
+		if n := mergeCommits(t, r, pr); n != i {
+			t.Fatalf("%d conflict rounds pushed after %d conflicts", n, i)
+		}
+		b := r.bead(t, 7)
+		if b.ConflictRounds != 0 || b.ConflictUnproven != 0 || b.ConflictTotal != 0 {
+			t.Fatalf("resolved conflict round %d still counts: %+v", i, b)
+		}
+		if b.Stage == StNeedsHuman || b.Escalated || strings.Contains(b.LastError+b.DecideWhy, parkConflictCap) {
+			t.Fatalf("parked after resolved conflict round %d: %+v", i, b)
+		}
 	}
 }
 
@@ -716,11 +723,19 @@ func TestOvertakenConflictRoundsHaveAHardLimit(t *testing.T) {
 	pr := approvedPR(t, r)
 	limit := conflictTotalFactor * r.a.cfg.Governor.MaxRetries
 	for i := 1; i <= limit; i++ {
-		if !overtaken(t, r, pr, i, "blocked") {
+		if !overtaken(t, r, pr, i, "unknown") {
 			t.Fatalf("conflict round %d of %d was not dispatched: %+v", i, limit, r.bead(t, 7))
 		}
+		b := r.bead(t, 7)
+		if b.ConflictUnproven != 1 || b.ConflictTotal != i {
+			t.Fatalf("unproven conflict round %d does not count: %+v", i, b)
+		}
+		b.ConflictRounds, b.ConflictUnproven = 0, 0
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if overtaken(t, r, pr, limit+1, "blocked") {
+	if overtaken(t, r, pr, limit+1, "unknown") {
 		t.Fatalf("a conflict round ran past the hard limit of %d: %+v", limit, r.bead(t, 7))
 	}
 	b := r.bead(t, 7)
@@ -734,7 +749,7 @@ func TestOvertakenConflictRoundsHaveAHardLimit(t *testing.T) {
 	if !overtaken(t, r, pr, limit+2, "clean") {
 		t.Fatalf("removing the label did not start the PR again: %+v", r.bead(t, 7))
 	}
-	if b := r.bead(t, 7); b.ConflictTotal != 1 || roleRuns(t, r, "decider") != 0 {
+	if b := r.bead(t, 7); b.ConflictTotal != 0 || roleRuns(t, r, "decider") != 0 {
 		t.Fatalf("no fresh budget after the label came off: %+v", b)
 	}
 }
@@ -755,7 +770,7 @@ func TestOnlyAMergeableHeadForgivesPushedConflictRounds(t *testing.T) {
 			if !overtaken(t, r, pr, 1, state) {
 				t.Fatalf("no conflict round: %+v", r.bead(t, 7))
 			}
-			total := 2
+			total := want
 			if state == "dirty" {
 				total++
 			}
@@ -773,7 +788,7 @@ func TestConflictRoundsAreBoundedAcrossOperatorRetries(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"The change is sound.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`))
 	pr := approvedPR(t, r)
 	limit := conflictTotalFactor * r.a.cfg.Governor.MaxRetries
-	pushed, retries := 0, 0
+	pushed, proven, retries := 0, 0, 0
 	unanswered := func() {
 		t.Helper()
 		at := time.Now().Add(-operatorRetryMax - time.Hour).Unix()
@@ -790,8 +805,12 @@ func TestConflictRoundsAreBoundedAcrossOperatorRetries(t *testing.T) {
 		if i%4 == 0 {
 			state = "clean"
 		}
+		before := r.bead(t, 7)
 		if overtaken(t, r, pr, i, state) {
 			pushed++
+			if state == "clean" {
+				proven += before.ConflictUnproven + 1
+			}
 		} else if r.bead(t, 7).Escalated {
 			retries++
 			unanswered()
@@ -799,8 +818,8 @@ func TestConflictRoundsAreBoundedAcrossOperatorRetries(t *testing.T) {
 			t.Fatalf("no round and not parked: %+v", r.bead(t, 7))
 		}
 	}
-	if pushed != limit || retries == 0 {
-		t.Fatalf("%d rounds pushed and %d operator retries, want %d and some: %+v", pushed, retries, limit, r.bead(t, 7))
+	if pushed-proven != limit || proven == 0 || retries == 0 {
+		t.Fatalf("%d rounds pushed, %d proven, %d operator retries; want %d unproven and some of the others: %+v", pushed, proven, retries, limit, r.bead(t, 7))
 	}
 	if overtaken(t, r, pr, 3*limit, "clean") {
 		t.Fatalf("a round ran past the hard limit: %+v", r.bead(t, 7))

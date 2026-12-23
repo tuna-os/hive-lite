@@ -15,10 +15,11 @@ import (
 )
 
 type editWait struct {
-	Head  string      `json:"head"`
-	At    int64       `json:"at"`
-	Runs  []editedRun `json:"runs,omitempty"`
-	Edits int         `json:"edits,omitempty"`
+	Head    string      `json:"head"`
+	At      int64       `json:"at"`
+	Runs    []editedRun `json:"runs,omitempty"`
+	Edits   int         `json:"edits,omitempty"`
+	Renames int         `json:"renames,omitempty"`
 }
 
 type editedRun struct {
@@ -304,14 +305,19 @@ var timelineEvent = map[string]string{
 }
 
 type prHistory struct {
-	headAt, createdAt time.Time
-	edits             int
-	events            []prEvent
+	headAt, createdAt        time.Time
+	edits                    int
+	events                   []prEvent
+	totalEdits, totalRenames int
 }
 
 type prEvent struct {
 	Event     string    `json:"event"`
 	CreatedAt time.Time `json:"created_at"`
+	Rename    struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	} `json:"rename"`
 }
 
 func (h *prHistory) owed(e editedRun) int {
@@ -339,13 +345,18 @@ func (h *prHistory) owed(e editedRun) int {
 	return max(0, n-e.seen)
 }
 
-func (r *Roles) historyAt(ctx context.Context, repo string, pr *PRState, headAt time.Time, before bodyEdits, known int) (*prHistory, int) {
-	fail := func(err error) (*prHistory, int) {
+func (r *Roles) historyAt(ctx context.Context, repo string, pr *PRState, headAt time.Time, before bodyEdits, known editWait, title, body string) *prHistory {
+	fail := func(err error) *prHistory {
 		log.Printf("%s: PR #%d: the events before the description edit: %v", repo, pr.Number, err)
-		return nil, 0
+		return nil
+	}
+	retitled, rewritten := title != pr.Title, body != pr.Body
+	own := func(ev prEvent) bool {
+		return ev.Event == "renamed" && ev.Rename.From == pr.Title && ev.Rename.To == title
 	}
 	var after bodyEdits
-	for try := 0; after.Total <= before.Total; try++ {
+	var events []prEvent
+	for try := 0; ; try++ {
 		if try == 3 {
 			return fail(fmt.Errorf("the edit is not listed"))
 		}
@@ -356,18 +367,43 @@ func (r *Roles) historyAt(ctx context.Context, repo string, pr *PRState, headAt 
 		if after, err = r.forge.BodyEdits(ctx, repo, pr.Number); err != nil {
 			return fail(err)
 		}
+		if rewritten && after.Total <= before.Total {
+			continue
+		}
+		if events, err = allPages[prEvent](ctx, r.forge.gh, fmt.Sprintf("/repos/%s/issues/%d/timeline", repo, pr.Number)); err != nil {
+			return fail(err)
+		}
+		if !retitled || slices.ContainsFunc(events, own) {
+			break
+		}
 	}
-	events, err := allPages[prEvent](ctx, r.forge.gh, fmt.Sprintf("/repos/%s/issues/%d/timeline", repo, pr.Number))
-	if err != nil {
-		return fail(err)
+	h := &prHistory{headAt: headAt, createdAt: pr.CreatedAt, totalEdits: after.Total}
+	mine := -1
+	for i, ev := range events {
+		if retitled && own(ev) {
+			mine = i
+		}
 	}
-	h := &prHistory{headAt: headAt, createdAt: pr.CreatedAt, events: events}
-	own := 1
+	for i, ev := range events {
+		if ev.Event == "renamed" {
+			h.totalRenames++
+			if i == mine || h.totalRenames <= known.Renames {
+				continue
+			}
+		}
+		h.events = append(h.events, ev)
+	}
+	ours := 0
+	if rewritten {
+		ours = 1
+		if before.Total == 0 {
+			ours = 2
+		}
+	}
 	switch {
 	case before.Total == 0:
-		own = 2
-	case known > 0:
-		h.edits = max(0, before.Total-known)
+	case known.Edits > 0:
+		h.edits = max(0, before.Total-known.Edits)
 	case len(before.At) < before.Total:
 		return fail(fmt.Errorf("%d edits, %d listed", before.Total, len(before.At)))
 	default:
@@ -377,8 +413,8 @@ func (r *Roles) historyAt(ctx context.Context, repo string, pr *PRState, headAt 
 			}
 		}
 	}
-	h.edits += max(0, after.Total-before.Total-own)
-	return h, after.Total
+	h.edits += max(0, after.Total-before.Total-ours)
+	return h
 }
 
 func (b *Bead) editWait() editWait {
@@ -391,7 +427,7 @@ func (b *Bead) editWait() editWait {
 
 func (b *Bead) setEditWait(w editWait) {
 	b.EditWait = ""
-	if len(w.Runs) > 0 || w.Edits > 0 {
+	if len(w.Runs) > 0 || w.Edits > 0 || w.Renames > 0 {
 		raw, _ := json.Marshal(w)
 		b.EditWait = string(raw)
 	}
@@ -407,7 +443,7 @@ func (b *Bead) editedAt(sha string) *editWait {
 
 func (b *Bead) doneWaiting() {
 	w := b.editWait()
-	b.setEditWait(editWait{Head: w.Head, Edits: w.Edits})
+	b.setEditWait(editWait{Head: w.Head, Edits: w.Edits, Renames: w.Renames})
 }
 
 func (g *Governor) awaitEdited(ctx context.Context, b *Bead, pr *PRState, w *editWait) (lost string) {

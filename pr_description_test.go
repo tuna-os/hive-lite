@@ -37,11 +37,11 @@ func TestFixRoundReplacesThePRDescription(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, partial %v", name, partial), func(t *testing.T) {
 				r, pr, _ := describedRound(t, "decision", script,
 					fmt.Sprintf(`{"summary":"Corrected the text.","description":"Closes #7\n\nAppends a line. Proven on this head; fixes #7.","partial":%v}`, partial))
-				link, inText := "Closes #7", "fixes #7."
+				link := "Closes #7"
 				if partial {
-					link, inText = "Refs #7", "Refs #7."
+					link = "Refs #7"
 				}
-				want := link + "\n\nAppends a line. Proven on this head; " + inText + footer
+				want := link + "\n\nAppends a line. Proven on this head; Refs #7." + footer
 				if !strings.HasPrefix(pr.Body, want) || !strings.HasSuffix(pr.Body, "\n\n"+proofLine) || strings.Contains(pr.Body, "Appended a line.") {
 					t.Fatalf("want a body that starts with\n%s\nand keeps the footer and the proof line, got\n%s", want, pr.Body)
 				}
@@ -128,7 +128,7 @@ func TestDecisionPromptShowsTheDescription(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, shown, ok := strings.Cut(p, "The PR's current description")
+		_, shown, ok := strings.Cut(p, "The PR's present title and description")
 		if ok != want || want && (!strings.Contains(shown, "Appended a line.") || strings.Contains(shown, "🐝") || strings.Contains(shown, "Closes #7")) {
 			t.Errorf("%s: description shown = %v, want %v:\n%s", why, ok, want, shown)
 		}

@@ -358,6 +358,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		if p.Merged {
+			if b.Stage == StNeedsHuman && b.Escalated && listed[b.Issue] != nil && !g.waitsForMergeOnly(b) {
+				continue
+			}
 			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
 			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {

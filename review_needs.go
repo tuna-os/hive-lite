@@ -67,16 +67,16 @@ func dropBlocker(b *Bead, pr *PRState) {
 
 const noPushHelps = "the review found no defect in the code and blocks on something no push can supply"
 
-func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRState, n *reviewNeeds) (c candidate, ok, review bool) {
+func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRState, n *reviewNeeds, fix func(*Feedback) (candidate, bool)) (c candidate, ok, review bool) {
 	b.Stage = StPROpen
 	if n.edited(pr) {
 		dropBlocker(b, pr)
 		return candidate{}, false, true
 	}
-	rule := "A worker cannot clear this, so rule RUN, MERGE or ESCALATE unless files must change after all."
+	options := "A worker cannot clear this, so rule RUN, MERGE or ESCALATE unless files must change after all."
 	decide := func(what string) (candidate, bool, bool) {
 		c, ok := g.park(ctx, b, is, pr, fmt.Sprintf("%s: %s. %s\n\nLast review:\n%s",
-			noPushHelps, what, rule, trunc(b.VerdictBody, 3000)))
+			noPushHelps, what, options, trunc(b.VerdictBody, 3000)))
 		return c, ok, false
 	}
 	switch n.Kind {
@@ -86,8 +86,19 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 		if g.contrib != nil && b.Retries < g.cfg.Governor.MaxRetries && g.contrib.fix(ctx, b, pr, &Feedback{Why: "metadata", Verdict: b.VerdictBody}) {
 			return candidate{}, false, false
 		}
-		rule = "For the description, rule DIRECT and have the worker return the corrected text in \"description\". A worker cannot change the title, so for that rule MERGE or ESCALATE."
-		return decide("the PR's title or description")
+		what := "the PR's title or description"
+		if !g.roles.ownPR(b, pr) || g.cfg.mode() == "advisory" {
+			return decide(what)
+		}
+		options = "A worker can write a new title and description, which hive-lite puts on the PR: DIRECT that with what they must say, or rule RUN, MERGE or ESCALATE."
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) {
+			return decide(what + ", which the fix round did not supply (" + trunc(b.LastError, 1800) + ")")
+		}
+		if b.Retries >= g.cfg.Governor.MaxRetries {
+			return decide(fmt.Sprintf("%s, after %d fix rounds", what, b.Retries))
+		}
+		c, ok := fix(&Feedback{Why: "metadata", Verdict: b.VerdictBody})
+		return c, ok, false
 	}
 	asked := strings.Join(n.Checks, ", ")
 	if len(n.Checks) == 0 {

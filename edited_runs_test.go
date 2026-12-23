@@ -285,6 +285,45 @@ func TestRefusedPushKeepsTheOldDescription(t *testing.T) {
 	}
 }
 
+func TestEditOfTheTitleWaitsForItsOwnRun(t *testing.T) {
+	for name, tc := range map[string]struct{ script, answer string }{
+		"title and text, no commit": {":", `{"summary":"The new text.","title":"docs: new","edit_pr":true}`},
+		"title and text, commit":    {"echo more >> README.md", `{"summary":"The new text.","title":"docs: new","edit_pr":true}`},
+		"title only":                {":", `{"summary":"Appended a line.","title":"docs: new","edit_pr":true}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := editedRig(t, gateWF, tc.script, tc.answer)
+			r.tick(t)
+			if tc.script != ":" {
+				r.fk.syncHeads(t, r.remote, "")
+				r.setGateRun(pr, 7, "completed", "success")
+				b := r.bead(t, 7)
+				if b.editWait().Renames != 1 {
+					t.Fatalf("the title edit before the push is not remembered: %+v", b)
+				}
+				r.a.cfg.Agents["conflict"].Cmd[2] = strings.NewReplacer("echo more >> README.md", ":", "docs: new", "docs: newer").Replace(r.a.cfg.Agents["conflict"].Cmd[2])
+				b.Stage, b.Direction, b.DirectionPending = StPROpen, "Correct it again.", true
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if !strings.HasPrefix(pr.Title, "docs: new") {
+				t.Fatalf("not edited: %q", pr.Title)
+			}
+			r.idles(t, "no run of this edit")
+			r.setGateRun(pr, 9, "completed", "success")
+			r.clearBackoff(t)
+			r.tick(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA {
+				t.Fatalf("its own new title counts as an earlier event: %+v", b)
+			}
+		})
+	}
+}
+
 func TestEditedTriggers(t *testing.T) {
 	const pull, target = "pull_request", "pull_request_target"
 	for name, tc := range map[string]struct {

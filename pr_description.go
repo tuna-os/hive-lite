@@ -65,40 +65,41 @@ func describePR(old, text, footer string, nums, open []int) string {
 	return strings.Join(links, "\n") + "\n\n" + text + "\n\n" + footer
 }
 
-func (r *Roles) correctedBody(why, agent, text string, nums, open []int) func(string) string {
-	return func(old string) string {
-		body := old
-		for _, n := range open {
-			body = closingRE(n).ReplaceAllString(body, "Refs #"+strconv.Itoa(n))
-		}
-		if !metadataFixable(why) || strings.TrimSpace(text) == "" {
-			return body
-		}
-		described := describePR(body, text, r.cfg.prFooter(agent), nums, open)
-		if described == strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n")) {
-			return body
-		}
-		return described
+func (r *Roles) correctedBody(repo, agent, old, text string, nums, open []int) string {
+	body := old
+	for _, n := range open {
+		body = closingRE(n).ReplaceAllString(body, "Refs #"+strconv.Itoa(n))
 	}
+	_, text, _ = splitDescription(text)
+	if text = agentPRText(trunc(text, 50000)); text == "" {
+		return body
+	}
+	now := strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
+	credit := continuedCredit(now)
+	described := r.carryProof(repo, now, credit+describePR(strings.TrimPrefix(now, credit), text, r.cfg.prFooter(agent), nums, open))
+	if described == now {
+		return body
+	}
+	return described
 }
 
 type madeEdit struct {
-	undo  func()
-	edits int
+	undo           func()
+	edits, renames int
 }
 
-func (r *Roles) editBody(ctx context.Context, runID string, b *Bead, pr int, change func(string) string) (*madeEdit, error) {
+func (r *Roles) editPR(ctx context.Context, runID string, b *Bead, pr int, change func(title, body string) (string, string)) (*madeEdit, error) {
 	p, err := r.forge.GetPR(ctx, b.Repo, pr)
 	if err != nil {
 		return nil, err
 	}
-	old, body := p.Body, change(p.Body)
-	if body == old {
+	title, body := change(p.Title, p.Body)
+	if title == p.Title && body == p.Body {
 		return nil, nil
 	}
 	w := editWait{Head: p.Head.SHA}
 	if was := b.editWait(); was.Head == w.Head {
-		w.Edits = was.Edits
+		w.Edits, w.Renames = was.Edits, was.Renames
 	}
 	runs, headAt, err := r.expectEdited(ctx, b.Repo, p)
 	if err != nil {
@@ -108,11 +109,11 @@ func (r *Roles) editBody(ctx context.Context, runID string, b *Bead, pr int, cha
 	if err != nil {
 		return nil, fmt.Errorf("the edits of the description: %w", err)
 	}
-	if err := r.forge.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", b.Repo, pr), b.Repo, map[string]string{"body": body}, nil); err != nil {
+	if err := r.forge.UpdatePR(ctx, runID, b.Repo, p, title, body); err != nil {
 		return nil, err
 	}
 	w.Runs, w.At = runs, time.Now().Unix()
-	h, edits := r.historyAt(ctx, b.Repo, p, headAt, before, w.Edits)
+	h := r.historyAt(ctx, b.Repo, p, headAt, before, w, title, body)
 	for i := range w.Runs {
 		w.Runs[i].Owed = h.owed(w.Runs[i])
 	}
@@ -122,14 +123,21 @@ func (r *Roles) editBody(ctx context.Context, runID string, b *Bead, pr int, cha
 	undo := func() {
 		ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer stop()
-		if _, err := r.editBody(ctx, runID, b, pr, func(now string) string {
-			if now != body {
-				return now
+		if _, err := r.editPR(ctx, runID, b, pr, func(nowTitle, nowBody string) (string, string) {
+			if nowTitle == title {
+				nowTitle = p.Title
 			}
-			return old
+			if nowBody == body {
+				nowBody = p.Body
+			}
+			return nowTitle, nowBody
 		}); err != nil {
-			log.Printf("%s: PR #%d: putting the old description back: %v", b.ID, pr, err)
+			log.Printf("%s: PR #%d: putting the old title and description back: %v", b.ID, pr, err)
 		}
 	}
-	return &madeEdit{undo, edits}, nil
+	made := &madeEdit{undo: undo}
+	if h != nil {
+		made.edits, made.renames = h.totalEdits, h.totalRenames
+	}
+	return made, nil
 }

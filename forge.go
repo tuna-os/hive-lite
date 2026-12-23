@@ -298,6 +298,17 @@ func (f *Forge) ClosePR(ctx context.Context, runID, repo string, n int) error {
 	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, n), repo, map[string]string{"state": "closed"}, nil)
 }
 
+func (f *Forge) UpdatePR(ctx context.Context, runID, repo string, old *PRState, title, body string) error {
+	set := map[string]string{}
+	if title != old.Title {
+		set["title"] = title
+	}
+	if body != old.Body {
+		set["body"] = body
+	}
+	return f.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", repo, old.Number), repo, set, nil)
+}
+
 func (f *Forge) KeepIssueOpen(ctx context.Context, runID, repo string, pr, issue int) error {
 	p, err := f.GetPR(ctx, repo, pr)
 	if err != nil {

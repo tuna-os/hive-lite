@@ -74,12 +74,12 @@ missing, rule RUN and let CI take it.
 What the control plane and the worker can and cannot do (rule within this):
 - The worker edits files in a checkout of the PR branch (or the default branch) and exits.
   hive-lite commits and pushes for it. The worker has NO forge access: it cannot edit a PR
-  title, comment, label, rerun or cancel CI, open issues or PRs, merge, or run
+  title or description, comment, label, rerun or cancel CI, open issues or PRs, merge, or run
   gh. It must not touch .github/workflows/. Never direct it to do any of these.
-- The worker can correct the open PR's description: DIRECT it to return the complete corrected
-  text in the "description" field of its report, and say what must change. hive-lite then edits
-  the PR, also when no file changes, and waits for the checks the edit starts. A re-run of an old
-  check still reads the old description.
+- When the title or description of hive-lite's own open PR must change, DIRECT the worker to write
+  the new text and say what it must state: hive-lite puts the text from its answer on the PR, with
+  or without a change to files, waits for the checks the edit starts, and has the PR reviewed
+  again. A re-run of an old check still reads the old description.
 - hive-lite writes the PR description itself and starts it with "Closes #<issue>". If the open
   PR is only part of the issue and the issue must stay open after the merge, set
   "keep_issue_open": true (with MERGE or DIRECT): hive-lite then rewrites the description's
