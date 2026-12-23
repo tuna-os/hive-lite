@@ -94,3 +94,12 @@ jobs:
           go test -race -count=1 -v -run 'TestPrivateRunRealPodman' . | tee "$out"
           grep -q '^--- PASS: TestPrivateRunRealPodman ' "$out" || { echo "the test did not run"; exit 1; }
           if grep -e '--- SKIP' "$out"; then echo "a part of the test was skipped"; exit 1; fi
+      # An annotation can be read without the job's log, which needs a login.
+      # The advisory in it is the test's own.
+      - name: Say what failed
+        if: failure()
+        run: |
+          out="$RUNNER_TEMP/private-run.txt"
+          [ -s "$out" ] || exit 0
+          text=$(grep -v '^=== ' "$out" | tail -c 3500 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=TestPrivateRunRealPodman::$text"

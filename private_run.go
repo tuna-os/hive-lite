@@ -79,8 +79,10 @@ func (s *Sandbox) fetch(ctx context.Context, runID, dir, home string, env map[st
 	defer cancel()
 	name := "crux-step-" + runID + "-fetch" // Reap finds it by the prefix
 	l := &watchLauncher{s: s, home: home, readOnly: true}
+	stopped := removeOnDone(fctx, name)
 	res, err := l.Run(fctx, sandbox.LaunchSpec{Image: s.cfg.Sandbox.Image, Name: name, Workspace: dir,
 		Command: []string{"bash", "-c", fetchScript}, NetworkMode: s.cfg.Sandbox.Network, EnvAllowlist: podmanHostEnv, Env: env})
+	stopped()
 	if err != nil && ctx.Err() == nil {
 		log.Printf(advisoryLog+"dependencies were not all fetched: %v: %s", err, tail(res.Stderr, 300))
 	}
@@ -88,6 +90,61 @@ func (s *Sandbox) fetch(ctx context.Context, runID, dir, home string, env map[st
 		return fmt.Errorf("the container that fetched dependencies may still run: %w", err)
 	}
 	return ctx.Err()
+}
+
+// privateBase makes the directory for all that a private run writes. It must be
+// new: one that is there, even empty, may be another user's, or a link.
+func (s *Sandbox) privateBase(runID string) (string, error) {
+	if err := closeDataDir(s.cfg); err != nil {
+		return "", err
+	}
+	all := filepath.Join(s.cfg.DataDir, advisoryRunsDir)
+	if err := closeDir(all, 0o700); err != nil {
+		return "", err
+	}
+	base := filepath.Join(all, runID)
+	return base, os.Mkdir(base, 0o700)
+}
+
+// closeDataDir takes data_dir's write bits from other users, who could put a
+// directory of theirs in the place of a private one, and closes work, which has
+// the checkouts. The order counts: once data_dir is closed, nobody else can
+// change what is in it.
+func closeDataDir(c *Config) error {
+	data, err := filepath.EvalSymlinks(c.DataDir) // the operator may use a link
+	if err != nil {
+		return err
+	}
+	if err := closeDir(data, 0o755); err != nil {
+		return err
+	}
+	return closeDir(filepath.Join(data, "work"), 0o700)
+}
+
+// closeDir makes dir unless it is there, and takes from its mode the
+// permissions that are not in allow. It refuses a link, and a directory of
+// another user, who could open it again.
+func closeDir(dir string, allow fs.FileMode) error {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Geteuid() && st.Uid != 0 {
+		return fmt.Errorf("%s belongs to another user", dir)
+	}
+	excess := fi.Mode().Perm() &^ allow
+	if excess == 0 {
+		return nil
+	}
+	return f.Chmod(fi.Mode() &^ excess)
 }
 
 // emptyDir deletes all in dir and closes dir to other users. It does not
@@ -124,6 +181,23 @@ func removeContainer(ctx context.Context, name string) error {
 	return nil
 }
 
+// removeOnDone removes a container when ctx ends, until the function it returns
+// is called. A killed podman command passes on SIGTERM alone, which the first
+// process of a container ignores, and its output stays open: whoever started it
+// would wait until the container is over.
+func removeOnDone(ctx context.Context, name string) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = removeContainer(ctx, name) // the caller removes it again, and looks
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
+
 // private runs an agent's container without network or container log, and
 // serves gate on its loopback. Without that endpoint the run fails.
 func (l *watchLauncher) private(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
@@ -139,7 +213,9 @@ func (l *watchLauncher) private(ctx context.Context, spec sandbox.LaunchSpec) (s
 		}
 		served <- err
 	}()
+	stopped := removeOnDone(ctx, spec.Name)
 	res, err := sandbox.PodmanLauncher{Binary: "podman"}.Run(ctx, spec)
+	stopped()
 	cancel()
 	noGate := <-served
 	if err != nil {

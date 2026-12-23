@@ -271,6 +271,10 @@ func (t *AdvisoryTriage) Tick(ctx context.Context) {
 	if t.off() != "" {
 		return
 	}
+	if err := closeDataDir(t.cfg); err != nil {
+		log.Printf(advisoryLog+"off until data_dir is private: %v", err)
+		return
+	}
 	t.sweep()
 	for _, repo := range t.cfg.Forge.Repos {
 		if ctx.Err() != nil {

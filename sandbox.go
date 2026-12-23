@@ -104,7 +104,10 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	}
 	home, runDir := filepath.Join(s.cfg.DataDir, "homes", runID), filepath.Join(s.cfg.DataDir, "runs", runID)
 	if m.private {
-		base := filepath.Join(s.cfg.DataDir, advisoryRunsDir, runID)
+		base, err := s.privateBase(runID)
+		if err != nil {
+			return StepResult{Err: err}
+		}
 		home, runDir = filepath.Join(base, "home"), filepath.Join(base, "run")
 		defer func() { _ = removeTree(base) }() // a module cache in HOME is read-only
 	}
@@ -364,19 +367,21 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 			// build writes there counts against memory_mb: 11 of 12 GB when
 			// claude was OOM-killed (2026-12-21). Keep it on disk, in the
 			// run's HOME, which is deleted with the run.
-			tmp := filepath.Join(l.home, ".tmp")
-			if err := os.MkdirAll(tmp, 0o700); err != nil {
-				return sandbox.Result{}, err
-			}
-			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: tmp, Target: "/tmp"})
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: filepath.Join(l.home, ".tmp"), Target: "/tmp"})
 		}
 		// A worktree's .git names its metadata in the repo's mirror by host
 		// path; without the mirror git fails in the run ("not a git
 		// repository") and the agent cannot log, diff or run checks. The
 		// mirror goes in read-only at the same path: the agent reads history,
 		// the daemon alone commits. Concurrent runs share it (:z).
-		if gd := gitCommonDir(spec.Workspace); gd != "" {
+		gd := gitCommonDir(spec.Workspace)
+		if gd != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: gd, Target: gd, ReadOnly: true, Shared: true})
+		}
+		if l.home != "" {
+			if err := makeTmp(l.home, gd, l.cache); err != nil {
+				return sandbox.Result{}, err
+			}
 		}
 		// crux mounts VenvEntryDir read-write at the same path with the
 		// shared SELinux label (:z), which is what a cache used by
@@ -413,6 +418,37 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		return res, err
 	}
 	return l.local(ctx, spec)
+}
+
+// makeTmp makes a run's /tmp, .tmp in its HOME, and in these two the mount
+// points of the given directories, which are mounted at their own paths.
+// podman would make a missing one as the container's root, and the daemon could
+// not delete it with the run. An agent may have had this HOME before (a
+// corrective retry): a link it left is not followed out of HOME.
+func makeTmp(home string, dirs ...string) error {
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Mkdir(".tmp", 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if fi, err := root.Lstat(".tmp"); err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return errors.New("the run's .tmp is not a directory")
+	}
+	for _, d := range dirs {
+		for in, at := range map[string]string{"/tmp/": ".tmp", sandboxHome + "/": "."} {
+			if rel, ok := strings.CutPrefix(d, in); ok {
+				if err := root.MkdirAll(filepath.Join(at, rel), 0o700); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // cruxDirOnly narrows a launch's writable workspace to its .crux directory;

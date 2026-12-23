@@ -399,8 +399,10 @@ no_training = true   # your word: a paid account with training on inputs off
   written while it was open is published with it.
 - **Where the text goes:** into the advisory, and to the listed agents' vendors. The prompt, transcript
   and HOME of a run are deleted when it ends (or at the next start, if it was killed), and it does not
-  get the shared build cache. While it runs, only hive-lite's own user can read them on the host, also
-  when `data_dir` itself is open to others. `hive.db` keeps the GHSA id, the state,
+  get the shared build cache. While it runs, only hive-lite's own user can read them on the host. To
+  keep it so, hive-lite takes other users' write permission off `data_dir` and closes `work` and
+  `advisory-runs` in it. If one of these belongs to another user, or `work` or `advisory-runs` is a link,
+  nothing is triaged and the log says why. `hive.db` keeps the GHSA id, the state,
   the number of tries and, while a write is not settled, the random mark in that result's heading,
   until the advisory is published or closed. The log and the status page give neither text nor id, and the
   plumber's digest skips those log lines. Keep `data_dir` at mode 0700, as hive-lite creates it: that is

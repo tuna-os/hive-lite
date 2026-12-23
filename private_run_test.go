@@ -38,11 +38,15 @@ run)
   done
   shift
   case $name in
+  *"${STUCK:-none}") sleep 30 & echo $! > "$FAKE_LOG/stuck"; wait;;
+  esac
+  case $name in
   *-fetch) grep -rl -e hl-run- -e canary "$home" "$ws/.crux" > "$FAKE_LOG/early"; exit ${FETCH_EXIT:-0};;
   esac
   cd "$ws" || exit 9
   export HIVE_LITE_HOME=$home CLAUDE_CONFIG_DIR=$home/.claude
   exec "$@";;
+rm) [ ! -e "$FAKE_LOG/stuck" ] || { kill "$(cat "$FAKE_LOG/stuck")"; rm "$FAKE_LOG/stuck"; };;
 inspect) echo "true $$";;
 unshare) [ -z "$NO_UNSHARE" ] || { echo "no user namespace" >&2; exit 1; }; shift; exec "$@";;
 esac
@@ -139,7 +143,7 @@ cat "$FAKE_LOG/result"
 	t.Setenv("FAKE_LOG", r.log)
 	// podman gets few of the daemon's variables; the fakes need these
 	old := podmanHostEnv
-	podmanHostEnv = append([]string{"FAKE_LOG", "FETCH_EXIT", "NO_UNSHARE", "AGENT_OPENS"}, old...)
+	podmanHostEnv = append([]string{"FAKE_LOG", "FETCH_EXIT", "NO_UNSHARE", "AGENT_OPENS", "STUCK"}, old...)
 	t.Cleanup(func() { podmanHostEnv = old })
 	return r
 }
@@ -223,10 +227,13 @@ func (r *privateRig) containers(t *testing.T) string {
 	return strings.Join(names, " ")
 }
 
-// noneLeft fails if a container of the rig's runs stays. podman may still be
-// removing one (--rm) when the run returns.
+// noneLeft fails if a container or a file of the rig's runs stays. podman may
+// still be removing a container (--rm) when the run returns.
 func (r *privateRig) noneLeft(t *testing.T) {
 	t.Helper()
+	if es, err := os.ReadDir(filepath.Join(r.a.cfg.DataDir, advisoryRunsDir)); err != nil || len(es) != 0 {
+		t.Errorf("a run's directory is left: %v %v", es, err)
+	}
 	var left string
 	for range 50 {
 		if left = r.containers(t); left == "" {
@@ -392,6 +399,12 @@ func TestPrivateRunIsClosedToOtherUsers(t *testing.T) {
 			}
 			found := 0
 			r.during = func() {
+				// nor put a directory of theirs in the place of one of these
+				for d, want := range map[string]os.FileMode{data: 0o755, filepath.Join(data, "work"): 0o700, filepath.Join(data, advisoryRunsDir): 0o700} {
+					if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != want {
+						t.Errorf("%s: %v %v, want %v", d, fi.Mode(), err, want)
+					}
+				}
 				var walk func(dir string, open bool)
 				walk = func(dir string, open bool) {
 					es, err := os.ReadDir(dir)
@@ -427,6 +440,135 @@ func TestPrivateRunIsClosedToOtherUsers(t *testing.T) {
 	}
 }
 
+// While data_dir is open, another user can make a private run's directories
+// first, or a link in their place. The run writes nothing there.
+func TestPrivateRunTrustsNoDirectoryItFinds(t *testing.T) {
+	run := func(r *privateRig) StepResult {
+		return r.a.roles.sb.run(context.Background(), "r1", "o/r", r.a.cfg.Agents["allowed"], t.TempDir(), canaryReport, advisorySchema, 0, runMode{readOnly: true, private: true})
+	}
+	open := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("none", func(t *testing.T) { // the control
+		r := newPrivateRig(t)
+		if res := run(r); res.Err != nil {
+			t.Errorf("%v\n%s", res.Err, r.logs)
+		}
+	})
+	t.Run("home", func(t *testing.T) {
+		r := newPrivateRig(t)
+		base := filepath.Join(r.a.cfg.DataDir, advisoryRunsDir, "r1")
+		for _, d := range []string{r.a.cfg.DataDir, filepath.Dir(base), base, filepath.Join(base, "home")} {
+			open(t, d)
+		}
+		if res := run(r); res.Err == nil || len(r.upstream) != 0 {
+			t.Errorf("ran in a HOME it did not make: %+v", res)
+		}
+	})
+	t.Run("a link", func(t *testing.T) {
+		r := newPrivateRig(t)
+		theirs := t.TempDir()
+		open(t, r.a.cfg.DataDir)
+		open(t, theirs)
+		if err := os.Symlink(theirs, filepath.Join(r.a.cfg.DataDir, advisoryRunsDir)); err != nil {
+			t.Fatal(err)
+		}
+		if res := run(r); res.Err == nil || len(r.upstream) != 0 {
+			t.Errorf("ran behind a link: %+v", res)
+		}
+	})
+	t.Run("work is a link", func(t *testing.T) { // the checkout, with the prompt
+		r := newPrivateRig(t)
+		if err := os.Symlink(t.TempDir(), filepath.Join(r.a.cfg.DataDir, "work")); err != nil {
+			t.Fatal(err)
+		}
+		r.t.Tick(context.Background())
+		if len(r.upstream) != 0 || len(r.patches) != 0 || !strings.Contains(r.logs.String(), advisoryLog+"off until data_dir is private") {
+			t.Errorf("the vendor got %q\n%s", r.upstream, r.logs)
+		}
+		r.contained(t)
+	})
+	t.Run("another user's", func(t *testing.T) {
+		tmp := os.TempDir()
+		if fi, err := os.Stat(tmp); err != nil || os.Geteuid() == 0 || int(fi.Sys().(*syscall.Stat_t).Uid) == os.Geteuid() || fi.Mode().Perm()&0o022 == 0 {
+			t.Skip("needs an open directory of another user")
+		}
+		if err := closeDir(tmp, 0o755); err == nil {
+			t.Errorf("%s passes as private", tmp)
+		}
+	})
+}
+
+// podman makes a mount point that is missing in a mounted directory as the
+// container's root: the daemon could not delete it, nor what holds it. So the
+// daemon makes it first. (The rig's data_dir is under /tmp, a mount of the run.)
+func TestPodmanMountPointsAreTheDaemons(t *testing.T) {
+	r := newPrivateRig(t)
+	seen := ""
+	r.during = func() {
+		homes, _ := filepath.Glob(filepath.Join(r.a.cfg.DataDir, advisoryRunsDir, "*", "home"))
+		if len(homes) != 1 {
+			t.Errorf("homes %v", homes)
+			return
+		}
+		seen = homes[0]
+		rel, err := filepath.Rel("/tmp", filepath.Join(r.a.cfg.DataDir, "mirrors", "o", "r.git"))
+		if err != nil || strings.HasPrefix(rel, "..") {
+			t.Skip("the test's directory is not under /tmp")
+		}
+		if fi, err := os.Stat(filepath.Join(seen, ".tmp", rel)); err != nil || !fi.IsDir() {
+			t.Errorf("podman has to make the mirror's mount point: %v", err)
+		}
+	}
+	r.t.Tick(context.Background())
+	if seen == "" || len(r.patches) != 1 {
+		t.Errorf("patches %v\n%s", r.patches, r.logs)
+	}
+}
+
+// Killing the podman command does not stop its container, whose first process
+// ignores the signal podman passes on. The container is removed then, or the
+// run would wait for it.
+func TestPrivateRunRemovesAStuckContainer(t *testing.T) {
+	quick := func(t *testing.T, run func()) {
+		t.Helper()
+		start := time.Now()
+		run()
+		if d := time.Since(start); d > 20*time.Second {
+			t.Errorf("waited %v for the container", d)
+		}
+	}
+	t.Run("fetch", func(t *testing.T) {
+		r := newPrivateRig(t)
+		t.Setenv("STUCK", "-fetch")
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		quick(t, func() {
+			if err := r.a.roles.sb.fetch(ctx, "r1", t.TempDir(), t.TempDir(), nil); err == nil {
+				t.Error("no error")
+			}
+		})
+	})
+	t.Run("agent", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root enters the namespace without podman unshare")
+		}
+		r := newPrivateRig(t)
+		t.Setenv("STUCK", "-1-1")
+		t.Setenv("NO_UNSHARE", "1")
+		quick(t, func() { r.t.Tick(context.Background()) })
+		if st := r.state(t); st.State != advRetry || !strings.Contains(r.logs.String(), "no model endpoint") {
+			t.Errorf("%+v\n%s", st, r.logs)
+		}
+	})
+}
+
 // Without the endpoint, or with a fetch container that may still run, nothing
 // is tried with another network.
 func TestPrivateRunFailsClosed(t *testing.T) {
@@ -441,8 +583,11 @@ func TestPrivateRunFailsClosed(t *testing.T) {
 		if st := r.state(t); st.State != advRetry || len(r.patches) != 0 || !strings.Contains(r.logs.String(), "no model endpoint") {
 			t.Errorf("%+v\n%s", st, r.logs)
 		}
-		if n := strings.Count(r.read(t, "calls"), "rm --force --ignore "); n != 2 {
-			t.Errorf("%d removals, want the fetch's and the agent's", n)
+		calls := r.read(t, "calls")
+		for _, end := range []string{"-fetch\n", "-1-1\n"} {
+			if _, rm, _ := strings.Cut(calls, "rm --force --ignore --time 0 crux-step-"); !strings.Contains(rm, end) {
+				t.Errorf("no removal of the container *%q:\n%s", end, calls)
+			}
 		}
 		r.contained(t)
 	})
