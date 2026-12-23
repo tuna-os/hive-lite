@@ -572,9 +572,11 @@ security_max_findings = 5        # new findings one scan may file
   published and hive-lite tries again every 6 hours.
 - **Below the bar,** it becomes an issue, `security-scan: <title>`, without a label. One that names
   the file or title of a blocking finding from the same scan goes to a draft advisory too.
-- **Secrets are private at any severity:** a finding about a hard-coded or stored secret (by its CWE,
-  such as CWE-798), or whose text seems to hold one, goes to a draft advisory only. Secrets that code
-  recognises are masked there too; see [Filing the findings](#filing-the-findings) for what it can miss.
+- **Secrets are private at any severity:** a finding classified as a credential weakness, or as a
+  stored, logged or exposed secret (by its CWE, such as CWE-798, CWE-522 or CWE-200), or whose text
+  seems to hold a secret, goes to a draft advisory only. A secret filed under an unrelated CWE is
+  recognised only by the pattern matching on the text. Secrets that code recognises are masked in the
+  advisory too; see [Filing the findings](#filing-the-findings) for what it can miss.
 - **No duplicates:** the fingerprint is the CWE, the file and the symbol, not the line or the wording.
   A known finding is not filed again, also when its issue was closed. The exception: one filed as an
   issue that a later scan rates as blocking gets an advisory. The issue stays: look at it.

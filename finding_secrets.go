@@ -26,10 +26,17 @@ import (
 
 const secretMask = "[REDACTED]"
 
-// secretCWEs are the weaknesses that are a secret in the code, the settings or
-// a file. Such a finding may quote one that has no recognisable shape.
-var secretCWEs = []string{"CWE-256", "CWE-257", "CWE-259", "CWE-260", "CWE-312", "CWE-313", "CWE-321", "CWE-526",
-	"CWE-538", "CWE-540", "CWE-547", "CWE-555", "CWE-615", "CWE-798", "CWE-1392", "CWE-1393"}
+// secretCWEs are the weaknesses whose findings are private at any severity: any
+// about credentials, or about secrets that are stored, logged or left in an
+// exposed file. Such a finding may quote a secret that has no recognisable
+// shape, or say where one is. Broad ids such as CWE-200 are here on purpose: a
+// false alarm costs only a draft advisory.
+var secretCWEs = []string{
+	"CWE-200", "CWE-214", "CWE-255", "CWE-256", "CWE-257", "CWE-258", "CWE-259", "CWE-260", "CWE-261", "CWE-312",
+	"CWE-313", "CWE-314", "CWE-315", "CWE-316", "CWE-317", "CWE-318", "CWE-321", "CWE-522", "CWE-523", "CWE-526",
+	"CWE-527", "CWE-528", "CWE-529", "CWE-530", "CWE-532", "CWE-538", "CWE-540", "CWE-541", "CWE-547", "CWE-549",
+	"CWE-552", "CWE-555", "CWE-615", "CWE-798", "CWE-1391", "CWE-1392", "CWE-1393", "CWE-1394",
+}
 
 var (
 	// A private key, also one that is cut before its END line.
@@ -400,6 +407,9 @@ func (fd SecurityFinding) withoutSecrets() (masked SecurityFinding, found bool) 
 	return fd, found
 }
 
+// secretCWE says if cwe is one of secretCWEs. The answer schema lets an id have
+// leading zeros (CWE-0522), so they are dropped.
 func secretCWE(cwe string) bool {
-	return slices.Contains(secretCWEs, strings.ToUpper(strings.TrimSpace(cwe)))
+	num, ok := strings.CutPrefix(strings.ToUpper(strings.TrimSpace(cwe)), "CWE-")
+	return ok && slices.Contains(secretCWEs, "CWE-"+strings.TrimLeft(num, "0"))
 }

@@ -76,13 +76,33 @@ func TestSecurityScanNeverPublishesASecret(t *testing.T) {
 
 // A secret that no pattern knows: the weakness says that there is one.
 func TestSecurityScanKeepsSecretWeaknessesPrivate(t *testing.T) {
-	f := scanFinding("med", vecMedium)
-	f["cwe"], f["evidence"] = "CWE-798", "it compares with swordfish"
-	s := newScanRig(t, f)
-	s.scan(t)
-	s.counts(t, 0, 1)
-	if strings.Contains(s.log.String(), "swordfish") {
-		t.Errorf("log: %s", s.log)
+	for _, cwe := range []string{"CWE-798", "CWE-522", "CWE-532", "CWE-200", "CWE-0522"} {
+		t.Run(cwe, func(t *testing.T) {
+			f := scanFinding("med", vecMedium)
+			f["cwe"], f["evidence"] = cwe, "it compares with swordfish"
+			s := newScanRig(t, f)
+			s.scan(t)
+			s.counts(t, 0, 1)
+			if strings.Contains(s.log.String(), "swordfish") {
+				t.Errorf("log: %s", s.log)
+			}
+		})
+	}
+}
+
+func TestSecurityScanSecretCWE(t *testing.T) {
+	for _, cwe := range secretCWEs {
+		padded := " " + strings.Replace(strings.ToLower(cwe), "-", "-00", 1) + "\n"
+		for _, id := range []string{cwe, padded} {
+			if !secretCWE(id) {
+				t.Errorf("%q is not seen as a secret weakness", id)
+			}
+		}
+	}
+	for _, id := range []string{"CWE-78", "CWE-22", "CWE-79", "CWE-0", "CWE-", ""} {
+		if secretCWE(id) {
+			t.Errorf("%q is seen as a secret weakness", id)
+		}
 	}
 }
 
