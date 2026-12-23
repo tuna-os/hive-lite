@@ -77,6 +77,7 @@ type fakeGH struct {
 	repos                                      map[string]*fakeGH
 	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
 	jobMade                                    map[int64]string           // job id -> created_at; a check run has no such field
+	cancel409                                  bool                       // cancelling a run answers 409
 	jobCode                                    int                        // reading one job answers this error status
 	suites                                     map[int64]map[string]any   // check suite id -> check suite
 	mergeRefuse                                string                     // if set, merges are refused over this required check
@@ -240,6 +241,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		w.WriteHeader(http.StatusCreated)
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "cancel":
+		if f.cancel409 {
+			http.Error(w, `{"message":"Cannot cancel a workflow run that is completed."}`, 409)
+			return
+		}
 		id, _ := strconv.ParseInt(seg[2], 10, 64)
 		for i := range f.runs {
 			if f.runs[i].ID == id {

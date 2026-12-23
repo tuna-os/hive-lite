@@ -794,9 +794,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	// GitHub can leave a check queued for good, and CI then reads pending
 	// forever: tuna-os/hive#428 waited 28 hours with a dozen red checks beside
-	// four queued ones. Try once per head to clear it, then act on what failed.
+	// four queued ones. Try to clear it (once per head), then act on what failed.
 	if ci.State == "pending" && len(ci.Stuck) > 0 && b.CIHandledSHA != pr.Head.SHA {
-		if inQueue() || g.awaitProof(ctx, b, pr, proof) || g.clearStuck(ctx, b, pr, ci.Stuck) {
+		if inQueue() || g.awaitProof(ctx, b, pr, proof) || g.clearStuck(ctx, b, pr, ci) {
 			return candidate{}, false
 		}
 		if len(ci.Failed) == 0 {
@@ -1090,31 +1090,45 @@ func (g *Governor) rerunRuns(ctx context.Context, b *Bead, pr *PRState, ids []in
 	return true
 }
 
-// clearStuck tries, once per head, to get stuck checks moving: it cancels
-// their workflow runs that have not finished (GitHub re-runs only a finished
-// run; the cancelled jobs then get the usual re-run), and re-runs the others.
-// It reports whether to wait for the result.
-func (g *Governor) clearStuck(ctx context.Context, b *Bead, pr *PRState, stuck []CheckRun) bool {
-	if rerunTried(b, pr.Head.SHA) || b.CIHandledSHA == cancelMark(pr.Head.SHA) {
+// clearStuck tries to get the stuck checks of a head moving, in two steps, each
+// once per head: it cancels their workflow runs that have not finished (GitHub
+// re-runs only a finished run), and on a later look it re-runs what is still
+// stuck and finished, with the jobs cancelled on the head, as that uses up the
+// head's one re-run. With nothing to cancel it re-runs at once. It reports
+// whether to wait for the result.
+func (g *Governor) clearStuck(ctx context.Context, b *Bead, pr *PRState, ci CI) bool {
+	if rerunTried(b, pr.Head.SHA) {
 		return false
 	}
-	ids, pipelines, _ := rerunTargets(stuck, g.cfg.PaC().Prefix)
 	var open, over []int64
-	for _, id := range ids {
-		run, err := g.forge.Run(ctx, b.Repo, id)
-		switch {
-		case isNotFound(err):
-		case err != nil:
-			return !forgeRefused(err) // an outage: look again next tick
-		case run.Event == "workflow_dispatch": // may publish, and gates no PR
-		case run.Status == "completed":
-			over = append(over, id)
-		default:
-			open = append(open, id)
+	var pipelines []string
+	seen := map[int64]bool{}
+	for _, c := range ci.Stuck {
+		// one at a time: a check that is neither kind, or a run that cannot be
+		// read, must not keep the others from their try
+		ids, names, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix)
+		pipelines = append(pipelines, names...)
+		for _, id := range ids {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			run, err := g.forge.Run(ctx, b.Repo, id)
+			switch {
+			case forgeRefused(err): // gone, or not ours to read
+			case err != nil:
+				return true // an outage: look again next tick
+			case run.Event == "workflow_dispatch": // may publish, and gates no PR
+			case run.Status == "completed":
+				over = append(over, id)
+			default:
+				open = append(open, id)
+			}
 		}
 	}
 	wait := false
-	if len(open) > 0 {
+	if len(open) > 0 && b.CIHandledSHA != cancelMark(pr.Head.SHA) {
+		log.Printf("%s: PR #%d: %q is stuck: cancelling runs %v", b.ID, pr.Number, ci.Stuck[0].Name, open)
 		for _, id := range open {
 			if err := g.forge.CancelRun(ctx, b.Repo, id); err != nil {
 				log.Printf("%s: cancel run %d: %v", b.ID, id, err)
@@ -1123,13 +1137,25 @@ func (g *Governor) clearStuck(ctx context.Context, b *Bead, pr *PRState, stuck [
 			wait = true
 		}
 		b.CIHandledSHA = cancelMark(pr.Head.SHA) // also when refused: one try per head
-		log.Printf("%s: PR #%d: %q is stuck: asked GitHub to cancel runs %v", b.ID, pr.Number, stuck[0].Name, open)
-	} else {
-		if len(over) > 0 && g.rerunRuns(ctx, b, pr, over, "a check is stuck") {
-			wait = true
+	}
+	if !wait && len(over)+len(pipelines) > 0 {
+		for _, c := range ci.HeadFailures {
+			if c.Conclusion != "cancelled" {
+				continue
+			}
+			pipelines = append(pipelines, pacInfraOnly([]CheckRun{c}, g.cfg.PaC().Prefix)...)
+			if ids, _, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix); len(ids) == 1 && !seen[ids[0]] {
+				seen[ids[0]] = true
+				over = append(over, g.forge.CancelledOnly(ctx, b.Repo, []CheckRun{c})...)
+			}
 		}
-		if len(pipelines) > 0 && g.retestPaC(ctx, b, pr, pipelines, "stuck") {
-			wait = true
+		slices.Sort(pipelines)
+		// one at a time: a refused one does not undo the others
+		for _, id := range over {
+			wait = g.rerunRuns(ctx, b, pr, []int64{id}, "a check is stuck") || wait
+		}
+		for _, n := range slices.Compact(pipelines) {
+			wait = g.retestPaC(ctx, b, pr, []string{n}, "stuck") || wait
 		}
 	}
 	if wait {
@@ -1278,7 +1304,7 @@ func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) (bool,
 func rerunMark(sha string) string { return "rerun@" + sha }
 
 // cancelMark records in ci_handled_sha that the stuck runs of this head were
-// cancelled. It is not rerunMark: the cancelled jobs still get their re-run.
+// cancelled. It is not rerunMark: the head still has its one re-run.
 func cancelMark(sha string) string { return "cancel@" + sha }
 
 func rerunTried(b *Bead, sha string) bool { return b.CIHandledSHA == rerunMark(sha) }

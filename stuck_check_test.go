@@ -40,8 +40,8 @@ var lintRed = CheckRun{ID: 2, Name: "Lint", Status: "completed", Conclusion: "fa
 
 // tuna-os/hive#428: four matrix legs stayed queued for more than a day, CI read
 // "pending", and nothing acted on the checks that had failed beside them. The
-// stale run is cancelled once, and the failures then get their fix round, also
-// when the cancel clears nothing.
+// stale run is cancelled once and re-run once, and the failures then get their
+// fix round, also when neither clears anything.
 func TestStuckQueuedCheckDoesNotHideFailures(t *testing.T) {
 	for _, required := range [][]string{nil, {"test (rest 2/4)"}, {"test (rest 2/4)", "Lint"}} {
 		t.Run("required="+strings.Join(required, ","), func(t *testing.T) {
@@ -55,12 +55,17 @@ func TestStuckQueuedCheckDoesNotHideFailures(t *testing.T) {
 				t.Fatalf("want a wait for the cancel to land: %+v", b)
 			}
 			r.clearBackoff(t)
-			r.tick(t) // the check still reads queued
+			r.tick(t) // the run is over, the check still reads queued: the re-run
+			if b := r.bead(t, 8); r.count(rerun42) != 1 || b.Retries != 0 || b.Escalated {
+				t.Fatalf("want one re-run after the cancel: %+v", b)
+			}
+			r.clearBackoff(t)
+			r.tick(t) // and still
 			if b := r.bead(t, 8); b.Retries != 1 || b.Escalated {
 				t.Fatalf("the failed check got no fix round: %+v", b)
 			}
-			if n := r.count(cancel42); n != 1 {
-				t.Fatalf("%d cancels on %s, want 1", n, sha)
+			if n := r.count("/actions/runs/"); n != 2 {
+				t.Fatalf("%d cancels and re-runs on %s, want one each", n, sha)
 			}
 		})
 	}
@@ -166,8 +171,10 @@ func TestStuckCheckWithoutStartTime(t *testing.T) {
 			if n := r.count("/actions/runs/"); n != tc.cancels || r.count(cancel42) != n {
 				t.Fatalf("%d writes to the run, want %d cancels: %v", n, tc.cancels, r.fk.writes)
 			}
-			r.clearBackoff(t)
-			r.tick(t)
+			for range 1 + tc.cancels { // after a cancel comes the re-run
+				r.clearBackoff(t)
+				r.tick(t)
+			}
 			want := 0
 			if tc.stuck {
 				want = 1
@@ -263,5 +270,103 @@ func TestStuckDispatchedRunIsLeftAlone(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 8); !b.Escalated || r.count("/actions/runs/") != 0 {
 		t.Fatalf("want an escalation and no write to the run: %+v %v", b, r.fk.writes)
+	}
+}
+
+// addStuck puts more checks on the head beside run 42's, each queued for two
+// hours, and more workflow runs.
+func (r *rig) addStuck(sha string, runs []WorkflowRun, checks ...CheckRun) {
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	r.fk.runs = append(r.fk.runs, runs...)
+	for _, c := range checks {
+		c.Status, c.StartedAt = "queued", time.Now().Add(-2*time.Hour).UTC().Format(time.RFC3339)
+		r.fk.checkRuns[sha] = append(r.fk.checkRuns[sha], c)
+	}
+}
+
+const rerun43 = "POST /actions/runs/43/rerun-failed-jobs"
+
+var (
+	run43     = WorkflowRun{ID: 43, Status: "completed", Event: "pull_request", RunAttempt: 1}
+	stuck43   = CheckRun{ID: 11, Name: "docs", DetailsURL: "https://github.com/o/r/actions/runs/43/job/902"}
+	stuckPaC  = CheckRun{ID: 12, Name: defaultPaCPrefix + "lint", DetailsURL: "https://pac.example/lint"}
+	stuckApp  = CheckRun{ID: 13, Name: "some app", DetailsURL: "https://ci.example/1"}
+	stuckGone = CheckRun{ID: 14, Name: "gone", DetailsURL: "https://github.com/o/r/actions/runs/99/job/903"}
+)
+
+// A head can have stuck checks of an open run, of a finished run and of
+// Pipelines-as-Code at once: every one gets its try before an operator is
+// asked, with the jobs the cancel ended, and nothing is tried twice.
+func TestMixedStuckChecksAllGetTheirTry(t *testing.T) {
+	for _, landed := range []bool{true, false} {
+		r, sha := stuckRig(t, "queued", "queued", 2*time.Hour)
+		r.addStuck(sha, []WorkflowRun{run43}, stuck43, stuckPaC)
+		pr := r.fk.onlyPR().Number
+		r.tick(t)
+		if r.count(cancel42) != 1 || r.count("/actions/runs/") != 1 || r.bead(t, 8).Escalated {
+			t.Fatalf("want the cancel first: %+v %v", r.bead(t, 8), r.fk.writes)
+		}
+		if landed { // over an hour ago
+			r.fk.mu.Lock()
+			c := &r.fk.checkRuns[sha][0]
+			c.Status, c.Conclusion = "completed", "cancelled"
+			c.CompletedAt = time.Now().Add(-61 * time.Minute).UTC().Format(time.RFC3339)
+			r.fk.jobs = map[int64][]map[string]any{42: {{"id": stuckJob, "name": c.Name, "conclusion": "cancelled"}}}
+			r.fk.mu.Unlock()
+		}
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); r.count(rerun42) != 1 || r.count(rerun43) != 1 || strings.Count(comments(r, pr), "/retest lint") != 1 || b.Escalated || b.Retries != 0 {
+			t.Fatalf("landed=%v: want a re-run of 42 and 43 and a /retest: %+v %v", landed, b, r.fk.writes)
+		}
+		if landed { // the re-run job is queued again, and stays so
+			r.fk.mu.Lock()
+			c := &r.fk.checkRuns[sha][0]
+			c.Status, c.Conclusion, c.CompletedAt = "queued", "", ""
+			r.fk.mu.Unlock()
+		}
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); !b.Escalated || r.count("/actions/runs/") != 3 || strings.Count(comments(r, pr), "/retest") != 1 || r.count("/merge") != 0 {
+			t.Fatalf("landed=%v: want an escalation and no second try: %+v %v", landed, b, r.fk.writes)
+		}
+	}
+}
+
+// A stuck check hive-lite cannot clear (another app's, or one whose run is
+// gone) does not keep the others from their try, whichever comes first.
+func TestUnclearableStuckCheckDoesNotBlockTheOthers(t *testing.T) {
+	for _, c := range []CheckRun{stuckApp, stuckGone} {
+		r, sha := stuckRig(t, "completed", "queued", 2*time.Hour)
+		r.addStuck(sha, []WorkflowRun{run43}, c, stuck43, stuckPaC)
+		r.fk.mu.Lock()
+		cs := r.fk.checkRuns[sha]
+		cs[0], cs[1] = cs[1], cs[0]
+		r.fk.mu.Unlock()
+		r.tick(t)
+		if b := r.bead(t, 8); r.count(rerun42) != 1 || r.count(rerun43) != 1 || !strings.Contains(comments(r, r.fk.onlyPR().Number), "/retest lint") || b.Escalated {
+			t.Fatalf("%s: want two re-runs and a /retest: %+v %v", c.Name, b, r.fk.writes)
+		}
+	}
+}
+
+// When GitHub refuses one write, the others still get their try, and hive-lite
+// waits for them instead of asking an operator.
+func TestRefusedClearDoesNotBlockTheOthers(t *testing.T) {
+	for _, runStatus := range []string{"queued", "completed"} {
+		r, sha := stuckRig(t, runStatus, "queued", 2*time.Hour)
+		r.addStuck(sha, nil, stuckPaC)
+		r.fk.cancel409, r.fk.rerun403 = true, true
+		r.tick(t)
+		pr := r.fk.onlyPR().Number
+		if b := r.bead(t, 8); strings.Count(comments(r, pr), "/retest lint") != 1 || b.Escalated || b.BackoffUntil == 0 {
+			t.Fatalf("run %s: want a /retest and a wait: %+v %v", runStatus, b, r.fk.writes)
+		}
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 8); !b.Escalated || r.count("/actions/runs/") != 1 || strings.Count(comments(r, pr), "/retest") != 1 {
+			t.Fatalf("run %s: want an escalation and no second try: %+v %v", runStatus, b, r.fk.writes)
+		}
 	}
 }
