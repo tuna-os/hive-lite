@@ -81,26 +81,62 @@ func (g *Governor) unproven(repo string, ci CI) bool {
 	return p != nil && !g.cfg.requiredChecksOnly(repo) && !p.passes(ci)
 }
 
+// proofRed does not ask whether the gate is red on the base branch too: a pass is needed all the same.
+func (g *Governor) proofRed(repo string, ci CI) bool {
+	if !g.unproven(repo, ci) {
+		return false
+	}
+	_, red := g.cfg.e2eProof(repo).split(ci.HeadFailures)
+	return red
+}
+
+func (g *Governor) parkUnproven(ctx context.Context, b *Bead, pr *PRState) {
+	if g.inMergeQueue(ctx, b, pr) {
+		return
+	}
+	b.BackoffUntil = 0
+	g.park(ctx, b, nil, pr, g.proofNeeds(ctx, g.cfg.e2eProof(b.Repo), b.Repo, pr))
+}
+
 func proofParked(lastErr string) bool {
 	return strings.HasPrefix(lastErr, parkProof+" ") || strings.Contains(lastErr, proofRefused+" ")
 }
 
-// proofKeepsPark: only a pass ends a park over the gate. Any other park waits only while the gate is red,
-// because the gate need not run on every PR.
+// proofKeepsPark: only a pass ends a park over the gate. Any other park waits only while the gate is red:
+// once released, the PR still needs the pass at the merge gate.
 func (g *Governor) proofKeepsPark(b *Bead, ci CI) bool {
-	if !g.unproven(b.Repo, ci) {
-		return false
+	return g.proofRed(b.Repo, ci) || g.unproven(b.Repo, ci) && proofParked(b.LastError)
+}
+
+// silence says how the gate ended at the head without a verdict, or "" when it is red.
+func (p *E2EProof) silence(ci CI) string {
+	if _, red := p.split(ci.HeadFailures); red {
+		return ""
 	}
-	_, red := g.cfg.e2eProof(b.Repo).split(ci.HeadFailures)
-	return red || proofParked(b.LastError)
+	for _, c := range ci.Checks {
+		switch {
+		case c.Name != p.Check || c.Status == "expected" || c.Conclusion == "success":
+		case c.Status != "completed":
+			return "has not finished"
+		default:
+			return "ended as " + c.Conclusion
+		}
+	}
+	return "never reported"
 }
 
 func (g *Governor) proofNeeds(ctx context.Context, p *E2EProof, repo string, pr *PRState) string {
 	sha, prefix := short(pr.Head.SHA), strings.TrimSpace(p.Prefix)
-	if ci, err := g.forge.CIState(ctx, repo, pr.Head.SHA); err == nil && p.passes(ci) {
+	ci, err := g.forge.CIState(ctx, repo, pr.Head.SHA)
+	if err == nil && p.passes(ci) {
 		return fmt.Sprintf("an old failed run of the E2E proof gate %q blocks the merge at %s, though its latest run passes: re-run the old one. The gate reads a green run of %s and the %q line in the PR description, so a code change cannot fix it", p.Check, sha, p.Workflow, prefix)
 	}
 	need := fmt.Sprintf("it needs a green run of %s at this head, and hive-lite then adds the %q line to the PR description", p.Workflow, prefix)
+	if err == nil {
+		if how := p.silence(ci); how != "" {
+			need = fmt.Sprintf("the gate %s at this head, and it has to run there and pass. It reads a green run of %s and the %q line in the PR description", how, p.Workflow, prefix)
+		}
+	}
 	if runs, err := g.forge.RunsAt(ctx, repo, p.Workflow, pr.Head.SHA); err == nil {
 		state := "there is no finished run at this head, and hive-lite did not start one"
 		for _, r := range runs {

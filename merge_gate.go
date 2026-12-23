@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -115,6 +116,17 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if headState == "failure" {
 				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
+				if g.proofRed(repo, ci) {
+					proof := g.cfg.e2eProof(repo).Check
+					if !slices.Contains(names, proof) {
+						names = append(names, proof)
+					}
+					if len(names) == 1 && b.CIHandledSHA == p.Head.SHA {
+						g.parkUnproven(ctx, b, p)
+						_ = g.store.Save(b)
+						continue
+					}
+				}
 				if len(names) > 0 {
 					if g.inMergeQueue(ctx, b, p) {
 						_ = g.store.Save(b)
@@ -136,6 +148,13 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				headState = "success"
 			}
 			if ci.State != "success" || headState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
+				continue
+			}
+			if g.unproven(repo, ci) && !queued(b, p.Head.SHA) {
+				if g.store.InStageFor(b.ID) > requiredGrace {
+					g.parkUnproven(ctx, b, p)
+					_ = g.store.Save(b)
+				}
 				continue
 			}
 			if hasLabel(p.Labels, "needs-e2e") || hasLabel(p.Labels, "e2e-proof-required") {

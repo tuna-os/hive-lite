@@ -253,6 +253,121 @@ func TestE2EProofDeciderMergeNeedsAPassingGate(t *testing.T) {
 	}
 }
 
+func TestE2EProofAutoMergeNeedsAPassingGate(t *testing.T) {
+	gates := map[string]*CheckRun{
+		"red on the base too": {ID: 2, Name: proofCheck, Status: "completed", Conclusion: "failure"},
+	}
+	for name, gate := range unprovenGates {
+		gates[name] = gate
+	}
+	for _, rule := range []string{"not required", "no rules at all"} {
+		for name, gate := range gates {
+			for _, decider := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, %s, decider: %v", rule, name, decider), func(t *testing.T) {
+					t.Setenv("DECISION_JSON", `{"decision":"MERGE","rationale":"fine","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`)
+					r, pr := proofRig(t, "success")
+					setRules(r, gateRules[rule])
+					replaceGate(r, pr, gate)
+					if name == "red on the base too" {
+						r.fk.checkRuns["main"] = []CheckRun{*gate}
+					}
+					if decider {
+						withDecider(r)
+					}
+					for range 6 {
+						r.clearBackoff(t)
+						r.tick(t)
+					}
+					if name == "never reported" {
+						if b := r.bead(t, 8); b.Stage != StMergeReady || roleRuns(t, r, "decider") != 0 {
+							t.Fatalf("no time for the gate to report: %+v", b)
+						}
+					}
+					for range 6 {
+						r.elapse(t, 2*time.Hour)
+						r.clearBackoff(t)
+						r.tick(t)
+					}
+					if pr.Merged || r.wrote("PUT /pulls/") != 0 {
+						t.Fatal("merged without a passing gate")
+					}
+					if n := roleRuns(t, r, "worker"); n != 1 {
+						t.Fatalf("%d worker runs, want no fix round", n)
+					}
+					if got := roleRuns(t, r, "decider") > 0; got != decider {
+						t.Fatalf("asked the decider: %v, want %v", got, decider)
+					}
+					if b := r.bead(t, 8); b.Stage != StNeedsHuman {
+						t.Fatalf("not parked: %+v", b)
+					}
+					if !decider && name != "queued" {
+						wantProofPark(t, r)
+						how := map[string]string{"never reported": "the gate never reported", "skipped": "the gate ended as skipped", "neutral": "the gate ended as neutral"}[name]
+						if b := r.bead(t, 8); !strings.Contains(b.LastError, how) {
+							t.Fatalf("the reason does not say %q: %q", how, b.LastError)
+						}
+					}
+					setGate(r, pr, "success")
+					for i := 0; i < 6 && !pr.Merged; i++ {
+						r.clearBackoff(t)
+						r.tick(t)
+					}
+					if !decider && name != "queued" && !pr.Merged {
+						t.Fatalf("not merged once the gate passed: %+v", r.bead(t, 8))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestE2EProofRedGateParksAtAHeadWhoseCIWasHandled(t *testing.T) {
+	r, pr := proofRig(t, "failure")
+	setRules(r, []string{"test"})
+	b := r.bead(t, 8)
+	b.Stage, b.PR, b.HeadSHA, b.ReviewSHA, b.Verdict, b.CIHandledSHA = StMergeReady, pr.Number, pr.Head.SHA, pr.Head.SHA, "APPROVE", pr.Head.SHA
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		r.tick(t)
+	}
+	wantProofPark(t, r)
+	if n := roleRuns(t, r, "worker"); n != 1 || pr.Merged {
+		t.Fatalf("%d worker runs, merged %v", n, pr.Merged)
+	}
+}
+
+func TestE2EProofAutoMergeWaitsForALateGate(t *testing.T) {
+	r, pr := proofRig(t, "success")
+	setRules(r, []string{"test"})
+	replaceGate(r, pr, nil)
+	for range 6 {
+		r.tick(t)
+	}
+	if b := r.bead(t, 8); pr.Merged || b.Stage != StMergeReady {
+		t.Fatalf("merged %v before the gate reported: %+v", pr.Merged, b)
+	}
+	setGate(r, pr, "success")
+	r.tick(t)
+	if b := r.bead(t, 8); !pr.Merged || b.Escalated {
+		t.Fatalf("not merged once the gate passed: %+v", b)
+	}
+}
+
+func TestE2EProofAutoMergeIgnoresTheGateWhereOnlyRequiredChecksCount(t *testing.T) {
+	r, pr := proofRig(t, "success")
+	r.a.cfg.Governor.RequiredChecksOnly = []string{"o/r"}
+	setRules(r, []string{"test"})
+	replaceGate(r, pr, nil)
+	for range 6 {
+		r.tick(t)
+	}
+	if !pr.Merged {
+		t.Fatalf("not merged: %+v", r.bead(t, 8))
+	}
+}
+
 func TestE2EProofParkOutlastsAGateWithoutAPass(t *testing.T) {
 	refused := fmt.Sprintf("decider: "+proofRefused+" %q has not passed at this head", proofCheck)
 	for rule, required := range gateRules {
