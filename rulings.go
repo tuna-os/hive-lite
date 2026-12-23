@@ -227,6 +227,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			statusBody = body
 			unpark()
 			b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
+			if pr.Draft {
+				return g.readyOwnDraft(ctx, b, pr)
+			}
 			if ci.State != "success" {
 				b.Stage = StPROpen
 				return nil
@@ -264,6 +267,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
 		statusBody = body
 		unpark()
+		if pr.Draft {
+			return g.readyOwnDraft(ctx, b, pr)
+		}
 		if ci.State == "pending" {
 			b.Stage = StPROpen
 			return nil
