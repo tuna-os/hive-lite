@@ -186,12 +186,33 @@ func (g *Governor) noteMergeWait(ctx context.Context, b *Bead, mw *mergeWait, no
 		return
 	}
 	b.LastError = mw.Why + "\n\n" + note
-	body := fmt.Sprintf("%s\n🙋 **hive-lite needs the owner here.** %s\n\n%s\n\n%s", escalationMarker, mw.Why, note, mergeWaitHelp(g.cfg.Labels.NeedsHuman))
+	if g.writeMergeWait(ctx, b, mw.Why, note) {
+		mw.Note = note // else said again at the next look
+	}
+}
+
+// writeMergeWait edits the escalation comment to say the PR's state and the
+// check that hive-lite runs (probeNote), and marks which check it names.
+func (g *Governor) writeMergeWait(ctx context.Context, b *Bead, why, note string) bool {
+	body := fmt.Sprintf("%s\n🙋 **hive-lite needs the owner here.** %s\n\n%s\n\n%s", escalationMarker, why, note, mergeWaitHelp(g.cfg.Labels.NeedsHuman))
+	probe := probeNote(b)
+	if probe != "" {
+		body += "\n\n" + probe
+	}
 	if _, err := g.forge.UpsertComment(ctx, "", b.Repo, b.Issue, escalationMarker, body); err != nil {
 		log.Printf("%s: escalation comment: %v", b.ID, err)
-		return // said again at the next look
+		return false
 	}
-	mw.Note = note
+	if m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker); m.ID != 0 {
+		who, rest, _ := strings.Cut(m.Key, "\x00")
+		reason, _, _ := strings.Cut(rest, "\x00")
+		m.Key = who + "\x00" + reason
+		if probe != "" {
+			m.Key += "\x00" + probe
+		}
+		g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, m)
+	}
+	return true
 }
 
 // mergeWaitHelp tells the owner what goes on while the PR waits, and what to do.

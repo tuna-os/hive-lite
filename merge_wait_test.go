@@ -249,3 +249,47 @@ func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
 		stillParked(t, r)
 	})
 }
+
+// An escalation may also name a check that hive-lite runs (done_probe.go). Its
+// comment then says both, and correcting it does not end the PR's upkeep.
+func TestOwnerMergeWaitKeepsItsDoneProbe(t *testing.T) {
+	r, _ := ownerMergeRig(t)
+	r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "open"}}
+	probe := func(number int) {
+		t.Helper()
+		b := r.bead(t, 7)
+		r.a.gov.setProbe(b, &DoneProbe{Kind: probePRMerged, Repo: "o/r", Number: number}, whoOwner)
+		b.ConflictRounds = r.a.cfg.Governor.MaxRetries // no round is left
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe(41)
+	r.setConflict(true)
+	r.look(t)
+	stillParked(t, r)
+	wantComment(t, r, "could not keep PR")
+	wantComment(t, r, "`o/r#41` is merged")
+
+	// The comment names another check than the one that runs: it is corrected.
+	probe(42)
+	m := r.a.store.CommentMark("o/r", 7, escalationMarker)
+	m.At -= int64(2 * probeEvery / time.Second)
+	r.a.store.SetCommentMark("o/r", 7, escalationMarker, m)
+	r.tick(t)
+	stillParked(t, r)
+	wantComment(t, r, "could not keep PR")
+	wantComment(t, r, "`o/r#42` is merged")
+	if b := r.bead(t, 7); b.MergeWait == "" || !mergeOnly(b.parkedWhy()) {
+		t.Fatalf("the PR's upkeep ended: %+v", b)
+	}
+	edits := r.fk.edits
+	r.look(t)
+	if r.fk.edits != edits {
+		t.Fatal("an unchanged state was written again")
+	}
+	r.setConflict(false)
+	r.look(t)
+	wantComment(t, r, "**ready to merge**")
+	wantComment(t, r, "`o/r#42` is merged")
+}
