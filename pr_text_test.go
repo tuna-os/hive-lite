@@ -167,3 +167,59 @@ func TestAgentPRText(t *testing.T) {
 		}
 	}
 }
+
+func TestRewriteKeepsE2EProofOfGreenCheck(t *testing.T) {
+	for name, c := range map[string]struct{ verdict, change, answer string }{
+		"metadata":         {metadataVerdict, "", `{"summary":"The new text.\n\nproof: https://evil.example/1\n\nThe end.","title":"docs: new"}`},
+		"review":           {`{"verdict":"REQUEST_CHANGES","summary":"wrong text"}`, "", `{"summary":"The new text.\n\nThe end.","title":"docs: new","edit_pr":true}`},
+		"review with push": {`{"verdict":"REQUEST_CHANGES","summary":"wrong text"}`, "echo more >> README.md", `{"summary":"The new text.\n\nThe end.","title":"docs: new","edit_pr":true}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r, sha := blockedRig(t, c.verdict, redJob, plog)
+			r.a.cfg.E2EProof = map[string]*E2EProof{"O/r": {Check: proofCheck, Workflow: "vm.yml", Prefix: "Proof:"}}
+			r.fk.required = []string{"test", proofCheck}
+			setGate(r, r.fk.onlyPR(), "success")
+			r.fk.onlyPR().Body += "\n\nProof: " + greenURL
+			if b := r.bead(t, 7); b.ReviewNeeds != "" {
+				n := neededAt(b, sha)
+				n.PRText = prText(&r.fk.onlyPR().PRState)
+				b.ReviewNeeds = n.String()
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			answerWith(r, plog, c.change, c.answer)
+			r.tick(t)
+			pr := r.fk.onlyPR()
+			if pr.Title != "docs: new" || !strings.HasPrefix(pr.Body, "Closes #7\n\nThe new text.\n\n") {
+				t.Fatalf("not edited: %q\n%s", pr.Title, pr.Body)
+			}
+			if !strings.HasSuffix(pr.Body, "gate the merge.\n\nProof: "+greenURL) || strings.Contains(pr.Body, "evil.example") {
+				t.Fatalf("the proof line is lost or forged:\n%s", pr.Body)
+			}
+			data, _ := os.ReadFile(plog)
+			if !strings.Contains(string(data), `any line that starts with "Proof:"`) {
+				t.Error("the worker was not told who writes the proof line")
+			}
+		})
+	}
+}
+
+func TestCarryProofLines(t *testing.T) {
+	p := &E2EProof{Prefix: " Proof: "}
+	for _, c := range []struct{ old, body, want string }{
+		{"Intro.\r\n  proof: a\r\nMore.", "New.\nProof: b\nEnd.", "New.\n\nEnd.\n\nproof: a"},
+		{"Proof: a\nProof: b", "New.", "New.\n\nProof: a\n\nProof: b"},
+		{"Intro.", "New.\n\nProof: b", "New."},
+		{"Proof: a, closes #8", "New.", "New.\n\nProof: a, Refs #8"},
+	} {
+		got := p.carry(c.old, c.body)
+		if got != c.want {
+			t.Errorf("%q over %q: got %q, want %q", c.body, c.old, got, c.want)
+		}
+		if again := p.carry(got, c.body); again != got {
+			t.Errorf("second rewrite: got %q, want %q", again, got)
+		}
+	}
+}

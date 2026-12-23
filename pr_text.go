@@ -42,6 +42,9 @@ func (r *Roles) editPR(ctx context.Context, runID string, b *Bead, pr *PRState, 
 		agent = b.AuthorAgent
 	}
 	body := continuedCredit(now.Body) + r.prBody(b, others, open, ans.NotDone, agentPRText(trunc(ans.Summary, 50000)), agent)
+	if p := r.cfg.e2eProof(b.Repo); p != nil {
+		body = p.carry(now.Body, body)
+	}
 	if err := r.forge.UpdatePR(ctx, runID, b.Repo, pr.Number, title, body); err != nil {
 		return err
 	}

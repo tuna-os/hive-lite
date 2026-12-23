@@ -540,6 +540,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			s.WriteString("\nWhen the feedback asks for another PR title or description, set \"edit_pr\": true in your final message, with or without a change to files. Your \"title\" and \"summary\" then replace the PR's title and description")
 		}
 		s.WriteString(", so give the whole text that a reader of the PR needs, not a report of this round. Leave out the \"Closes\" or \"Refs\" lines at the top and the footer: hive-lite writes those. Set \"partial\" as for a new PR.")
+		if p := r.cfg.e2eProof(b.Repo); p != nil {
+			fmt.Fprintf(&s, " Leave out any line that starts with %q too: hive-lite keeps the ones the PR has.", strings.TrimSpace(p.Prefix))
+		}
 		if fb.Why == "metadata" {
 			s.WriteString(" If you cannot write them, leave \"title\" empty and say in the summary what blocks it.")
 		}
