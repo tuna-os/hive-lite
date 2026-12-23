@@ -8,14 +8,12 @@ import (
 	"time"
 )
 
-// botComments counts the comments hive-lite created on issue n.
 func botComments(r *rig, n int) int {
 	r.fk.mu.Lock()
 	defer r.fk.mu.Unlock()
 	return len(r.fk.comments[n])
 }
 
-// a decider ruling, applied as if run id made it
 func rule(t *testing.T, r *rig, b *Bead, id, js string) {
 	t.Helper()
 	if err := r.a.store.StartRun(&Run{ID: id, Bead: b.ID, Role: "decider", Agent: "judge"}); err != nil {
@@ -31,7 +29,6 @@ func rule(t *testing.T, r *rig, b *Bead, id, js string) {
 	}
 }
 
-// a RUN the decider asked for finishes
 func runFinishes(t *testing.T, r *rig, b *Bead, id int64, conclusion string) {
 	t.Helper()
 	r.fk.mu.Lock()
@@ -50,13 +47,10 @@ const (
 	waitJS   = `{"decision":"WAIT_UNTIL","until":%q,"then":"look again","rationale":"Wait for %s.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme"}]}`
 )
 
-// tunaOS#4154 got nine comments in ten hours, each one notifying every
-// subscriber. Rulings that keep work moving and RUN results edit one status
-// comment instead: four rulings and two run results make one comment.
 func TestRulingsAndRunsEditOneStatusComment(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "A or B", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // the bead exists; the worker made no change
+	r.tick(t)
 	b := r.bead(t, 7)
 	before := botComments(r, 7)
 	until := time.Now().Add(48 * time.Hour).UTC().Format(time.RFC3339)
@@ -83,7 +77,6 @@ func TestRulingsAndRunsEditOneStatusComment(t *testing.T) {
 	}
 }
 
-// GitHub shows only the latest ruling; the store keeps every one in full.
 func TestRulingTextOutlivesTheEditedComment(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "x", Labels: []Label{{"hive/actionable"}}}
@@ -110,8 +103,6 @@ func TestRulingTextOutlivesTheEditedComment(t *testing.T) {
 	}
 }
 
-// Two escalations of one item within an hour, for the same reason, are one
-// comment: the second edits it (tunaOS#4154: two 56 minutes apart).
 func TestReEscalationEditsTheEscalationComment(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "x", Labels: []Label{{"hive/actionable"}}}
@@ -120,7 +111,6 @@ func TestReEscalationEditsTheEscalationComment(t *testing.T) {
 	before := botComments(r, 7)
 	ctx := context.Background()
 	r.a.gov.escalateWith(ctx, b, whoOperator, "the decider escalated: the cluster check's logs cannot be read", "", false)
-	// a ruling took the label off; the decider escalates again
 	b.Escalated = false
 	_ = r.a.gov.unlabel(ctx, "", b, r.fk.issues[7])
 	r.a.gov.escalateWith(ctx, b, whoOperator, "the decider escalated: the workflow safety check refuses the permissions", "", false)
@@ -130,7 +120,6 @@ func TestReEscalationEditsTheEscalationComment(t *testing.T) {
 	if r.fk.edits != 1 || !strings.Contains(comments(r, 7), "refuses the permissions") {
 		t.Fatalf("second escalation not an edit (%d edits):\n%s", r.fk.edits, comments(r, 7))
 	}
-	// a different person's call is a new comment: it must notify
 	b.Escalated = false
 	_ = r.a.gov.unlabel(ctx, "", b, r.fk.issues[7])
 	r.a.gov.escalateWith(ctx, b, whoOwner, "a product call", "", false)
@@ -139,7 +128,6 @@ func TestReEscalationEditsTheEscalationComment(t *testing.T) {
 	}
 }
 
-// A close is the record of why: a new comment, even with a status comment.
 func TestCloseRulingIsANewComment(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Old", Body: "done already", Labels: []Label{{"hive/actionable"}}}
@@ -156,17 +144,13 @@ func TestCloseRulingIsANewComment(t *testing.T) {
 	}
 }
 
-// A person's reply that restates the ask makes the decider re-rule; when it
-// escalates to the same person again, that is the same escalation: no new
-// comment and no new @-mention (tuna-mail#16 and about 13 more items were
-// re-pinged within 3 minutes on 2026-12-20).
 func TestReEscalationAfterAnAnswerDoesNotPingAgain(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", `DECISION_JSON={"decision":"ESCALATE","rationale":"Register the OAuth clients in the console; only the owner can."}`))
 	r.a.cfg.Governor.Maintainer = "boss"
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Mail login", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: no change
+	r.tick(t)
 	r.clearBackoff(t)
-	r.tick(t) // decider: ESCALATE, one comment pinging @boss
+	r.tick(t)
 	if b := r.bead(t, 7); !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.NeedsHuman) {
 		t.Fatalf("not escalated: %+v", b)
 	}
@@ -175,9 +159,9 @@ func TestReEscalationAfterAnAnswerDoesNotPingAgain(t *testing.T) {
 	r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 78, Body: "For @boss, one ask: register the OAuth clients.", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: time.Now().Add(-2 * time.Second)})
 	r.fk.issues[7].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	r.fk.mu.Unlock()
-	before++ // the person's own comment
+	before++
 	r.clearBackoff(t)
-	r.tick(t) // the decider re-rules on the reply and escalates again
+	r.tick(t)
 	if b := r.bead(t, 7); !b.Escalated {
 		t.Fatalf("not escalated again: %+v", b)
 	}
@@ -189,8 +173,6 @@ func TestReEscalationAfterAnAnswerDoesNotPingAgain(t *testing.T) {
 	}
 }
 
-// Nobody at the desk: an item parked for an operator is ruled on again after a
-// day, then after two, without a new comment. The owner's items stay put.
 func TestUnansweredOperatorItemIsRuledOnAgain(t *testing.T) {
 	setup := func(t *testing.T, label func(*Config) string) (*rig, func() int, func(time.Duration)) {
 		r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", `DECISION_JSON={"decision":"ESCALATE","rationale":"The runner is still offline."}`))
@@ -211,7 +193,7 @@ func TestUnansweredOperatorItemIsRuledOnAgain(t *testing.T) {
 			}
 			return n
 		}
-		age := func(d time.Duration) { // since it was parked, and since the last retry
+		age := func(d time.Duration) {
 			at := time.Now().Add(-d).Unix()
 			r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, at)
 			r.a.store.db.Exec(`UPDATE comment_marks SET at = ? WHERE marker = ?`, at, operatorRetryMark)
@@ -227,7 +209,7 @@ func TestUnansweredOperatorItemIsRuledOnAgain(t *testing.T) {
 			age(s.age)
 			r.clearBackoff(t)
 			r.tick(t)
-			r.tick(t) // a second tick must not rule once more
+			r.tick(t)
 			if n := rulings(); n != s.want {
 				t.Fatalf("after %s: %d rulings, want %d", s.age, n, s.want)
 			}

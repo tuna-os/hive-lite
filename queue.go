@@ -1,15 +1,5 @@
 package main
 
-// The maintainer's queue: work only a person can do (a physical machine, a
-// workflow edit, a publishing run, a call only they can make). The maintainer,
-// 2026-12-18: it must reach him, out of the noise of watched repos, and no
-// agent may revisit it until he acts. An escalation assigns the maintainer,
-// @-mentions them, and puts the issue on one org-wide project board. The
-// item is frozen: no decider, no sweep. It leaves the queue when the
-// maintainer comments (the answer goes to the decider) or removes the
-// needs-human label (try again). Work any maintainer can do (an operator's)
-// carries its own label and never reaches this queue or its board.
-
 import (
 	"context"
 	"encoding/json"
@@ -21,13 +11,12 @@ import (
 	"time"
 )
 
-// queueState caches the board's id and the issues already answered.
 type queueState struct {
-	create  sync.Mutex // one find-or-create at a time: concurrent repos made four boards
+	create  sync.Mutex
 	mu      sync.Mutex
-	project map[string][2]string // owner -> {project id, url}
-	seen    map[string]string    // bead -> issue updated_at already read for an answer
-	boarded map[string]bool      // beads put on the board since this process started
+	project map[string][2]string
+	seen    map[string]string
+	boarded map[string]bool
 }
 
 func (q *queueState) init() {
@@ -55,7 +44,6 @@ func (f *Forge) gql(ctx context.Context, repo, q string, vars map[string]any, ou
 	return nil
 }
 
-// queueProject finds the org's queue board by title, or creates it.
 func (f *Forge) queueProject(ctx context.Context, repo, title string) (id, url string, err error) {
 	owner, _, _ := strings.Cut(repo, "/")
 	f.queue.create.Lock()
@@ -82,8 +70,6 @@ func (f *Forge) queueProject(ctx context.Context, repo, title string) (id, url s
 		map[string]any{"o": owner, "t": title}, &found); err != nil {
 		return "", "", err
 	}
-	// the oldest board with the title is the queue; younger ones are this
-	// code's own duplicates (from before the create lock): delete them
 	keep := 0
 	for _, p := range found.Organization.ProjectsV2.Nodes {
 		if p.Title == title && (keep == 0 || p.Number < keep) {
@@ -132,9 +118,6 @@ func (f *Forge) Assign(ctx context.Context, repo string, n int, login string, on
 	return f.write(ctx, "", method, fmt.Sprintf("/repos/%s/issues/%d/assignees", repo, n), repo, map[string]any{"assignees": []string{login}}, nil)
 }
 
-// Queue puts the issue in the maintainer's queue, or takes it out, and
-// returns the board's URL.
-// queued: this process has put the bead in the queue (assignee and board).
 func (g *Governor) queued(b *Bead) bool {
 	g.forge.queue.mu.Lock()
 	defer g.forge.queue.mu.Unlock()
@@ -148,9 +131,6 @@ func (g *Governor) queue(ctx context.Context, b *Bead, who string, on bool) stri
 	g.forge.queue.boarded[b.ID] = on
 	g.forge.queue.mu.Unlock()
 	m := g.cfg.Governor.Maintainer
-	// The owner's queue is his assignment and his board; an operator's item
-	// goes on the operator board only, if there is one. Leaving the queue
-	// clears both.
 	var boards []string
 	if m != "" && (who == whoOwner || !on) {
 		if err := g.forge.Assign(ctx, b.Repo, b.Issue, m, on); err != nil {
@@ -209,15 +189,11 @@ func (g *Governor) queue(ctx context.Context, b *Bead, who string, on bool) stri
 	return url
 }
 
-// maintainerAnswer is the newest comment a person with write access made
-// on the issue after it was queued, or nil. It reads the comments only
-// when the issue changed since the last look. While the PR waits for the
-// owner's step, only the owner's own comment counts (owner_step.go).
 func (g *Governor) maintainerAnswer(ctx context.Context, b *Bead, is *Issue) *Comment {
 	queued := time.Now().Add(-g.store.InStageFor(b.ID))
 	up, err := time.Parse(time.RFC3339, is.UpdatedAt)
 	if err != nil || !up.After(queued.Add(2*time.Minute)) {
-		return nil // only our own escalation touched it
+		return nil
 	}
 	g.forge.queue.mu.Lock()
 	g.forge.queue.init()

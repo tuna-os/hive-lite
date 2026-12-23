@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-// A 429 without a reset time pauses the agent briefly and longer only while it
-// persists; a reset the backend names is kept as it is.
 func TestLimitHitPauses(t *testing.T) {
 	now := time.Now()
 	r := &Roles{cool: map[string]time.Time{}}

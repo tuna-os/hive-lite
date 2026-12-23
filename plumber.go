@@ -1,14 +1,5 @@
 package main
 
-// The plumber: hive-lite's self-improvement loop. The pipeline is
-// deterministic; its agents are not, and every stuck item is a symptom of
-// something in hive-lite itself (a missing state transition, a prompt that
-// misleads, a badly chosen agent). Each hour the plumber reads where items
-// got stuck, diagnoses the most important cause in hive-lite's own source,
-// and files it as an issue in hive-lite's repo; the normal pipeline fixes
-// it (worker, CI, independent review, fix rounds, merge gate), and changes
-// to guarded paths merge only by review quorum (quorum.go).
-
 import (
 	"bufio"
 	"context"
@@ -61,7 +52,6 @@ const plumberMarker = "<!-- hive-lite:plumber fp=%s -->"
 
 var plumberFpRE = regexp.MustCompile(`<!-- hive-lite:plumber fp=([a-z0-9._:-]+) -->`)
 
-// Plumber runs the loop on the spoke whose config has [plumber].
 type Plumber struct {
 	cfg   *Config
 	store *Store
@@ -76,7 +66,7 @@ func (p *Plumber) Loop(ctx context.Context) {
 		return
 	}
 	every := time.Duration(max(p.cfg.Plumber.Hours, 1)) * time.Hour
-	t := time.NewTimer(10 * time.Minute) // let a restart settle first
+	t := time.NewTimer(10 * time.Minute)
 	defer t.Stop()
 	for {
 		select {
@@ -91,11 +81,6 @@ func (p *Plumber) Loop(ctx context.Context) {
 	}
 }
 
-// Run is one pass: read the clogs, diagnose the worst one in hive-lite's
-// own code, and file it as an issue the pipeline fixes (the maintainer,
-// 2026-12-19: the plumber files the symptom and its cause; another agent
-// brings the PR, so a reviewer's objection becomes a fix round, not a
-// discarded attempt).
 func (p *Plumber) Run(ctx context.Context) error {
 	repo := p.cfg.Plumber.Repo
 	digest := p.Digest(time.Now().Add(-6 * time.Hour))
@@ -169,8 +154,6 @@ func (p *Plumber) Run(ctx context.Context) error {
 	return nil
 }
 
-// prompt is the plumber's task: the rules, the plumber issues already open
-// (so a cause is filed once), and the signals.
 func (p *Plumber) prompt(digest, known string) string {
 	var s strings.Builder
 	s.WriteString(plumberRules)
@@ -181,8 +164,6 @@ func (p *Plumber) prompt(digest, known string) string {
 	return s.String()
 }
 
-// ownerBead owns the plumber's runs (runs need a bead): the repo's
-// non-issue bead, which intake shares.
 func (p *Plumber) ownerBead() (*Bead, error) {
 	id := beadID(p.cfg.Plumber.Repo, intakeIssue)
 	if b, err := p.store.Bead(id); err != nil || b != nil {
@@ -197,17 +178,11 @@ func (p *Plumber) ownerBead() (*Bead, error) {
 }
 
 var (
-	clogRE = regexp.MustCompile(`failed:|made no change|evidence does not check out|refused|escalated|needs a human|did not converge|watchdog|timeout|closed without merge|conflict`)
-	// "security scan": the digest feeds public issues, which must not tell that
-	// a repo has an undisclosed hole. Only the scan's own lines start so: a title
-	// in another line cannot hide it.
+	clogRE  = regexp.MustCompile(`failed:|made no change|evidence does not check out|refused|escalated|needs a human|did not converge|watchdog|timeout|closed without merge|conflict`)
 	quietRE = regexp.MustCompile(`usage limit|cooling until|^\S+ \S+ (?:[\w.-]+/[\w.-]+: )?security scan\b`)
 	normRE  = regexp.MustCompile(`[0-9a-f]{7,40}|\d+`)
 )
 
-// Digest is what the plumber reads: recurring clog lines from the spoke
-// logs (counted, one sample each), and the items stuck or parked, from
-// every spoke's database.
 func (p *Plumber) Digest(since time.Time) string {
 	var s strings.Builder
 	type pat struct {
@@ -230,7 +205,7 @@ func (p *Plumber) Digest(since time.Time) string {
 			}
 			msg := l[20:]
 			if _, rest, ok := strings.Cut(msg, ": "); ok && strings.Contains(msg[:len(msg)-len(rest)], "#") {
-				msg = rest // drop the item id, so the same clog counts once
+				msg = rest
 			}
 			key := normRE.ReplaceAllString(trunc(msg, 90), "N")
 			if pats[key] == nil {

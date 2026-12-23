@@ -22,30 +22,17 @@ import (
 	"github.com/hivecommons/hive/crux/kubejob"
 )
 
-// Pipelines-as-Code writes only the last lines of the failing step into the
-// GitHub check. When those hold no error (tuna-check ends in `sccache
-// --show-stats`, tuna-desktop#2141), the agents cannot see the failure and the
-// item escalates. pacClusterLog reads the failed pods' logs from the cluster
-// instead, read-only: the last pacLogMax bytes, within pacLogTimeout. In a
-// cluster it asks the Kubernetes API with the daemon's own service account,
-// as the daemon image has no kubectl (#242); a daemon on a host runs the
-// host's kubectl. When neither can read the log, the check text is used as
-// before and the daemon logs why.
-
 var (
-	// "PipelineRun:</b> <a …>name</a>" (finished) or "PipelineRun <b>[name](…)" (queued)
 	pacRunRE = regexp.MustCompile(`PipelineRun:?\s*(?:</b>\s*<a[^>]*>|<b>\[)([a-z0-9][a-z0-9.-]{0,252})`)
-	// "Namespace</b>: <a …>ns</a>" or "namespace <b>ns</b>"
-	pacNSRE = regexp.MustCompile(`(?i)namespace(?:</b>:?\s*<a[^>]*>|\s*<b>)([a-z0-9][a-z0-9-]{0,62})`)
+	pacNSRE  = regexp.MustCompile(`(?i)namespace(?:</b>:?\s*<a[^>]*>|\s*<b>)([a-z0-9][a-z0-9-]{0,62})`)
 )
 
 const (
-	pacLogMax     = 4 << 20 // bytes of log kept at most
-	pacLogLines   = "20000" // lines read of each container's log at most
+	pacLogMax     = 4 << 20
+	pacLogLines   = "20000"
 	pacLogTimeout = 30 * time.Second
 )
 
-// pacRun names the PipelineRun and namespace a PaC check's text reports.
 func pacRun(text string) (ns, name string) {
 	n := pacRunRE.FindStringSubmatch(text)
 	s := pacNSRE.FindStringSubmatch(text)
@@ -55,8 +42,6 @@ func pacRun(text string) (ns, name string) {
 	return s[1], n[1]
 }
 
-// pacKube is the in-cluster Kubernetes API and the daemon's own service
-// account (a test points it at a fake API server).
 var pacKube = kubeAPI{
 	server:    kubejob.DefaultAPIServer,
 	tokenPath: kubejob.DefaultTokenPath,
@@ -65,13 +50,11 @@ var pacKube = kubeAPI{
 
 type kubeAPI struct{ server, tokenPath, caPath string }
 
-// inCluster reports whether the daemon has a service account token.
 func (k kubeAPI) inCluster() bool {
 	_, err := os.Stat(k.tokenPath)
 	return err == nil
 }
 
-// client trusts the cluster's CA and never uses a proxy.
 func (k kubeAPI) client() (*http.Client, error) {
 	ca, err := os.ReadFile(k.caPath)
 	if err != nil {
@@ -87,9 +70,8 @@ func (k kubeAPI) client() (*http.Client, error) {
 	}}, nil
 }
 
-// get opens a GET of path; the caller closes the body.
 func (k kubeAPI) get(ctx context.Context, hc *http.Client, path string) (io.ReadCloser, error) {
-	tok, err := os.ReadFile(k.tokenPath) // read every time: the kubelet rotates it
+	tok, err := os.ReadFile(k.tokenPath)
 	if err != nil {
 		return nil, err
 	}
@@ -114,8 +96,6 @@ func (k kubeAPI) get(ctx context.Context, hc *http.Client, path string) (io.Read
 	return resp.Body, nil
 }
 
-// failedPodLogs is the logs of the failed pods of PipelineRun run. It returns
-// what it could read, with the first error it met.
 func (k kubeAPI) failedPodLogs(ctx context.Context, ns, run string) (string, error) {
 	hc, err := k.client()
 	if err != nil {
@@ -158,8 +138,6 @@ func (k kubeAPI) failedPodLogs(ctx context.Context, ns, run string) (string, err
 	return all.String(), firstErr
 }
 
-// containerLog adds one container's log to buf, under a line that names it;
-// an empty log adds nothing.
 func (k kubeAPI) containerLog(ctx context.Context, hc *http.Client, pods, pod, name string, buf *tailBuf) error {
 	q := url.Values{"container": {name}, "tailLines": {pacLogLines}}
 	body, err := k.get(ctx, hc, pods+"/"+url.PathEscape(pod)+"/log?"+q.Encode())
@@ -178,7 +156,6 @@ func (k kubeAPI) containerLog(ctx context.Context, hc *http.Client, pods, pod, n
 	return err
 }
 
-// kubectlCmd is the kubectl hive-lite runs (a test swaps it).
 var kubectlCmd = "kubectl"
 
 func kubectl(ctx context.Context, args ...string) (string, error) {
@@ -186,7 +163,6 @@ func kubectl(ctx context.Context, args ...string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// keep the tail: a step's error comes at the end of its log
 	var out, stderr tailBuf
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Stdout, cmd.Stderr = &out, &stderr
@@ -196,7 +172,6 @@ func kubectl(ctx context.Context, args ...string) (string, error) {
 	return out.String(), nil
 }
 
-// kubectlFailedPodLogs is failedPodLogs through the host's kubectl.
 func kubectlFailedPodLogs(ctx context.Context, ns, run string) (string, error) {
 	pods, err := kubectl(ctx, "get", "pods", "-n", ns, "-l", "tekton.dev/pipelineRun="+run,
 		"-o", `jsonpath={range .items[?(@.status.phase=="Failed")]}{.metadata.name}{"\n"}{end}`)
@@ -218,12 +193,11 @@ func kubectlFailedPodLogs(ctx context.Context, ns, run string) (string, error) {
 	return all.String(), firstErr
 }
 
-// tailBuf keeps the last pacLogMax bytes written to it.
 type tailBuf struct{ b []byte }
 
 func (t *tailBuf) Write(p []byte) (int, error) {
 	t.b = append(t.b, p...)
-	if len(t.b) > 2*pacLogMax { // trim now and then, not on every write
+	if len(t.b) > 2*pacLogMax {
 		t.b = append(t.b[:0:0], t.b[len(t.b)-pacLogMax:]...)
 	}
 	return len(p), nil
@@ -231,12 +205,8 @@ func (t *tailBuf) Write(p []byte) (int, error) {
 
 func (t *tailBuf) String() string { return t.last(pacLogMax) }
 
-// last is the last n bytes kept.
 func (t *tailBuf) last(n int) string { return string(t.b[max(0, len(t.b)-n):]) }
 
-// pacClusterLog is the log of the failed pods of the PipelineRun a PaC
-// check's text names, or "" when it cannot be read (pruned, no access). The
-// error says what could not be read; it can come with a partial log.
 func pacClusterLog(ctx context.Context, text string) (string, error) {
 	ns, run := pacRun(text)
 	if run == "" {
@@ -258,8 +228,6 @@ func pacClusterLog(ctx context.Context, text string) (string, error) {
 	return lg, err
 }
 
-// pacLogFailed logs why a check's cluster log could not be read, once per
-// check: the same check is read again on every fix round and ruling.
 func (f *Forge) pacLogFailed(repo string, c CheckRun, err error) {
 	ns, run := pacRun(c.Output.Text)
 	key := fmt.Sprintf("%s %d %s %s/%s", repo, c.ID, c.Name, ns, run)

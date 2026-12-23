@@ -1,13 +1,5 @@
 package main
 
-// The review-only run (tuna-os/hive-lite#262): an independent security
-// review of one fixed commit against a checklist kept in the repository, by
-// an agent from a model family that did not write the code. It is started by
-// hand (`hive-lite review`), reads a read-only checkout, changes nothing in
-// the repository or on the forge, and returns structured findings. Code, not
-// the agent, decides who may review, what a CVSS vector scores, and that the
-// final approval stays with the maintainer.
-
 import (
 	"context"
 	"encoding/json"
@@ -25,15 +17,13 @@ import (
 	"time"
 )
 
-// CommitReviewRequest is what a review-only run takes.
 type CommitReviewRequest struct {
-	Repo      string   // owner/name
-	SHA       string   // the full commit SHA
-	Checklist string   // the checklist's path in the repository at that commit
-	Exclude   []string // the model families that wrote the code
+	Repo      string
+	SHA       string
+	Checklist string
+	Exclude   []string
 }
 
-// CommitReview is what it returns.
 type CommitReview struct {
 	Repo             string            `json:"repo"`
 	Commit           string            `json:"commit"`
@@ -47,8 +37,7 @@ type CommitReview struct {
 	Summary          string            `json:"summary"`
 	Checklist        []ChecklistResult `json:"checklist"`
 	Findings         []SecurityFinding `json:"findings"`
-	// Approval is always approvalPending: no run fills it in.
-	Approval string `json:"approval"`
+	Approval         string            `json:"approval"`
 }
 
 const approvalPending = "pending: only the maintainer approves"
@@ -56,28 +45,26 @@ const approvalPending = "pending: only the maintainer approves"
 type ChecklistResult struct {
 	ID     string `json:"id"`
 	Item   string `json:"item"`
-	Result string `json:"result"` // pass | fail | not_applicable | not_checked | maintainer
+	Result string `json:"result"`
 	Notes  string `json:"notes"`
 }
 
 type SecurityFinding struct {
 	Title    string `json:"title"`
-	Severity string `json:"severity"` // the CVSS rating of the score
+	Severity string `json:"severity"`
 	CVSS     struct {
-		Score  float64 `json:"score"` // computed from the vector
+		Score  float64 `json:"score"`
 		Vector string  `json:"vector"`
 	} `json:"cvss"`
 	EnforcementPoint string `json:"enforcement_point"`
 	Location         string `json:"location"`
 	TargetMilestone  string `json:"target_milestone"`
 	Description      string `json:"description"`
-	// Only a scheduled scan (security_scan.go) sets these.
-	Evidence string `json:"evidence,omitempty"`
-	Verify   string `json:"verify,omitempty"`
-	Private  bool   `json:"private,omitempty"` // keep it private below the bar too: it may give a blocking one or a secret away
+	Evidence         string `json:"evidence,omitempty"`
+	Verify           string `json:"verify,omitempty"`
+	Private          bool   `json:"private,omitempty"`
 }
 
-// The agent gives the CVSS vector only; the score and severity follow from it.
 var commitReviewSchema = json.RawMessage(`{
   "type": "object",
   "required": ["summary", "checklist", "findings"],
@@ -127,14 +114,10 @@ Rules:
                  "location": "path:line", "target_milestone": "...", "description": "..."}]}
 `
 
-// checklistMax bounds the checklist. A longer one is refused, not cut: a cut
-// one would drop items without a word.
 const checklistMax = 128 << 10
 
 var fullSHARE = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// familyNames maps a vendor's or a model's name to the family name
-// agentFamily uses, so that excluding "anthropic" excludes claude agents.
 var familyNames = map[string]string{
 	"claude": "claude", "anthropic": "claude",
 	"gemini": "gemini", "google": "gemini",
@@ -144,8 +127,6 @@ var familyNames = map[string]string{
 	"xai": "xai", "grok": "xai",
 }
 
-// familyREs find a family in a model's name. Google, Amazon and Meta are not
-// in it: their platforms serve other vendors' models too.
 var familyREs = []struct {
 	family string
 	re     *regexp.Regexp
@@ -153,12 +134,11 @@ var familyREs = []struct {
 	{"claude", regexp.MustCompile(`(?i)claude|anthropic|opus|sonnet|haiku|fable`)},
 	{"gemini", regexp.MustCompile(`(?i)gemini|gemma`)},
 	{"openai", regexp.MustCompile(`(?i)openai|codex|gpt|\bo[1-9]\b`)},
-	{"meta", regexp.MustCompile(`(?i)(?:^|[^o])llama|muse`)}, // not ollama
+	{"meta", regexp.MustCompile(`(?i)(?:^|[^o])llama|muse`)},
 	{"amazon", regexp.MustCompile(`(?i)\b(?:nova|ergo)`)},
 	{"xai", regexp.MustCompile(`(?i)grok`)},
 }
 
-// namedFamilies are the families whose models the texts name.
 func namedFamilies(texts ...string) []string {
 	var out []string
 	for _, f := range familyREs {
@@ -174,23 +154,17 @@ func canonicalFamily(s string) string {
 	if f := familyNames[s]; f != "" {
 		return f
 	}
-	if named := namedFamilies(s); len(named) == 1 { // "claude-code", "sonnet"
+	if named := namedFamilies(s); len(named) == 1 {
 		return named[0]
 	}
 	return s
 }
 
-// cmdModelRE finds the model a command names, also inside a shell string;
-// cmdFamilyRE finds every option or variable that may choose one.
 var (
 	cmdModelRE  = regexp.MustCompile(`(?:^|\s)--model[=\s]+["']?([^-\s"';|&][^\s"';|&]*)`)
 	cmdFamilyRE = regexp.MustCompile(`(?i)(?:^|[^\w-])(?:[\w-]*model|-m|--provider)[=\s]+["']*([^\s"']+)`)
 )
 
-// reviewerFamilies are the families an agent may be of, for a review-only
-// run. One: that is its family. None: unknown, as an agent's name or CLI alone
-// does not tell which model it runs. Several: its settings contradict each
-// other, say a family kept after the model was changed.
 func reviewerFamilies(a *Agent) []string {
 	texts := []string{a.Model, a.Provider}
 	for k, v := range a.Env {
@@ -211,10 +185,6 @@ func reviewerFamilies(a *Agent) []string {
 	return out
 }
 
-// agentModels are the models an agent's settings say it runs, for the
-// record. The model setting decides for a backend that passes it to its CLI
-// (all but process), then HIVE_LITE_MODEL, which exists to say it. Otherwise
-// it is every *_MODEL variable (copilot, kiro) and --model of the command.
 func agentModels(a *Agent) []string {
 	if a.Model != "" && a.Backend != "process" {
 		return []string{a.Model}
@@ -235,15 +205,13 @@ func agentModels(a *Agent) []string {
 		}
 	}
 	for _, m := range cmdModelRE.FindAllStringSubmatch(strings.Join(a.Cmd, " "), -1) {
-		if !strings.Contains(m[1], "$") { // a variable: its value is above
+		if !strings.Contains(m[1], "$") {
 			add(m[1])
 		}
 	}
 	return out
 }
 
-// agentModel is the one model an agent's settings name; "" when they name
-// none, or several and so leave open which one runs.
 func agentModel(a *Agent) string {
 	if m := agentModels(a); len(m) == 1 {
 		return m[0]
@@ -251,8 +219,6 @@ func agentModel(a *Agent) string {
 	return ""
 }
 
-// excludedFamilies checks and normalises the excluded families. A name that
-// is no known family is refused: a misspelt one would exclude nobody.
 func (r *Roles) excludedFamilies(names []string) ([]string, error) {
 	known := map[string]bool{}
 	for _, f := range familyNames {
@@ -283,11 +249,6 @@ func (r *Roles) excludedFamilies(names []string) ([]string, error) {
 	return out, nil
 }
 
-// independentAgents are the configured agents, in the order to try them,
-// that can run now and are known to be outside the excluded families. An
-// agent needs no role for it. Fallback agents come last, but do come: here one
-// failed run must not end the review while another agent qualifies. With none
-// left, the error says what is missing for each.
 func (r *Roles) independentAgents(excluded []string) ([]string, error) {
 	c := r.cfg.Roles
 	var names, ok, spare, why []string
@@ -315,7 +276,7 @@ func (r *Roles) independentAgents(excluded []string) ([]string, error) {
 			why = append(why, err.Error())
 		case agentModel(a) == "":
 			set := "model"
-			if a.Backend == "process" { // which takes no model setting
+			if a.Backend == "process" {
 				set = "env.HIVE_LITE_MODEL"
 			}
 			var several string
@@ -340,8 +301,6 @@ func (r *Roles) independentAgents(excluded []string) ([]string, error) {
 	return slices.Concat(r.order("commit-review", ok), r.order("commit-review", spare)), nil
 }
 
-// ReviewCommit runs one review-only run. A report that comes with an error is
-// complete; only its copy on disk is missing.
 func (r *Roles) ReviewCommit(ctx context.Context, q CommitReviewRequest) (*CommitReview, error) {
 	repo, managed := r.cfg.managedRepo(q.Repo)
 	if !managed {
@@ -379,7 +338,7 @@ func (r *Roles) ReviewCommit(ctx context.Context, q CommitReviewRequest) (*Commi
 	if err != nil {
 		return nil, err
 	}
-	owner, err := (&Intake{store: r.store}).intakeBead(repo) // a run needs a bead
+	owner, err := (&Intake{store: r.store}).intakeBead(repo)
 	if err != nil {
 		return nil, err
 	}
@@ -439,8 +398,6 @@ func (r *Roles) commitReviewPrompt(repo, sha, path, list string, items []Checkli
 	return s.String()
 }
 
-// saveCommitReview keeps the report on disk for the daemon's user alone:
-// findings may be unfixed vulnerabilities.
 func (r *Roles) saveCommitReview(rep *CommitReview) error {
 	dir := filepath.Join(r.cfg.DataDir, "reviews")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -453,8 +410,6 @@ func (r *Roles) saveCommitReview(rep *CommitReview) error {
 	return os.WriteFile(filepath.Join(dir, rep.RunID+".json"), b, 0o600)
 }
 
-// readChecklist reads path in the checkout; a path or a link that leaves
-// the checkout is refused.
 func readChecklist(dir, path string) (string, error) {
 	fail := func(err error) (string, error) { return "", fmt.Errorf("checklist %s: %w", path, err) }
 	root, err := os.OpenRoot(dir)
@@ -481,27 +436,19 @@ func readChecklist(dir, path string) (string, error) {
 
 var (
 	checkboxRE = regexp.MustCompile(`^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]+(\S.*)$`)
-	// fenceRE opens a code block, also one that is a list item's first line.
-	fenceRE = regexp.MustCompile("^[ \\t]*(?:(?:[-*+]|\\d+[.)])[ \\t]+)*(`{3,}|~{3,})([^`]*)$")
-	// blockRE starts a block, so the line does not continue a paragraph: a
-	// heading, a quote, a list item or a rule.
-	blockRE = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|>|(?:[-*+]|\d+[.)])(?:\s|$)|(?:[-*_][ \t]*){3,}$)`)
+	fenceRE    = regexp.MustCompile("^[ \\t]*(?:(?:[-*+]|\\d+[.)])[ \\t]+)*(`{3,}|~{3,})([^`]*)$")
+	blockRE    = regexp.MustCompile(`^(?:#{1,6}(?:\s|$)|>|(?:[-*+]|\d+[.)])(?:\s|$)|(?:[-*_][ \t]*){3,}$)`)
 )
 
-// checklistItems are the task-list boxes of a Markdown checklist, numbered
-// C1, C2, ...; none when it has no boxes, and the reviewer numbers the items.
-// An item's text is all of it: wrapped lines, and paragraphs and plain bullets
-// indented under it. Code blocks and HTML comments hold no items. One that is
-// never closed is refused: it would drop the items below it without a word.
 func checklistItems(md string) ([]ChecklistResult, error) {
 	type item struct{ n, indent int }
 	var (
 		out     []ChecklistResult
-		open    []item // the item the line is in, after those it is nested in
-		para    bool   // the line before is text of the innermost open item
-		fence   string // the marker of the code block the line is in
-		comment bool   // the line is in an HTML comment
-		since   int    // where that block or comment began
+		open    []item
+		para    bool
+		fence   string
+		comment bool
+		since   int
 	)
 	for i, line := range strings.Split(md, "\n") {
 		line = strings.TrimRight(line, " \t\r")
@@ -529,7 +476,7 @@ func checklistItems(md string) ([]ChecklistResult, error) {
 			continue
 		}
 		box := checkboxRE.FindStringSubmatch(line)
-		if !wasPara || blockRE.MatchString(text) { // else it continues the paragraph, however it is indented
+		if !wasPara || blockRE.MatchString(text) {
 			indent := indentOf(line)
 			for len(open) > 0 && indent <= open[len(open)-1].indent {
 				open = open[:len(open)-1]
@@ -553,7 +500,6 @@ func checklistItems(md string) ([]ChecklistResult, error) {
 	return out, nil
 }
 
-// indentOf is the column a line's text starts at, with tab stops of 4.
 func indentOf(line string) int {
 	n := 0
 	for _, c := range line {
@@ -569,11 +515,6 @@ func indentOf(line string) int {
 	return n
 }
 
-// parseCommitReview reads an answer that fits commitReviewSchema. Each item
-// of the file gets its result under the file's own words; one the agent left
-// out is reported as not checked. Only the fields the agent is asked for are
-// read: an approval it wrote goes nowhere, and a score beside the vector is
-// neither used nor an error.
 func parseCommitReview(answer json.RawMessage, items []ChecklistResult) (*CommitReview, error) {
 	var ans struct {
 		Summary   string            `json:"summary"`
@@ -627,8 +568,6 @@ func parseCommitReview(answer json.RawMessage, items []ChecklistResult) (*Commit
 
 var cvss31RE = regexp.MustCompile(`^CVSS:3\.1/AV:([NALP])/AC:([LH])/PR:([NLH])/UI:([NR])/S:([UC])/C:([NLH])/I:([NLH])/A:([NLH])$`)
 
-// cvss31 is the base score of a CVSS v3.1 base vector (the specification's
-// section 7.1, with the roundup of its appendix A).
 func cvss31(vector string) (float64, error) {
 	m := cvss31RE.FindStringSubmatch(vector)
 	if m == nil {
@@ -654,7 +593,6 @@ func cvss31(vector string) (float64, error) {
 	return float64((n+9999)/10000) / 10, nil
 }
 
-// cvssSeverity is the specification's rating of a score.
 func cvssSeverity(score float64) string {
 	switch {
 	case score >= 9:

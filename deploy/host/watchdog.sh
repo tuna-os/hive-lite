@@ -1,10 +1,4 @@
 #!/bin/bash
-# hive-lite watchdog: nobody has to look at the pipeline for it to keep going.
-# (James, 2026-12-22: "Ensure that the automation doesn't depend on you".)
-# Every 10 minutes it checks that the pipeline works, restarts a stopped
-# daemon, and sends one ntfy message when a problem has lasted two checks, one
-# a day while it lasts, and one when it is over. It never pauses anything.
-#   watchdog.sh --print   show the problems, change and send nothing
 export PATH=/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 set -u
 S=$HOME/.local/state/hive-lite; D=$S/watchdog; mkdir -p "$D"
@@ -48,7 +42,6 @@ send() {
 	echo "$(date -u +%FT%TZ) $1: $2" >> "$S/watchdog.log"
 	[ -n "${NTFY_TOPIC:-}" ] && curl -fsS -m 15 -H "Title: $1" -d "$2" "${NTFY_SERVER:-https://ntfy.sh}/$NTFY_TOPIC" >/dev/null
 }
-# one file per problem: "<checks in a row> <last message>"
 for k in "${!bad[@]}"; do
 	read -r n sent < <(cat "$D/$k" 2>/dev/null || echo "0 0"); n=$((n + 1))
 	if [ $n -ge 2 ] && [ $((now - sent)) -ge 86400 ]; then send "hive-lite problem" "${bad[$k]}" && sent=$now; fi

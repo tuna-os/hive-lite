@@ -11,7 +11,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// Stages of the fixed state machine (spec §6).
 const (
 	StActionable = "010-actionable"
 	StClaimed    = "020-claimed"
@@ -21,11 +20,9 @@ const (
 	StWaiting    = "046-waiting"
 	StMergeReady = "050-merge-ready"
 	StMerged     = "060-merged"
-	StClosed     = "070-closed" // the decider closed the issue (done, obsolete, not wanted)
+	StClosed     = "070-closed"
 )
 
-// The spec schema, plus the internal tracking columns that keep hive-lite's
-// bookkeeping off the forge (no claim labels, markers or status comments).
 const schema = `
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -239,27 +236,26 @@ type Bead struct {
 	DecideWhy, Direction             string
 	Decisions                        int
 	DirectionPending                 bool
-	Plumb                            string // a CI run the decider asked for (RUN), as JSON
-	RunsUsed                         int    // RUNs in the current failure streak; they use no ruling
-	RunsTotal                        int    // every RUN ruling started; never reset
-	RunsLastSpec                     string // last RUN spec, for detecting consecutive repeats
-	WaitUntil                        int64  // unix time a WAIT_UNTIL ruling wakes
-	WaitThen                         string // what to check when wait_until arrives
-	ConflictRounds                   int    // conflict rounds that failed, or that pushed with no head reported mergeable since (proveConflicts); never zeroed by the merge gate or a ruling
-	ConflictUnproven                 int    // the pushed rounds in ConflictRounds: a mergeable head forgives them
-	ConflictTotal                    int    // every conflict round, forgiven or not; only a merge or a person resets it
-	MergedOpenRounds                 int    // merged-and-open questions that got a fresh ruling budget
-	MalformedNoChange                int    // malformed no-change report: 0 = none, 1 = one corrective retry owed, 2 = retry used
-	ReviewNeeds                      string // reviewNeeds as JSON when Verdict is REQUEST_CHANGES and no push can satisfy it, else ""
-	DirectedNoChangeSHA              string // PR head where the worker made no change under a DIRECT ruling (refuseDirect); only a person resets it
-	OwnerSteps                       string // the owner steps the PR declares ([]declaredStep), as JSON
-	StuckMark                        string // cancelMark or rerunMark of the last head that got one; unlike CIHandledSHA, a ruling or fix round does not overwrite it
-	MergeWait                        string // mergeWait as JSON while the item waits only for the owner to merge its PR, else ""
-	DoneProbe                        string // pendingProbe as JSON: what tells that the escalated step is done, else ""
-	ExtraRuling                      string // PR head whose quorum approval got a ruling past max_decisions (extraRuling), or extraDirected
+	Plumb                            string
+	RunsUsed                         int
+	RunsTotal                        int
+	RunsLastSpec                     string
+	WaitUntil                        int64
+	WaitThen                         string
+	ConflictRounds                   int
+	ConflictUnproven                 int
+	ConflictTotal                    int
+	MergedOpenRounds                 int
+	MalformedNoChange                int
+	ReviewNeeds                      string
+	DirectedNoChangeSHA              string
+	OwnerSteps                       string
+	StuckMark                        string
+	MergeWait                        string
+	DoneProbe                        string
+	ExtraRuling                      string
 }
 
-// countConflict counts a conflict round that pushed, or that ran and failed.
 func (b *Bead) countConflict(pushed bool) {
 	b.ConflictRounds++
 	b.ConflictTotal++
@@ -268,22 +264,15 @@ func (b *Bead) countConflict(pushed bool) {
 	}
 }
 
-// proveConflicts forgives the pushed conflict rounds: GitHub reported a head
-// mergeable since, so they resolved their conflict. Failed rounds still count.
 func (b *Bead) proveConflicts() {
 	b.ConflictRounds = max(0, b.ConflictRounds-b.ConflictUnproven)
 	b.ConflictUnproven = 0
 }
 
-// resetConflicts gives a fresh conflict-round budget: the PR merged, or a
-// person said go on.
 func (b *Bead) resetConflicts() {
 	b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal = 0, 0, 0
 }
 
-// storePragmas are applied to every store connection. Tests add
-// synchronous(OFF): a throwaway database need not fsync each commit, and on a
-// busy disk those fsyncs were most of the suite's time.
 var storePragmas = "?_pragma=busy_timeout(5000)"
 
 func openStore(path string) (*Store, error) {
@@ -291,7 +280,7 @@ func openStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1) // one writer; WAL lets `hive-lite status` read alongside
+	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
@@ -307,7 +296,6 @@ func openStore(path string) (*Store, error) {
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
-	// columns added to tables an earlier build created
 	for _, c := range [][3]string{
 		{"triage", "category", `TEXT NOT NULL DEFAULT ''`},
 		{"triage", "owner_step", `TEXT NOT NULL DEFAULT ''`},
@@ -321,17 +309,12 @@ func openStore(path string) (*Store, error) {
 			}
 		}
 	}
-	// beads from before stage_since: the last update is the best guess
 	if _, err := db.Exec(`UPDATE beads SET stage_since = updated_at WHERE stage_since = 0`); err != nil {
 		return nil, fmt.Errorf("store: backfill stage_since: %w", err)
 	}
 	return &Store{db}, nil
 }
 
-// migrate rebuilds beads and runs when an earlier build created them:
-// SQLite cannot alter a CHECK constraint (new stage and role values) and
-// rebuilding also adds any new columns. SQLite's documented 12-step
-// procedure: foreign keys off, copy into a new table, drop, rename.
 func migrate(db *sql.DB) error {
 	var ddl string
 	if err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='beads'`).Scan(&ddl); err != nil {
@@ -430,7 +413,6 @@ func scanBead(r interface{ Scan(...any) error }) (*Bead, error) {
 
 func beadID(repo string, issue int) string { return fmt.Sprintf("%s#%d", repo, issue) }
 
-// Bead returns the bead or nil.
 func (s *Store) Bead(id string) (*Bead, error) {
 	b, err := scanBead(s.db.QueryRow(`SELECT `+beadCols+` FROM beads WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -439,19 +421,15 @@ func (s *Store) Bead(id string) (*Bead, error) {
 	return b, err
 }
 
-// SetCooling records that an agent rests until t (a usage limit, or
-// repeated backend failures), so a restart does not forget it.
 func (s *Store) SetCooling(agent string, t time.Time) {
 	_, _ = s.db.Exec(`INSERT INTO cooling (agent, until) VALUES (?, ?)
 		ON CONFLICT(agent) DO UPDATE SET until = excluded.until`, agent, t.Unix())
 }
 
-// ClearCooling forgets an agent's cooldown.
 func (s *Store) ClearCooling(agent string) {
 	_, _ = s.db.Exec(`DELETE FROM cooling WHERE agent = ?`, agent)
 }
 
-// Cooling returns the agents still resting.
 func (s *Store) Cooling() map[string]time.Time {
 	out := map[string]time.Time{}
 	rows, err := s.db.Query(`SELECT agent, until FROM cooling WHERE until > ?`, time.Now().Unix())
@@ -469,7 +447,6 @@ func (s *Store) Cooling() map[string]time.Time {
 	return out
 }
 
-// InStageFor is how long a bead has been in its current stage.
 func (s *Store) InStageFor(id string) time.Duration {
 	var at int64
 	if err := s.db.QueryRow(`SELECT stage_since FROM beads WHERE id = ?`, id).Scan(&at); err != nil || at == 0 {
@@ -478,14 +455,11 @@ func (s *Store) InStageFor(id string) time.Duration {
 	return time.Since(time.Unix(at, 0))
 }
 
-// RestartStage starts the bead's time in its stage over, as if it had
-// just entered it.
 func (s *Store) RestartStage(id string) error {
 	_, err := s.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Unix(), id)
 	return err
 }
 
-// StageSince maps each bead to when it entered its current stage.
 func (s *Store) StageSince() (map[string]int64, error) {
 	rows, err := s.db.Query(`SELECT id, stage_since FROM beads`)
 	if err != nil {
@@ -525,7 +499,6 @@ func (s *Store) Beads(where string, args ...any) ([]*Bead, error) {
 	return out, rows.Err()
 }
 
-// Ensure inserts a bead for an actionable issue (idempotent).
 func (s *Store) Ensure(repo string, issue int, title, ref string) (*Bead, error) {
 	id := beadID(repo, issue)
 	if ref == "" {
@@ -541,14 +514,12 @@ func (s *Store) Ensure(repo string, issue int, title, ref string) (*Bead, error)
 	return s.Bead(id)
 }
 
-// Save writes every mutable field of b.
 func (s *Store) Save(b *Bead) error {
 	b.Updated = time.Now().Unix()
 	var role any
 	if b.OwnerRole != "" {
 		role = b.OwnerRole
 	}
-	// stage_since moves only when the stage changes (SET reads the old row)
 	_, err := s.db.Exec(`UPDATE beads SET stage_since = CASE WHEN stage != ? THEN ? ELSE stage_since END, title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
 		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, runs_total=?, runs_last_spec=?, wait_until=?, wait_then=?, merged_open_rounds=?, conflict_rounds=?, conflict_unproven=?, conflict_total=?, malformed_no_change=?, review_needs=?, directed_no_change_sha=?, stuck_mark=?, merge_wait=?, done_probe=?, owner_steps=?, extra_ruling=? WHERE id=?`,
@@ -565,9 +536,6 @@ func nullZero(v int64) any {
 	return v
 }
 
-// ClearLeases releases every claim: on start, nothing can be running. A
-// bundle's companion stays claimed until the governor's first tick sees
-// whether its lead has a PR.
 func (s *Store) ClearLeases() error {
 	_, err := s.db.Exec(`UPDATE beads SET owner_role = NULL, lease_expires_at = NULL,
 		stage = CASE WHEN stage = ? AND id NOT IN (SELECT bead_id FROM bundles WHERE state = 'open' AND bead_id != lead) THEN ? ELSE stage END
@@ -618,7 +586,6 @@ func (s *Store) Runs(limit int) ([]Run, error) {
 	return out, rows.Err()
 }
 
-// SpendSince sums estimated cost of runs started since t.
 func (s *Store) SpendSince(t time.Time) (float64, error) {
 	var v float64
 	err := s.db.QueryRow(`SELECT COALESCE(SUM(est_cost_usd),0) FROM runs WHERE started_at >= ?`, t.Unix()).Scan(&v)
@@ -662,28 +629,18 @@ func startOfDayUTC(t time.Time) time.Time {
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }
 
-// StageCount is one row of the pipeline chart: how many beads sit in a stage,
-// split by how long they have been there.
 type StageCount struct {
 	Stage  string   `json:"stage"`
-	Moving int      `json:"moving"` // entered the stage less than staleAfter ago
-	Stuck  int      `json:"stuck"`  // in the stage for staleAfter or longer
-	Oldest int64    `json:"oldest"` // unix time the longest-waiting bead entered it
+	Moving int      `json:"moving"`
+	Stuck  int      `json:"stuck"`
+	Oldest int64    `json:"oldest"`
 	Beads  []string `json:"stuck_beads,omitempty"`
 }
 
-// staleAfter is when a bead counts as stuck in a stage.
 const staleAfter = 6 * time.Hour
 
-// activeStages are the stages work moves through, in pipeline order. The
-// terminal ones (merged, closed) are reported as counts over the last day.
 var activeStages = []string{StActionable, StClaimed, StPROpen, StFixing, StMergeReady, StNeedsHuman}
 
-// Pipeline counts beads per active stage, and the beads that reached a
-// terminal stage since doneSince.
-// Only the repos hive-lite works on count. Beads of other repos (held, or
-// taken out of the config) are frozen where they were and would show as a
-// clog that nothing will clear: held returns their open count per repo.
 func (s *Store) Pipeline(now time.Time, doneSince time.Time, repos []string) (out []StageCount, done map[string]int, held map[string]int, err error) {
 	rows, err := s.db.Query(`SELECT id, repo, stage, stage_since FROM beads WHERE issue != 0 ORDER BY stage_since`)
 	if err != nil {
@@ -736,7 +693,6 @@ func (s *Store) Pipeline(now time.Time, doneSince time.Time, repos []string) (ou
 	return out, done, held, rows.Err()
 }
 
-// Pause stops one class of write ("merge", "close" or "all") until Resume.
 func (s *Store) Pause(action, why string) error {
 	_, err := s.db.Exec(`INSERT INTO pauses (action, why, at) VALUES (?, ?, ?)
 		ON CONFLICT(action) DO UPDATE SET why = excluded.why, at = excluded.at`, action, why, time.Now().Unix())
@@ -748,8 +704,6 @@ func (s *Store) Resume(action string) error {
 	return err
 }
 
-// Paused says whether action is stopped, by its own pause or by "all". A
-// pause that cannot be read counts as set: the stop fails safe.
 func (s *Store) Paused(action string) bool {
 	var n int
 	if err := s.db.QueryRow(`SELECT count(*) FROM pauses WHERE action IN (?, 'all')`, action).Scan(&n); err != nil {
@@ -758,7 +712,6 @@ func (s *Store) Paused(action string) bool {
 	return n > 0
 }
 
-// Pauses lists the pauses in force, as "action: why".
 func (s *Store) Pauses() []string {
 	rows, err := s.db.Query(`SELECT action, why FROM pauses ORDER BY action`)
 	if err != nil {
@@ -775,14 +728,11 @@ func (s *Store) Pauses() []string {
 	return out
 }
 
-// FollowUp returns the issue number already filed for (repo, fp), or 0.
 func (s *Store) FollowUp(repo, fp string) int {
 	n, _ := s.LookupFollowUp(repo, fp)
 	return n
 }
 
-// LookupFollowUp is FollowUp for a caller that must tell "not filed" from "the
-// store cannot say".
 func (s *Store) LookupFollowUp(repo, fp string) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT issue FROM follow_ups WHERE repo = ? AND fp = ?`, strings.ToLower(repo), fp).Scan(&n)
@@ -792,7 +742,6 @@ func (s *Store) LookupFollowUp(repo, fp string) (int, error) {
 	return n, err
 }
 
-// SetFollowUp records a filed follow-up issue so retries do not duplicate it.
 func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue int) error {
 	_, err := s.db.Exec(`INSERT INTO follow_ups (repo, fp, issue, source_repo, source_issue, at) VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(repo, fp) DO UPDATE SET issue = excluded.issue, source_repo = excluded.source_repo, source_issue = excluded.source_issue, at = excluded.at`,
@@ -800,8 +749,6 @@ func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue
 	return err
 }
 
-// SecurityIssue: hive-lite filed the issue for a finding of a security review
-// or scan. The rows of an advisory hold no number of an issue it filed.
 func (s *Store) SecurityIssue(repo string, issue int) (bool, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM follow_ups WHERE repo = ? AND issue = ? AND (fp LIKE 'security-review:%:'||? OR fp LIKE 'security-review:%:'||?)`,
@@ -809,13 +756,10 @@ func (s *Store) SecurityIssue(repo string, issue int) (bool, error) {
 	return n > 0, err
 }
 
-// CommentMark is hive-lite's own marked comment on an item: the living status
-// comment or the current escalation. Edits do not notify subscribers; a new
-// comment notifies every one of them (tunaOS#4154 got nine in ten hours).
 type CommentMark struct {
 	ID  int64
-	At  int64  // unix time of the last create or edit
-	Key string // what it is about
+	At  int64
+	Key string
 }
 
 func (s *Store) CommentMark(repo string, issue int, marker string) CommentMark {
@@ -837,7 +781,6 @@ func (s *Store) SetCommentMark(repo string, issue int, marker string, m CommentM
 		strings.ToLower(repo), issue, marker, m.ID, m.At, m.Key)
 }
 
-// SetRunPosted keeps the full text of the ruling a decider run made.
 func (s *Store) SetRunPosted(runID, text string) {
 	if s == nil || runID == "" {
 		return
@@ -845,14 +788,12 @@ func (s *Store) SetRunPosted(runID, text string) {
 	_, _ = s.db.Exec(`UPDATE runs SET posted = ? WHERE id = ?`, text, runID)
 }
 
-// ItemRun is one run on an item, for the item's page.
 type ItemRun struct {
 	Role, Agent, Status, Posted string
 	Started                     int64
-	Watchdog                    bool // the idle watchdog killed it
+	Watchdog                    bool
 }
 
-// ItemRuns lists an item's runs, oldest first.
 func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
 	rows, err := s.db.Query(`SELECT role, agent_cli, status, posted, started_at, detail LIKE ? FROM runs WHERE bead_id = ? ORDER BY started_at, rowid`, watchdogMark+"%", bead)
 	if err != nil {
@@ -870,14 +811,11 @@ func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
 	return out, rows.Err()
 }
 
-// Approval is one reviewer's APPROVE (or the decider's MERGE) of a PR head,
-// for a guarded PR's review quorum (quorum.go).
 type Approval struct {
 	Agent, Family string
 	At            int64
 }
 
-// AddApproval records an approval of sha.
 func (s *Store) AddApproval(bead, sha, agent, family string) error {
 	_, err := s.db.Exec(`INSERT INTO approvals (bead_id, sha, agent, family, at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(bead_id, sha, agent) DO UPDATE SET family = excluded.family, at = excluded.at`,
@@ -885,7 +823,6 @@ func (s *Store) AddApproval(bead, sha, agent, family string) error {
 	return err
 }
 
-// Approvals of sha, oldest first.
 func (s *Store) Approvals(bead, sha string) ([]Approval, error) {
 	rows, err := s.db.Query(`SELECT agent, family, at FROM approvals WHERE bead_id = ? AND sha = ? ORDER BY at, agent`, bead, sha)
 	if err != nil {
@@ -903,8 +840,6 @@ func (s *Store) Approvals(bead, sha string) ([]Approval, error) {
 	return out, rows.Err()
 }
 
-// ClearApprovals forgets every approval of sha: a reviewer asked for
-// changes, so the quorum starts over.
 func (s *Store) ClearApprovals(bead, sha string) error {
 	_, err := s.db.Exec(`DELETE FROM approvals WHERE bead_id = ? AND sha = ?`, bead, sha)
 	return err
