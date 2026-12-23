@@ -75,6 +75,7 @@ type fakeGH struct {
 	repos                                      map[string]*fakeGH
 	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
 	readyRefuse                                int                        // the next "mark ready for review" calls fail
+	patchPRRefuse                              int                        // the next PR edits (PATCH) fail
 	mergeRefuse                                string                     // if set, merges are refused over this required check
 	commentID                                  int64                      // the last comment id handed out
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
@@ -376,7 +377,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(map[string]any{})
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "PATCH":
-		if f.patchPRErr {
+		if f.patchPRErr || f.patchPRRefuse > 0 {
+			f.patchPRRefuse = max(0, f.patchPRRefuse-1)
 			http.Error(w, `{"message":"boom"}`, 500)
 			return
 		}

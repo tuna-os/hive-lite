@@ -202,6 +202,13 @@ CREATE TABLE IF NOT EXISTS approvals (
     PRIMARY KEY (bead_id, sha, agent)
 );
 
+CREATE TABLE IF NOT EXISTS pending_pr_text (
+    bead_id TEXT PRIMARY KEY,
+    pr INTEGER NOT NULL,
+    title TEXT NOT NULL,             -- '' leaves the PR's title as it is
+    body TEXT NOT NULL               -- '' leaves the PR's body as it is
+);
+
 CREATE INDEX IF NOT EXISTS idx_beads_stage ON beads(stage);
 CREATE INDEX IF NOT EXISTS idx_runs_bead ON runs(bead_id);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
@@ -848,9 +855,33 @@ func (s *Store) Approvals(bead, sha string) ([]Approval, error) {
 	return out, rows.Err()
 }
 
-// DropApproval forgets one agent's approval of sha.
-func (s *Store) DropApproval(bead, sha, agent string) error {
-	_, err := s.db.Exec(`DELETE FROM approvals WHERE bead_id = ? AND sha = ? AND agent = ?`, bead, sha, agent)
+// DropDraftRuling forgets a MERGE ruling on the bead's draft PR, at any head.
+func (s *Store) DropDraftRuling(bead string) error {
+	_, err := s.db.Exec(`DELETE FROM approvals WHERE bead_id = ? AND agent IN (?, ?)`, bead, draftRulingAgent, draftKeepOpenAgent)
+	return err
+}
+
+// SetPendingPRText keeps the title and body a fix round wrote for its PR
+// until the forge has them.
+func (s *Store) SetPendingPRText(bead string, pr int, title, body string) error {
+	_, err := s.db.Exec(`INSERT INTO pending_pr_text (bead_id, pr, title, body) VALUES (?, ?, ?, ?)
+		ON CONFLICT(bead_id) DO UPDATE SET pr = excluded.pr, title = excluded.title, body = excluded.body`, bead, pr, title, body)
+	return err
+}
+
+// PendingPRText is the text that still waits for the bead's PR; pr is 0 when
+// there is none.
+func (s *Store) PendingPRText(bead string) (pr int, title, body string, err error) {
+	err = s.db.QueryRow(`SELECT pr, title, body FROM pending_pr_text WHERE bead_id = ?`, bead).Scan(&pr, &title, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return pr, title, body, err
+}
+
+// DropPendingPRText forgets that text: it is on the PR, or no longer wanted.
+func (s *Store) DropPendingPRText(bead string) error {
+	_, err := s.db.Exec(`DELETE FROM pending_pr_text WHERE bead_id = ?`, bead)
 	return err
 }
 

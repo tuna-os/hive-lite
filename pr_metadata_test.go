@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // #168: a PR's title, description and draft state must follow its diff, and
@@ -295,4 +296,253 @@ func TestMergeKeepsTheBasesOwnControlFile(t *testing.T) {
 			t.Errorf("conflict %v: the merge dropped the base's file:%s", conflict, files)
 		}
 	}
+}
+
+// ruledDraft is an approved draft whose MERGE ruling still waits: marking the
+// PR ready failed once.
+func ruledDraft(t *testing.T, r *rig) *fakePR {
+	t.Helper()
+	pr := approvedPR(t, r)
+	pr.Draft = true
+	r.fk.readyRefuse = 1
+	carryOut(t, r, pr, &Decision{Decision: "MERGE", Rationale: "x", Agent: "judge"})
+	if !pr.Draft || pr.Merged || !isRuled(t, r, pr) {
+		t.Fatalf("no ruling waits on the draft: draft=%v merged=%v bead=%+v", pr.Draft, pr.Merged, r.bead(t, 7))
+	}
+	return pr
+}
+
+func carryOut(t *testing.T, r *rig, pr *fakePR, d *Decision) {
+	t.Helper()
+	b := r.bead(t, 7)
+	if err := r.a.gov.applyDecision(context.Background(), b, r.fk.issues[7], &pr.PRState, d); err != nil {
+		t.Fatalf("%s: %v", d.Decision, err)
+	}
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func isRuled(t *testing.T, r *rig, pr *fakePR) bool {
+	t.Helper()
+	ruled, _ := draftRuled(r.a.store, r.bead(t, 7), pr.Head.SHA)
+	return ruled
+}
+
+// wantHeld ticks and checks that hive-lite leaves the approved draft alone.
+func wantHeld(t *testing.T, r *rig, pr *fakePR) {
+	t.Helper()
+	drive(t, r, pr, 4)
+	if !pr.Draft || pr.Merged {
+		t.Fatalf("a spent ruling overrode the draft: draft=%v merged=%v bead=%+v", pr.Draft, pr.Merged, r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); b.Stage != StMergeReady || !strings.HasPrefix(b.LastError, draftHoldMark) {
+		t.Fatalf("not held at the merge gate as a draft: %+v", b)
+	}
+}
+
+// A ruling on a draft is spent once the PR is ready or closed, also when a
+// person did that, so a draft state they set after it holds the PR.
+func TestDraftRulingEndsWhenThePRLeavesDraft(t *testing.T) {
+	poll := func(t *testing.T, r *rig) { r.clearBackoff(t); r.tick(t) }
+	for name, leave := range map[string]func(*testing.T, *rig, *fakePR){
+		"ready while CI runs": func(t *testing.T, r *rig, pr *fakePR) {
+			r.fk.checks[pr.Head.SHA] = "pending"
+			pr.Draft = false
+			poll(t, r)
+			r.fk.checks[pr.Head.SHA] = "success"
+		},
+		"ready while the retry waits": func(t *testing.T, r *rig, pr *fakePR) {
+			r.fk.checks[pr.Head.SHA] = "pending"
+			pr.Draft = false
+			r.tick(t) // backoff_until still holds the item
+			r.fk.checks[pr.Head.SHA] = "success"
+		},
+		"seen ready only by the merge gate": func(t *testing.T, r *rig, pr *fakePR) {
+			b := r.bead(t, 7)
+			b.Stage, b.BackoffUntil = StMergeReady, 0
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.fk.checks[pr.Head.SHA] = "pending"
+			pr.Draft = false
+			r.a.gov.mergeGate(context.Background())
+			r.fk.checks[pr.Head.SHA] = "success"
+		},
+		"closed and reopened": func(t *testing.T, r *rig, pr *fakePR) {
+			pr.State = "closed"
+			if _, err := r.a.gov.reconcile(context.Background(), "o/r"); err != nil {
+				t.Fatal(err)
+			}
+			pr.State = "open"
+			b := r.bead(t, 7)
+			b.PR, b.HeadSHA, b.Stage, b.LastError = pr.Number, pr.Head.SHA, StPROpen, ""
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := ruledDraft(t, r)
+			leave(t, r, pr)
+			if pr.Merged {
+				t.Fatal("merged too early")
+			}
+			pr.Draft = true // a person holds it
+			wantHeld(t, r, pr)
+		})
+	}
+}
+
+// The decider's last word on a head counts, not an earlier MERGE that still
+// waits for the draft to be marked ready.
+func TestLaterRulingEndsAWaitingDraftMerge(t *testing.T) {
+	t.Run("ESCALATE, then the label comes off", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		pr := ruledDraft(t, r)
+		carryOut(t, r, pr, &Decision{Decision: "ESCALATE", Rationale: "the owner must look", Agent: "judge"})
+		r.tick(t)
+		r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+		wantHeld(t, r, pr)
+	})
+	for _, d := range []*Decision{
+		{Decision: "WAIT_UNTIL", Until: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339), Then: "look at the base", Rationale: "x"},
+		{Decision: "DIRECT", Direction: "fix it", Rationale: "x"},
+		{Decision: "ESCALATE", Rationale: "x"},
+		{Decision: "CLOSE_ISSUE", Rationale: "x"},
+	} {
+		t.Run(d.Decision, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := ruledDraft(t, r)
+			carryOut(t, r, pr, d)
+			if isRuled(t, r, pr) {
+				t.Fatal("the earlier MERGE is still live")
+			}
+		})
+	}
+	t.Run("RUN", func(t *testing.T) { // also when the run itself cannot start
+		r := newRig(t, "auto-merge")
+		pr := ruledDraft(t, r)
+		_ = r.a.gov.applyDecision(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState,
+			&Decision{Decision: "RUN", Rationale: "x", Run: &RunSpec{Workflow: "ci.yml", Ref: pr.Head.Ref}})
+		if isRuled(t, r, pr) {
+			t.Fatal("the earlier MERGE is still live")
+		}
+	})
+}
+
+func TestRequestedChangesEndAWaitingDraftMerge(t *testing.T) {
+	t.Run("the reviewer", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		pr := ruledDraft(t, r)
+		r.a.cfg.Agents["fake"].Env["VERDICT_JSON"] = `{"verdict":"REQUEST_CHANGES","summary":"no"}`
+		if err := r.a.gov.roles.Review(context.Background(), r.bead(t, 7), r.fk.issues[7], &pr.PRState); err != nil {
+			t.Fatal(err)
+		}
+		if isRuled(t, r, pr) {
+			t.Fatal("the earlier MERGE is still live")
+		}
+	})
+	// a person's request that a fix round meets with new PR text alone keeps
+	// the ruled head, and the review approves that head again
+	t.Run("a person", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		pr := ruledDraft(t, r)
+		pr.reviews = append(pr.reviews, Review{ID: 5, User: User{"alice"}, State: "CHANGES_REQUESTED", Body: "fix the description", AuthorAssociation: "MEMBER"})
+		r.a.cfg.Agents["fake"].Env["WORKER_PR_TEXT"] = "1"
+		drive(t, r, pr, 3)
+		if pr.Title != "docs: document proof results" {
+			t.Fatalf("no text round ran: %q, %+v", pr.Title, r.bead(t, 7))
+		}
+		wantHeld(t, r, pr)
+	})
+}
+
+// The forge may refuse a call after a fix round's push: the PR text the
+// worker wrote still reaches the PR before the next review, and the round
+// counts once.
+func TestFixRoundTextSurvivesAFailedPatch(t *testing.T) {
+	const newBody = "The description of the fixed change."
+	for _, tc := range []struct {
+		name, change, answer string
+	}{
+		{"code and text", "echo fixed-too >> README.md\n", `{"summary":"Fixed it."}`},
+		{"text only", "", `{"summary":"Rewrote the description."}`},
+		// the call that fails is KeepIssueOpen's, which ends the round in an error
+		{"code and text, part of the issue", "echo fixed-too >> README.md\n", `{"summary":"Fixed it.","partial":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "prompts")
+			r := newRig(t, "auto-merge", "RC_FIRST=1", "RC_COUNT="+filepath.Join(t.TempDir(), "n"), "PROMPT_LOG="+log)
+			pr := openedPR(t, r)
+			r.tick(t) // reviewer requests changes
+			fake := r.a.cfg.Agents["fake"].Cmd
+			r.scriptAgent(t, "mkdir -p .hive\n"+tc.change+"echo 'docs: fixed title' > "+prTitlePath+"\necho '"+newBody+"' > "+prBodyPath+"\necho '"+tc.answer+"'")
+			r.fk.patchPRRefuse = 1
+			r.tick(t) // the fix round
+			if r.fk.patchPRRefuse != 0 {
+				t.Fatal("no PATCH failed")
+			}
+			if b := r.bead(t, 7); b.Retries != 1 || b.LastError == "" {
+				t.Fatalf("want one counted round and a visible reason: %+v", b)
+			}
+			r.fk.syncHeads(t, r.remote, "success")
+			r.a.cfg.Agents["fake"].Cmd = fake
+			os.Remove(log)
+			drive(t, r, pr, 5)
+			if !pr.Merged || pr.Title != "docs: fixed title" || !strings.Contains(pr.Body, newBody) {
+				t.Fatalf("merged=%v title=%q body=%q bead=%+v", pr.Merged, pr.Title, pr.Body, r.bead(t, 7))
+			}
+			if strings.Contains(tc.answer, "partial") == closingRE(7).MatchString(pr.Body) {
+				t.Errorf("wrong issue link: %q", pr.Body)
+			}
+			if prompts, _ := os.ReadFile(log); !strings.Contains(string(prompts), newBody) {
+				t.Error("the review did not see the new description")
+			}
+		})
+	}
+}
+
+// While the text cannot go on the PR, nothing merges it with the old one, not
+// even a ruling. A person who takes the park label off ends the wait.
+func TestPendingPRTextBlocksReviewAndMerge(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	b := r.bead(t, 7)
+	if err := r.a.store.SetPendingPRText(b.ID, pr.Number, "docs: new title", "New text.\n\nCloses #7"); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.patchPRErr = true
+	merge := &Decision{Decision: "MERGE", Rationale: "x", Agent: "judge", KeepOpen: true}
+	if err := r.a.gov.applyDecision(context.Background(), b, r.fk.issues[7], &pr.PRState, merge); err == nil || !strings.Contains(err.Error(), prTextMark) {
+		t.Fatalf("a MERGE with stale PR text was not refused: %v", err)
+	}
+	drive(t, r, pr, 3)
+	if b := r.bead(t, 7); pr.Merged || !strings.HasPrefix(b.LastError, prTextMark) || b.Retries != 0 {
+		t.Fatalf("not waiting: merged=%v %+v", pr.Merged, b)
+	}
+
+	t.Run("the ruling's keep_issue_open wins over the text", func(t *testing.T) {
+		r.fk.patchPRErr = false
+		carryOut(t, r, pr, merge)
+		if !pr.Merged || pr.Title != "docs: new title" || !strings.Contains(pr.Body, "New text.") || closingRE(7).MatchString(pr.Body) {
+			t.Fatalf("merged=%v title=%q body=%q", pr.Merged, pr.Title, pr.Body)
+		}
+	})
+	t.Run("a person ends the wait", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		pr := approvedPR(t, r)
+		b := r.bead(t, 7)
+		_ = r.a.store.SetPendingPRText(b.ID, pr.Number, "docs: new title", "")
+		b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, "stalled; last error: "+prTextMark+"403"
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		pr.Title = "docs: a person's title"
+		drive(t, r, pr, 3)
+		if !pr.Merged || pr.Title != "docs: a person's title" {
+			t.Fatalf("merged=%v title=%q", pr.Merged, pr.Title)
+		}
+	})
 }

@@ -162,6 +162,9 @@ type workerAnswer struct {
 	AlreadyDone bool `json:"already_done"`
 	// NotDone: a bundle's issues the change leaves out (bundle.go).
 	NotDone []int `json:"not_done"`
+	// the PR text a fix round wrote, ready to go on the PR; never from the
+	// answer itself (TakePRText)
+	prTitle, prBody string
 }
 
 type verdict struct {
@@ -1014,11 +1017,13 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				// the fix is metadata only: a new title or description, or
 				// the PR must stop closing an issue. Workers have no forge
 				// access; the control plane edits the PR.
-				if err := r.forge.UpdatePRText(ctx, runID, b.Repo, pr, prTitle, prBody); err != nil {
-					return err
-				}
 				for _, n := range wrong {
 					if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
+						return err
+					}
+				}
+				if metadataChanged {
+					if err := r.store.SetPendingPRText(b.ID, pr.Number, prTitle, prBody); err != nil {
 						return err
 					}
 				}
@@ -1033,6 +1038,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				// the description changed at the same head: review it again
 				b.Verdict, b.ReviewSHA, b.VerdictBody = "", "", ""
 				b.HeadSHA, b.Stage, b.LastError = pr.Head.SHA, StPROpen, ""
+				if err := r.applyPRText(ctx, runID, b, pr); err != nil {
+					prTextWaits(b, err)
+				}
 				return nil
 			}
 			if errors.Is(res.Err, errNoChange) && ans.Summary != "" {
@@ -1067,16 +1075,12 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			// nothing says the issue is done: the PR must not close it
 			ans.Summary, ans.Partial = "(the agent gave no summary)", true
 		}
-		if err := r.publish(ctx, b, issue, pr, fb, wt, a.Name, runID, ans); err != nil {
-			return err
-		}
-		if fb != nil && pr != nil && metadataFixable(fb.Why) && (prTitle != "" || prBody != "") {
-			if prBody != "" {
-				prBody = fixRoundBody(prBody, pr.Body, b, others, ans)
+		if fb != nil && pr != nil && metadataFixable(fb.Why) {
+			if ans.prTitle = prTitle; prBody != "" {
+				ans.prBody = fixRoundBody(prBody, pr.Body, b, others, ans)
 			}
-			return r.forge.UpdatePRText(ctx, runID, b.Repo, pr, prTitle, prBody)
 		}
-		return nil
+		return r.publish(ctx, b, issue, pr, fb, wt, a.Name, runID, ans)
 	}
 	if len(errs) == 0 && capacityBlocked {
 		return fmt.Errorf("%w: every worker agent is at max_parallel", errLimit)
@@ -1087,6 +1091,44 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 // metadataFixable: feedback a rewritten PR description can satisfy (not CI or conflicts).
 func metadataFixable(why string) bool {
 	return why == "review" || why == "decision" || why == "human"
+}
+
+// prTextMark starts last_error while the forge has not taken the title or body
+// a fix round wrote.
+const prTextMark = "the PR's new title or description is not on it yet: "
+
+// prTextWaits holds the item, without costing it a try, until the next
+// attempt to put a fix round's text on its PR.
+func prTextWaits(b *Bead, err error) {
+	log.Printf("%s: PR #%d text: %v", b.ID, b.PR, err)
+	b.LastError, b.BackoffUntil = prTextMark+err.Error(), time.Now().Add(time.Minute).Unix()
+}
+
+// applyPRText puts the title and body that a fix round wrote on the PR. They
+// stay in the store until the forge took them, so a failed call loses nothing.
+func (r *Roles) applyPRText(ctx context.Context, runID string, b *Bead, pr *PRState) error {
+	n, title, body, err := r.store.PendingPRText(b.ID)
+	if err != nil {
+		return err
+	}
+	if n == pr.Number {
+		if body != "" {
+			// a ruling may have kept the issue open since
+			body = preservePRIssueLink(body, pr.Body, b.Issue, false)
+		}
+		if err := r.forge.UpdatePRText(ctx, runID, b.Repo, pr, title, body); err != nil {
+			return err
+		}
+	}
+	if n != 0 {
+		if err := r.store.DropPendingPRText(b.ID); err != nil {
+			return err
+		}
+	}
+	if strings.HasPrefix(b.LastError, prTextMark) {
+		b.LastError = ""
+	}
+	return nil
 }
 
 func prRefsIssueOnly(body string, issue int) bool {
@@ -1309,6 +1351,12 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
+		if ans.prTitle != "" || ans.prBody != "" {
+			// kept first: nothing after the push may lose it
+			if err := r.store.SetPendingPRText(b.ID, pr.Number, ans.prTitle, ans.prBody); err != nil {
+				return err
+			}
+		}
 		for _, n := range open {
 			if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
 				return err
@@ -1330,6 +1378,9 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			b.HumanReviewID = f.Human.ID
 		}
 		b.HeadSHA, b.Stage, b.LastError = wt.Head(ctx), StPROpen, ""
+		if err := r.applyPRText(ctx, runID, b, pr); err != nil {
+			prTextWaits(b, err) // the round is pushed and counted; the text goes on before the next review
+		}
 		return nil
 	}
 	if err := wt.Push(ctx, b.Repo, branchFor(b.Issue), true); err != nil {
@@ -1551,6 +1602,9 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	touched, findings, quorum := gs.touched, gs.findings, gs.quorum(r.cfg.quorumN())
 	if len(findings) > 0 && !quorum {
+		if err := r.store.DropDraftRuling(b.ID); err != nil {
+			return err
+		}
 		b.ReviewSHA, b.Verdict, b.VerdictBody = pr.Head.SHA, "REQUEST_CHANGES", wfFindingsBody(findings)
 		log.Printf("%s: workflow safety check refuses PR #%d: %s", b.ID, pr.Number, strings.Join(findings, "; "))
 		return nil
@@ -1612,6 +1666,12 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			}
 			v.Verdict = sv.Verdict
 			body += "\n\n---\n" + strings.Replace(formatVerdict(*sv, sname), "hive-lite review", "hive-lite workflow security review", 1)
+		}
+		if v.Verdict != "APPROVE" {
+			// as a quorum's does: an earlier MERGE ruling on this draft ends
+			if err := r.store.DropDraftRuling(b.ID); err != nil {
+				return err
+			}
 		}
 		b.ReviewSHA, b.Verdict, b.VerdictBody = pr.Head.SHA, v.Verdict, body
 		if r.cfg.Governor.PostReviews == "all" || v.Verdict == "APPROVE" {

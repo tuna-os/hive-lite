@@ -221,6 +221,20 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			}
 		}
 	}
+	// A MERGE ruling on a draft ends once the PR is ready or closed, whoever
+	// did that and whatever stage the item is in: a draft made after it is a
+	// person's hold.
+	ruled, err := g.store.Beads("repo = ? AND id IN (SELECT bead_id FROM approvals WHERE agent IN (?, ?))", repo, draftRulingAgent, draftKeepOpenAgent)
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range ruled {
+		if pr := prs[b.Issue]; pr == nil || !pr.Draft {
+			if err := g.store.DropDraftRuling(b.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if g.cfg.mode() != "advisory" {
 		g.carryOnLeft(ctx, repo, prs, all)
 	}
@@ -537,6 +551,13 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
+		if strings.Contains(b.LastError, prTextMark) {
+			// the forge kept refusing the text, and the person has seen to
+			// it: the review judges the text the PR has now
+			if err := g.store.DropPendingPRText(b.ID); err != nil {
+				log.Printf("%s: drop the pending PR text: %v", b.ID, err)
+			}
+		}
 		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0, 0
 		b.MergedOpenRounds = 0 // a person said go on: a multi-part issue gets its phases again
 		g.store.ForgetConflicts(b.ID)
@@ -657,7 +678,20 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if b.Stage == StMergeReady && queued(b, pr.Head.SHA) {
 		return candidate{}, false // in the merge queue at this head: GitHub merges it
 	}
+	// what a fix round wrote for the PR comes before its next review or merge
+	if err := g.roles.applyPRText(ctx, "", b, pr); err != nil {
+		prTextWaits(b, err)
+		return candidate{}, false
+	}
 	fix := func(fb *Feedback) (candidate, bool) {
+		if metadataFixable(fb.Why) {
+			// changes were asked for after any MERGE ruling on this draft, and
+			// a round that edits only the PR's text keeps the ruled head
+			if err := g.store.DropDraftRuling(b.ID); err != nil {
+				log.Printf("%s: drop the draft ruling: %v", b.ID, err)
+				return candidate{}, false
+			}
+		}
 		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
 		directed := ""
 		if b.DirectionPending {
@@ -1209,6 +1243,13 @@ func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, wh
 // applyDecision carries out the decider's ruling. One comment records it on
 // the issue: the maintainer reads rulings, not status updates.
 func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PRState, d *Decision) error {
+	if d.Decision != "MERGE" {
+		// the decider's last word counts: an earlier MERGE that still waits
+		// for the draft to be marked ready ends here
+		if err := g.store.DropDraftRuling(b.ID); err != nil {
+			return err
+		}
+	}
 	if why := checkFollowUps(g.cfg, d); why != "" {
 		return errors.New("follow_ups refused: " + why)
 	}
@@ -1247,6 +1288,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 		if pr.Draft && !ownsPR(b, pr) {
 			return fmt.Errorf("MERGE refused: PR #%d is a draft that hive-lite does not own: its author marks it ready, so rule WAIT_UNTIL for that", pr.Number)
+		}
+		if err := g.roles.applyPRText(ctx, d.RunID, b, pr); err != nil {
+			return fmt.Errorf("MERGE refused: %s%w", prTextMark, err)
 		}
 	}
 	if closeNow {
@@ -2167,8 +2211,15 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				g.holdDraft(b, p, "its author marks it ready")
 				continue
 			}
-			if !p.Draft && strings.HasPrefix(b.LastError, draftHoldMark) {
-				b.LastError = "" // marked ready since
+			if !p.Draft {
+				// ready, maybe since the last poll: a ruling on the draft is spent
+				if err := g.store.DropDraftRuling(b.ID); err != nil {
+					log.Printf("%s: drop the draft ruling: %v", b.ID, err)
+					continue
+				}
+				if strings.HasPrefix(b.LastError, draftHoldMark) {
+					b.LastError = ""
+				}
 			}
 			if b.Verdict != "APPROVE" || b.ReviewSHA != p.Head.SHA {
 				continue
@@ -2304,14 +2355,12 @@ func ownsPR(b *Bead, p *PRState) bool {
 		!strings.HasPrefix(b.AuthorAgent, "contributor:")
 }
 
-// recordDraftRuling keeps a MERGE ruling on a draft until the PR is ready.
+// recordDraftRuling keeps a MERGE ruling on a draft until the PR is ready, or
+// until a later ruling or a request for changes. It replaces any earlier one.
 // It is not the decider's quorum approval (deciderAgent): a guarded PR still
 // needs that one.
 func (g *Governor) recordDraftRuling(b *Bead, p *PRState, keepOpen bool) error {
-	if !p.Draft {
-		return nil
-	}
-	if err := g.dropDraftRuling(b, p.Head.SHA); err != nil {
+	if err := g.store.DropDraftRuling(b.ID); err != nil || !p.Draft {
 		return err
 	}
 	agent := draftRulingAgent
@@ -2319,10 +2368,6 @@ func (g *Governor) recordDraftRuling(b *Bead, p *PRState, keepOpen bool) error {
 		agent = draftKeepOpenAgent
 	}
 	return g.store.AddApproval(b.ID, p.Head.SHA, agent, "")
-}
-
-func (g *Governor) dropDraftRuling(b *Bead, sha string) error {
-	return errors.Join(g.store.DropApproval(b.ID, sha, draftRulingAgent), g.store.DropApproval(b.ID, sha, draftKeepOpenAgent))
 }
 
 // readyRuledDraft prepares a draft the decider ruled MERGE on. The ruling is
@@ -2337,8 +2382,8 @@ func (g *Governor) readyRuledDraft(ctx context.Context, b *Bead, p *PRState, kee
 		b.LastError, b.BackoffUntil = draftHoldMark+err.Error(), time.Now().Add(mergeRetryWait).Unix()
 		return false
 	}
-	if err := g.dropDraftRuling(b, p.Head.SHA); err != nil {
-		log.Printf("%s: drop the draft ruling: %v", b.ID, err)
+	if err := g.store.DropDraftRuling(b.ID); err != nil {
+		log.Printf("%s: drop the draft ruling: %v", b.ID, err) // the next poll sees the PR ready and drops it
 	}
 	if strings.HasPrefix(b.LastError, draftHoldMark) {
 		b.LastError = ""

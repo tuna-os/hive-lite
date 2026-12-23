@@ -93,7 +93,9 @@ issue labelled [labels] actionable or [intake] actionable_label
 
 A draft PR on hive-lite's own branch merges once the decider rules MERGE on its head: hive-lite
 replaces a stale experiment title or "Do not merge" body with one built from the branch's commits
-and changed files, then marks it ready. Any other approved draft waits, and its `last_error` says why.
+and changed files, then marks it ready. A later ruling, a request for changes, or the PR being made
+ready or closed ends that ruling, so a draft made after it stays on hold. Any other approved draft
+waits, and its `last_error` says why.
 
 ## Modules
 
