@@ -32,6 +32,17 @@ Items labelled `needs_human` wait for you:
 - Merge the PR, if the item waits only for that. The decider then rules on what is left.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
 
+## Base branch
+
+Work starts from the default branch, and its PR targets it. For another branch, a maintainer says so in
+the issue or in a comment, in their own words and with the exact name: "This belongs on `release-2`".
+
+- Triage records the branch. A `DIRECT` ruling can also set it (`base_branch`), until a PR is open.
+- It must exist in the same repository. A fork's branch, a missing branch, or a name that only
+  someone else or an agent gives is refused, and the issue then needs a decision.
+- Red checks on `main` excuse nothing there. If the branch requires no checks, only a ruling merges.
+- GitHub does not close the issue on such a merge. hive-lite closes it, unless the PR did only part of it.
+
 ## Input files
 
 A ruling can give the worker files from CI runs and releases of managed repositories (`input_files`).
@@ -87,6 +98,7 @@ security_osv          = false
 | Merge gate | `merge_gate.go`, `quorum.go` |
 | Input files | `inputs.go` |
 | Owner steps | `owner_step.go` |
+| Base branch | `base_branch.go` |
 | GitHub | `forge.go`, `checks.go`, `github.go` |
 | Security scan | `security_scan.go`, `security_secrets.go`, `security_deps.go` |
 | Sandbox and proxy | `sandbox.go`, `proxy.go` |

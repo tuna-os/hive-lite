@@ -112,7 +112,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					continue
 				}
 			}
-			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
+			ci, err := g.forge.PRCI(ctx, repo, p)
 			if err != nil {
 				ci = CI{}
 			}
@@ -130,7 +130,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				headState = "success"
 			}
 			if headState == "failure" {
-				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
+				names := failedCheckNames(g.forge.notOnBase(ctx, repo, p.Base.Ref, ci.HeadFailures))
 				if g.proofRed(repo, ci) {
 					proof := g.cfg.proofGate(repo, ci.Checks).Check
 					if !slices.Contains(names, proof) {
@@ -177,6 +177,12 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				continue
 			}
 			if g.holdForOwner(ctx, b) {
+				_ = g.store.Save(b)
+				continue
+			}
+			// A quorum has its own ruling.
+			if ci.Ungated && !gs.quorum(n) && !ruledMerge(b, p.Head.SHA) && !queued(b, p.Head.SHA) {
+				g.park(ctx, b, nil, p, fmt.Sprintf(ungatedWhy, p.Number, p.Base.Ref))
 				_ = g.store.Save(b)
 				continue
 			}
@@ -337,6 +343,8 @@ func (g *Governor) handleRefusedCheckNames(ctx context.Context, b *Bead, p *PRSt
 	}
 	return false
 }
+
+const ungatedWhy = "PR #%d is approved, but its base branch `%s` requires no checks, so nothing says which CI must be green there: rule whether to merge it"
 
 const parkNoCI = "the reviewer approved, but the repo reports no CI on this PR"
 

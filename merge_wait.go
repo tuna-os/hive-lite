@@ -242,7 +242,7 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 		return stuck(notUpdated)
 	}
 
-	ci, err := g.forge.CIState(ctx, b.Repo, sha)
+	ci, err := g.forge.CIStateOn(ctx, b.Repo, pr.Base.Ref, sha)
 	if err != nil {
 		return wait(time.Minute)
 	}

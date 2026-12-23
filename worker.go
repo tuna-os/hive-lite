@@ -110,12 +110,12 @@ type Feedback struct {
 const errBaseMerged = "GitHub reports a conflict but the base is already merged in"
 
 func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback) error {
-	ref, err := r.forge.DefaultBranch(ctx, b.Repo)
-	if err != nil {
-		return err
-	}
+	var ref string
+	var err error
 	if fb != nil {
 		ref = pr.Head.Ref
+	} else if ref, err = r.forge.baseRef(ctx, b); err != nil {
+		return err
 	}
 	wt, err := r.git.Checkout(ctx, b.Repo, ref, strings.NewReplacer("/", "_", "#", "-").Replace(b.ID))
 	if err != nil {
@@ -459,7 +459,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if err := wt.Push(ctx, b.Repo, branchFor(b.Issue), true); err != nil {
 		return err
 	}
-	base, err := r.forge.DefaultBranch(ctx, b.Repo)
+	base, _, err := r.forge.BaseBranch(ctx, b)
 	if err != nil {
 		return err
 	}
@@ -574,6 +574,11 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	}
 	if fb == nil {
 		s.WriteString("\n## Objective\nResolve the issue.\n")
+		if base, recorded, err := r.forge.BaseBranch(ctx, b); err != nil {
+			return "", err
+		} else if recorded {
+			fmt.Fprintf(&s, "Your checkout is of `%s`, not the default branch: this issue's work belongs there, and hive-lite opens the PR against it.\n", base)
+		}
 		if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}

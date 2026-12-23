@@ -133,7 +133,7 @@ func (g *Governor) mayQueue(repo string, pr *PRState, ci CI) bool {
 // queueable reads the PR's checks for mayQueue. Unreadable checks prove nothing: a gate that the config or a label
 // asks for then counts as not passed. This holds in advisory mode too: GitHub's queue merges in any mode.
 func (g *Governor) queueable(ctx context.Context, b *Bead, pr *PRState) bool {
-	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+	ci, err := g.forge.PRCI(ctx, b.Repo, pr)
 	if err != nil {
 		ci = CI{}
 	}
@@ -210,7 +210,7 @@ func (p *E2EProof) silence(ci CI) string {
 
 func (g *Governor) proofNeeds(ctx context.Context, p *E2EProof, repo string, pr *PRState) string {
 	sha, prefix := short(pr.Head.SHA), strings.TrimSpace(p.Prefix)
-	ci, err := g.forge.CIState(ctx, repo, pr.Head.SHA)
+	ci, err := g.forge.PRCI(ctx, repo, pr)
 	if err == nil && p.passes(ci) {
 		reads := "a green E2E run and the proof line"
 		if p.configured() {
@@ -256,7 +256,7 @@ func (g *Governor) proofHolds(ctx context.Context, p *E2EProof, repo string, pr 
 		return found && len(others) == 0
 	case ci.State == "success" && ci.HeadState == "failure" && !g.cfg.requiredChecksOnly(repo):
 		others, found := p.split(ci.HeadFailures)
-		return found && (len(others) == 0 || len(g.forge.notOnBase(ctx, repo, others)) == 0)
+		return found && (len(others) == 0 || len(g.forge.notOnBase(ctx, repo, pr.Base.Ref, others)) == 0)
 	}
 	return false
 }
@@ -345,7 +345,7 @@ func (g *Governor) e2eProof(ctx context.Context, b *Bead, pr *PRState) proofStat
 		}
 		return proofRunning
 	}
-	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+	ci, err := g.forge.PRCI(ctx, b.Repo, pr)
 	if err != nil {
 		return failed("reading CI", err)
 	}

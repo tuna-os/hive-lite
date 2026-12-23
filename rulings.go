@@ -33,7 +33,7 @@ func evidenceRejected(err error) bool {
 		return true
 	}
 	m := err.Error()
-	return strings.Contains(m, directRefused) || strings.Contains(m, errInputs.Error()+": ") || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+	return strings.Contains(m, directRefused) || strings.Contains(m, errInputs.Error()+": ") || strings.Contains(m, errBase.Error()+": ") || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
 }
 
 func waitRejected(err error) bool {
@@ -109,7 +109,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return errors.New("MERGE without an open PR")
 		}
 		var err error
-		ci, err = g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+		ci, err = g.forge.PRCI(ctx, b.Repo, pr)
 		if err != nil {
 			return err
 		}
@@ -148,6 +148,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 	}
+	if d.Decision == "DIRECT" && d.BaseBranch != "" {
+		if err := g.forge.recordBase(ctx, b.Repo, b.ID, d.BaseBranch); err != nil {
+			return fmt.Errorf("%w: base branch: %w", errInfra, err)
+		}
+	}
 	if b.DecideWhy == triageDecision && d.Decision != "ESCALATE" {
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision)
 	}
@@ -179,6 +184,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	body := fmt.Sprintf("🐝 **hive-lite ruled, on the maintainer's behalf: %s.** %s", what, d.Rationale)
 	if ev := formatEvidence(d.Evidence); ev != "" {
 		body += "\n\n" + ev
+	}
+	if d.Decision == "DIRECT" && d.BaseBranch != "" {
+		body += "\n\n**Base branch:** `" + d.BaseBranch + "`"
 	}
 	if d.Decision == "DIRECT" {
 		body += "\n\n<details><summary>direction to the worker</summary>\n\n" + d.Direction + "\n</details>"
@@ -290,7 +298,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return nil
 		}
 		b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
-		b.VerdictBody = "✅ approved by hive-lite's decider on the maintainer's behalf: " + d.Rationale
+		b.VerdictBody = deciderApproved + d.Rationale
 		statusBody = body
 		unpark()
 		if pr.Draft && b.openSteps(declaredStep.holds) == "" {

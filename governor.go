@@ -526,6 +526,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			b.DirectionPending = false
 			g.park(ctx, b, c.issue, c.pr, "the worker did not start, because the files the ruling named are not usable: "+err.Error())
 			log.Printf("%s: back to the ruling step: %v", b.ID, err)
+		} else if errors.Is(err, errBase) && c.role == "worker" {
+			g.park(ctx, b, c.issue, c.pr, "the worker did not start: "+err.Error())
+			log.Printf("%s: back to the ruling step: %v", b.ID, err)
 		} else if errors.Is(err, errForgeDown) {
 			b.LastError, b.BackoffUntil = err.Error(), time.Now().Add(2*time.Minute).Unix()
 			if b.Stage == StClaimed {

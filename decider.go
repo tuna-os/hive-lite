@@ -37,6 +37,7 @@ type Decision struct {
 	Evidence     []Evidence `json:"evidence"`
 	Run          *RunSpec   `json:"run,omitempty"`
 	InputFiles   *InputSpec `json:"input_files,omitempty"`
+	BaseBranch   string     `json:"base_branch,omitempty"`
 	Agent        string     `json:"-"`
 	RunID        string     `json:"-"`
 	waitDeadline time.Time  `json:"-"`
@@ -54,6 +55,23 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			return nil, err
 		}
 	}
+	itemBase, recorded, err := r.forge.BaseBranch(ctx, b)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errInfra, err)
+	}
+	baseNote := ""
+	if recorded && pr == nil {
+		at, err := r.forge.baseRef(ctx, b)
+		switch {
+		case errors.Is(err, errBase): // a ruling can name another one
+			baseNote = err.Error() + ". Your checkout is of the default branch"
+		case err != nil:
+			return nil, fmt.Errorf("%w: %w", errInfra, err)
+		default:
+			ref = at
+			baseNote = fmt.Sprintf("This item's base branch is `%s`, not the default branch `%s`: your checkout is of it, and the worker's checkout and PR will be too. Judge what is done and what is left on it, not on the default branch", itemBase, base)
+		}
+	}
 	wt, err := r.git.Checkout(ctx, b.Repo, ref, strings.NewReplacer("/", "_", "#", "-").Replace(b.ID)+"-decide")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errInfra, err)
@@ -61,7 +79,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	defer wt.Remove()
 	in := deciderInput{Repo: b.Repo, Issue: issue, Facts: facts(r.cfg, wt.Dir), Why: b.DecideWhy, Retries: b.Retries,
 		Decisions: b.Decisions, RunsUsed: b.RunsUsed, RunsTotal: b.RunsTotal, Direction: b.Direction, LastError: b.LastError,
-		Base: base, PR: pr, VerdictBody: b.VerdictBody, ReviewSHA: b.ReviewSHA, Now: time.Now()}
+		Base: base, BaseNote: baseNote, PR: pr, VerdictBody: b.VerdictBody, ReviewSHA: b.ReviewSHA, Now: time.Now()}
 	if refuseDirect(b, pr) && !strings.Contains(in.Why, directedNoChangeWhy(pr.Head.SHA)) {
 		in.Why = directedNoChangeWhy(pr.Head.SHA) + "another DIRECT at this head is refused.\n\nSince then: " + in.Why
 	}
@@ -70,7 +88,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	if pr != nil {
 		in.Diff, in.Commits = wt.RangeDiff(ctx, pr.Base.Ref)
-		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil {
+		if ci, err := r.forge.PRCI(ctx, b.Repo, pr); err == nil {
 			in.CI = &ci
 			in.FailLogs = r.failLogs(ctx, b.Repo, ci.Failed)
 		}
@@ -107,6 +125,13 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 		if res.Err == nil {
 			if err := r.forge.checkInputs(ctx, &d); err != nil {
+				res.Err = err
+				infra = infra && errors.Is(err, errInfra)
+				prompt += rejectedNote(err.Error())
+			}
+		}
+		if res.Err == nil {
+			if err := r.forge.checkRuledBase(ctx, b.Repo, &d, pr); err != nil {
 				res.Err = err
 				infra = infra && errors.Is(err, errInfra)
 				prompt += rejectedNote(err.Error())

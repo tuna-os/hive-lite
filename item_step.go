@@ -52,6 +52,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		s.recheckParkedGate,
 		s.restartReleased,
 		s.restartReopened,
+		s.closeAfterBaseMerge,
 		s.continueAfterMerge,
 		s.restWhenIdle,
 		s.workWithoutPR,
@@ -301,7 +302,7 @@ func (s *itemStep) recheckParkedGate(ctx context.Context) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	if b.Stage == StNeedsHuman && b.Escalated && s.needsHuman && pr != nil && gateParked(b.LastError) && time.Now().Unix() >= b.BackoffUntil {
 		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
-		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" && !g.proofKeepsPark(b, pr, ci) &&
+		if ci, err := g.forge.PRCI(ctx, b.Repo, pr); err == nil && ci.State == "success" && !g.proofKeepsPark(b, pr, ci) &&
 			!(strings.HasPrefix(b.LastError, parkStuck+" ") && g.stuckHolds(b, pr.Head.SHA, ci)) {
 			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")

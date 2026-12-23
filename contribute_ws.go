@@ -382,7 +382,7 @@ func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 				labels = append(labels, l.Name)
 			}
 		}
-		base, _ := h.forge.DefaultBranch(ctx, b.Repo)
+		base, _, _ := h.forge.BaseBranch(ctx, b)
 		if tiers[c.Tier].comment {
 			until := now.Add(leaseIdle).UTC().Format(time.RFC3339)
 			_ = h.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf("<!-- hive:claim who=%s kind=contributor at=%s until=%s -->\nClaimed by `%s` (a contributor's agent) until %s.",
@@ -535,7 +535,7 @@ func (h *ContributeHub) verifyPR(b *Bead, c *Contributor, url string) (int, erro
 	if err := h.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d", b.Repo, n), nil, &p); err != nil {
 		return 0, err
 	}
-	base, _ := h.forge.DefaultBranch(ctx, b.Repo)
+	base, _, _ := h.forge.BaseBranch(ctx, b)
 	switch {
 	case p.State != "open":
 		return 0, errors.New("the PR is not open")

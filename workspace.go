@@ -413,6 +413,7 @@ func (w *Worktree) Diff(ctx context.Context) string {
 }
 
 func (w *Worktree) RangeDiff(ctx context.Context, base string) (diff, log string) {
+	base = "refs/heads/" + base // a tag may have the same name
 	diff, _ = w.g.run(ctx, w.Dir, "diff", base+"...HEAD")
 	log, _ = w.g.run(ctx, w.Dir, "log", "--format=%h %s", base+"..HEAD")
 	return diff, log

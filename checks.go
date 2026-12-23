@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"regexp"
@@ -9,22 +10,31 @@ import (
 
 type reqEntry struct {
 	names []string
+	other bool // the branch is not the default one
 	at    time.Time
 }
 
 const reqTTL = 10 * time.Minute
 
-func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, error) {
+// RequiredChecks names the checks that branch requires; "" is the default branch.
+func (f *Forge) RequiredChecks(ctx context.Context, repo, branch string) ([]string, error) {
+	e, err := f.requiredOn(ctx, repo, branch)
+	return e.names, err
+}
+
+func (f *Forge) requiredOn(ctx context.Context, repo, branch string) (reqEntry, error) {
+	key := repo + "\x00" + branch
 	f.reqMu.Lock()
-	if e, ok := f.req[repo]; ok && time.Since(e.at) < reqTTL {
+	if e, ok := f.req[key]; ok && time.Since(e.at) < reqTTL {
 		f.reqMu.Unlock()
-		return e.names, nil
+		return e, nil
 	}
 	f.reqMu.Unlock()
-	branch, err := f.DefaultBranch(ctx, repo)
+	def, err := f.DefaultBranch(ctx, repo)
 	if err != nil {
-		return nil, err
+		return reqEntry{}, err
 	}
+	branch = cmp.Or(branch, def)
 	seen := map[string]bool{}
 	var names []string
 	add := func(n string) {
@@ -42,7 +52,7 @@ func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, erro
 		} `json:"parameters"`
 	}
 	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/rules/branches/%s", repo, urlPathEscape(branch)), nil, &rules); err != nil && !isNotFound(err) {
-		return nil, err
+		return reqEntry{}, err
 	}
 	for _, r := range rules {
 		if r.Type == "required_status_checks" {
@@ -62,7 +72,7 @@ func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, erro
 		} `json:"protection"`
 	}
 	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/branches/%s", repo, urlPathEscape(branch)), nil, &br); err != nil && !isNotFound(err) {
-		return nil, err
+		return reqEntry{}, err
 	}
 	for _, c := range br.Protection.Required.Contexts {
 		add(c)
@@ -74,9 +84,10 @@ func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, erro
 	if f.req == nil {
 		f.req = map[string]reqEntry{}
 	}
-	f.req[repo] = reqEntry{names, time.Now()}
+	e := reqEntry{names, branch != def, time.Now()}
+	f.req[key] = e
 	f.reqMu.Unlock()
-	return names, nil
+	return e, nil
 }
 
 const maxCheckPages = 10
@@ -137,9 +148,20 @@ type CI struct {
 	HeadFailures []CheckRun
 	Idle         bool
 	Stuck        []CheckRun
+	Ungated      bool // the PR's base is not the default branch and requires no checks
 }
 
+// CIState is the CI of a commit as the default branch gates it.
 func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
+	return f.CIStateOn(ctx, repo, "", sha)
+}
+
+// PRCI is the CI of the PR's head as its base gates it.
+func (f *Forge) PRCI(ctx context.Context, repo string, pr *PRState) (CI, error) {
+	return f.CIStateOn(ctx, repo, pr.Base.Ref, pr.Head.SHA)
+}
+
+func (f *Forge) CIStateOn(ctx context.Context, repo, base, sha string) (CI, error) {
 	var runs struct {
 		CheckRuns []CheckRun
 	}
@@ -156,12 +178,14 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		return CI{}, err
 	}
 	ci := CI{State: "none"}
-	required, err := f.RequiredChecks(ctx, repo)
+	req, err := f.requiredOn(ctx, repo, base)
 	if err != nil {
 		// What reported is still known, and an E2E proof gate among it counts.
 		_, checks := allHeadCheckState(nil, runs.CheckRuns, st.Statuses)
 		return CI{State: "pending", HeadState: "pending", Checks: checks, HeadFailures: failedHeadChecks(checks)}, nil
 	}
+	required := req.names
+	ci.Ungated = req.other && len(required) == 0
 	headState, headChecks := allHeadCheckState(required, runs.CheckRuns, st.Statuses)
 	if len(required) > 0 {
 		ci := gateOnRequired(required, runs.CheckRuns, st.Statuses)
@@ -176,7 +200,7 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 					red = append(red, c)
 				}
 			}
-			if red = f.notOnBase(ctx, repo, red); len(red) > 0 {
+			if red = f.notOnBase(ctx, repo, base, red); len(red) > 0 {
 				ci.Failed = red
 				if ci.Idle {
 					ci.State = "failure"
@@ -210,7 +234,7 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		}
 	}
 	if len(ci.Failed) > 0 && (!pending || len(ci.Stuck) > 0) {
-		ci.Failed = f.notOnBase(ctx, repo, ci.Failed)
+		ci.Failed = f.notOnBase(ctx, repo, base, ci.Failed)
 	}
 	switch {
 	case len(ci.Failed) > 0 && !pending:
@@ -273,9 +297,11 @@ func failedHeadChecks(checks []CheckRun) []CheckRun {
 	return failed
 }
 
-func (f *Forge) notOnBase(ctx context.Context, repo string, failed []CheckRun) []CheckRun {
+// notOnBase leaves out the failures that the default branch has too. They excuse
+// nothing in a PR for another branch: ciFix takes those of its own base to a ruling.
+func (f *Forge) notOnBase(ctx context.Context, repo, prBase string, failed []CheckRun) []CheckRun {
 	base, err := f.DefaultBranch(ctx, repo)
-	if err != nil || base == "" {
+	if err != nil || base == "" || prBase != "" && prBase != base {
 		return failed
 	}
 	runs, err := f.CheckRuns(ctx, repo, base)

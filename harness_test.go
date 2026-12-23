@@ -102,6 +102,8 @@ type fakeGH struct {
 	onEdit                                     func()
 	bodyEdits                                  map[int][]time.Time
 	editsErr, editsLost                        bool
+	branches                                   []string            // nil: every branch exists
+	requiredOn                                 map[string][]string // the required checks of a branch, in place of required
 }
 
 func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
@@ -316,22 +318,31 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
-	case len(seg) == 3 && seg[0] == "rules" && seg[1] == "branches":
+	case len(seg) >= 3 && seg[0] == "rules" && seg[1] == "branches":
 		if f.rulesErr {
 			http.Error(w, `{"message":"boom"}`, 500)
 			return
 		}
 		rules := []map[string]any{}
-		if len(f.required) > 0 {
+		required := f.required
+		if on, ok := f.requiredOn[strings.Join(seg[2:], "/")]; ok {
+			required = on
+		}
+		if len(required) > 0 {
 			var cs []map[string]string
-			for _, c := range f.required {
+			for _, c := range required {
 				cs = append(cs, map[string]string{"context": c})
 			}
 			rules = append(rules, map[string]any{"type": "required_status_checks", "parameters": map[string]any{"required_status_checks": cs}})
 		}
 		out(rules)
-	case len(seg) == 2 && seg[0] == "branches" && r.Method == "GET":
-		out(map[string]any{"name": seg[1], "protected": false})
+	case len(seg) >= 2 && seg[0] == "branches" && r.Method == "GET":
+		name := strings.Join(seg[1:], "/")
+		if f.branches != nil && !slices.Contains(f.branches, name) {
+			http.Error(w, `{"message":"Branch not found"}`, 404)
+			return
+		}
+		out(map[string]any{"name": name, "protected": false})
 	case p == "/issues" && r.Method == "POST" && f.archived:
 		w.Header().Set("X-RateLimit-Remaining", "4000")
 		http.Error(w, `{"message":"Repository was archived so is read-only.","status":"403"}`, 403)
