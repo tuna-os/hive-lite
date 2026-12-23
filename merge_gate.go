@@ -108,7 +108,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					continue
 				}
 			}
-			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
+			ci, err := g.forge.CIState(ctx, repo, p.Base.Ref, p.Head.SHA)
 			if err != nil {
 				continue
 			}
@@ -117,7 +117,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				headState = "success"
 			}
 			if headState == "failure" {
-				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
+				names := failedCheckNames(g.forge.notOnBase(ctx, repo, p.Base.Ref, ci.HeadFailures))
 				if len(names) > 0 {
 					if g.inMergeQueue(ctx, b, p) {
 						_ = g.store.Save(b)

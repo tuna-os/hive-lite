@@ -42,6 +42,19 @@ Triage, the worker and the reviewers report a step only you can do as `owner_ste
 - `main` works without it: the PR merges, and the step gets its own issue.
 - An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
 
+## Another base branch
+
+An item's work starts from the default branch and its PR merges there. For a port or a fix to a release
+branch, triage or a decider `DIRECT` ruling sets `"base": "<branch>"` in its answer:
+
+- To ask for one, name the branch and the reason in the issue or a comment. The text alone does not set it.
+- Only a branch of the same repository is accepted, and not a `hive-lite/` work branch.
+- A ruling cannot change it while the item has an open PR on another branch.
+- That branch's required checks gate the merge. Guarded paths and reviews apply as usual.
+- It stays set for the item's later PRs, and such an item is never bundled. Naming the default branch resets it.
+- GitHub closes issues only for merges into the default branch, so hive-lite closes the issue after the merge,
+  unless the PR says `Refs`.
+
 ## Security scan
 
 Off by default. **Before you turn it on for a real repo, a person must review the disclosure path, and
@@ -71,6 +84,7 @@ security_osv          = false
 | Control loop | `governor.go`, `item_step.go` |
 | Agents | `triage.go`, `worker.go`, `reviewer.go`, `decider.go` |
 | Rulings and escalation | `rulings.go`, `escalation.go` |
+| Base branch of an item | `base_branch.go` |
 | Merge gate | `merge_gate.go`, `quorum.go` |
 | Owner steps | `owner_step.go` |
 | GitHub | `forge.go`, `checks.go`, `github.go` |

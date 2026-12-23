@@ -14,14 +14,16 @@ type reqEntry struct {
 
 const reqTTL = 10 * time.Minute
 
-func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, error) {
+// RequiredChecks lists the checks that the rules of base require; "" is the default branch.
+func (f *Forge) RequiredChecks(ctx context.Context, repo, base string) ([]string, error) {
+	key := repo + "@" + base
 	f.reqMu.Lock()
-	if e, ok := f.req[repo]; ok && time.Since(e.at) < reqTTL {
+	if e, ok := f.req[key]; ok && time.Since(e.at) < reqTTL {
 		f.reqMu.Unlock()
 		return e.names, nil
 	}
 	f.reqMu.Unlock()
-	branch, err := f.DefaultBranch(ctx, repo)
+	branch, err := f.orDefault(ctx, repo, base)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +76,7 @@ func (f *Forge) RequiredChecks(ctx context.Context, repo string) ([]string, erro
 	if f.req == nil {
 		f.req = map[string]reqEntry{}
 	}
-	f.req[repo] = reqEntry{names, time.Now()}
+	f.req[key] = reqEntry{names, time.Now()}
 	f.reqMu.Unlock()
 	return names, nil
 }
@@ -139,7 +141,8 @@ type CI struct {
 	Stuck        []CheckRun
 }
 
-func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
+// CIState reads the checks of sha as the rules of base gate them; "" is the default branch.
+func (f *Forge) CIState(ctx context.Context, repo, base, sha string) (CI, error) {
 	var runs struct {
 		CheckRuns []CheckRun
 	}
@@ -156,7 +159,7 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		return CI{}, err
 	}
 	ci := CI{State: "none"}
-	required, err := f.RequiredChecks(ctx, repo)
+	required, err := f.RequiredChecks(ctx, repo, base)
 	if err != nil {
 		return CI{State: "pending", HeadState: "pending"}, nil
 	}
@@ -174,7 +177,7 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 					red = append(red, c)
 				}
 			}
-			if red = f.notOnBase(ctx, repo, red); len(red) > 0 {
+			if red = f.notOnBase(ctx, repo, base, red); len(red) > 0 {
 				ci.Failed = red
 				if ci.Idle {
 					ci.State = "failure"
@@ -208,7 +211,7 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		}
 	}
 	if len(ci.Failed) > 0 && (!pending || len(ci.Stuck) > 0) {
-		ci.Failed = f.notOnBase(ctx, repo, ci.Failed)
+		ci.Failed = f.notOnBase(ctx, repo, base, ci.Failed)
 	}
 	switch {
 	case len(ci.Failed) > 0 && !pending:
@@ -271,8 +274,8 @@ func failedHeadChecks(checks []CheckRun) []CheckRun {
 	return failed
 }
 
-func (f *Forge) notOnBase(ctx context.Context, repo string, failed []CheckRun) []CheckRun {
-	base, err := f.DefaultBranch(ctx, repo)
+func (f *Forge) notOnBase(ctx context.Context, repo, base string, failed []CheckRun) []CheckRun {
+	base, err := f.orDefault(ctx, repo, base)
 	if err != nil || base == "" {
 		return failed
 	}

@@ -221,6 +221,9 @@ func relatedness(a, b *Issue) int {
 func (g *Governor) pickBundle(c candidate, peers []candidate) []candidate {
 	most := g.cfg.bundleCap(c.bead.Repo)
 	ok := func(p candidate) bool {
+		if base, err := g.store.Base(p.bead.ID); base != "" || err != nil {
+			return false
+		}
 		return p.role == "worker" && p.fb == nil && p.pr == nil && !p.covered && p.bead.Repo == c.bead.Repo &&
 			bundleable(g.cfg, p.bead, p.issue) && g.store.bundleState(p.bead.ID) != "split"
 	}

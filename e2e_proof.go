@@ -61,7 +61,7 @@ func (g *Governor) proofHolds(ctx context.Context, p *E2EProof, repo string, pr 
 		return found && len(others) == 0
 	case ci.State == "success" && ci.HeadState == "failure" && !g.cfg.requiredChecksOnly(repo):
 		others, found := split(ci.HeadFailures)
-		return found && (len(others) == 0 || len(g.forge.notOnBase(ctx, repo, others)) == 0)
+		return found && (len(others) == 0 || len(g.forge.notOnBase(ctx, repo, pr.Base.Ref, others)) == 0)
 	}
 	return false
 }
@@ -150,7 +150,7 @@ func (g *Governor) e2eProof(ctx context.Context, b *Bead, pr *PRState) proofStat
 		}
 		return proofRunning
 	}
-	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+	ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 	if err != nil {
 		return failed("reading CI", err)
 	}

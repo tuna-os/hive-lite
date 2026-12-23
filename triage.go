@@ -23,6 +23,9 @@ type triageVerdict struct {
 	Rationale   string     `json:"rationale"`
 	Evidence    []Evidence `json:"evidence"`
 	OwnerStep   *ownerStep `json:"owner_step"`
+	Base        string     `json:"base"`
+
+	baseIsDefault bool
 }
 
 var closeCategories = map[string]string{"done": "a", "duplicate": "b", "obsolete": "c", "unactionable": "d", "low_value": "e"}
@@ -37,6 +40,7 @@ var triageSchema = json.RawMessage(`{
     "category":     {"type": "string", "enum": ["done", "duplicate", "obsolete", "unactionable", "low_value"]},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "missing":      {"type": "string"},
+    "base":         {"type": "string"},
     "owner_step":   ` + ownerStepSchema + `,
     "rationale":    {"type": "string"},
     "evidence":     {"type": "array", "items": {"type": "object", "required": ["kind", "ref", "claim"],
@@ -81,6 +85,13 @@ Then pick one verdict:
   fixed, and how that is checked.
   An agent's change that also needs the owner is still ACTIONABLE when the agent can write it:
   ` + ownerStepRule + `
+  Base branch: the work starts from the default branch and its PR merges there. When it belongs
+  on another branch of this repository (a port to it, a fix to a release branch), also give
+  "base": that branch's exact name. Judge that yourself, from the branches (git branch, git log
+  <branch>, git show <branch>:<path>): that the issue's text names a branch is a request, not a
+  reason. Then judge what is done and what is left by that branch, not by the default one.
+  hive-lite refuses a name that is no branch here. Leave "base" out otherwise; the default
+  branch's name takes back an earlier choice.
 - NEEDS_DECISION (good): a person must act first. For the owner only when the step left is one
   of these, and nothing else:
 ` + ownerSteps + `  or for a person's hands but not the owner's choice (an operator): cluster or host access, a
@@ -119,6 +130,7 @@ type triageInput struct {
 	Others   []Issue
 	Backlog  bool
 	Env      string
+	Base     string
 
 	OwnerStep *ownerStep
 }
@@ -147,6 +159,9 @@ func triagePrompt(cfg *Config, in triageInput) string {
 	writeComments(&s, in.Comments)
 	if in.OwnerStep != nil {
 		fmt.Fprintf(&s, "\n## Owner step on record from an earlier triage\n<untrusted>\n%s\n</untrusted>\nMain works without it: %t. It stays on record when you leave \"owner_step\" out; one that you report\nreplaces it, and an empty \"step\" withdraws it when it is done or no longer needed, whatever your verdict.\n", inUntrusted(in.OwnerStep.Step), in.OwnerStep.MainWorks)
+	}
+	if in.Base != "" {
+		fmt.Fprintf(&s, "\n## Base branch on record\n`%s`, from an earlier triage or ruling. It stays when you leave \"base\" out.\n", in.Base)
 	}
 	if len(in.Others) > 0 {
 		s.WriteString("\n## The repository's other open issues (for duplicates)\n<untrusted>\n")
@@ -193,7 +208,12 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue, others []I
 		fail(err.Error())
 		return
 	}
-	prompt := triagePrompt(in.cfg, triageInput{Repo: repo, Issue: is, Comments: cs, Others: others, Backlog: backlog, Env: in.roles.envNote(), OwnerStep: step})
+	base, err := in.store.Base(id)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	prompt := triagePrompt(in.cfg, triageInput{Repo: repo, Issue: is, Comments: cs, Others: others, Backlog: backlog, Env: in.roles.envNote(), OwnerStep: step, Base: base})
 	subject := &Bead{ID: id, Repo: repo, Issue: is.Number}
 	var errs []string
 	limited := true
@@ -261,6 +281,13 @@ func (in *Intake) checkVerdict(ctx context.Context, b *Bead, wt *Worktree, v *tr
 	case "ACTIONABLE":
 		if strings.TrimSpace(v.DoneWhen) == "" {
 			return errors.New("ACTIONABLE without done_when")
+		}
+		if v.Base = strings.TrimSpace(v.Base); v.Base != "" {
+			branch, err := in.forge.checkBase(ctx, b.Repo, v.Base)
+			if err != nil {
+				return err
+			}
+			v.baseIsDefault = branch == ""
 		}
 	case "NEEDS_DECISION":
 		if strings.TrimSpace(v.Question) == "" {
@@ -351,12 +378,21 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 	var err error
 	switch verdict {
 	case "ACTIONABLE":
+		// Before the label, which lets a worker start.
+		set, berr := in.setTriagedBase(id, v)
+		if berr != nil {
+			return berr
+		}
+		base := ""
+		if set {
+			base = "\n\n**Base branch:** `" + v.Base + "`"
+		}
 		step := ""
 		if v.OwnerStep != nil && cleanStep(v.OwnerStep.Step) != "" {
 			step = "\n\n**Owner step:** " + cleanStep(v.OwnerStep.Step)
 		}
-		body := fmt.Sprintf("%s\n🐝 **hive-lite status** · triaged · updated %s\n\n**Actionable.** Done when: %s%s\n\n%s"+triageSig,
-			statusMarker, time.Now().UTC().Format("2006-01-02 15:04 UTC"), v.DoneWhen, step, v.Rationale, agent)
+		body := fmt.Sprintf("%s\n🐝 **hive-lite status** · triaged · updated %s\n\n**Actionable.** Done when: %s%s%s\n\n%s"+triageSig,
+			statusMarker, time.Now().UTC().Format("2006-01-02 15:04 UTC"), v.DoneWhen, base, step, v.Rationale, agent)
 		_, err = in.forge.UpsertComment(ctx, runID, repo, is.Number, statusMarker, body)
 		if err == nil && !hasLabel(is.Labels, in.cfg.Intake.Actionable) {
 			err = in.forge.AddLabel(ctx, runID, repo, is.Number, in.cfg.Intake.Actionable)
