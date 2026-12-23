@@ -274,8 +274,9 @@ def invalid_request(msg):
     mid = msg.get("id") if isinstance(msg, dict) else None
     id_ok = mid is None or (isinstance(mid, (str, int, float))
                             and not isinstance(mid, bool))
-    if (isinstance(msg, dict) and id_ok and isinstance(msg.get("method"), str)
-            and isinstance(msg.get("params"), (dict, list, type(None)))):
+    if (isinstance(msg, dict) and id_ok and msg.get("jsonrpc") == "2.0"
+            and isinstance(msg.get("method"), str)
+            and isinstance(msg.get("params", {}), (dict, list))):
         return None
     return {"jsonrpc": "2.0", "id": mid if id_ok else None,
             "error": {"code": -32600, "message": "invalid request"}}
@@ -308,6 +309,17 @@ def handle(msg, manager=MANAGER):
                     "content": [{"type": "text", "text": str(e)}]}}
     return {"jsonrpc": "2.0", "id": mid,
             "error": {"code": -32601, "message": "method not found"}}
+
+
+def handle_text(text):
+    """handle() for one undecoded message; text that is not JSON gets the
+    JSON-RPC parse error, so it cannot stop the server."""
+    try:
+        msg = json.loads(text)
+    except ValueError:
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32700, "message": "parse error"}}
+    return handle(msg)
 
 
 MAX_BODY = 1 << 20
@@ -345,7 +357,7 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > MAX_BODY:
             self.send_response(413); self.end_headers(); return
         body = self.rfile.read(n)
-        resp = handle(json.loads(body or b"{}"))
+        resp = handle_text(body)
         data = json.dumps(resp).encode() if resp else b""
         self.send_response(200 if resp else 202)
         self.send_header("Content-Type", "application/json")
@@ -363,6 +375,6 @@ if __name__ == "__main__":
                     int(os.environ.get("PORT", "8793"))), Handler).serve_forever()
     for line in sys.stdin:
         if line.strip():
-            resp = handle(json.loads(line))
+            resp = handle_text(line)
             if resp:
                 print(json.dumps(resp), flush=True)

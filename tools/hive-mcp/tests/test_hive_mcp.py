@@ -45,7 +45,7 @@ class TestHiveMcp(unittest.TestCase):
         return r["result"]
 
     def test_tools_list(self):
-        r = hive_mcp.handle({"id": 1, "method": "tools/list"}, manager=self.m)
+        r = hive_mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, manager=self.m)
         names = [t["name"] for t in r["result"]["tools"]]
         self.assertEqual(names, ["hive_enroll", "hive_whoami", "hive_list_tasks", "hive_claim",
                                  "hive_progress", "hive_complete",
@@ -109,24 +109,45 @@ class Notifications(unittest.TestCase):
                 ({"jsonrpc": "2.0", "id": "a", "method": "ping", "params": 1}, "a"),
                 ({"jsonrpc": "2.0", "id": {"a": 1}, "method": "ping"}, None),
                 ({"jsonrpc": "2.0", "id": True, "method": "ping"}, None),
+                ({"jsonrpc": "2.0", "method": "ping", "params": None}, None),
+                ({"jsonrpc": "2.0", "id": 7, "method": "ping", "params": None}, 7),
+                ({"method": "ping"}, None),
+                ({"id": 7, "method": "ping"}, 7),
+                ({"jsonrpc": "1.0", "id": 7, "method": "ping"}, 7),
+                ({"jsonrpc": 2.0, "id": 7, "method": "ping"}, 7),
+                ({"jsonrpc": None, "method": "ping"}, None),
                 ([], None), (1, None), ("ping", None), (None, None)):
             with self.subTest(msg=msg):
                 r = hive_mcp.handle(msg)
                 self.assertIsNotNone(r)
                 self.assertEqual((r["id"], r["error"]["code"]), (mid, -32600))
 
+    def test_invalid_request_does_not_run_the_tool(self):
+        m = hive_mcp.Manager(session_factory=FakeSession)
+        r = hive_mcp.handle({"id": 1, "method": "tools/call", "params": {
+            "name": "hive_claim", "arguments": {"spoke": "reef"}}}, manager=m)
+        self.assertEqual(r["error"]["code"], -32600)
+        self.assertEqual(m.sessions, {})
+
+    def test_params_may_be_an_object_an_array_or_absent(self):
+        for extra in ({}, {"params": {}}, {"params": []}):
+            with self.subTest(extra=extra):
+                msg = {"jsonrpc": "2.0", "method": "ping", **extra}
+                self.assertIsNone(hive_mcp.handle(msg))
+                self.assertEqual(hive_mcp.handle({**msg, "id": 7})["result"], {})
+
     def test_empty_method_is_still_a_notification(self):
         self.assertIsNone(hive_mcp.handle({"jsonrpc": "2.0", "method": ""}))
 
     def test_stdio(self):
         script = os.path.join(os.path.dirname(__file__), "..", "hive_mcp.py")
-        lines = "".join(json.dumps(m) + "\n" for m in (
+        lines = "{not json\n" + "".join(json.dumps(m) + "\n" for m in (
             self.CANCELLED, {"jsonrpc": "2.0", "method": 123}, self.UNKNOWN))
         out = subprocess.run([sys.executable, script], input=lines, text=True,
                              capture_output=True, timeout=30, check=True).stdout
         replies = [json.loads(line) for line in out.splitlines()]
         self.assertEqual([(r["id"], r["error"]["code"]) for r in replies],
-                         [(None, -32600), (7, -32601)])
+                         [(None, -32700), (None, -32600), (7, -32601)])
 
     def test_http(self):
         class Handler(hive_mcp.Handler):
@@ -135,11 +156,20 @@ class Notifications(unittest.TestCase):
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{srv.server_port}/", data=json.dumps(self.CANCELLED).encode(),
-            headers={"Authorization": "Bearer s3cret"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            self.assertEqual((resp.status, resp.read()), (202, b""))
+
+        def post(body):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_port}/", data=body,
+                headers={"Authorization": "Bearer s3cret"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, resp.read()
+
+        self.assertEqual(post(json.dumps(self.CANCELLED).encode()), (202, b""))
+        for body in (b"{not json", b'"\xff"'):
+            with self.subTest(body=body):
+                status, data = post(body)
+                r = json.loads(data)
+                self.assertEqual((status, r["id"], r["error"]["code"]), (200, None, -32700))
 
 
 class Spokes(unittest.TestCase):
@@ -252,7 +282,7 @@ class Enroll(unittest.TestCase):
         self.m.enroll("fake", "alice", invite="good", overwrite=True)
 
     def test_hub_error(self):
-        r = hive_mcp.handle({"id": 1, "method": "tools/call", "params": {
+        r = hive_mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": "hive_enroll", "arguments": {
                 "spoke": "fake", "github_username": "a", "invite": "bad"}}},
             manager=self.m)["result"]
@@ -263,7 +293,7 @@ class Enroll(unittest.TestCase):
 
     def test_not_enrolled_then_e2e(self):
         def call(name, args):
-            return hive_mcp.handle({"id": 1, "method": "tools/call", "params": {
+            return hive_mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
                 "name": name, "arguments": args}}, manager=self.m)["result"]
         r = call("hive_claim", {"spoke": "fake"})
         self.assertTrue(r["isError"])
