@@ -90,7 +90,7 @@ issue labelled [labels] actionable or [intake] actionable_label
   → forge CI runs
   → independent reviewer runs on the head  (verdict in SQLite)
   → CI red / REQUEST_CHANGES → worker fix round          → 040 (stuck → decider → 045 needs-human)
-  → REQUEST_CHANGES that only `needs` a re-run         → one re-run per head (once its workflow run is over), then a new review; a proof, PR metadata (its author first, on a contributor's PR) or a dispatched run → decider; an edited PR text, or the park label taken off → a new review
+  → REQUEST_CHANGES that only `needs` a re-run         → one re-run per head (once its workflow run is over), then a new review; another PR title or description → a fix round whose answer hive-lite puts on its own PR (a contributor edits theirs), then a new review; a proof or a dispatched run → decider; an edited PR text, or the park label taken off → a new review
   → CI green + APPROVE + not draft + no hold             → 050
   → merge gate: one merge per repo per tick              → 060
 ```
@@ -430,7 +430,10 @@ after `max_decisions` rulings (default 3; a guarded PR gets one more for each he
 removing `needs-human` then resets the count.
 
 The decider's prompt states what the worker cannot do: it has no forge access
-(no PR text, labels, CI reruns or merges) and must not touch workflows. When
+(no labels, CI reruns or merges) and must not touch workflows. When the title
+or description of hive-lite's own PR must change, the worker writes the text
+in its answer (`"edit_pr": true`) and hive-lite edits the PR, with its own
+link lines and footer; the PR is then reviewed again. When
 the open PR is only part of the issue, the decider sets `keep_issue_open` and
 hive-lite itself rewrites the PR's `Closes #N` to `Refs #N`. A session that is
 cancelled, killed by the idle watchdog or lost to a backend error is an

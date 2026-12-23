@@ -90,17 +90,20 @@ const noPushHelps = "the review found no defect in the code and blocks on someth
 // supplyNeeds acts on a review's non-code blocker without a worker. Checks to
 // re-run get one re-run per head, and when they pass the head is reviewed
 // again, as it is when the PR's text changed. A contributor is asked to edit
-// their own PR; everything else is the decider's. review reports that the
-// caller must have the head reviewed again now.
-func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRState, n *reviewNeeds) (c candidate, ok, review bool) {
+// their own PR; for hive-lite's own PR a fix round (fix) writes the new text
+// and the control plane edits the PR (editPR). Everything else is the
+// decider's. review reports that the caller must have the head reviewed again
+// now.
+func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRState, n *reviewNeeds, fix func(*Feedback) (candidate, bool)) (c candidate, ok, review bool) {
 	b.Stage = StPROpen
 	if n.edited(pr) {
 		dropBlocker(b, pr)
 		return candidate{}, false, true
 	}
+	options := "A worker cannot clear this, so rule RUN, MERGE or ESCALATE unless files must change after all."
 	decide := func(what string) (candidate, bool, bool) {
-		c, ok := g.park(ctx, b, is, pr, fmt.Sprintf("%s: %s. A worker cannot clear this, so rule RUN, MERGE or ESCALATE unless files must change after all.\n\nLast review:\n%s",
-			noPushHelps, what, trunc(b.VerdictBody, 3000)))
+		c, ok := g.park(ctx, b, is, pr, fmt.Sprintf("%s: %s. %s\n\nLast review:\n%s",
+			noPushHelps, what, options, trunc(b.VerdictBody, 3000)))
 		return c, ok, false
 	}
 	switch n.Kind {
@@ -110,7 +113,19 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 		if g.contrib != nil && b.Retries < g.cfg.Governor.MaxRetries && g.contrib.fix(ctx, b, pr, &Feedback{Why: "metadata", Verdict: b.VerdictBody}) {
 			return candidate{}, false, false
 		}
-		return decide("the PR's title or description")
+		what := "the PR's title or description"
+		if !g.roles.ownPR(b, pr) || g.cfg.mode() == "advisory" {
+			return decide(what)
+		}
+		options = "A worker can write a new title and description, which hive-lite puts on the PR: DIRECT that with what they must say, or rule RUN, MERGE or ESCALATE."
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) {
+			return decide(what + ", which the fix round did not supply (" + trunc(b.LastError, 1800) + ")")
+		}
+		if b.Retries >= g.cfg.Governor.MaxRetries {
+			return decide(fmt.Sprintf("%s, after %d fix rounds", what, b.Retries))
+		}
+		c, ok := fix(&Feedback{Why: "metadata", Verdict: b.VerdictBody})
+		return c, ok, false
 	}
 	asked := strings.Join(n.Checks, ", ")
 	if len(n.Checks) == 0 {

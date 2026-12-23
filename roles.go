@@ -33,6 +33,7 @@ var workerSchema = json.RawMessage(`{
     "summary": {"type": "string"},
     "title":   {"type": "string"},
     "partial": {"type": "boolean"},
+    "edit_pr": {"type": "boolean"},
     "already_done": {"type": "boolean"}
   }
 }`)
@@ -168,6 +169,8 @@ type workerAnswer struct {
 	Summary string `json:"summary"`
 	Title   string `json:"title"`
 	Partial bool   `json:"partial"` // the PR does part of the issue: it must not close it
+	// EditPR: on a fix round, Title and Summary replace the PR's (editPR).
+	EditPR bool `json:"edit_pr"`
 	// AlreadyDone: the checkout (the PR head or the default branch) already
 	// satisfies the task, so there is nothing to change. A claim, never proof:
 	// the decider verifies it.
@@ -241,7 +244,8 @@ Rules:
 - When you make no edit for any other reason, the summary is not a PR description: say why you made no change and what blocks it. Do not describe the existing PR.
 - When your change does only part of the issue (one slice of a list, a first step), set "partial": true. The PR then refers to the issue without closing it, and hive-lite takes the next part after it merges.
 - Your final message must be only this JSON object:
-  {"summary": "<markdown: what changed and why — this becomes the PR description>", "title": "<conventional-commit style PR title>", "partial": false, "already_done": false}
+  {"summary": "<markdown: what changed and why — this becomes the description of a new PR>", "title": "<conventional-commit style PR title>", "partial": false, "edit_pr": false, "already_done": false}
+  On a fix round of an open PR the summary becomes a commit message, and the PR keeps its title and description unless the feedback below says how to replace them ("edit_pr").
 `
 
 // runLimits tells a worker what stops its run: the run timeout, and the idle
@@ -339,6 +343,9 @@ What the control plane and the worker can and cannot do (rule within this):
   hive-lite commits and pushes for it. The worker has NO forge access: it cannot edit a PR
   title or description, comment, label, rerun or cancel CI, open issues or PRs, merge, or run
   gh. It must not touch .github/workflows/. Never direct it to do any of these.
+- When the title or description of hive-lite's own open PR must change, DIRECT the worker to write
+  the new text and say what it must state: hive-lite puts the text from its answer on the PR, with
+  or without a change to files, and has the PR reviewed again.
 - hive-lite writes the PR description itself and starts it with "Closes #<issue>". If the open
   PR is only part of the issue and the issue must stay open after the merge, set
   "keep_issue_open": true (with MERGE or DIRECT): hive-lite then rewrites the description's
@@ -510,7 +517,7 @@ Your final message must be only this JSON object:
 
 // Feedback is why a worker is re-run on an open PR.
 type Feedback struct {
-	Why     string // ci | review | human | decision | conflict | metadata (a contributor's PR only)
+	Why     string // ci | review | human | decision | conflict | metadata (only the PR's title or description)
 	Checks  []CheckRun
 	Verdict string
 	Human   *Review
@@ -1055,10 +1062,17 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 					}
 				}
 			}
-			if errors.Is(res.Err, errNoChange) && fb != nil && metadataFixable(fb.Why) && len(wrong) > 0 {
-				// the fix is metadata only: the PR must stop closing the
-				// issue. Workers have no forge access; the control plane
-				// rewrites the description.
+			edit := r.editsPR(b, pr, fb, ans)
+			if errors.Is(res.Err, errNoChange) && fb != nil && metadataFixable(fb.Why) && (edit || len(wrong) > 0) {
+				// the fix is metadata only: another title or description, or
+				// the PR must stop closing the issue. Workers have no forge
+				// access; the control plane edits the PR.
+				if edit {
+					if err := r.editPR(ctx, runID, b, pr, others, a.Name, ans); err != nil {
+						return err
+					}
+					wrong = nil // the new description has its own link lines
+				}
 				for _, n := range wrong {
 					if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
 						return err
@@ -1073,7 +1087,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 					b.HumanReviewID = fb.Human.ID
 				}
 				// the description changed at the same head: review it again
-				b.Verdict, b.ReviewSHA, b.VerdictBody = "", "", ""
+				b.Verdict, b.ReviewSHA, b.VerdictBody, b.ReviewNeeds = "", "", "", ""
 				b.Stage, b.LastError = StPROpen, ""
 				return nil
 			}
@@ -1082,7 +1096,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				res.Err = fmt.Errorf("%w; the agent said: %s", res.Err, trunc(ans.Summary, 1500))
 				if ans.AlreadyDone {
 					res.Err = fmt.Errorf("%w; %s", res.Err, alreadyDoneMark)
-				} else if malformedNoChangeSummary(ans.Summary) {
+				} else if (fb == nil || fb.Why != "metadata") && malformedNoChangeSummary(ans.Summary) {
 					res.Err = fmt.Errorf("%w; %w", res.Err, errMalformedNoChange)
 				}
 			}
@@ -1119,7 +1133,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 
 // metadataFixable: feedback a rewritten PR description can satisfy (not CI or conflicts).
 func metadataFixable(why string) bool {
-	return why == "review" || why == "decision" || why == "human"
+	return why == "review" || why == "decision" || why == "human" || why == "metadata"
 }
 
 // errMalformedNoChange: a clean tree with a summary that describes a change
@@ -1231,6 +1245,12 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
+		if r.editsPR(b, pr, fb, ans) {
+			if err := r.editPR(ctx, runID, b, pr, others, agent, ans); err != nil {
+				return err
+			}
+			open = nil // the new description has its own link lines
+		}
 		for _, n := range open {
 			if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
 				return err
@@ -1261,21 +1281,8 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if err != nil {
 		return err
 	}
-	var links []string
-	for _, n := range nums {
-		if n != b.Issue && slices.Contains(ans.NotDone, n) {
-			continue // nothing of it is in this PR
-		}
-		if slices.Contains(open, n) {
-			links = append(links, fmt.Sprintf("Refs #%d (part of it: the issue stays open for the rest)", n))
-		} else {
-			links = append(links, fmt.Sprintf("Closes #%d", n))
-		}
-	}
-	link := strings.Join(links, "\n")
-	ans.Summary = keep(ans.Summary, open) // the summary must not close them either
-	body := fmt.Sprintf("%s\n\n%s\n\n---\n🐝 hive-lite · worker `%s` · an independent reviewer runs next; CI and %s gate the merge.",
-		link, ans.Summary, agent, map[string]string{"pr-hold": "a human (remove `" + r.cfg.Labels.Hold + "`)", "auto-merge": "the reviewer's approval"}[r.cfg.mode()])
+	// the summary must not close the open ones either
+	body := r.prBody(b, others, open, ans.NotDone, keep(ans.Summary, open), agent)
 	p, err := r.forge.OpenPR(ctx, runID, b.Repo, branchFor(b.Issue), base, trunc(subject, 100), body)
 	if err != nil {
 		return err
@@ -1361,7 +1368,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	s.WriteString(r.runLimits())
 	s.WriteString(r.envNote())
 	if b.MalformedNoChange == 1 {
-		s.WriteString("\n## Required correction\nYour previous response was a malformed no-change report: it read like a PR description rather than why you made no edit. This is the one bounded retry. Make the requested edit and report what changed, or, if the work is already done, set \"already_done\": true with the evidence in the summary; if it is blocked or cannot be done, say what blocks it. Do not return another PR description without changing the workspace.\n")
+		s.WriteString("\n## Required correction\nYour previous response was a malformed no-change report: it read like a PR description rather than why you made no edit. This is the one bounded retry. Make the requested edit and report what changed, or, if the work is already done, set \"already_done\": true with the evidence in the summary; if it is blocked or cannot be done, say what blocks it. Do not return another PR description without changing the workspace, unless the feedback on an open PR asks for one and you set \"edit_pr\": true.\n")
 	}
 	if f := facts(r.cfg, dir); f != "" {
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
@@ -1435,6 +1442,21 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			}
 		}
 		s.WriteString("</untrusted>\n")
+	case "metadata":
+		fmt.Fprintf(&s, "\n### The review asks for another PR title or description\nThe reviewer found no defect in the code:\n<untrusted>\n%s\n</untrusted>\n", fb.Verdict)
+	}
+	if metadataFixable(fb.Why) && r.ownPR(b, pr) {
+		fmt.Fprintf(&s, "\n### The PR's present title and description\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", pr.Title, trunc(pr.Body, 12000))
+		if fb.Why == "metadata" {
+			s.WriteString("\nWrite the title and description the review asks for. Check what they say against the code, and leave the files as they are. Your \"title\" and \"summary\" replace the PR's title and description")
+		} else {
+			s.WriteString("\nWhen the feedback asks for another PR title or description, set \"edit_pr\": true in your final message, with or without a change to files. Your \"title\" and \"summary\" then replace the PR's title and description")
+		}
+		s.WriteString(", so give the whole text that a reader of the PR needs, not a report of this round. Leave out the \"Closes\" or \"Refs\" lines at the top and the footer: hive-lite writes those. Set \"partial\" as for a new PR.")
+		if fb.Why == "metadata" {
+			s.WriteString(" If you cannot write them, leave \"title\" empty and say in the summary what blocks it.")
+		}
+		s.WriteString("\n")
 	}
 	return s.String(), nil
 }
