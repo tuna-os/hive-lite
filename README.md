@@ -573,10 +573,15 @@ environment a workflow now reads. The worker, the reviewers and the workflow sec
 as data: `"owner_step": {"step": "...", "main_works_without": true | false}` (`owner_step.go`).
 - **The default branch does not work without it** (or the answer does not say): the PR is finished and
   reviewed, and then waits. The owner is asked once, with the PR ready. His comment goes to the decider,
-  whose MERGE then merges it. An agent's comment and a label taken off do not count as his answer, and a
-  decider's MERGE before his answer asks him first. Without a decider, his next comment merges the PR.
+  whose MERGE then merges it. Only a comment by `governor.maintainer` answers: not an agent's, not another
+  person's with write access (unless no maintainer is configured), and not a label taken off. A decider's
+  MERGE before his answer asks him first. Without a decider, his next comment merges the PR.
 - **It works without it:** the PR merges as usual, and hive-lite files the step once, as an issue of its
   own with the needs-human label. A step still open when a person merges the PR is filed too.
+
+A later answer without the field keeps the step. One with an empty `"step"` withdraws what the same reporter
+said before, on the same head too, and what its role said for earlier heads; reviewers of one head cannot
+withdraw each other's.
 
 ## Workflow edits and their safety check
 

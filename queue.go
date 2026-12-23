@@ -211,7 +211,8 @@ func (g *Governor) queue(ctx context.Context, b *Bead, who string, on bool) stri
 
 // maintainerAnswer is the newest comment a person with write access made
 // on the issue after it was queued, or nil. It reads the comments only
-// when the issue changed since the last look.
+// when the issue changed since the last look. While the PR waits for the
+// owner's step, only the owner's own comment counts (owner_step.go).
 func (g *Governor) maintainerAnswer(ctx context.Context, b *Bead, is *Issue) *Comment {
 	queued := time.Now().Add(-g.store.InStageFor(b.ID))
 	up, err := time.Parse(time.RFC3339, is.UpdatedAt)
@@ -230,8 +231,12 @@ func (g *Governor) maintainerAnswer(ctx context.Context, b *Bead, is *Issue) *Co
 	if err != nil {
 		return nil
 	}
+	ownerOnly := g.waitsForOwner(b, is)
 	for i := len(cs) - 1; i >= 0; i-- {
 		c := cs[i]
+		if ownerOnly && !g.answersStep(c.User.Login) {
+			continue
+		}
 		if c.CreatedAt.After(queued) && writer(c.AuthorAssociation) && !strings.HasSuffix(c.User.Login, "[bot]") && !agentSigRE.MatchString(c.Body) {
 			return &c
 		}

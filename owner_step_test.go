@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,6 +131,9 @@ func TestOwnerStepThatMainNeedsHoldsTheMerge(t *testing.T) {
 			// agents and strangers do not answer for him
 			r.says(t, "hive[bot]", "CONTRIBUTOR", "Done.")
 			r.says(t, "drive-by", "NONE", "Done.")
+			// nor does anyone else with write access: the step is only his to do
+			r.says(t, "colleague", "COLLABORATOR", "Done.")
+			r.says(t, "colleague", "MEMBER", "Done, merge it.")
 			r.settle(t)
 			if pr.Merged || strings.Count(comments(r, 7), "@boss") != 1 {
 				t.Fatalf("someone else's comment counted, or he was asked again:\n%s", comments(r, 7))
@@ -236,15 +240,16 @@ func TestOwnerStepNeedsAGo(t *testing.T) {
 	t.Run("without a decider his comment is the go", func(t *testing.T) {
 		r := signRig(t, breaksMain, "")
 		r.settle(t)
+		pr := r.fk.onlyPR() // its merge leaves #7 open here, so a second PR may follow
 		r.a.cfg.Roles.Decider = nil
 		r.settle(t)
-		if r.fk.onlyPR().Merged {
+		if pr.Merged {
 			t.Fatal("merged before his answer")
 		}
 		r.a.cfg.Roles.Decider = []string{} // still off
 		r.says(t, "boss", "OWNER", "Done.")
 		r.settle(t)
-		if !r.fk.onlyPR().Merged {
+		if !pr.Merged {
 			t.Fatalf("stuck after his answer: %+v", r.bead(t, 7))
 		}
 	})
@@ -286,34 +291,152 @@ func TestOwnerStepFiledOnceWhoeverMerges(t *testing.T) {
 	}
 }
 
+// A colleague may answer an operator's escalation of a PR that also waits for
+// the owner's step. That answer goes to the decider, and never releases the step.
+func TestOwnerStepOutlivesAnotherPersonsAnswer(t *testing.T) {
+	for name, park := range map[string]func(r *rig){
+		"the decider asks an operator": func(r *rig) {
+			r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = strings.Replace(escalateMore, `"who":"owner"`, `"who":"operator"`, 1)
+		},
+		"the decider never ruled on the owner's answer": func(r *rig) {
+			r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = `{"decision":"NONSENSE"}`
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := signRig(t, breaksMain, "")
+			r.settle(t)
+			pr := r.fk.onlyPR()
+			park(r)
+			r.says(t, "Boss", "OWNER", "Which key do you mean?") // GitHub logins ignore case
+			for i := 0; i < 3 && !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator); i++ {
+				r.settle(t)
+			}
+			if b := r.bead(t, 7); !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) {
+				t.Fatalf("not with an operator: %+v", b)
+			}
+			r.a.cfg.Agents["fake"].Env["DECISION_JSON"] = mergeRuling
+			r.says(t, "colleague", "COLLABORATOR", "Done.")
+			r.settle(t)
+			if b := r.bead(t, 7); pr.Merged || !b.Escalated || !hasLabel(r.fk.issues[7].Labels, "needs-human") {
+				t.Fatalf("a colleague's answer released the owner's step: %+v", b)
+			}
+			r.says(t, "boss", "OWNER", "Done.")
+			r.settle(t)
+			if !pr.Merged {
+				t.Fatalf("not merged after the owner's answer: %+v", r.bead(t, 7))
+			}
+		})
+	}
+}
+
+// With no maintainer configured, nothing tells the owner from the others with
+// write access, so any of them answers.
+func TestOwnerStepWithoutAConfiguredOwner(t *testing.T) {
+	r := signRig(t, breaksMain, "")
+	r.a.cfg.Governor.Maintainer = ""
+	r.settle(t)
+	pr := r.fk.onlyPR()
+	r.says(t, "drive-by", "NONE", "Done.")
+	r.settle(t)
+	if pr.Merged {
+		t.Fatal("a stranger released the PR")
+	}
+	r.says(t, "colleague", "MEMBER", "Done.")
+	r.settle(t)
+	if !pr.Merged {
+		t.Fatalf("stuck without a configured owner: %+v", r.bead(t, 7))
+	}
+}
+
+// The reviewer's explicit empty step lifts its own hold on the same head; an
+// answer without the field does not. The security review cannot lift it.
+func TestOwnerStepWithdrawnOnTheSameHead(t *testing.T) {
+	r := signRig(t, "", breaksMain)
+	r.a.cfg.Governor.MaxParallel = 1
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr, is := &r.fk.onlyPR().PRState, r.fk.issues[7]
+	b := r.bead(t, 7)
+	env := r.a.cfg.Agents["fake"].Env
+	r.a.cfg.Agents["fake"].Cmd[2] = strings.Replace(r.a.cfg.Agents["fake"].Cmd[2], `echo '{"verdict":"APPROVE","summary":"signing is safe"}'`,
+		`echo '{"verdict":"APPROVE","summary":"signing is safe","owner_step":{"step":""}}'`, 1)
+	for _, c := range []struct {
+		more  string
+		holds bool
+	}{{"," + breaksMain, true}, {"", true}, {`,"owner_step":{"step":""}`, false}} {
+		env["REVIEWER_MORE"] = c.more
+		if err := r.a.roles.Review(context.Background(), b, is, pr); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.openSteps(declaredStep.holds) != ""; got != c.holds {
+			t.Fatalf("after a report of %q: holds = %v, want %v: %s", c.more, got, c.holds, b.OwnerSteps)
+		}
+	}
+}
+
+// A worker that finds nothing to change still reports, for the head it saw.
+func TestOwnerStepFromAWorkerThatChangedNothing(t *testing.T) {
+	r := signRig(t, breaksMain, "")
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr, b := &r.fk.onlyPR().PRState, r.bead(t, 7)
+	r.a.cfg.Agents["fake"].Env["WORKER_MORE"] = `,"owner_step":{"step":""}`
+	err := r.a.roles.Work(context.Background(), b, r.fk.issues[7], pr, &Feedback{Why: "review", Verdict: "The step is not needed."})
+	if !errors.Is(err, errNoChange) || b.OwnerSteps != "" {
+		t.Fatalf("the worker's withdrawal was dropped: %v, %s", err, b.OwnerSteps)
+	}
+}
+
 func TestDeclareStep(t *testing.T) {
-	holds, free := &ownerStep{Step: "a"}, &ownerStep{Step: "a", MainWorks: true}
+	holds, free, none := &ownerStep{Step: "a"}, &ownerStep{Step: "a", MainWorks: true}, &ownerStep{}
 	held := func(b *Bead) string { return b.openSteps(declaredStep.holds) }
 	b := &Bead{}
-	b.declareStep(byReviewer, "h1", holds)
-	b.declareStep(byReviewer, "h1", free) // the quorum's second reviewer
-	b.declareStep(byReviewer, "h1", &ownerStep{})
-	b.declareStep(byReviewer, "h1", &ownerStep{Step: "b"})
-	b.declareStep(byReviewer, "h2", nil)
-	b.declareStep(byWorker, "h2", &ownerStep{}) // not the worker's to withdraw
+	b.declareStep(byReviewer, "one", "h1", holds)
+	// one head's reviewers do not lift each other's holds
+	b.declareStep(byReviewer, "two", "h1", free)
+	b.declareStep(byReviewer, "two", "h1", holds)
+	b.declareStep(byReviewer, "two", "h1", none)
+	b.declareStep(byReviewer, "three", "h1", &ownerStep{Step: "b"})
+	b.declareStep(byReviewer, "one", "h2", nil)
+	b.declareStep(byWorker, "", "h2", none) // not the worker's to withdraw
 	if got := held(b); got != "a\n\nb" {
 		t.Fatalf("a hold got lost: %q", got)
 	}
-	b.declareStep(byReviewer, "h2", free)
+	b.declareStep(byReviewer, "two", "h2", free)
 	if got := held(b); got != "" || b.OwnerSteps == "" {
 		t.Fatalf("a later head's report does not replace the earlier: %s", b.OwnerSteps)
 	}
-	b.declareStep(byReviewer, "h3", &ownerStep{})
+	b.declareStep(byReviewer, "one", "h3", none)
 	if b.OwnerSteps != "" {
 		t.Fatalf("not withdrawn: %s", b.OwnerSteps)
 	}
-	b.declareStep(byWorker, "h4", holds)
+	// on the same head: no report keeps the hold, the reporter's own empty one lifts it
+	for _, by := range []string{byWorker, byReviewer} {
+		b.declareStep(by, "", "h3", holds)
+		b.declareStep(by, "", "h3", nil)
+		if got := held(b); got != "a" {
+			t.Fatalf("%s: no report lifted the hold: %q", by, got)
+		}
+		b.declareStep(by, "", "h3", none)
+		if b.OwnerSteps != "" {
+			t.Fatalf("%s: not withdrawn on the same head: %s", by, b.OwnerSteps)
+		}
+	}
+	// a second report of a step the owner was asked about is not a new question
+	b.declareStep(byReviewer, "one", "h3", holds)
+	b.moveSteps("", stepAsked)
+	b.declareStep(byReviewer, "one", "h3", holds)
+	if ds := b.ownerSteps(); len(ds) != 1 || ds[0].State != stepAsked {
+		t.Fatalf("the state was lost: %s", b.OwnerSteps)
+	}
+	b.declareStep(byReviewer, "one", "h3", none)
+	b.declareStep(byWorker, "", "h4", holds)
 	b.moveSteps("", stepSettled)
-	b.declareStep(byReviewer, "h5", holds)
+	b.declareStep(byReviewer, "one", "h5", holds)
 	if got := held(b); got != "" {
 		t.Fatalf("the owner is asked again for a step he settled: %q", got)
 	}
-	b.declareStep(byReviewer, "h5", &ownerStep{Step: "c"})
+	b.declareStep(byReviewer, "one", "h5", &ownerStep{Step: "c"})
 	if got := held(b); got != "c" {
 		t.Fatalf("a new step does not hold: %q", got)
 	}

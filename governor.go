@@ -537,7 +537,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
 			b.DirectedNoChangeSHA = "" // the answer may be to try again
 			g.store.ForgetConflicts(b.ID)
-			b.moveSteps(stepAsked, stepAnswered)
+			if g.answersStep(c.User.Login) { // a colleague may have answered an operator's escalation
+				b.moveSteps(stepAsked, stepAnswered)
+			}
 			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); %srule on that answer:\n%s", c.User.Login, c.ID, b.answeredStepNote(), trunc(c.Body, 3000))
 			b.LastError = b.DecideWhy
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
@@ -1608,8 +1610,6 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	switch d.Decision { // the decider has read the owner's answer about his step
 	case "MERGE":
 		b.moveSteps(stepAnswered, stepSettled)
-	case "ESCALATE":
-		b.moveSteps(stepAnswered, stepAsked)
 	case "DIRECT":
 		b.moveSteps(stepAnswered, "")
 	}
@@ -1927,6 +1927,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		return
 	}
 	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, ""
+	b.moveSteps(stepAnswered, stepAsked) // no ruling took the owner's answer as a go: it is spent
 	probe := probeNote(b)
 	m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker)
 	mWho, mWhy, _ := strings.Cut(m.Key, "\x00")

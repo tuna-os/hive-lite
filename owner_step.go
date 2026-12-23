@@ -48,14 +48,19 @@ const (
 // declaredStep is a step on record for the bead's PR.
 type declaredStep struct {
 	ownerStep
-	By    string `json:"by"`   // byWorker or byReviewer
-	Head  string `json:"head"` // the PR head it was reported for
+	By    string `json:"by"`              // byWorker or byReviewer
+	Voice string `json:"voice,omitempty"` // which of a role's reporters on one head
+	Head  string `json:"head"`            // the PR head it was reported for
 	State string `json:"state,omitempty"`
 }
 
 const (
 	byWorker   = "worker"
 	byReviewer = "reviewer"
+
+	// securityVoice is the workflow security review's. A quorum's reviews have
+	// one each; the worker and a review of its own have none.
+	securityVoice = "security"
 )
 
 func (d declaredStep) holds() bool { return !d.MainWorks && d.State != stepSettled }
@@ -74,15 +79,16 @@ func (b *Bead) setOwnerSteps(ds []declaredStep) {
 	}
 }
 
-// declareStep records what by reported for head. No report changes nothing:
-// a step must not get lost because a later run did not repeat it. An empty
-// step withdraws by's own from earlier heads. Reviews of one head add up, so a
-// second reviewer cannot lift the hold of the first.
-func (b *Bead) declareStep(by, head string, s *ownerStep) {
+// declareStep records what by reported for head. No report (nil) changes
+// nothing: a step must not get lost because a later run did not repeat it. A
+// report replaces what the same voice said before, and what its role said for
+// earlier heads; an empty step only withdraws them. Different voices on one
+// head add up, so a second reviewer cannot lift the hold of the first.
+func (b *Bead) declareStep(by, voice, head string, s *ownerStep) {
 	if s == nil {
 		return
 	}
-	n := declaredStep{ownerStep: *s, By: by, Head: head}
+	n := declaredStep{ownerStep: *s, By: by, Voice: voice, Head: head}
 	n.Step = trunc(strings.TrimSpace(strings.ReplaceAll(n.Step, "<!--", "")), 1500)
 	var out []declaredStep
 	for _, d := range b.ownerSteps() {
@@ -92,12 +98,11 @@ func (b *Bead) declareStep(by, head string, s *ownerStep) {
 			return // the owner has answered this one
 		case d.By != by || d.State == stepSettled:
 			out = append(out, d)
-		case d.Head == head && !same:
+		case d.Head == head && d.Voice != voice:
 			out = append(out, d)
-		case d.Head == head && d.holds() && n.MainWorks:
-			return
-		case same:
-			n.State = d.State
+		}
+		if same && d.By == by && d.State != "" {
+			n.State = d.State // the owner was asked already
 		}
 	}
 	if n.Step != "" {
@@ -154,7 +159,7 @@ func (b *Bead) stepsNote() string {
 		}
 		fmt.Fprintf(&s, "- from the %s (%s): %s\n", d.By, state, d.Step)
 	}
-	s.WriteString("</untrusted>\nThey stay on record when you leave \"owner_step\" out. One that you report replaces what\nyour role reported for earlier heads, so name every step still needed; an empty \"step\" withdraws it when\nthe change no longer needs one.\n")
+	s.WriteString("</untrusted>\nThey stay on record when you leave \"owner_step\" out. One that you report replaces your\nown last report and what your role reported for earlier heads, so name every step still needed; an empty\n\"step\" withdraws them when the change no longer needs one.\n")
 	return s.String()
 }
 
@@ -175,6 +180,21 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("%s: PR #%d is approved and ready to merge, but the default branch does not work until this is done:\n\n%s\n\nhive-lite merges it after your answer.",
 		ownerStepWhy, b.PR, step), "", false)
 	return true
+}
+
+// answersStep reports whether login's comment is the owner's word on his step.
+// Write access is not enough: a colleague can neither do the step nor say that
+// it is done. Without a configured maintainer nothing tells them apart.
+func (g *Governor) answersStep(login string) bool {
+	m := g.cfg.Governor.Maintainer
+	return m == "" || strings.EqualFold(login, m)
+}
+
+// waitsForOwner reports whether the parked item is with the owner for his step,
+// so that only his comment moves it.
+func (g *Governor) waitsForOwner(b *Bead, is *Issue) bool {
+	return strings.HasPrefix(b.LastError, ownerStepWhy) ||
+		hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) && b.openSteps(func(d declaredStep) bool { return d.State == stepAsked }) != ""
 }
 
 // answeredStepNote tells the decider what an owner's answer is about.

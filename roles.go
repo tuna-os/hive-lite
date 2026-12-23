@@ -1055,6 +1055,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
+			if errors.Is(res.Err, errNoChange) && fb != nil {
+				b.declareStep(byWorker, "", pr.Head.SHA, ans.OwnerStep) // else publish does
+			}
 			var wrong []int // issues the PR says it closes and must not
 			if pr != nil {
 				for _, n := range leftOpen(b, others, ans) {
@@ -1260,7 +1263,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			b.HumanReviewID = f.Human.ID
 		}
 		b.HeadSHA, b.Stage, b.LastError = wt.Head(ctx), StPROpen, ""
-		b.declareStep(byWorker, b.HeadSHA, ans.OwnerStep)
+		b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
 		return nil
 	}
 	if err := wt.Push(ctx, b.Repo, branchFor(b.Issue), true); err != nil {
@@ -1300,7 +1303,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
 	b.OwnerSteps = "" // an earlier PR's
-	b.declareStep(byWorker, b.HeadSHA, ans.OwnerStep)
+	b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
 	for _, n := range others {
 		if slices.Contains(ans.NotDone, n) {
@@ -1533,7 +1536,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
-		b.declareStep(byReviewer, pr.Head.SHA, v.OwnerStep)
+		b.declareStep(byReviewer, "", pr.Head.SHA, v.OwnerStep)
 		needs := v.settle(pr)
 		body := formatVerdict(v, name)
 		if touched && v.Verdict == "APPROVE" {
@@ -1543,7 +1546,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			if err != nil {
 				return err
 			}
-			b.declareStep(byReviewer, pr.Head.SHA, sv.OwnerStep)
+			b.declareStep(byReviewer, securityVoice, pr.Head.SHA, sv.OwnerStep)
 			needs = sv.settle(pr) // may change sv.Verdict
 			v.Verdict = sv.Verdict
 			body += "\n\n---\n" + strings.Replace(formatVerdict(*sv, sname), "hive-lite review", "hive-lite workflow security review", 1)
@@ -1568,6 +1571,7 @@ func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, d
 	var s strings.Builder
 	fmt.Fprintf(&s, securityRules, b.Repo)
 	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 4000))
+	s.WriteString(b.stepsNote())
 	fmt.Fprintf(&s, "\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", pr.Base.Ref, fence(trunc(diff, 80000)))
 	var errs []string
 	limited := true
