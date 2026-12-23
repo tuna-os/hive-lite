@@ -2061,9 +2061,16 @@ var (
 	// <!-- hive:… --> markers (docs#906), hive-lite's own marker, or the
 	// board deliberation posted as "Deliberated on James's behalf (hive-lite
 	// board): verdict ..." (ohio#82: read as his answer, it re-queued the
-	// item minutes later).
+	// item minutes later). Also a comment that opens with "Owner-action
+	// sweep:" (cluster#38), and Claude Code's footer alone on its line, with
+	// or without the emoji and the link. A quoted line ("> ...") or a mention
+	// inside a sentence is not a signature: that is the person's own reply.
+	// The marker the README gives agents, <!-- hive-lite:agent-note -->, is
+	// one of the <!-- hive- --> markers.
 	agentWordRE = regexp.MustCompile(`(?i)\b(agent|bot|hive|decider|automat)`)
-	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]|^Deliberated on \S+ behalf`)
+	agentSigRE  = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]|^Deliberated on \S+ behalf` +
+		`|\A[\s*_#]*Owner-action sweep:` +
+		`|^[ \t*_]*(?:🤖[ \t*_]*)?Generated (?:by|with) \[?Claude Code\]?(?:\([^()\s]*\))?[ \t*_.]*\r?$`)
 )
 
 const (
