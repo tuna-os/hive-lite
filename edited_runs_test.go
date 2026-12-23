@@ -4,6 +4,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 const (
 	gateWF      = "on:\n  pull_request:\n    types: [opened, synchronize, edited]\njobs: {}\n"
 	gateWFPaths = "on:\n  pull_request:\n    types: [opened, synchronize, edited]\n    paths: [docs/**]\njobs: {}\n"
+	labeledWF   = "on:\n  pull_request:\n    types: [synchronize, labeled, edited]\njobs: {}\n"
 	described   = `{"summary":"Corrected the text.","description":"Appends a line. Proven on this head."}`
 )
 
@@ -137,7 +139,6 @@ func TestEditWhoseFilteredRunIsLate(t *testing.T) {
 }
 
 func TestEditIsNotMixedUpWithAnEarlierEvent(t *testing.T) {
-	const labeledWF = "on:\n  pull_request:\n    types: [synchronize, labeled, edited]\njobs: {}\n"
 	event := func(name string) func(*rig, *fakePR) {
 		return func(r *rig, pr *fakePR) {
 			r.fk.events = map[int][]map[string]any{pr.Number: {{"event": name, "created_at": time.Now().UTC().Format(time.RFC3339)}}}
@@ -182,6 +183,46 @@ func TestEditIsNotMixedUpWithAnEarlierEvent(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestEditIsNotHeldByARunFromBeforeIt(t *testing.T) {
+	for _, status := range []string{"queued", "in_progress"} {
+		t.Run(status, func(t *testing.T) {
+			r, pr := editedRig(t, gateWF, ":", described)
+			r.fk.runs = nil
+			r.setGateRun(pr, 5, status, "")
+			r.tick(t)
+			r.idles(t, "only the run from before the edit")
+			if b := r.bead(t, 7); b.editedAt(pr.Head.SHA) == nil {
+				t.Fatalf("a run from before the edit ended the wait: %+v", b)
+			}
+			r.setGateRun(pr, 9, "completed", "success")
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); len(b.editWait().Runs) != 0 || b.Escalated {
+				t.Fatalf("held by the run from before the edit: %+v", b)
+			}
+		})
+	}
+}
+
+func TestEditAfterAnEventBetweenCommitAndPush(t *testing.T) {
+	r, pr := editedRig(t, labeledWF, ":", described)
+	sec, err := strconv.ParseInt(strings.TrimSpace(sh(t, r.remote, "git", "show", "-s", "--format=%ct", pr.Head.SHA)), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The label's own run is on the head from before the push; run 5 is the push's.
+	r.fk.runs = append(r.fk.runs, WorkflowRun{ID: 4, Status: "completed", Conclusion: "success", HeadSHA: parents(t, r.remote, pr.Head.Ref)[0], Event: "pull_request"})
+	r.fk.events = map[int][]map[string]any{pr.Number: {{"event": "labeled", "created_at": time.Unix(sec+1, 0).UTC().Format(time.RFC3339)}}}
+	r.tick(t)
+	r.setGateRun(pr, 9, "completed", "success")
+	r.idles(t, "one new run, and the label may have started it")
+	r.ageEdit(t, editedStart+time.Minute)
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "cannot tell") {
+		t.Fatalf("a run that may be about the label was used: %+v", b)
 	}
 }
 

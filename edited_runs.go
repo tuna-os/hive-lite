@@ -231,6 +231,9 @@ func (r *Roles) expectEdited(ctx context.Context, repo string, pr *PRState) (out
 	if err != nil {
 		return nil, headAt, err
 	}
+	// The commit's time, not its push: an event between the two can only make owed too high. Then the
+	// wait asks for more new runs than needed and at worst parks the item, but it never accepts a
+	// result about the old description.
 	headAt = time.Unix(sec, 0)
 	merged := pr.Head.SHA
 	if out, err := r.git.run(ctx, mirror, "merge-tree", "--write-tree", "--no-messages", "refs/heads/"+pr.Base.Ref, pr.Head.SHA); err == nil {
@@ -466,7 +469,7 @@ func (g *Governor) awaitEdited(ctx context.Context, b *Bead, pr *PRState, w *edi
 		runs = slices.DeleteFunc(runs, func(r WorkflowRun) bool { return r.Event != e.Event })
 		fresh := slices.DeleteFunc(slices.Clone(runs), func(r WorkflowRun) bool { return r.ID <= e.After })
 		switch {
-		case slices.ContainsFunc(runs, func(r WorkflowRun) bool { return r.Status != "completed" }):
+		case slices.ContainsFunc(fresh, func(r WorkflowRun) bool { return r.Status != "completed" }):
 			open = true
 		case e.Owed == 0 && len(fresh) > 0:
 		case e.Owed > 0 && len(fresh) > e.Owed && !slices.ContainsFunc(fresh, func(r WorkflowRun) bool { return r.Conclusion != "success" }):
