@@ -320,7 +320,7 @@ func missingRequired(ci CI) string {
 
 func gateParked(lastErr string) bool {
 	return strings.Contains(lastErr, "(last feedback: ci)") || strings.HasPrefix(lastErr, parkNoCI) || strings.HasPrefix(lastErr, parkNoRequired+" ") ||
-		strings.HasPrefix(lastErr, parkStuck+" ") ||
+		strings.HasPrefix(lastErr, parkStuck+" ") || strings.HasPrefix(lastErr, parkProof+" ") ||
 		strings.Contains(lastErr, "MERGE refused: CI is failing")
 }
 

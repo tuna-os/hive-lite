@@ -73,6 +73,128 @@ func e2eRun(sha, status, conclusion string) WorkflowRun {
 	return WorkflowRun{ID: 42, Status: status, Conclusion: conclusion, HTMLURL: greenURL, HeadSHA: sha, Event: "pull_request"}
 }
 
+func wantProofPark(t *testing.T, r *rig) {
+	t.Helper()
+	b := r.bead(t, 8)
+	if b.Stage != StNeedsHuman {
+		t.Fatalf("not parked: %+v", b)
+	}
+	for _, want := range []string{proofCheck, "vm.yml", "Proof:"} {
+		if !strings.Contains(b.LastError, want) {
+			t.Fatalf("the reason does not name %q: %q", want, b.LastError)
+		}
+	}
+}
+
+func TestE2EProofGateAloneStartsNoFixRound(t *testing.T) {
+	for name, set := range map[string]func(t *testing.T, r *rig, pr *fakePR){
+		"the run at the head failed": func(_ *testing.T, r *rig, pr *fakePR) {
+			r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "completed", "failure")}
+		},
+		"dispatch is off": func(*testing.T, *rig, *fakePR) {},
+		"the head is in a fork": func(t *testing.T, r *rig, pr *fakePR) {
+			r.a.cfg.E2EProof["O/r"].Dispatch = true
+			pr.Head.Repo.FullName = "contributor/r"
+			sh(t, r.remote, "git", "update-ref", fmt.Sprintf("refs/pull/%d/head", pr.Number), pr.Head.SHA)
+		},
+		"red despite the line for a green run": func(_ *testing.T, r *rig, pr *fakePR) {
+			r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "completed", "success")}
+			pr.Body += "\n\nProof: " + greenURL
+		},
+		"another check is red on the base too": func(_ *testing.T, r *rig, pr *fakePR) {
+			r.fk.required = []string{"test", proofCheck, "casks"}
+			casks := CheckRun{ID: 3, Name: "casks", Status: "completed", Conclusion: "failure"}
+			r.fk.checkRuns[pr.Head.SHA] = append(r.fk.checkRuns[pr.Head.SHA], casks)
+			r.fk.checkRuns["main"] = []CheckRun{casks}
+		},
+	} {
+		for _, decider := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, decider: %v", name, decider), func(t *testing.T) {
+				t.Setenv("DECISION_JSON", `{"decision":"ESCALATE","rationale":"run it","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`)
+				r, pr := proofRig(t, "failure")
+				set(t, r, pr)
+				before := pr.Body
+				if decider {
+					withDecider(r)
+				}
+				r.tick(t)
+				if n := roleRuns(t, r, "worker"); n != 1 {
+					t.Fatalf("%d worker runs, want no fix round", n)
+				}
+				if got := roleRuns(t, r, "decider") > 0; got != decider {
+					t.Fatalf("asked the decider: %v, want %v", got, decider)
+				}
+				if !decider {
+					wantProofPark(t, r)
+				}
+				if pr.Merged || pr.Body != before {
+					t.Fatalf("merged %v, body %q", pr.Merged, pr.Body)
+				}
+			})
+		}
+	}
+}
+
+func TestE2EProofGateIsLeftOutOfTheCIFeedback(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("PROMPT_LOG", plog)
+	r, pr := proofRig(t, "failure")
+	r.fk.checkRuns[pr.Head.SHA][0].Conclusion = "failure"
+	if err := os.WriteFile(plog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if n := roleRuns(t, r, "worker"); n != 2 {
+		t.Fatalf("%d worker runs, want a fix round for the other check", n)
+	}
+	got, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "#### test (failure)") || strings.Contains(string(got), "#### "+proofCheck) {
+		t.Fatalf("want only the other check in the feedback:\n%s", got)
+	}
+}
+
+func TestE2EProofParkEndsWhenTheGatePasses(t *testing.T) {
+	for _, required := range [][]string{{"test", proofCheck}, {"test"}} {
+		t.Run(strings.Join(required, "+"), func(t *testing.T) {
+			r, pr := proofRig(t, "failure")
+			r.fk.required = required
+			for range 12 {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			wantProofPark(t, r)
+			if n := r.wrote("DELETE /issues/8/labels/"); n != 0 || pr.Merged || roleRuns(t, r, "worker") != 1 {
+				t.Fatalf("left its place with the gate red: %d labels removed, merged %v", n, pr.Merged)
+			}
+			setGate(r, pr, "success")
+			for i := 0; i < 6 && !pr.Merged; i++ {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if !pr.Merged || roleRuns(t, r, "worker") != 1 {
+				t.Fatalf("not merged once the gate passed: %+v", r.bead(t, 8))
+			}
+		})
+	}
+}
+
+func TestE2EProofDeciderCannotMergeOverARedGate(t *testing.T) {
+	t.Setenv("DECISION_JSON", `{"decision":"MERGE","rationale":"fine","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`)
+	r, pr := proofRig(t, "failure")
+	r.fk.required = []string{"test"}
+	withDecider(r)
+	for range 12 {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if !strings.Contains(r.bead(t, 8).LastError, "MERGE refused: CI is failing") || pr.Merged || r.wrote("PUT /pulls/") != 0 {
+		t.Fatalf("merged %v over a red gate: %+v", pr.Merged, r.bead(t, 8))
+	}
+}
+
 func (r *rig) wrote(prefix string) int {
 	r.fk.mu.Lock()
 	defer r.fk.mu.Unlock()
@@ -162,9 +284,10 @@ func TestE2EProofWaitsForTheRunInProgress(t *testing.T) {
 	}
 	r.fk.runs[0] = e2eRun(pr.Head.SHA, "completed", "failure")
 	r.tick(t)
-	if n := roleRuns(t, r, "worker"); n != 2 {
-		t.Fatalf("%d worker runs, want a fix round once the E2E run failed", n)
+	if n := roleRuns(t, r, "worker"); n != 1 {
+		t.Fatalf("%d worker runs, want no fix round once the E2E run failed", n)
 	}
+	wantProofPark(t, r)
 }
 
 func TestE2EProofDispatchesOncePerHead(t *testing.T) {
@@ -256,9 +379,10 @@ func TestE2EProofDispatchError(t *testing.T) {
 				t.Fatalf("%d dispatches, want 1", n)
 			}
 			if !wait {
-				if n := roleRuns(t, r, "worker"); n != 2 {
-					t.Fatalf("%d worker runs, want the usual fix round after a refusal", n)
+				if n := roleRuns(t, r, "worker"); n != 1 {
+					t.Fatalf("%d worker runs, want no fix round after a refusal", n)
 				}
+				wantProofPark(t, r)
 				return
 			}
 			if n := roleRuns(t, r, "worker"); n != 1 {
@@ -312,9 +436,10 @@ func TestE2EProofNoDispatchForAFork(t *testing.T) {
 	if n := r.wrote(dispatched); n != 0 {
 		t.Fatalf("%d dispatches for a fork's PR", n)
 	}
-	if n := roleRuns(t, r, "worker"); n != 2 {
-		t.Fatalf("%d worker runs, want the usual fix round", n)
+	if n := roleRuns(t, r, "worker"); n != 1 {
+		t.Fatalf("%d worker runs, want no fix round", n)
 	}
+	wantProofPark(t, r)
 }
 
 func TestE2EProofNoLineWhenTheHeadMoved(t *testing.T) {
@@ -468,8 +593,11 @@ func TestE2EProofMergeRefusedOverTheOldGateRun(t *testing.T) {
 			if n := r.wrote("PUT /pulls/"); n != 1 {
 				t.Fatalf("%d merge attempts, want 1: %+v", n, r.bead(t, 8))
 			}
-			if n := roleRuns(t, r, "worker"); n != 2 {
-				t.Fatalf("%d worker runs, want one fix round", n)
+			if n := roleRuns(t, r, "worker"); n != 1 {
+				t.Fatalf("%d worker runs, want no fix round", n)
+			}
+			if b := r.bead(t, 8); b.Stage != StNeedsHuman || !strings.Contains(b.LastError, proofCheck) {
+				t.Fatalf("not parked over the old run: %+v", b)
 			}
 		})
 	}
@@ -525,7 +653,7 @@ func TestE2EProofWaitEnds(t *testing.T) {
 		"the gate passes beside its old run": {passBesideOldRun, 1, true},
 		"the E2E run fails": {func(r *rig, pr *fakePR) {
 			r.fk.runs[0] = e2eRun(pr.Head.SHA, "completed", "failure")
-		}, 2, false},
+		}, 1, false},
 		"a person asks for changes": {func(_ *rig, pr *fakePR) {
 			pr.reviews = append(pr.reviews, Review{ID: 99, State: "CHANGES_REQUESTED", Body: "please rename it", User: User{"james"}, AuthorAssociation: "OWNER"})
 		}, 2, false},

@@ -111,6 +111,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if ci.State == "failure" {
 			return errors.New("MERGE refused: CI is failing")
 		}
+		if g.proofRed(b.Repo, ci) {
+			return fmt.Errorf("MERGE refused: CI is failing: the E2E proof check %q does not pass", g.cfg.e2eProof(b.Repo).Check)
+		}
 		gs, err := g.roles.gate(ctx, b.Repo, pr)
 		if err != nil {
 			return err

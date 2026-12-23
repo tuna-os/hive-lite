@@ -43,24 +43,65 @@ const (
 	proofMissing
 )
 
-func (g *Governor) proofHolds(ctx context.Context, p *E2EProof, repo string, pr *PRState, ci CI) bool {
-	split := func(failed []CheckRun) (others []CheckRun, found bool) {
-		for _, c := range failed {
-			if c.Name == p.Check {
-				found = true
-			} else {
-				others = append(others, c)
-			}
-		}
-		return others, found
+const parkProof = "only the E2E proof gate"
+
+func (p *E2EProof) split(failed []CheckRun) (others []CheckRun, found bool) {
+	if p == nil {
+		return failed, false
 	}
+	for _, c := range failed {
+		if c.Name == p.Check {
+			found = true
+		} else {
+			others = append(others, c)
+		}
+	}
+	return others, found
+}
+
+func (p *E2EProof) notPassing(ci CI) bool {
+	return slices.ContainsFunc(ci.Checks, func(c CheckRun) bool {
+		return c.Name == p.Check && c.Status != "expected" &&
+			(c.Status != "completed" || c.Conclusion != "success" && c.Conclusion != "skipped" && c.Conclusion != "neutral")
+	})
+}
+
+func (g *Governor) proofRed(repo string, ci CI) bool {
+	p := g.cfg.e2eProof(repo)
+	return p != nil && !g.cfg.requiredChecksOnly(repo) && p.notPassing(ci)
+}
+
+func (g *Governor) proofNeeds(ctx context.Context, p *E2EProof, repo string, pr *PRState) string {
+	sha, prefix := short(pr.Head.SHA), strings.TrimSpace(p.Prefix)
+	if ci, err := g.forge.CIState(ctx, repo, pr.Head.SHA); err == nil && !p.notPassing(ci) {
+		return fmt.Sprintf("an old failed run of the E2E proof gate %q blocks the merge at %s, though its latest run does not fail: re-run the old one. The gate reads a green run of %s and the %q line in the PR description, so a code change cannot fix it", p.Check, sha, p.Workflow, prefix)
+	}
+	need := fmt.Sprintf("it needs a green run of %s at this head, and hive-lite then adds the %q line to the PR description", p.Workflow, prefix)
+	if runs, err := g.forge.RunsAt(ctx, repo, p.Workflow, pr.Head.SHA); err == nil {
+		state := "there is no finished run at this head, and hive-lite did not start one"
+		for _, r := range runs {
+			if r.Status != "completed" {
+				continue
+			}
+			if r.Conclusion == "success" && r.HTMLURL != "" {
+				state = fmt.Sprintf("%s is green at this head: check that the PR description has its %q line, then re-run the gate", r.HTMLURL, prefix)
+				break
+			}
+			state = fmt.Sprintf("the run %s at this head ended as %s", r.HTMLURL, r.Conclusion)
+		}
+		need += "; " + state
+	}
+	return fmt.Sprintf("%s %q holds this PR at %s, and a CI fix round cannot change it: %s", parkProof, p.Check, sha, need)
+}
+
+func (g *Governor) proofHolds(ctx context.Context, p *E2EProof, repo string, pr *PRState, ci CI) bool {
 	switch {
 	case ci.State == "failure":
-		others, found := split(ci.Failed)
+		others, found := p.split(ci.Failed)
 		others, _ = g.forge.splitOnBase(ctx, repo, pr.Base.Ref, others)
 		return found && len(others) == 0
 	case ci.State == "success" && ci.HeadState == "failure" && !g.cfg.requiredChecksOnly(repo):
-		others, found := split(ci.HeadFailures)
+		others, found := p.split(ci.HeadFailures)
 		return found && (len(others) == 0 || len(g.forge.notOnBase(ctx, repo, others)) == 0)
 	}
 	return false

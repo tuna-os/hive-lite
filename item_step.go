@@ -170,7 +170,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman && pr != nil && gateParked(b.LastError) && time.Now().Unix() >= b.BackoffUntil {
 		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
-		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" &&
+		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" && !g.proofRed(b.Repo, ci) &&
 			!(strings.HasPrefix(b.LastError, parkStuck+" ") && g.stuckHolds(b, pr.Head.SHA, ci)) {
 			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")
@@ -357,8 +357,11 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return fix(&Feedback{Why: "conflict", Cause: cause})
 	}
 	ciFix := func(failed []CheckRun) (candidate, bool) {
+		p := g.cfg.e2eProof(b.Repo)
+		failed, proofRed := p.split(failed)
 		own, onBase := g.forge.splitOnBase(ctx, b.Repo, pr.Base.Ref, failed)
-		if len(onBase) > 0 && len(own) == 0 {
+		proofOnly := proofRed && len(own) == 0
+		if len(onBase) > 0 && len(own) == 0 && !proofOnly {
 			names := make([]string, len(onBase))
 			for i, c := range onBase {
 				names[i] = c.Name
@@ -375,6 +378,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		if updated {
 			return candidate{}, false
+		}
+		if proofOnly {
+			return g.park(ctx, b, is, pr, g.proofNeeds(ctx, p, b.Repo, pr))
 		}
 		return fix(&Feedback{Why: "ci", Checks: failed})
 	}
