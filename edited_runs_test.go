@@ -324,6 +324,9 @@ func TestEditOfTheTitleWaitsForItsOwnRun(t *testing.T) {
 	}
 }
 
+// Without a types list, GitHub starts pull_request and pull_request_target runs only for opened,
+// synchronize and reopened, not for edited: a wait on such a workflow would never end.
+// https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request
 func TestEditedTriggers(t *testing.T) {
 	const pull, target = "pull_request", "pull_request_target"
 	for name, tc := range map[string]struct {
@@ -332,6 +335,9 @@ func TestEditedTriggers(t *testing.T) {
 	}{
 		"default types":    {"on:\n  pull_request:\n  issues:\n    types: [edited]\njobs: {}", nil},
 		"short forms":      {"on: [push, pull_request]\njobs: {}", nil},
+		"scalar form":      {"on: pull_request\njobs: {}", nil},
+		"block list form":  {"on:\n  - pull_request\n  - pull_request_target\njobs: {}", nil},
+		"default, target":  {"on:\n  pull_request_target:\n    branches: [main]\njobs: {}", nil},
 		"flow list":        {"on:\n  pull_request:\n    types: [opened, edited]\n", map[string]string{pull: "opened edited"}},
 		"long flow list":   {"on:\n  pull_request:\n    types: [opened,\n      edited]\n", map[string]string{pull: "opened edited"}},
 		"block list, CRLF": {"on:\r\n  pull_request:\r\n    types:\r\n      - opened # x\r\n      - \"edited\"\r\n    branches: [main]\r\n", map[string]string{pull: "opened edited"}},
@@ -391,6 +397,33 @@ func TestFilterExcludes(t *testing.T) {
 	} {
 		if got := filterExcludes(conf, "main", files); got != want {
 			t.Errorf("%q: excluded %v, want %v", conf, got, want)
+		}
+	}
+	// In a GitHub filter "?" is zero or one, and "+" one or more, of the preceding character; "?" is
+	// not a wildcard for one character. What GitHub does not document must never exclude the PR.
+	// https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#filter-pattern-cheat-sheet
+	for pattern, want := range map[string]bool{
+		`m?in`:        true,
+		`mai?n`:       false,
+		`mainx?`:      false,
+		`ma+in`:       false,
+		`main+x`:      true,
+		`[a-m]ain`:    false,
+		`[a-l]ain`:    true,
+		`[lm]?[a-z]+`: false,
+		`main\+`:      true,
+		`\*main`:      true,
+		`mai\n`:       false,
+		`ma\sn`:       false,
+		`[*]ain`:      false,
+		`[^x]ain`:     false,
+		`[A-z]x`:      false,
+		`x+?main`:     false,
+		`x]`:          false,
+		`?x`:          false,
+	} {
+		if got := filterExcludes("branches: ['"+pattern+"']", "main", files); got != want {
+			t.Errorf("branch pattern %q: excluded %v, want %v", pattern, got, want)
 		}
 	}
 	if filterExcludes("paths: [web/**]", "main", nil) {

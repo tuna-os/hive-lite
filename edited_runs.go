@@ -42,6 +42,7 @@ var (
 	wfPREvent  = regexp.MustCompile(`(?m)(^[ \t]*|[{,][ \t]*)["']?(pull_request_target|pull_request)["']?[ \t]*:`)
 	wfFilterRE = regexp.MustCompile(`(?m)(?:^|[{,])[ \t]*["']?((?:paths|branches)(?:-ignore)?)["']?[ \t]*:`)
 	wfItemRE   = regexp.MustCompile(`^(?:"([^"\\]*)"|'([^']*)'|([\w./][\w./*?+-]*))[ \t]*`)
+	wfGlobRE   = regexp.MustCompile(`^(?:(\*\*/|\*\*?)|(?:([^*?+\[\]\\]|\\[*?+!\[\]\\])|(\[(?:[a-z]-[a-z]|[A-Z]-[A-Z]|[0-9]-[0-9]|[a-zA-Z0-9])+\]))([?+]?))`)
 	wfWordRE   = regexp.MustCompile(`^[a-z_]+$`)
 )
 
@@ -161,29 +162,30 @@ func matchesFilter(patterns []string, name string, ignore bool) (hit, ok bool) {
 	return hit, positive
 }
 
+// filterRE translates the syntax of GitHub's filter pattern cheat sheet, where "?" and "+" are
+// quantifiers of the preceding character. Any other pattern is an error, so it excludes nothing.
 func filterRE(pattern string) (*regexp.Regexp, error) {
 	var re strings.Builder
 	for p := pattern; p != ""; {
-		switch {
-		case strings.HasPrefix(p, "**/"):
+		m := wfGlobRE.FindStringSubmatch(p)
+		if m == nil {
+			return nil, fmt.Errorf("filter pattern %q: not known at %q", pattern, p)
+		}
+		p = p[len(m[0]):]
+		switch stars, char, class, quantifier := m[1], m[2], m[3], m[4]; {
+		case stars == "**/":
 			re.WriteString(`(?:.*/)?`)
-			p = p[3:]
-		case strings.HasPrefix(p, "**"):
+		case stars == "**":
 			re.WriteString(`.*`)
-			p = p[2:]
-		case p[0] == '*':
+		case stars == "*":
 			re.WriteString(`[^/]*`)
-			p = p[1:]
-		case strings.IndexByte(`?+[]-\`, p[0]) >= 0:
-			re.WriteByte(p[0])
-			p = p[1:]
+		case class != "":
+			re.WriteString(class + quantifier)
 		default:
-			lit := p
-			if i := strings.IndexAny(p, `*?+[]-\`); i >= 0 {
-				lit = p[:i]
+			if len(char) > 1 {
+				char = strings.TrimPrefix(char, `\`)
 			}
-			re.WriteString(regexp.QuoteMeta(lit))
-			p = p[len(lit):]
+			re.WriteString(regexp.QuoteMeta(char) + quantifier)
 		}
 	}
 	return regexp.Compile(`(?s)^(?:` + re.String() + `)$`)
