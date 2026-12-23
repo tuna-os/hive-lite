@@ -262,7 +262,7 @@ type deciderInput struct {
 	CI                                      *CI
 	Checks                                  []CheckRun
 	FailLogs                                string
-	VerdictBody, Diff, Commits              string
+	VerdictBody, ReviewSHA, Diff, Commits   string
 	Now                                     time.Time
 }
 
@@ -355,7 +355,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		s.WriteString(notPassedNote(in.Checks))
 		section("checks")
 		if in.VerdictBody != "" {
-			fmt.Fprintf(&s, "\nLast review:\n<untrusted>\n%s\n</untrusted>\n", trunc(in.VerdictBody, lim.review))
+			fmt.Fprintf(&s, "\n%s:\n<untrusted>\n%s\n</untrusted>\n", reviewHeading(in.ReviewSHA, pr.Head.SHA), trunc(in.VerdictBody, lim.review))
 		}
 		section("review")
 		commits := ""
@@ -372,6 +372,18 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		fmt.Fprintf(&s, "\n## RUN refs\nNo open PR is available. RUN is limited to the default branch `%s`; do not use an item or issue branch ref.\n", in.Base)
 	}
 	return s.String()
+}
+
+func reviewHeading(reviewed, head string) string {
+	if reviewed != "" && reviewed == head {
+		return "Last review, of the current head " + short(head)
+	}
+	of := "an unrecorded commit, which may not be the current head " + short(head)
+	if reviewed != "" {
+		of = short(reviewed) + ", not of the current head " + short(head)
+	}
+	return "Last review, of " + of + ". Commits since then may already address it: check each point against\n" +
+		"the commits and the diff below, and the files in your checkout, before you DIRECT, and never DIRECT a change the head already has"
 }
 
 const maxCINames = 40
