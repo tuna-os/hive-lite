@@ -76,6 +76,10 @@ type fakeGH struct {
 	minted                                     []map[string]any         // scoped installation tokens asked for
 	repos                                      map[string]*fakeGH
 	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
+	jobMade                                    map[int64]string           // job id -> created_at; a check run has no such field
+	cancel409                                  bool                       // cancelling a run answers 409
+	jobCode                                    int                        // reading one job answers this error status
+	suites                                     map[int64]map[string]any   // check suite id -> check suite
 	mergeRefuse                                string                     // if set, merges are refused over this required check
 	commentID                                  int64                      // the last comment id handed out
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
@@ -205,6 +209,21 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		fw.Write([]byte("idle wakeups/s: 41\n"))
 		zw.Close()
 		_, _ = w.Write(buf.Bytes())
+	case len(seg) == 3 && seg[0] == "actions" && seg[1] == "jobs":
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		if f.jobCode != 0 || f.jobMade[id] == "" {
+			w.Header().Set("X-RateLimit-Remaining", "4000")
+			http.Error(w, `{"message":"no"}`, cmp.Or(f.jobCode, 404))
+			return
+		}
+		out(map[string]any{"id": id, "created_at": f.jobMade[id]})
+	case len(seg) == 2 && seg[0] == "check-suites":
+		id, _ := strconv.ParseInt(seg[1], 10, 64)
+		if f.suites[id] == nil {
+			http.Error(w, `{"message":"Not Found"}`, 404)
+			return
+		}
+		out(f.suites[id])
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "jobs" && seg[3] == "logs":
 		_, _ = w.Write([]byte("step 3: assertion failed: wanted green"))
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "rerun-failed-jobs":
@@ -221,6 +240,18 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 		}
 		w.WriteHeader(http.StatusCreated)
+	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "cancel":
+		if f.cancel409 {
+			http.Error(w, `{"message":"Cannot cancel a workflow run that is completed."}`, 409)
+			return
+		}
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		for i := range f.runs {
+			if f.runs[i].ID == id {
+				f.runs[i].Status, f.runs[i].Conclusion = "completed", "cancelled"
+			}
+		}
+		w.WriteHeader(http.StatusAccepted)
 	case f.runErr && len(seg) == 3 && seg[0] == "actions" && seg[1] == "runs":
 		http.Error(w, `{"message":"boom"}`, 500)
 	case len(seg) >= 3 && seg[0] == "actions" && seg[1] == "runs":
@@ -2301,7 +2332,7 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 
 // A database that lacks only the newest beads columns is rebuilt with them.
 func TestStoreMigratesNewestColumns(t *testing.T) {
-	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped"} {
+	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES"} {
 		t.Run(last, func(t *testing.T) { migratesFrom(t, last) })
 	}
 }
@@ -2332,12 +2363,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds = "x"
+	b.ReviewNeeds, b.StuckMark = "x", "y"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" {
-		t.Fatalf("review_needs not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" {
+		t.Fatalf("review_needs or stuck_mark not kept: %+v %v", b, err)
 	}
 }
 

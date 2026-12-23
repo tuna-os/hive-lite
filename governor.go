@@ -536,7 +536,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// passes goes back into the pipeline by itself instead of holding
 		// the slot until someone notices (tunaOS PR #5820).
 		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
-		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" {
+		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" &&
+			!(strings.HasPrefix(b.LastError, parkStuck+" ") && g.stuckHolds(b, pr.Head.SHA, ci)) { // else it would be parked again
 			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
@@ -794,6 +795,45 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
 			return conflictRound(" and has no checks")
+		}
+	}
+	// GitHub can leave a check queued for good, and CI then reads pending
+	// forever: tuna-os/hive#428 waited 28 hours with a dozen red checks beside
+	// four queued ones. Try to clear it (once per head), then act on what
+	// failed. Also when this head's CI was ruled on before: the check may have
+	// stuck since.
+	if g.stuckHolds(b, pr.Head.SHA, ci) {
+		if inQueue() || g.awaitProof(ctx, b, pr, proof) {
+			return candidate{}, false
+		}
+		b.Stage = StPROpen
+		if g.clearStuck(ctx, b, pr, ci) {
+			return candidate{}, false
+		}
+		if ci.State == "success" && neededAt(b, pr.Head.SHA) == nil && !g.cfg.requiredChecksOnly(b.Repo) {
+			// what the merge gate would act on if the stuck check let it
+			red := slices.DeleteFunc(slices.Clone(ci.HeadFailures), func(c CheckRun) bool { return c.Conclusion == "pending" }) // a commit status
+			ci.Failed = g.forge.notOnBase(ctx, b.Repo, red)
+		}
+		if len(ci.Failed) == 0 || b.CIHandledSHA == pr.Head.SHA {
+			beside := "nothing else runs there"
+			if len(ci.Failed) > 0 {
+				names := make([]string, len(ci.Failed))
+				for i, c := range ci.Failed {
+					names[i] = c.Name
+				}
+				beside = "what failed beside it was already acted on at this head (" + strings.Join(names, ", ") + ")"
+			}
+			c := ci.Stuck[0]
+			g.escalate(ctx, b, fmt.Sprintf("%s %q has been %s since %s on %s and hive-lite could not clear it, and %s: re-run or cancel its workflow run, or check that its runners exist", parkStuck, c.Name, c.Status, c.Since, short(pr.Head.SHA), beside))
+			return candidate{}, false
+		}
+		ci.State = "failure" // for the paths below only: the merge gate reads CI itself
+	} else if ci.State == "failure" && b.StuckMark == cancelMark(pr.Head.SHA) && b.CIHandledSHA != pr.Head.SHA {
+		// The cancel landed. The jobs it ended get their re-run before anyone
+		// is asked to fix what failed: they are not the change's failures.
+		if inQueue() || g.awaitProof(ctx, b, pr, proof) || g.clearStuck(ctx, b, pr, ci) {
+			return candidate{}, false
 		}
 	}
 	// CI that tests the PR merged into its base (Pipelines-as-Code on the
@@ -1074,9 +1114,120 @@ func (g *Governor) rerunRuns(ctx context.Context, b *Bead, pr *PRState, ids []in
 	if !ok {
 		return false
 	}
-	b.CIHandledSHA = rerunMark(pr.Head.SHA)
+	markRerun(b, pr.Head.SHA)
 	log.Printf("%s: PR #%d: %s: re-ran %v", b.ID, pr.Number, why, ids)
 	return true
+}
+
+// stuckHolds: the head has stuck checks and the PR waits for one of them. That
+// is so while CI reads pending; when the required checks are green, for an
+// approved head at the merge gate, which waits for every check on it, and for a
+// review that waits for the re-run of a check.
+func (g *Governor) stuckHolds(b *Bead, sha string, ci CI) bool {
+	if len(ci.Stuck) == 0 {
+		return false
+	}
+	if ci.State != "success" {
+		return ci.State == "pending"
+	}
+	if n := neededAt(b, sha); n != nil {
+		// a check it names, or a job of the same run: supplyNeeds waits for both
+		var runs []int64
+		for _, c := range ci.Checks {
+			if slices.Contains(n.Checks, c.Name) {
+				ids, _, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix)
+				runs = append(runs, ids...)
+			}
+		}
+		return n.Kind == "rerun" && slices.ContainsFunc(ci.Stuck, func(c CheckRun) bool {
+			ids, _, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix)
+			return slices.Contains(n.Checks, c.Name) || len(ids) == 1 && slices.Contains(runs, ids[0])
+		})
+	}
+	if b.Verdict != "APPROVE" || b.ReviewSHA != sha {
+		return false // its review or fix round goes first
+	}
+	return rerunTried(b, sha) || !g.cfg.requiredChecksOnly(b.Repo)
+}
+
+// clearStuck tries to get the stuck checks of a head moving, in two steps, each
+// once per head: it cancels their workflow runs that have not finished (GitHub
+// re-runs only a finished run), and on a later look it re-runs what is still
+// stuck and finished, with the jobs cancelled on the head, as that uses up the
+// head's one re-run. With nothing to cancel it re-runs at once. It reports
+// whether to wait for the result; that is news, so a head whose CI was handled
+// before is no longer. StuckMark keeps each step to once per head all the same.
+func (g *Governor) clearStuck(ctx context.Context, b *Bead, pr *PRState, ci CI) bool {
+	sha := pr.Head.SHA
+	if rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
+		return false
+	}
+	cancelled := b.StuckMark == cancelMark(sha) // on an earlier look
+	var open, over []int64
+	var pipelines []string
+	seen := map[int64]bool{}
+	for _, c := range ci.Stuck {
+		// one at a time: a check that is neither kind, or a run that cannot be
+		// read, must not keep the others from their try
+		ids, names, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix)
+		pipelines = append(pipelines, names...)
+		for _, id := range ids {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			run, err := g.forge.Run(ctx, b.Repo, id)
+			switch {
+			case forgeRefused(err): // gone, or not ours to read
+			case err != nil:
+				return true // an outage: look again next tick
+			case run.Event == "workflow_dispatch": // may publish, and gates no PR
+			case run.Status == "completed":
+				over = append(over, id)
+			default:
+				open = append(open, id)
+			}
+		}
+	}
+	wait := false
+	if len(open) > 0 && !cancelled {
+		log.Printf("%s: PR #%d: %q is stuck: cancelling runs %v", b.ID, pr.Number, ci.Stuck[0].Name, open)
+		for _, id := range open {
+			if err := g.forge.CancelRun(ctx, b.Repo, id); err != nil {
+				log.Printf("%s: cancel run %d: %v", b.ID, id, err)
+				continue
+			}
+			wait = true
+		}
+		b.StuckMark = cancelMark(sha) // also when refused: one try per head
+	}
+	if !wait && (cancelled || len(over)+len(pipelines) > 0) {
+		for _, c := range ci.HeadFailures {
+			if c.Conclusion != "cancelled" {
+				continue
+			}
+			pipelines = append(pipelines, pacInfraOnly([]CheckRun{c}, g.cfg.PaC().Prefix)...)
+			if ids, _, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix); len(ids) == 1 && !seen[ids[0]] {
+				seen[ids[0]] = true
+				over = append(over, g.forge.CancelledOnly(ctx, b.Repo, []CheckRun{c})...)
+			}
+		}
+		slices.Sort(pipelines)
+		// one at a time: a refused one does not undo the others
+		for _, id := range over {
+			wait = g.rerunRuns(ctx, b, pr, []int64{id}, "a check is stuck") || wait
+		}
+		for _, n := range slices.Compact(pipelines) {
+			wait = g.retestPaC(ctx, b, pr, []string{n}, "stuck") || wait
+		}
+	}
+	if wait {
+		if b.CIHandledSHA == sha {
+			b.CIHandledSHA = ""
+		}
+		b.BackoffUntil = time.Now().Add(stuckWait).Unix()
+	}
+	return wait
 }
 
 // pacInfraRE: what Pipelines-as-Code writes into a check the cluster ended
@@ -1114,7 +1265,7 @@ func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []
 			return false
 		}
 	}
-	b.CIHandledSHA = rerunMark(pr.Head.SHA)
+	markRerun(b, pr.Head.SHA)
 	log.Printf("%s: PR #%d: Pipelines-as-Code %s: %s: posted /retest", b.ID, pr.Number, strings.Join(names, ", "), why)
 	return true
 }
@@ -1217,6 +1368,15 @@ func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) (bool,
 // head" in ci_handled_sha: one re-run per head, and a fix
 // round on the head (which sets it to the sha) still follows.
 func rerunMark(sha string) string { return "rerun@" + sha }
+
+// markRerun records that the head had its one re-run.
+func markRerun(b *Bead, sha string) {
+	b.CIHandledSHA, b.StuckMark = rerunMark(sha), rerunMark(sha)
+}
+
+// cancelMark records in stuck_mark that the stuck runs of this head were
+// cancelled. It is not rerunMark: the head still has its one re-run.
+func cancelMark(sha string) string { return "cancel@" + sha }
 
 func rerunTried(b *Bead, sha string) bool { return b.CIHandledSHA == rerunMark(sha) }
 
@@ -2478,6 +2638,12 @@ const parkNoRequired = "the required check"
 // requiredGrace: how long a PR waits on a required check that never reports.
 const requiredGrace = time.Hour
 
+// parkStuck starts the reason for parking a PR whose check stays queued.
+const parkStuck = "the check"
+
+// stuckWait: how long a cancel or re-run of a stuck check gets to show.
+const stuckWait = 10 * time.Minute
+
 // missingRequired names a required check that has not reported while
 // nothing else on the head is running.
 func missingRequired(ci CI) string {
@@ -2497,6 +2663,7 @@ func missingRequired(ci CI) string {
 // decision. These reasons are hive-lite's own wording.
 func gateParked(lastErr string) bool {
 	return strings.Contains(lastErr, "(last feedback: ci)") || strings.HasPrefix(lastErr, parkNoCI) || strings.HasPrefix(lastErr, parkNoRequired+" ") ||
+		strings.HasPrefix(lastErr, parkStuck+" ") ||
 		strings.Contains(lastErr, "MERGE refused: CI is failing")
 }
 
