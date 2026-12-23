@@ -38,6 +38,7 @@ import (
 type fakePR struct {
 	PRState
 	reviews []Review
+	files   []string // the paths it changes; nil: README.md
 }
 
 type fakeGH struct {
@@ -98,6 +99,7 @@ type fakeGH struct {
 	advisoryLost                               bool                       // creating an advisory works, but answers 502
 	advisoryHidden                             bool                       // the token has no advisory permission: a public repository lists the published ones only
 	tokenPerms                                 map[string]string          // what an installation token's answer says it grants; nil leaves it out
+	dirs                                       map[string]bool            // directories on the default branch (contents)
 	issueListCode                              int                        // listing issues of every state answers this error status
 }
 
@@ -112,6 +114,18 @@ func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
 		w.Header().Set("Link", fmt.Sprintf(`<http://%s%s?%s>; rel="next", <http://%s%s>; rel="first"`, r.Host, r.URL.Path, q.Encode(), r.Host, r.URL.Path))
 	}
 	_ = json.NewEncoder(w).Encode(append([]T{}, all[at:end]...))
+}
+
+// paged is the page of a list that the query asks for; all of it, when the
+// query names no page size.
+func paged[T any](q url.Values, all []T) []T {
+	per, _ := strconv.Atoi(q.Get("per_page"))
+	if per < 1 {
+		return all
+	}
+	page, _ := strconv.Atoi(q.Get("page"))
+	page = max(page, 1)
+	return all[min((page-1)*per, len(all)):min(page*per, len(all))]
 }
 
 func newFake() *fakeGH {
@@ -201,7 +215,17 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			HTMLURL: "https://example/run", CreatedAt: time.Now().UTC().Format(time.RFC3339)}}, f.runs...)
 		w.WriteHeader(http.StatusNoContent)
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "runs":
-		out(map[string]any{"workflow_runs": f.runs})
+		q, runs := r.URL.Query(), f.runs
+		if from, ok := strings.CutPrefix(q.Get("created"), ">="); ok {
+			runs = slices.DeleteFunc(slices.Clone(runs), func(w WorkflowRun) bool { return w.CreatedAt < from })
+		}
+		out(map[string]any{"workflow_runs": paged(q, runs)})
+	case strings.HasPrefix(p, "/contents/") && r.Method == "GET":
+		if !f.dirs[strings.TrimPrefix(p, "/contents/")] {
+			http.Error(w, `{"message":"Not Found"}`, 404)
+			return
+		}
+		out([]map[string]string{{"type": "file"}})
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "artifacts" && seg[3] == "zip":
 		var buf bytes.Buffer
 		zw := zip.NewWriter(&buf)
@@ -458,7 +482,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		if f.listPRs != nil {
-			out(f.listPRs)
+			out(paged(r.URL.Query(), f.listPRs))
 			return
 		}
 		l := []PRState{}
@@ -505,7 +529,15 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		w.WriteHeader(http.StatusAccepted)
 		out(map[string]any{"message": "Updating pull request branch."})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "files" && r.Method == "GET":
-		out([]map[string]string{{"filename": "README.md"}}) // what the fake worker changes
+		files := []string{"README.md"} // what the fake worker changes
+		if fp := f.prs[num(1)]; fp != nil && fp.files != nil {
+			files = fp.files
+		}
+		l := []map[string]string{}
+		for _, name := range files {
+			l = append(l, map[string]string{"filename": name})
+		}
+		out(l)
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET":
 		fp := f.prs[num(1)]
 		if fp == nil {

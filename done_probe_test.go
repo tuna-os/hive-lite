@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -170,6 +172,13 @@ func TestCheckDoneProbe(t *testing.T) {
 		{"traversal", DoneProbe{Kind: probeManifestPresent, Image: "ghcr.io/tuna-os/../evil/x:1"}, false},
 		{"query", DoneProbe{Kind: probeManifestPresent, Image: "ghcr.io/tuna-os/x?y=z:1"}, false},
 		{"no tag", DoneProbe{Kind: probeManifestRefused, Image: "ghcr.io/tuna-os/x"}, false},
+		{"flatpark", DoneProbe{Kind: probeFlatparkPR, App: "org.tunaos.Quickcast"}, true},
+		{"flatpark, someone else's app", DoneProbe{Kind: probeFlatparkPR, App: "org.mozilla.firefox"}, false},
+		{"flatpark, app prefix", DoneProbe{Kind: probeFlatparkPR, App: "org.tunaosevil.App"}, false},
+		{"flatpark, traversal", DoneProbe{Kind: probeFlatparkPR, App: "org.tunaos.x/../../y"}, false},
+		{"flatpark, dots", DoneProbe{Kind: probeFlatparkPR, App: "org.tunaos..."}, false},
+		{"flatpark, no app", DoneProbe{Kind: probeFlatparkPR}, false},
+		{"flatpark opens no other kind", DoneProbe{Kind: probePRMerged, Repo: flatparkRepo, Number: 5}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if why := checkDoneProbe(cfg, &tc.p); (why == "") != tc.ok {
@@ -194,6 +203,11 @@ func TestGitHubProbes(t *testing.T) {
 	old := with(func(w *WorkflowRun) { w.CreatedAt = at(-time.Minute) })
 	rerun := with(func(w *WorkflowRun) { w.CreatedAt, w.StartedAt = at(-time.Hour), at(3*time.Minute) })
 	fork := with(func(w *WorkflowRun) { w.Event = "pull_request" })
+	// The rerun of an old run hides behind more than a page of newer runs.
+	behind := func(n int, noise WorkflowRun, last ...WorkflowRun) []WorkflowRun {
+		return append(slices.Repeat([]WorkflowRun{noise}, n), last...)
+	}
+	noDate := with(func(w *WorkflowRun) { w.StartedAt = "soon" })
 	pr := func(n int) DoneProbe { return DoneProbe{Kind: probePRMerged, Repo: "o/r", Number: n} }
 	issue := func(n int) DoneProbe { return DoneProbe{Kind: probeIssueClosed, Repo: "o/r", Number: n} }
 	wf := DoneProbe{Kind: probeWorkflow, Repo: "o/r", Workflow: "drift.yml"}
@@ -217,6 +231,12 @@ func TestGitHubProbes(t *testing.T) {
 		{name: "the latest is running", p: wf, runs: []WorkflowRun{running, ok}},
 		{name: "an old run re-run", p: wf, runs: []WorkflowRun{failed, rerun}, done: true},
 		{name: "a PR's run", p: wf, runs: []WorkflowRun{fork}},
+		{name: "an old run re-run, on a later page", p: wf, runs: behind(120, old, rerun), done: true},
+		{name: "a run behind pages of PR runs", p: wf, runs: behind(250, fork, ok), done: true},
+		{name: "the latest is a failed re-run on a later page", p: wf,
+			runs: behind(120, ok, with(func(w *WorkflowRun) { *w = rerun; w.Conclusion = "failure" }))},
+		{name: "too many runs to tell", p: wf, runs: behind(1200, ok), fail: true},
+		{name: "a run without a date", p: wf, runs: []WorkflowRun{ok, noDate}, fail: true},
 		{name: "runs unreadable", p: wf, runsErr: true, fail: true},
 		{name: "unmanaged", p: DoneProbe{Kind: probePRMerged, Repo: "x/y", Number: 1}, fail: true},
 	} {
@@ -233,6 +253,144 @@ func TestGitHubProbes(t *testing.T) {
 				t.Fatalf("a probe wrote: %v", r.fk.writes)
 			}
 		})
+	}
+}
+
+// The FlatPark entry of the allowlist: a PR for one of our apps exists (#307).
+func TestFlatparkProbe(t *testing.T) {
+	const app = "org.tunaos.Quickcast"
+	ours := []string{"registry/" + app + "/flatpark.yml"}
+	open := func(n int, title string, files ...string) *fakePR {
+		return &fakePR{PRState: PRState{PR: PR{Number: n, Title: title}, State: "open"}, files: files}
+	}
+	many := map[int]*fakePR{}
+	for n := 2; n < 130; n++ {
+		many[n] = open(n, "feat: another app")
+	}
+	many[1] = open(1, "feat: add Quickcast ("+app+")", ours...) // the oldest: the last page
+	closed := open(1, app, ours...)
+	closed.State = "closed"
+	for _, tc := range []struct {
+		name       string
+		prs        map[int]*fakePR
+		published  bool
+		listErr    bool
+		done, fail bool
+	}{
+		{name: "no PR"},
+		{name: "open", prs: map[int]*fakePR{1: open(1, "feat: add Quickcast ("+app+")", ours...)}, done: true},
+		{name: "open, on a later page", prs: many, done: true},
+		{name: "merged", published: true, done: true},
+		{name: "closed without merge", prs: map[int]*fakePR{1: closed}},
+		{name: "only mentions the app", prs: map[int]*fakePR{1: open(1, "docs: like "+app, "docs/x.md")}},
+		{name: "an app with a longer id", prs: map[int]*fakePR{1: open(1, app+"2", "registry/"+app+"2/flatpark.yml")}},
+		{name: "unreadable", listErr: true, fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			fp := r.fk.addRepo(flatparkRepo)
+			fp.listPRs, fp.listPRsErr = []PRState{}, tc.listErr
+			for _, n := range slices.Backward(slices.Sorted(maps.Keys(tc.prs))) {
+				if tc.prs[n].State == "open" {
+					fp.listPRs = append(fp.listPRs, tc.prs[n].PRState)
+				}
+			}
+			if tc.prs != nil {
+				fp.prs = tc.prs
+			}
+			fp.dirs = map[string]bool{"registry/" + app: tc.published}
+			done, detail, err := r.a.forge.runProbe(context.Background(), pendingProbe{DoneProbe: DoneProbe{Kind: probeFlatparkPR, App: app}})
+			if done != tc.done || (err != nil) != tc.fail {
+				t.Fatalf("done=%v (%s) err=%v, want done=%v fail=%v", done, detail, err, tc.done, tc.fail)
+			}
+			if len(fp.writes) != 0 {
+				t.Fatalf("a probe wrote: %v", fp.writes)
+			}
+		})
+	}
+}
+
+// nextRuling makes the decider's next rulings escalate to who with this probe, for
+// the same reason as probeRig's.
+func nextRuling(r *rig, who, probe string) {
+	if probe != "" {
+		probe = `,"done_probe":` + probe
+	}
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"ESCALATE","who":"` + who + `","rationale":"Only a person can do it."` + probe + `}`
+}
+
+// The escalation comment always names the check that hive-lite runs, also when
+// a later ruling changes nothing but the check.
+func TestEscalationCommentFollowsTheProbe(t *testing.T) {
+	const pr41, pr42 = `{"kind":"pr_merged","repo":"o/r","number":41}`, `{"kind":"pr_merged","repo":"o/r","number":42}`
+	const says41, says42, checks = "`o/r#41` is merged", "`o/r#42` is merged", "hive-lite checks about hourly"
+	unanswered := func(t *testing.T, r *rig) {
+		r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-25*time.Hour).Unix())
+	}
+	answered := func(t *testing.T, r *rig) {
+		r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-time.Hour).Unix())
+		r.fk.mu.Lock()
+		r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 78, Body: "Look again.", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: time.Now()})
+		r.fk.issues[7].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		r.fk.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name          string
+		who           string
+		first, second string
+		again         func(*testing.T, *rig)
+		has, hasNot   string
+		edits         int
+	}{
+		{"unanswered, another probe", whoOperator, pr41, pr42, unanswered, says42, says41, 1},
+		{"unanswered, a first probe", whoOperator, "", pr42, unanswered, says42, says41, 1},
+		{"unanswered, the same probe", whoOperator, pr41, pr41, unanswered, says41, says42, 0},
+		{"unanswered, no word on the probe", whoOperator, pr41, "", unanswered, says41, says42, 0},
+		{"unanswered, a refused probe", whoOperator, pr41, `{"kind":"pr_merged","repo":"x/y","number":1}`, unanswered, "Only a person", checks, 1},
+		{"answered, another probe", whoOwner, pr41, pr42, answered, says42, says41, 1},
+		{"answered, no probe", whoOwner, pr41, "", answered, "Only a person", checks, 1},
+		{"answered, the same probe", whoOwner, pr41, pr41, answered, says41, says42, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, rulings, _ := probeRig(t, tc.who, tc.first)
+			for _, n := range []int{41, 42} {
+				r.fk.prs[n] = &fakePR{PRState: PRState{PR: PR{Number: n}, State: "open"}}
+			}
+			nextRuling(r, tc.who, tc.second)
+			tc.again(t, r)
+			edits, posted := r.fk.edits, strings.Count(comments(r, 7), escalationMarker)
+			r.tick(t)
+			if n := rulings(); n != 2 || !r.bead(t, 7).Escalated {
+				t.Fatalf("%d rulings, want 2: %+v", n, r.bead(t, 7))
+			}
+			all := comments(r, 7)
+			if !strings.Contains(all, tc.has) || strings.Contains(all, tc.hasNot) {
+				t.Fatalf("want %q and not %q in:\n%s", tc.has, tc.hasNot, all)
+			}
+			if (r.bead(t, 7).DoneProbe != "") != strings.Contains(all, checks) {
+				t.Fatalf("the comment and the bead disagree: %q\n%s", r.bead(t, 7).DoneProbe, all)
+			}
+			if n := strings.Count(all, escalationMarker); posted != 1 || n != 1 {
+				t.Fatalf("%d escalation comments, then %d", posted, n)
+			}
+			if n := r.fk.edits - edits; tc.edits == 0 && strings.Contains(all, "escalated again") || tc.edits > 0 && n == 0 {
+				t.Fatalf("%d edits:\n%s", n, all)
+			}
+		})
+	}
+}
+
+// A passed probe ends the escalation: the next step is a new comment, so its
+// person is told, and not an edit of the finished one.
+func TestNextStepAfterAPassedProbeIsANewEscalation(t *testing.T) {
+	r, rulings, _ := probeRig(t, whoOwner, `{"kind":"pr_merged","repo":"o/r","number":41}`)
+	r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "closed", Merged: true}}
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"ESCALATE","who":"owner","rationale":"Now set the secret."}`
+	probeDue(t, r)
+	r.tick(t)
+	all := comments(r, 7)
+	if rulings() != 2 || strings.Count(all, escalationMarker) != 2 || !strings.Contains(all, "Now set the secret.") || !strings.Contains(all, "Only a person can do it.") {
+		t.Fatalf("want a second escalation comment:\n%s", all)
 	}
 }
 

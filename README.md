@@ -543,11 +543,14 @@ The item leaves the queue when the maintainer acts:
 It also leaves when hive-lite sees that the step is done (`done_probe.go`). An ESCALATE ruling, to
 the owner or an operator, may carry one `done_probe`: a PR is merged (`pr_merged`), an issue is
 closed (`issue_closed`), the latest default-branch run of a workflow that started after the
-escalation succeeded (`workflow_succeeded`), or an anonymous pull from `ghcr.io` works or is refused
-(`manifest_present`, `manifest_refused`). hive-lite runs it about hourly, read-only. A pass takes the
+escalation succeeded (`workflow_succeeded`), an anonymous pull from `ghcr.io` works or is refused
+(`manifest_present`, `manifest_refused`), or a PR for one of our apps in FlatPark's repository is open
+or merged (`flatpark_pr`). hive-lite runs it about hourly, read-only. A pass takes the
 item off the queue once and the decider rules on the result; a probe never closes an issue, and a
 spent one does not fire again on that item. The fields are typed, never a command or a URL, and reach
-only managed repos and `ghcr.io/<owner of a managed repo>/`. hive-lite drops any other probe, and
+only managed repos and `ghcr.io/<owner of a managed repo>/`, plus one explicit allowlist entry:
+`org.tunaos.*` apps in `flatpark/flatpark`. The escalation comment names the check, and hive-lite edits
+it when a later ruling changes the check. hive-lite drops any other probe, and
 the item waits for the person as before. An error or a timeout counts as not done, and
 "refused" takes a real 401, 403 or 404.
 

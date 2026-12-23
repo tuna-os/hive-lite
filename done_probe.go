@@ -7,7 +7,8 @@ package main
 // control plane runs it about hourly while the item is parked. A pass takes the
 // item off the queue and asks the decider for a fresh ruling; it never closes
 // anything itself. The model gives typed fields only, never a command or a URL,
-// and they reach only managed repos and their owners' packages on ghcr.io.
+// and they reach only managed repos, their owners' packages on ghcr.io, and
+// the one allowlisted place outside them (flatparkRepo).
 
 import (
 	"cmp"
@@ -30,9 +31,12 @@ const (
 	probeWorkflow        = "workflow_succeeded"
 	probeManifestPresent = "manifest_present"
 	probeManifestRefused = "manifest_refused"
+	probeFlatparkPR      = "flatpark_pr"
 
 	probeEvery   = time.Hour
 	probeTimeout = 20 * time.Second // the governor's pass waits for a probe
+
+	rerunWindow = 31 * 24 * time.Hour // GitHub re-runs a run for up to 30 days
 
 	// doneProbeWhy starts the decider's reason when a probe passed.
 	doneProbeWhy = "hive-lite's own check says that the escalated step is done"
@@ -41,6 +45,13 @@ const (
 	spentProbesMark = "done-probes-spent"
 )
 
+// The allowlist's one entry outside the managed repos: flatpark_pr reads PRs
+// for our own apps in FlatPark's repository. An app lives in registry/<its id>/
+// there. No other kind reaches that repository, and flatpark_pr no other app.
+const flatparkRepo = "flatpark/flatpark"
+
+var flatparkAppRE = regexp.MustCompile(`^org\.tunaos(?:\.[A-Za-z0-9_-]+)+$`)
+
 // DoneProbe is the check an ESCALATE ruling asks for.
 type DoneProbe struct {
 	Kind     string `json:"kind"`
@@ -48,6 +59,7 @@ type DoneProbe struct {
 	Number   int    `json:"number,omitempty"`   // pr_merged, issue_closed
 	Workflow string `json:"workflow,omitempty"` // workflow_succeeded: a file in .github/workflows
 	Image    string `json:"image,omitempty"`    // manifest_*: ghcr.io/owner/name:tag or @sha256:digest
+	App      string `json:"app,omitempty"`      // flatpark_pr: org.tunaos.<Name>
 }
 
 // pendingProbe is a bead's probe while the item is parked.
@@ -75,6 +87,8 @@ func (p DoneProbe) String() string {
 		return fmt.Sprintf("an anonymous pull of `%s` works", p.Image)
 	case probeManifestRefused:
 		return fmt.Sprintf("an anonymous pull of `%s` is refused", p.Image)
+	case probeFlatparkPR:
+		return fmt.Sprintf("a PR for `%s` in `%s` is open or merged", p.App, flatparkRepo)
 	}
 	return "unknown probe"
 }
@@ -113,6 +127,11 @@ func checkDoneProbe(cfg *Config, p *DoneProbe) string {
 			return fmt.Sprintf("image %q belongs to no owner of a managed repo", p.Image)
 		}
 		clean.Image = p.Image
+	case probeFlatparkPR:
+		if !flatparkAppRE.MatchString(p.App) {
+			return fmt.Sprintf("app %q is not org.tunaos.<Name>", p.App)
+		}
+		clean.App = p.App
 	default:
 		return fmt.Sprintf("unknown kind %q", p.Kind)
 	}
@@ -154,6 +173,8 @@ func (f *Forge) runProbe(ctx context.Context, p pendingProbe) (done bool, detail
 		}
 		return run.Status == "completed" && run.Conclusion == "success",
 			strings.TrimSpace(fmt.Sprintf("%s %s %s", run.Status, run.Conclusion, run.HTMLURL)), nil
+	case probeFlatparkPR:
+		return f.flatparkPR(ctx, p.App)
 	default: // the two manifest kinds
 		code, err := f.anonymousManifest(ctx, p.Image)
 		if err != nil {
@@ -164,31 +185,77 @@ func (f *Forge) runProbe(ctx context.Context, p pendingProbe) (done bool, detail
 }
 
 // latestRunSince is the run of the workflow on the default branch that started
-// last, if it started after since, or nil. A re-run counts from its re-run.
+// last, if it started after since, or nil. A re-run counts from its re-run, but
+// GitHub lists it by its first start, so every run young enough to have been
+// re-run after since is read.
 func (f *Forge) latestRunSince(ctx context.Context, repo, workflow string, since time.Time) (*WorkflowRun, error) {
 	base, err := f.DefaultBranch(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
-	var r struct {
-		Runs []WorkflowRun `json:"workflow_runs"`
-	}
-	q := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=30&branch=%s", repo, url.PathEscape(workflow), url.QueryEscape(base))
-	if err := f.gh.Do(ctx, "GET", q, nil, &r); err != nil {
-		return nil, err
-	}
+	q := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=100&branch=%s&created=%s", repo, url.PathEscape(workflow),
+		url.QueryEscape(base), url.QueryEscape(">="+since.Add(-rerunWindow).UTC().Format(time.RFC3339)))
 	var last *WorkflowRun
-	for i := range r.Runs {
-		run := &r.Runs[i]
-		if strings.HasPrefix(run.Event, "pull_request") {
-			continue // a fork's branch may carry the default branch's name
+	for page := 1; page <= 10; page++ { // GitHub serves at most 1000 runs of a filtered list
+		var r struct {
+			Runs []WorkflowRun `json:"workflow_runs"`
 		}
-		at, err := time.Parse(time.RFC3339, cmp.Or(run.StartedAt, run.CreatedAt))
-		if err == nil && at.After(since) {
-			last, since = run, at
+		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("%s&page=%d", q, page), nil, &r); err != nil {
+			return nil, err
+		}
+		for i := range r.Runs {
+			run := &r.Runs[i]
+			if strings.HasPrefix(run.Event, "pull_request") {
+				continue // a fork's branch may carry the default branch's name
+			}
+			at, err := time.Parse(time.RFC3339, cmp.Or(run.StartedAt, run.CreatedAt))
+			if err != nil {
+				return nil, fmt.Errorf("run %d: %w", run.ID, err)
+			}
+			if at.After(since) {
+				last, since = run, at
+			}
+		}
+		if len(r.Runs) < 100 {
+			return last, nil
 		}
 	}
-	return last, nil
+	return nil, fmt.Errorf("%s has too many runs to tell which started last", workflow)
+}
+
+// flatparkPR reports whether a PR for the app exists in FlatPark's repository:
+// the app is on the default branch (a PR for it was merged), or an open PR that
+// names the app changes its directory.
+func (f *Forge) flatparkPR(ctx context.Context, app string) (bool, string, error) {
+	dir := "registry/" + app
+	err := f.gh.Do(ctx, "GET", "/repos/"+flatparkRepo+"/contents/"+dir, nil, nil)
+	if err == nil {
+		return true, "`" + dir + "` is on the default branch", nil
+	}
+	if !isNotFound(err) {
+		return false, "", err
+	}
+	for page := 1; ; page++ {
+		var prs []PRState
+		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100&page=%d", flatparkRepo, page), nil, &prs); err != nil {
+			return false, "", err
+		}
+		for _, pr := range prs {
+			if !strings.Contains(pr.Title+"\n"+pr.Body+"\n"+pr.Head.Ref, app) {
+				continue
+			}
+			files, err := f.PRFiles(ctx, flatparkRepo, pr.Number)
+			if err != nil {
+				return false, "", err
+			}
+			if slices.ContainsFunc(files, func(name string) bool { return strings.HasPrefix(name, dir+"/") }) {
+				return true, fmt.Sprintf("open: https://github.com/%s/pull/%d", flatparkRepo, pr.Number), nil
+			}
+		}
+		if len(prs) < 100 {
+			return false, "no PR for it", nil
+		}
+	}
 }
 
 // anonymousManifest asks the registry for an image's manifest without any
@@ -246,17 +313,17 @@ func (g *Governor) spentProbes(b *Bead) []string {
 
 // key names the probe without spaces, for the list of spent ones.
 func (p DoneProbe) key() string {
-	return fmt.Sprintf("%s:%s#%d:%s:%s", p.Kind, strings.ToLower(p.Repo), p.Number, p.Workflow, p.Image)
+	return fmt.Sprintf("%s:%s#%d:%s:%s:%s", p.Kind, strings.ToLower(p.Repo), p.Number, p.Workflow, p.Image, p.App)
 }
 
-// setProbe puts an ESCALATE ruling's probe on the bead and returns the
-// sentence that tells the person about it. A probe that is refused or spent is
-// dropped, not the ruling: the item still reaches its person, and waits.
-func (g *Governor) setProbe(b *Bead, p *DoneProbe) string {
+// setProbe puts an ESCALATE ruling's probe on the bead. A probe that is refused
+// or spent is dropped, not the ruling: the item still reaches its person, and
+// waits.
+func (g *Governor) setProbe(b *Bead, p *DoneProbe) {
 	old := b.DoneProbe
 	b.DoneProbe = ""
 	if p == nil {
-		return ""
+		return
 	}
 	why := checkDoneProbe(g.cfg, p)
 	if why == "" && slices.Contains(g.spentProbes(b), p.key()) {
@@ -264,7 +331,7 @@ func (g *Governor) setProbe(b *Bead, p *DoneProbe) string {
 	}
 	if why != "" {
 		log.Printf("%s: done_probe dropped: %s", b.ID, why)
-		return ""
+		return
 	}
 	now := time.Now().Unix()
 	next := pendingProbe{DoneProbe: *p, Since: now, Checked: now}
@@ -274,7 +341,16 @@ func (g *Governor) setProbe(b *Bead, p *DoneProbe) string {
 	}
 	j, _ := json.Marshal(next)
 	b.DoneProbe = string(j)
-	return fmt.Sprintf("\n\nhive-lite checks about hourly whether %s. Once it is, the item leaves this queue by itself and the decider rules again.", p)
+}
+
+// probeNote tells the person what hive-lite checks while the item is parked;
+// "" without a probe.
+func probeNote(b *Bead) string {
+	var p pendingProbe
+	if b.DoneProbe == "" || json.Unmarshal([]byte(b.DoneProbe), &p) != nil {
+		return ""
+	}
+	return fmt.Sprintf("hive-lite checks about hourly whether %s. Once that holds, the item leaves this queue by itself and the decider rules again.", p.DoneProbe)
 }
 
 // probePassed runs a parked item's probe when it is due. On a pass it spends

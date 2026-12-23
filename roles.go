@@ -113,11 +113,12 @@ var deciderSchema = json.RawMessage(`{
     "keep_issue_open": {"type": "boolean"},
     "who":          {"type": "string", "enum": ["owner", "operator"]},
     "done_probe":   {"type": "object", "required": ["kind"],
-                     "properties": {"kind":     {"type": "string", "enum": ["pr_merged", "issue_closed", "workflow_succeeded", "manifest_present", "manifest_refused"]},
+                     "properties": {"kind":     {"type": "string", "enum": ["pr_merged", "issue_closed", "workflow_succeeded", "manifest_present", "manifest_refused", "flatpark_pr"]},
                                     "repo":     {"type": "string"},
                                     "number":   {"type": "integer"},
                                     "workflow": {"type": "string"},
-                                    "image":    {"type": "string"}}},
+                                    "image":    {"type": "string"},
+                                    "app":      {"type": "string"}}},
     "follow_ups":   {"type": "array", "items": {"type": "object", "required": ["repo", "title", "body"],
                      "properties": {"repo":        {"type": "string"},
                                     "title":       {"type": "string"},
@@ -435,10 +436,11 @@ Rule exactly one way:
   it about hourly, and once it holds the item leaves the queue and you rule again. Exactly one of:
   {"kind": "pr_merged" | "issue_closed", "repo": "owner/name", "number": 41},
   {"kind": "workflow_succeeded", "repo": "owner/name", "workflow": "<file in .github/workflows>"}
-  (the latest run on the default branch, started after your ruling), or
+  (the latest run on the default branch, started after your ruling),
   {"kind": "manifest_present" | "manifest_refused", "image": "ghcr.io/owner/name:tag"} (an anonymous
-  pull works, or is refused; always name a tag that exists now or will, since a wrong one reads as refused).
-  Only managed repositories and their owners' ghcr.io packages. Leave it out when none of these
+  pull works, or is refused; always name a tag that exists now or will, since a wrong one reads as refused), or
+  {"kind": "flatpark_pr", "app": "org.tunaos.<Name>"} (a PR for that app in flatpark/flatpark is open or merged).
+  Otherwise only managed repositories and their owners' ghcr.io packages. Leave it out when none of these
   shows that this step is done, or when it already holds now.
 
 Evidence (required for every ruling except ESCALATE): list what your ruling rests on, as items
