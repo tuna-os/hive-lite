@@ -246,6 +246,16 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	return w.Conflicts, nil
 }
 
+// CommitMerge records a merge that git resolved alone, and takes the result as
+// the worktree's new base.
+func (w *Worktree) CommitMerge(ctx context.Context, msg string) error {
+	if err := w.Commit(ctx, msg); err != nil {
+		return err
+	}
+	w.Base, w.mergeParent = w.Head(ctx), ""
+	return nil
+}
+
 func (w *Worktree) sumConflicts() string {
 	h := sha256.New()
 	for _, f := range w.Conflicts {
@@ -343,13 +353,19 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 		return nil, err
 	}
 	files = strings.Fields(names)
-	if len(files) == 0 {
-		if w.mergeParent == "" {
-			return nil, errNoChange
-		}
+	if len(files) == 0 && w.mergeParent == "" {
+		return nil, errNoChange
+	}
+	if w.mergeParent != "" {
 		mergeHead, err := w.g.run(ctx, w.Dir, "rev-parse", "-q", "--verify", "MERGE_HEAD")
 		if err != nil || strings.TrimSpace(mergeHead) != w.mergeParent {
-			return nil, fmt.Errorf("merge was not resolved: %w", errNoChange)
+			if len(files) == 0 {
+				return nil, fmt.Errorf("merge was not resolved: %w", errNoChange)
+			}
+			// Commit would record the base as merged while its changes are gone.
+			if _, err := w.g.run(ctx, w.Dir, "merge-base", "--is-ancestor", w.mergeParent, "HEAD"); err != nil {
+				return files, errors.New("merge was not resolved: the agent ended it")
+			}
 		}
 	}
 	check := files
@@ -358,13 +374,18 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 		if err != nil {
 			return nil, err
 		}
-		both := map[string]bool{}
-		for _, f := range strings.Fields(fromBase) {
-			both[f] = true
+		// A base change that the agent took out equals the PR's head, so files lacks it.
+		theirs, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--no-renames", w.Base+"..."+w.mergeParent)
+		if err != nil {
+			return nil, err
+		}
+		changed := map[string]bool{}
+		for _, f := range append(strings.Fields(theirs), files...) {
+			changed[f] = true
 		}
 		check = nil
-		for _, f := range files {
-			if both[f] {
+		for _, f := range strings.Fields(fromBase) {
+			if changed[f] {
 				check = append(check, f)
 			}
 		}
