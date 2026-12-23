@@ -1335,3 +1335,121 @@ func TestE2EProofOldGateRunWithoutAConfigEntryStaysParked(t *testing.T) {
 		t.Fatalf("not parked over the old run: %+v", b)
 	}
 }
+
+// GitHub's queue merges whatever mode hive-lite is in, so the guard holds in advisory mode too.
+func TestE2EProofQueuedPRLeavesTheQueueInAdvisoryMode(t *testing.T) {
+	red := func(r *rig, pr *fakePR) { setGate(r, pr, "failure") }
+	for name, tc := range map[string]struct {
+		set   func(r *rig, pr *fakePR)
+		stays bool
+	}{
+		"red gate":                  {red, false},
+		"absent gate":               {func(r *rig, pr *fakePR) { replaceGate(r, pr, nil) }, false},
+		"the checks cannot be read": {func(r *rig, _ *fakePR) { r.fk.checksErr = true }, false},
+		"red gate, no config entry": {func(r *rig, pr *fakePR) { r.a.cfg.E2EProof = nil; replaceGate(r, pr, gateRun("completed", "failure")) }, false},
+		"a label asks for an absent gate": {func(r *rig, pr *fakePR) {
+			r.a.cfg.E2EProof = nil
+			replaceGate(r, pr, nil)
+			pr.Labels = append(pr.Labels, Label{Name: "e2e-proof-required"})
+		}, false},
+		"red gate, on hold": {func(r *rig, pr *fakePR) {
+			red(r, pr)
+			r.fk.issues[8].Labels = append(r.fk.issues[8].Labels, Label{r.a.cfg.Labels.Hold})
+		}, false},
+		"passing gate":                 {func(*rig, *fakePR) {}, true},
+		"no entry, label or gate":      {func(r *rig, pr *fakePR) { r.a.cfg.E2EProof = nil; replaceGate(r, pr, nil) }, true},
+		"GitHub refuses to dequeue it": {func(r *rig, pr *fakePR) { red(r, pr); r.fk.dequeueErr = true }, true},
+	} {
+		for _, byPerson := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, by a person: %v", name, byPerson), func(t *testing.T) {
+				r, pr := queuedProofRig(t, []string{"test", proofCheck})
+				if byPerson {
+					b := r.bead(t, 8)
+					b.Stage, b.LastError = StPROpen, ""
+					if err := r.a.store.Save(b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r.a.cfg.Governor.AutonomyMode = "advisory"
+				tc.set(r, pr)
+				body := pr.Body
+				r.tick(t)
+				if r.fk.inQueue[pr.Number] != tc.stays {
+					t.Fatalf("in the queue: %v, want %v: %+v", r.fk.inQueue[pr.Number], tc.stays, r.bead(t, 8))
+				}
+				if pr.Merged || pr.Body != body || len(r.fk.queued) != 1 {
+					t.Fatalf("advisory mode did more than dequeue: merged %v, body %q, queued %v", pr.Merged, pr.Body, r.fk.queued)
+				}
+				if !r.fk.dequeueErr {
+					return
+				}
+				r.fk.dequeueErr = false
+				r.tick(t)
+				if r.fk.inQueue[pr.Number] {
+					t.Fatal("not asked again")
+				}
+			})
+		}
+	}
+}
+
+func TestE2EProofDeciderMergeNeedsTheGateALabelAsksFor(t *testing.T) {
+	merge := &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}
+	for name, set := range map[string]func(r *rig){
+		"no config entry":            func(r *rig) { r.a.cfg.E2EProof = nil },
+		"only required checks count": func(r *rig) { r.a.cfg.Governor.RequiredChecksOnly = []string{"o/r"} },
+	} {
+		for gateName, gate := range map[string]*CheckRun{
+			"absent": nil, "running": gateRun("in_progress", ""), "skipped": gateRun("completed", "skipped"), "red": gateRun("completed", "failure"),
+		} {
+			for _, label := range []string{"needs-e2e", "e2e-proof-required"} {
+				t.Run(name+", "+gateName+", "+label, func(t *testing.T) {
+					r, pr := proofRig(t, "success")
+					r.a.cfg.E2EProof["O/r"].Check = proofGateName
+					set(r)
+					setRules(r, []string{"test"})
+					replaceGate(r, pr, gate)
+					// Labelled while the decider ran: the PR as listed does not have it yet.
+					listed := pr.PRState
+					pr.Labels = append(pr.Labels, Label{Name: label})
+					b := r.bead(t, 8)
+					err := r.a.gov.applyDecision(t.Context(), b, nil, &listed, merge)
+					if err == nil || !strings.Contains(err.Error(), proofRefused) || !strings.Contains(err.Error(), proofGateName) || pr.Merged || b.Verdict == "APPROVE" {
+						t.Fatalf("err %v, merged %v, verdict %q", err, pr.Merged, b.Verdict)
+					}
+					replaceGate(r, pr, gateRun("completed", "success"))
+					if err := r.a.gov.applyDecision(t.Context(), b, nil, &listed, merge); err != nil || !pr.Merged {
+						t.Fatalf("not merged over a passing gate: %v", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestE2EProofParkOverALabelsGateEndsWhenItPasses(t *testing.T) {
+	r, pr := unconfiguredRig(t, []string{"test"}, nil)
+	pr.Labels = append(pr.Labels, Label{Name: "needs-e2e"})
+	b := r.bead(t, 8)
+	b.Stage, b.Escalated, b.PR, b.HeadSHA = StNeedsHuman, true, pr.Number, pr.Head.SHA
+	b.LastError = fmt.Sprintf("decider: "+proofRefused+" %q has not passed at this head", proofGateName)
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.issues[8].Labels = append(r.fk.issues[8].Labels, Label{r.a.cfg.Labels.NeedsHuman})
+	for range 4 {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 8); b.Stage != StNeedsHuman || !b.Escalated || pr.Merged {
+		t.Fatalf("released without the gate its label asks for: %+v", b)
+	}
+	replaceGate(r, pr, gateRun("completed", "success"))
+	for i := 0; i < 6 && !pr.Merged; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if !pr.Merged {
+		t.Fatalf("not merged once the gate passed: %+v", r.bead(t, 8))
+	}
+}

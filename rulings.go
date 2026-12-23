@@ -110,8 +110,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if err != nil {
 			return err
 		}
-		if g.unproven(b.Repo, ci) {
-			return fmt.Errorf("%s %q has not passed at %s (CI: %s)", proofRefused, g.cfg.proofGate(b.Repo, ci.Checks).Check, short(pr.Head.SHA), ci.State)
+		// The decider may have run for long: read the labels again, as one can ask for the proof.
+		now, err := g.forge.GetPR(ctx, b.Repo, pr.Number)
+		if err != nil {
+			return err
+		}
+		if proof := g.missingProof(b.Repo, now.Labels, ci); proof != "" {
+			return fmt.Errorf("%s %q has not passed at %s (CI: %s)", proofRefused, proof, short(pr.Head.SHA), ci.State)
 		}
 		if ci.State == "failure" {
 			return errors.New("MERGE refused: CI is failing")

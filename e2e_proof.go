@@ -114,19 +114,30 @@ func labelUnproven(labels []Label, ci CI) bool {
 	return (hasLabel(labels, "needs-e2e") || hasLabel(labels, "e2e-proof-required")) && !(&E2EProof{Check: proofGateName}).passes(ci)
 }
 
+// missingProof names the gate that the PR needs, by the config or by a label, and that has not passed. "" is none.
+func (g *Governor) missingProof(repo string, labels []Label, ci CI) string {
+	switch {
+	case g.unproven(repo, ci):
+		return g.cfg.proofGate(repo, ci.Checks).Check
+	case labelUnproven(labels, ci):
+		return proofGateName
+	}
+	return ""
+}
+
 // mayQueue: GitHub's queue enforces only the required checks, so hive-lite keeps an unproven PR out of it.
 func (g *Governor) mayQueue(repo string, pr *PRState, ci CI) bool {
-	return !g.unproven(repo, ci) && !labelUnproven(pr.Labels, ci)
+	return g.missingProof(repo, pr.Labels, ci) == ""
 }
 
 // queueable reads the PR's checks for mayQueue. Unreadable checks prove nothing: a gate that the config or a label
-// asks for then counts as not passed.
+// asks for then counts as not passed. This holds in advisory mode too: GitHub's queue merges in any mode.
 func (g *Governor) queueable(ctx context.Context, b *Bead, pr *PRState) bool {
 	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
 	if err != nil {
 		ci = CI{}
 	}
-	return g.cfg.mode() == "advisory" || g.mayQueue(b.Repo, pr, ci)
+	return g.mayQueue(b.Repo, pr, ci)
 }
 
 // leaveQueue takes the PR out of the merge queue and says whether it did. An item that did not wait on the queue,
@@ -176,8 +187,8 @@ func proofParked(lastErr string) bool {
 
 // proofKeepsPark: only a pass ends a park over the gate. Any other park waits only while the gate is red:
 // once released, the PR still needs the pass at the merge gate.
-func (g *Governor) proofKeepsPark(b *Bead, ci CI) bool {
-	return g.proofRed(b.Repo, ci) || g.unproven(b.Repo, ci) && proofParked(b.LastError)
+func (g *Governor) proofKeepsPark(b *Bead, pr *PRState, ci CI) bool {
+	return g.proofRed(b.Repo, ci) || !g.mayQueue(b.Repo, pr, ci) && proofParked(b.LastError)
 }
 
 // silence says how the gate ended at the head without a verdict, or "" when it is red.
