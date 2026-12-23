@@ -129,6 +129,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			log.Printf("%s: %s is already merged into PR #%d; retrying the merge", b.ID, pr.Base.Ref, pr.Number)
 			b.Retries++
 			b.ConflictTotal++
+			b.ConflictRuns++
 			b.LastError, b.BackoffUntil = errBaseMerged, time.Now().Add(2*time.Minute).Unix()
 			return nil
 		}
