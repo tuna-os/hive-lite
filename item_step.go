@@ -544,20 +544,6 @@ func (g *Governor) markConflict(b *Bead, sha string) {
 	b.LastError = conflictMark(sha)
 }
 
-func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
-
-func conflictNoChange(b *Bead, sha string) bool {
-	return strings.HasPrefix(b.LastError, conflictMark(sha)+": ") && strings.Contains(b.LastError, errNoChange.Error())
-}
-
-const parkConflictCap = "conflict rounds did not converge"
-
-const conflictTotalFactor = 3
-
-const stallAfter = 6 * time.Hour
-
-const reopenGrace = 10 * time.Minute
-
 func (g *Governor) conflictCap(b *Bead, sha string) string {
 	why := ""
 	switch {
@@ -584,5 +570,31 @@ func (g *Governor) conflictCapped(ctx context.Context, b *Bead, sha string) bool
 		return false
 	}
 	g.escalate(ctx, b, why)
+	return true
+}
+
+func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
+
+func conflictNoChange(b *Bead, sha string) bool {
+	return strings.HasPrefix(b.LastError, conflictMark(sha)+": ") && strings.Contains(b.LastError, errNoChange.Error())
+}
+
+const parkConflictCap = "conflict rounds did not converge"
+
+const conflictTotalFactor = 3
+
+const stallAfter = 6 * time.Hour
+
+const reopenGrace = 10 * time.Minute
+
+func (g *Governor) gateConflict(ctx context.Context, b *Bead, sha string) bool {
+	if g.conflictCapped(ctx, b, sha) || g.baseMergedLoop(ctx, b) {
+		return false
+	}
+	if !strings.HasPrefix(b.LastError, errBaseMerged) {
+		b.Retries = 0
+	}
+	b.Stage, b.BackoffUntil = StPROpen, 0
+	g.markConflict(b, sha)
 	return true
 }

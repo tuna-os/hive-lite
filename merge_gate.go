@@ -151,6 +151,14 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				}
 			}
 			if queued(b, p.Head.SHA) {
+				if g.inMergeQueue(ctx, b, p) {
+					continue
+				}
+				if fresh, err := g.forge.GetPR(ctx, repo, b.PR); err == nil && fresh.Head.SHA == p.Head.SHA && fresh.MergeableState == "dirty" {
+					log.Printf("%s: PR #%d left the merge queue with a conflict: conflict round", b.ID, b.PR)
+					g.gateConflict(ctx, b, p.Head.SHA)
+					_ = g.store.Save(b)
+				}
 				continue
 			}
 			if extra {
@@ -165,15 +173,10 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
 				b.LastError = queuedMark(p.Head.SHA)
 			} else if errors.Is(err, errConflict) {
-				if g.conflictCapped(ctx, b, p.Head.SHA) || g.baseMergedLoop(ctx, b) {
+				if !g.gateConflict(ctx, b, p.Head.SHA) {
 					_ = g.store.Save(b)
 					continue
 				}
-				if !strings.HasPrefix(b.LastError, errBaseMerged) {
-					b.Retries = 0
-				}
-				b.Stage, b.BackoffUntil = StPROpen, 0
-				g.markConflict(b, p.Head.SHA)
 			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
 			} else if err != nil {
 				log.Printf("%s: merge: %v", b.ID, err)

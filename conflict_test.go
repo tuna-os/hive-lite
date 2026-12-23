@@ -887,3 +887,31 @@ func TestAlreadyMergedConflictRoundCountsInTheTotal(t *testing.T) {
 		t.Fatalf("want one round in the total only: %+v", b)
 	}
 }
+
+func TestConflictThatDropsAPRFromTheQueueIsFixedAtOnce(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.mq = true
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t)
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	head := pr.Head.SHA
+	if len(r.fk.queued) != 1 {
+		t.Fatalf("not enqueued: %v", r.fk.queued)
+	}
+	r.fk.inQueue[pr.Number] = false
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StMergeReady || !queued(b, head) || len(r.fk.queued) != 1 {
+		t.Fatalf("a dropped PR without a conflict does not wait: %+v, queued %v", b, r.fk.queued)
+	}
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == head; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
+	}
+}
