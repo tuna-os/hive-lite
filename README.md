@@ -31,6 +31,15 @@ Items labelled `needs_human` wait for you:
 - Remove the label to try again.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
 
+## Input files
+
+A ruling can give the worker files from CI runs and releases of managed repositories (`input_files`).
+The worker gets their paths, read-only and outside the checkout. It gets no token.
+
+- An artifact is unpacked. A release asset stays as it is, also when it is an archive.
+- The limit is 512 MiB and 5000 files for each ruling.
+- `claude` agents can open the PNG files as images. For other agents it depends on their file tool.
+
 ## Find it
 
 | Topic | File |
@@ -39,6 +48,7 @@ Items labelled `needs_human` wait for you:
 | Agents | `triage.go`, `worker.go`, `reviewer.go`, `decider.go` |
 | Rulings and escalation | `rulings.go`, `escalation.go` |
 | Merge gate | `merge_gate.go`, `quorum.go` |
+| Input files | `inputs.go` |
 | GitHub | `forge.go`, `checks.go`, `github.go` |
 | Sandbox and proxy | `sandbox.go`, `proxy.go` |
 | Settings | `config.go` |

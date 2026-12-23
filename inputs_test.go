@@ -1,0 +1,352 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hivecommons/hive/crux/sandbox"
+)
+
+type zipEntry struct {
+	name, body string
+	mode       fs.FileMode
+}
+
+func makeZip(t *testing.T, entries ...zipEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		h := &zip.FileHeader{Name: e.name, Method: zip.Deflate}
+		h.SetMode(e.mode | 0o644)
+		w, err := zw.CreateHeader(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func serveInputs(t *testing.T, f *fakeGH) {
+	t.Helper()
+	shell := makeZip(t, zipEntry{name: "shots/a.png", body: "PNG-new"})
+	f.artifacts = map[int64][]map[string]any{42: {
+		{"id": 5, "name": "gtk-shell", "size_in_bytes": len(shell), "expired": false},
+		{"id": 6, "name": "old-shots", "size_in_bytes": 10, "expired": true, "expires_at": "2026-12-01T00:00:00Z"},
+		{"id": 7, "name": "huge", "size_in_bytes": int64(1) << 40, "expired": false},
+	}}
+	f.releases = map[string][]map[string]any{"baseline": {
+		{"id": 8, "name": "a.png", "size": 7},
+		{"id": 9, "name": "manifest.json", "size": 2},
+		{"id": 10, "name": "notes.txt", "size": 2},
+	}}
+	f.blobs = map[string][]byte{
+		"/actions/artifacts/5/zip": shell,
+		"/releases/assets/8":       []byte("PNG-old"),
+		"/releases/assets/9":       []byte("{}"),
+		"/releases/assets/10":      []byte("no"),
+	}
+}
+
+func directWith(inputs string) string {
+	return `{"decision":"DIRECT","direction":"Compare the shots.","rationale":"Look at them.","input_files":` + inputs +
+		`,"evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}`
+}
+
+const goodInputs = `{"artifacts":[{"repo":"O/R","run_id":42,"names":["gtk-shell"]}],"releases":[{"repo":"o/r","tag":"baseline","patterns":["*.png","manifest.json"]}]}`
+
+func inputWorker(t *testing.T, r *rig, onRuling string) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "worker.sh")
+	if err := os.WriteFile(script, []byte(fmt.Sprintf(`#!/bin/sh
+cat > '%[1]s/prompt'
+grep -q "Maintainer's ruling" '%[1]s/prompt' || { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; }
+env > '%[1]s/env'
+sed -n 's/^- \(.*\) ([0-9]* files\{0,1\}): .*/\1/p' '%[1]s/prompt' > '%[1]s/dirs'
+while read -r d; do (cd "$d" && find . -type f | sort | while read -r f; do echo "$f=$(cat "$f")"; done); done < '%[1]s/dirs' > '%[1]s/seen'
+%[2]s
+echo '{"summary":"Compared them.","title":"docs: compare"}'
+`, dir, onRuling)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w := *r.a.cfg.Agents["fake"]
+	w.Name, w.Cmd = "looker", []string{script}
+	r.a.cfg.Agents["looker"] = &w
+	r.a.cfg.Roles.Worker = []string{"looker"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Compare", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	return dir
+}
+
+func read(t *testing.T, elem ...string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(elem...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestRulingInputsReachTheWorker(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+	serveInputs(t, r.fk)
+	dir := inputWorker(t, r, "echo compared >> README.md")
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.PR == 0 {
+		t.Fatalf("no PR: %+v", b)
+	}
+	if got, want := read(t, dir, "seen"), "./shots/a.png=PNG-new\n./a.png=PNG-old\n./manifest.json={}\n"; got != want {
+		t.Fatalf("the worker saw\n%s\nwant\n%s", got, want)
+	}
+	prompt := read(t, dir, "prompt")
+	for _, want := range []string{"## Input files", `artifact "gtk-shell" of run 42 in o/r`, `release "baseline" of o/r`, "untrusted"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("the worker prompt lacks %q", want)
+		}
+	}
+	if env := read(t, dir, "env"); strings.Contains(env, "t0k-forge") || strings.Contains(prompt, "t0k-forge") {
+		t.Fatal("the worker got the forge token")
+	}
+	for _, d := range strings.Fields(read(t, dir, "dirs")) {
+		if strings.HasPrefix(d, filepath.Join(r.a.cfg.DataDir, "work")) {
+			t.Errorf("%s is inside a checkout", d)
+		}
+		if _, err := os.Stat(d); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s was left behind: %v", d, err)
+		}
+	}
+	if files := strings.Fields(sh(t, r.remote, "git", "diff", "--name-only", "main", branchFor(7))); len(files) != 1 || files[0] != "README.md" {
+		t.Fatalf("the PR changes %v", files)
+	}
+	if !strings.Contains(b.Direction, "run 42") {
+		t.Fatalf("the direction does not name its sources: %s", b.Direction)
+	}
+}
+
+func TestInputFileIsNotCommitted(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+	serveInputs(t, r.fk)
+	dir := inputWorker(t, r, `printf PNG-new > 'a copy.png'; echo x >> README.md`)
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.PR != 0 || !strings.Contains(b.LastError, "input file") {
+		t.Fatalf("a copied input file was published: %+v\n%s", b, read(t, dir, "seen"))
+	}
+}
+
+func TestRefusedInputsGoBackToTheRuling(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log,
+		"DECISION_JSON="+directWith(`{"artifacts":[{"repo":"o/r","run_id":42,"names":["old-shots"]}]}`)))
+	serveInputs(t, r.fk)
+	inputWorker(t, r, "echo x >> README.md")
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Decisions != 0 || b.Direction != "" || !strings.Contains(b.LastError, "expired") || roleRuns(t, r, "worker") != 1 {
+		t.Fatalf("the ruling was not refused: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	p := read(t, log)
+	if last := p[strings.LastIndex(p, "You decide on behalf"):]; !strings.Contains(last, "input_files were refused") || !strings.Contains(last, `"old-shots"`) {
+		t.Fatal("the next ruling was not told why")
+	}
+}
+
+func TestInputsThatExpireAfterTheRulingGoBackToIt(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+	serveInputs(t, r.fk)
+	inputWorker(t, r, "echo x >> README.md")
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Decisions != 1 {
+		t.Fatalf("no ruling: %+v", b)
+	}
+	r.fk.artifacts[42][0]["expired"] = true
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Stage != StNeedsHuman || b.Escalated || !strings.Contains(b.DecideWhy, "expired") || b.Retries != 0 || roleRuns(t, r, "worker") != 1 {
+		t.Fatalf("the item did not go back to the ruling: %+v", b)
+	}
+}
+
+func TestCheckInputsRefuses(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	serveInputs(t, r.fk)
+	art := func(repo string, run int64, names ...string) *InputSpec {
+		return &InputSpec{Artifacts: []ArtifactInput{{Repo: repo, RunID: run, Names: names}}}
+	}
+	rel := func(repo, tag string, patterns ...string) *InputSpec {
+		return &InputSpec{Releases: []ReleaseInput{{Repo: repo, Tag: tag, Patterns: patterns}}}
+	}
+	for name, tc := range map[string]struct {
+		in   *InputSpec
+		want string
+	}{
+		"unmanaged artifact repo": {art("evil/x", 42, "gtk-shell"), "roster"},
+		"unmanaged release repo":  {rel("evil/x", "baseline", "*"), "roster"},
+		"expired artifact":        {art("o/r", 42, "old-shots"), "expired"},
+		"missing artifact":        {art("o/r", 42, "nope"), "no artifact"},
+		"missing run":             {art("o/r", 43, "gtk-shell"), "run 43"},
+		"no artifact names":       {art("o/r", 42), "names"},
+		"too large":               {art("o/r", 42, "huge"), "limit"},
+		"missing release":         {rel("o/r", "v9", "*"), "v9"},
+		"pattern without a match": {rel("o/r", "baseline", "*.svg"), "*.svg"},
+		"bad pattern":             {rel("o/r", "baseline", "["), "pattern"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := r.a.forge.resolveInputs(context.Background(), tc.in, defaultInputLimits)
+			if !errors.Is(err, errInputs) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a refusal naming %q", err, tc.want)
+			}
+		})
+	}
+	r.fk.releases["baseline"][0]["name"] = "../a.png"
+	if _, err := r.a.forge.resolveInputs(context.Background(), rel("o/r", "baseline", "*", "../*"), defaultInputLimits); !errors.Is(err, errInputs) {
+		t.Fatalf("an asset with an unsafe name was accepted: %v", err)
+	}
+}
+
+func TestForgeOutageDoesNotRefuseInputs(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.gh.api = "http://127.0.0.1:1"
+	_, err := r.a.forge.resolveInputs(context.Background(), &InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 42, Names: []string{"x"}}}}, defaultInputLimits)
+	if !errors.Is(err, errForgeDown) || errors.Is(err, errInputs) {
+		t.Fatalf("err = %v, want errForgeDown", err)
+	}
+}
+
+func TestUnzipRefusesUnsafeArchives(t *testing.T) {
+	ok := zipEntry{name: "ok.txt", body: "fine"}
+	for name, tc := range map[string]struct {
+		entries []zipEntry
+		lim     inputLimits
+		want    string
+	}{
+		"parent path":   {[]zipEntry{ok, {name: "../out.txt", body: "x"}}, inputLimits{100, 10}, "unsafe path"},
+		"inner parent":  {[]zipEntry{{name: "a/../../out.txt", body: "x"}}, inputLimits{100, 10}, "unsafe path"},
+		"absolute path": {[]zipEntry{{name: "/tmp/out.txt", body: "x"}}, inputLimits{100, 10}, "unsafe path"},
+		"backslash":     {[]zipEntry{{name: `..\out.txt`, body: "x"}}, inputLimits{100, 10}, "unsafe path"},
+		"symlink":       {[]zipEntry{{name: "l", body: "/etc/passwd", mode: fs.ModeSymlink}}, inputLimits{100, 10}, "link"},
+		"device":        {[]zipEntry{{name: "d", mode: fs.ModeDevice}}, inputLimits{100, 10}, "link"},
+		"same twice":    {[]zipEntry{ok, ok}, inputLimits{100, 10}, "ok.txt"},
+		"file as dir":   {[]zipEntry{ok, {name: "ok.txt/x", body: "x"}}, inputLimits{100, 10}, "ok.txt/x"},
+		"too many":      {[]zipEntry{{name: "a"}, {name: "b"}, {name: "c"}}, inputLimits{100, 2}, "2 files"},
+		"too large":     {[]zipEntry{{name: "a", body: strings.Repeat("0", 60)}, {name: "b", body: strings.Repeat("0", 60)}}, inputLimits{100, 10}, "limit"},
+		"no files":      {nil, inputLimits{100, 10}, "no files"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			src, dst := filepath.Join(root, "a.zip"), filepath.Join(root, "in", "1")
+			if err := os.WriteFile(src, makeZip(t, tc.entries...), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dst, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			left := tc.lim
+			if _, err := unzipInput(src, dst, tc.lim, &left); !errors.Is(err, errInputs) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a refusal naming %q", err, tc.want)
+			}
+			if es, _ := os.ReadDir(filepath.Join(root, "in")); len(es) != 1 {
+				t.Fatalf("a file was written outside the directory: %v", es)
+			}
+		})
+	}
+}
+
+func TestInputLimitsSpanAllSources(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	serveInputs(t, r.fk)
+	for i := range r.fk.releases["baseline"] {
+		r.fk.releases["baseline"][i]["size"] = 0
+	}
+	r.fk.artifacts[42][0]["size_in_bytes"] = 0
+	spec := &InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 42, Names: []string{"gtk-shell"}}},
+		Releases: []ReleaseInput{{Repo: "o/r", Tag: "baseline", Patterns: []string{"*.png"}}}}
+	zipped := int64(len(r.fk.blobs["/actions/artifacts/5/zip"]))
+	r.fk.blobs["/releases/assets/8"] = bytes.Repeat([]byte("x"), int(zipped))
+	for name, tc := range map[string]struct {
+		lim  inputLimits
+		fail bool
+	}{
+		"fits":  {inputLimits{zipped + 7, 2}, false},
+		"bytes": {inputLimits{zipped + 6, 2}, true},
+		"files": {inputLimits{zipped + 7, 1}, true},
+	} {
+		dir := filepath.Join(t.TempDir(), "in")
+		_, err := r.a.forge.fetchInputs(context.Background(), spec, dir, tc.lim)
+		if tc.fail != errors.Is(err, errInputs) || !tc.fail && err != nil {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestInputsAreMountedReadOnly(t *testing.T) {
+	data := t.TempDir()
+	var c Config
+	c.DataDir = data
+	c.Sandbox.Image, c.Sandbox.Kube.Claim = "runner:x", "data"
+	ws, in := filepath.Join(data, "work", "o_r-7"), filepath.Join(data, "inputs", "o_r-7")
+	for _, d := range []string{ws, in} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Sandbox.Engine = "kube"
+	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: filepath.Join(data, "homes", "r1")}
+	lr, err := l.kubeLauncher(sandbox.LaunchSpec{Workspace: ws})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, v := range lr.Options.ExtraVolumes {
+		found = found || v.MountPath == in && v.SubPath == "inputs/o_r-7" && v.ReadOnly
+	}
+	if !found {
+		t.Errorf("kube does not mount the inputs read-only: %+v", lr.Options.ExtraVolumes)
+	}
+
+	bin := t.TempDir()
+	args := filepath.Join(bin, "args")
+	if err := os.WriteFile(filepath.Join(bin, "podman"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" >> "+args+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	c.Sandbox.Engine = "podman"
+	if _, err := l.Run(context.Background(), sandbox.LaunchSpec{Name: "s", Image: "runner:x", Workspace: ws, Command: []string{"true"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, args); !strings.Contains(got, in+":"+in+":ro,") {
+		t.Errorf("podman does not mount the inputs read-only:\n%s", got)
+	}
+}
+
+func TestDeciderIsToldAboutInputFiles(t *testing.T) {
+	if !strings.Contains(string(deciderSchema), `"input_files"`) || strings.Count(deciderRules, `"input_files"`) < 2 {
+		t.Fatal("the ruling step is not told about input_files")
+	}
+}

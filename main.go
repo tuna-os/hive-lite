@@ -170,6 +170,7 @@ func cmdRun(cfgPath string) error {
 		return err
 	}
 	pruneRuns(a.cfg.DataDir)
+	_ = removeTree(filepath.Join(a.cfg.DataDir, "inputs"))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 

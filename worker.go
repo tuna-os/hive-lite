@@ -139,6 +139,19 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	if err != nil {
 		return err
 	}
+	spec, err := b.inputs()
+	if err != nil {
+		return err
+	}
+	inputs := r.cfg.inputsDir(wt.Dir)
+	defer removeTree(inputs)
+	if !spec.empty() {
+		srcs, err := r.forge.fetchInputs(ctx, spec, inputs, defaultInputLimits)
+		if err != nil {
+			return err
+		}
+		prompt += inputsNote(srcs)
+	}
 	others, err := r.bundled(b)
 	if err != nil {
 		return err
@@ -171,6 +184,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
+			if res.Err == nil && !spec.empty() && wt.mergeParent == "" {
+				res.Err = wt.copiedInput(ctx, inputs)
+			}
 			var wrong []int
 			if pr != nil {
 				for _, n := range leftOpen(b, others, ans) {

@@ -288,6 +288,38 @@ func (g *GH) Raw(ctx context.Context, path string, max int64) (string, error) {
 	return string(b), nil
 }
 
+const downloadTimeout = 10 * time.Minute
+
+func (g *GH) Download(ctx context.Context, path, accept string, w io.Writer, most int64) (int64, error) {
+	if g.paused() {
+		return 0, errQuota
+	}
+	tok, err := g.Token(ctx)
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", g.api+path, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	hc := *g.hc
+	hc.Timeout = downloadTimeout
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	g.account(resp)
+	if resp.StatusCode >= 300 {
+		return 0, &HTTPError{Status: resp.StatusCode}
+	}
+	return copyAtMost(w, resp.Body, most)
+}
+
 type Label struct {
 	Name string `json:"name"`
 }

@@ -90,6 +90,9 @@ type fakeGH struct {
 	tokenPerms                                 map[string]string
 	dirs                                       map[string]bool
 	issueListCode                              int
+	artifacts                                  map[int64][]map[string]any
+	releases                                   map[string][]map[string]any
+	blobs                                      map[string][]byte
 }
 
 func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
@@ -211,6 +214,21 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		out([]map[string]string{{"type": "file"}})
+	case f.artifacts != nil && len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "artifacts":
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		if f.artifacts[id] == nil {
+			http.Error(w, `{"message":"Not Found"}`, 404)
+			return
+		}
+		out(map[string]any{"artifacts": f.artifacts[id]})
+	case len(seg) == 3 && seg[0] == "releases" && seg[1] == "tags" && f.releases[seg[2]] != nil:
+		out(map[string]any{"id": 77, "tag_name": seg[2]})
+	case len(seg) == 3 && seg[0] == "releases" && seg[1] == "77" && seg[2] == "assets":
+		for _, as := range f.releases {
+			out(paged(r.URL.Query(), as))
+		}
+	case f.blobs[p] != nil:
+		_, _ = w.Write(f.blobs[p])
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "artifacts" && seg[3] == "zip":
 		var buf bytes.Buffer
 		zw := zip.NewWriter(&buf)
@@ -960,12 +978,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling = "x", "y", "z", "w"
+	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.DirectionInputs = "x", "y", "z", "w", "v"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" {
-		t.Fatalf("review_needs, stuck_mark, done_probe or extra_ruling not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.DirectionInputs != "v" {
+		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling or direction_inputs not kept: %+v %v", b, err)
 	}
 }
 

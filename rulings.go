@@ -33,7 +33,7 @@ func evidenceRejected(err error) bool {
 		return true
 	}
 	m := err.Error()
-	return strings.Contains(m, directRefused) || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+	return strings.Contains(m, directRefused) || strings.Contains(m, errInputs.Error()+": ") || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
 }
 
 func waitRejected(err error) bool {
@@ -99,6 +99,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		blockers []blocker
 		closeNow = d.Decision != "CLOSE_ISSUE" || !g.store.Paused("close")
 	)
+	if d.Decision == "DIRECT" {
+		d.Direction += d.InputFiles.sources()
+	}
 	if d.Decision == "MERGE" {
 		if pr == nil {
 			return errors.New("MERGE without an open PR")
@@ -374,6 +377,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		statusBody = body
 		unpark()
 		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError, b.MalformedNoChange = d.Direction, "", 0, 0, "", 0
+		b.DirectionInputs = d.InputFiles.encode()
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage, b.DirectionPending = StPROpen, true
