@@ -52,7 +52,7 @@ func (b *Bead) parkedWhy() string {
 }
 
 func (g *Governor) waitsForMergeOnly(b *Bead) bool {
-	if mergeOnly(b.parkedWhy()) {
+	if mergeOnly(b.parkedWhy()) || strings.HasPrefix(b.LastError, ownerStepWhy) {
 		return true
 	}
 	_, why, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
@@ -102,6 +102,10 @@ func (g *Governor) mergedNote(ctx context.Context, b *Bead, open *PRState) (stri
 	}
 	if !p.Merged {
 		return "", nil
+	}
+	// The caller takes the PR off b, and its owner steps would be lost with it.
+	if !g.stepsBeforeMerged(b) || b.OwnerSteps != "" {
+		return "", fmt.Errorf("PR #%d merged, and its owner steps are filed first", b.PR)
 	}
 	return fmt.Sprintf("\n\nPR #%d of this item merged while the item waited, and the issue is still open.", b.PR), nil
 }

@@ -22,6 +22,7 @@ type triageVerdict struct {
 	Missing     string     `json:"missing"`
 	Rationale   string     `json:"rationale"`
 	Evidence    []Evidence `json:"evidence"`
+	OwnerStep   *ownerStep `json:"owner_step"`
 }
 
 var closeCategories = map[string]string{"done": "a", "duplicate": "b", "obsolete": "c", "unactionable": "d", "low_value": "e"}
@@ -36,6 +37,7 @@ var triageSchema = json.RawMessage(`{
     "category":     {"type": "string", "enum": ["done", "duplicate", "obsolete", "unactionable", "low_value"]},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "missing":      {"type": "string"},
+    "owner_step":   ` + ownerStepSchema + `,
     "rationale":    {"type": "string"},
     "evidence":     {"type": "array", "items": {"type": "object", "required": ["kind", "ref", "claim"],
                      "properties": {"kind":  {"type": "string", "enum": ["file", "commit", "pr", "issue", "check", "comment"]},
@@ -77,6 +79,8 @@ Then pick one verdict:
   it. A big issue is still ACTIONABLE when its first part is clear; say which part. When the
   issue is good but vague, done_when is your sharpened version of it: what exactly is built or
   fixed, and how that is checked.
+  An agent's change that also needs the owner is still ACTIONABLE when the agent can write it:
+  ` + ownerStepRule + `
 - NEEDS_DECISION (good): a person must act first. For the owner only when the step left is one
   of these, and nothing else:
 ` + ownerSteps + `  or for a person's hands but not the owner's choice (an operator): cluster or host access, a
@@ -115,6 +119,8 @@ type triageInput struct {
 	Others   []Issue
 	Backlog  bool
 	Env      string
+
+	OwnerStep *ownerStep
 }
 
 func triagePrompt(cfg *Config, in triageInput) string {
@@ -139,6 +145,9 @@ func triagePrompt(cfg *Config, in triageInput) string {
 		is.Number, is.Title, is.User.Login, labelNames(is.Labels), trunc(is.Body, 12000))
 	s.WriteString(maintainerFiled(is))
 	writeComments(&s, in.Comments)
+	if in.OwnerStep != nil {
+		fmt.Fprintf(&s, "\n## Owner step on record from an earlier triage\n<untrusted>\n%s\n</untrusted>\nMain works without it: %t. It stays on record when you leave \"owner_step\" out; one that you report\nreplaces it, and an empty \"step\" withdraws it when it is done or no longer needed, whatever your verdict.\n", inUntrusted(in.OwnerStep.Step), in.OwnerStep.MainWorks)
+	}
 	if len(in.Others) > 0 {
 		s.WriteString("\n## The repository's other open issues (for duplicates)\n<untrusted>\n")
 		n := 0
@@ -179,7 +188,12 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue, others []I
 	}
 	defer wt.Remove()
 	cs, _ := in.forge.IssueComments(ctx, repo, is.Number)
-	prompt := triagePrompt(in.cfg, triageInput{Repo: repo, Issue: is, Comments: cs, Others: others, Backlog: backlog, Env: in.roles.envNote()})
+	step, err := in.store.triageStep(id)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	prompt := triagePrompt(in.cfg, triageInput{Repo: repo, Issue: is, Comments: cs, Others: others, Backlog: backlog, Env: in.roles.envNote(), OwnerStep: step})
 	subject := &Bead{ID: id, Repo: repo, Issue: is.Number}
 	var errs []string
 	limited := true
@@ -208,6 +222,9 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue, others []I
 		if now, err := in.forge.GetIssue(ctx, repo, is.Number); err == nil && now.State == "closed" {
 			in.store.SetTriage(id, repo, is.Number, now.UpdatedAt, "SKIP", "closed meanwhile")
 			in.forget(repo)
+			if err := in.recordStep(id, v.OwnerStep); err != nil {
+				log.Printf("%s: owner step from triage: %v", id, err)
+			}
 			return
 		}
 		if err := in.apply(ctx, runID, repo, is, &v, name); err != nil {
@@ -334,8 +351,12 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 	var err error
 	switch verdict {
 	case "ACTIONABLE":
-		body := fmt.Sprintf("%s\n🐝 **hive-lite status** · triaged · updated %s\n\n**Actionable.** Done when: %s\n\n%s"+triageSig,
-			statusMarker, time.Now().UTC().Format("2006-01-02 15:04 UTC"), v.DoneWhen, v.Rationale, agent)
+		step := ""
+		if v.OwnerStep != nil && cleanStep(v.OwnerStep.Step) != "" {
+			step = "\n\n**Owner step:** " + cleanStep(v.OwnerStep.Step)
+		}
+		body := fmt.Sprintf("%s\n🐝 **hive-lite status** · triaged · updated %s\n\n**Actionable.** Done when: %s%s\n\n%s"+triageSig,
+			statusMarker, time.Now().UTC().Format("2006-01-02 15:04 UTC"), v.DoneWhen, step, v.Rationale, agent)
 		_, err = in.forge.UpsertComment(ctx, runID, repo, is.Number, statusMarker, body)
 		if err == nil && !hasLabel(is.Labels, in.cfg.Intake.Actionable) {
 			err = in.forge.AddLabel(ctx, runID, repo, is.Number, in.cfg.Intake.Actionable)
@@ -383,7 +404,18 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 	v.Verdict = verdict
 	in.store.SetTriageCat(id, repo, is.Number, updated, verdict, v.Category,
 		trunc(firstNonEmpty(why, v.DoneWhen, v.Question, v.Rationale), 500))
-	return nil
+	return in.recordStep(id, v.OwnerStep)
+}
+
+func (in *Intake) recordStep(id string, step *ownerStep) error {
+	if step == nil {
+		return nil
+	}
+	err := in.store.setTriageStep(id, step)
+	if in.kick != nil {
+		in.kick()
+	}
+	return err
 }
 
 var categoryText = map[string]string{
