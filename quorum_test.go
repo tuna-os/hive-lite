@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -297,5 +298,39 @@ func TestParkedGuardedPRGoesToTheQuorum(t *testing.T) {
 	drive(t, r, pr, 8)
 	if !pr.Merged {
 		t.Fatalf("the parked guarded PR did not merge on its quorum: %+v", r.bead(t, 7))
+	}
+}
+
+// An approval that names a blocker is none: it does not count towards the
+// quorum, and it clears the approvals the head already has.
+func TestQuorumApprovalWithABlockerDoesNotCount(t *testing.T) {
+	const blocked = `{"verdict":"APPROVE","summary":"ok","needs":"proof"}`
+	for name, answers := range map[string][]string{
+		"every reviewer": {blocked, blocked},
+		"the second":     {`{"verdict":"APPROVE","summary":"ok"}`, blocked},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, log := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
+			r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+			for i, n := range []string{"rev-claude", "rev-gemini"} {
+				env := maps.Clone(r.a.cfg.Agents[n].Env)
+				env["VERDICT_JSON"] = answers[i]
+				r.a.cfg.Agents[n].Env = env
+			}
+			pr := openedPR(t, r)
+			sha := pr.Head.SHA
+			r.tick(t)
+			b := r.bead(t, 7)
+			if b.Verdict != "REQUEST_CHANGES" || neededAt(b, sha) == nil {
+				t.Fatalf("an approval with a blocker counted: %+v", b)
+			}
+			if as, _ := r.a.store.Approvals(b.ID, sha); len(as) != 0 {
+				t.Fatalf("approvals left on a blocked head: %+v", as)
+			}
+			p, _ := os.ReadFile(log)
+			if n := strings.Count(string(p), "You are the independent reviewer"); name == "the second" && n != 2 {
+				t.Fatalf("%d reviews ran, want the clean approval and then the blocker", n)
+			}
+		})
 	}
 }

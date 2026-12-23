@@ -85,6 +85,7 @@ type fakeGH struct {
 	updated                                    map[string]bool            // heads that are update-branch merge commits
 	removeLabelFailures                        int                        // DELETE label requests that should fail
 	repoErr, runsErr                           bool                       // reading the repository / a workflow's runs answers 403
+	runErr                                     bool                       // reading one run answers 500
 	noRuns                                     bool                       // a workflow's runs answer 404: GitHub has never run it
 	dispatchCode                               int                        // a dispatch answers this error status, and starts no run
 	checksErr                                  bool                       // reading a commit's check runs answers 502
@@ -220,6 +221,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 		}
 		w.WriteHeader(http.StatusCreated)
+	case f.runErr && len(seg) == 3 && seg[0] == "actions" && seg[1] == "runs":
+		http.Error(w, `{"message":"boom"}`, 500)
 	case len(seg) >= 3 && seg[0] == "actions" && seg[1] == "runs":
 		id, _ := strconv.ParseInt(seg[2], 10, 64)
 		for _, run := range f.runs {
@@ -2296,10 +2299,17 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	}
 }
 
-// A database that lacks only the newest beads column is rebuilt with it.
-func TestStoreMigratesMalformedNoChange(t *testing.T) {
+// A database that lacks only the newest beads columns is rebuilt with them.
+func TestStoreMigratesNewestColumns(t *testing.T) {
+	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped"} {
+		t.Run(last, func(t *testing.T) { migratesFrom(t, last) })
+	}
+}
+
+// migratesFrom opens a database whose beads table ends at the column before last.
+func migratesFrom(t *testing.T, last string) {
 	path := filepath.Join(t.TempDir(), "hive.db")
-	i := strings.Index(schema, ",  -- merged-and-still-open")
+	i := strings.Index(schema, last)
 	j := strings.Index(schema[i:], "\n);")
 	db, err := sql.Open("sqlite", "file:"+path)
 	if err != nil {
@@ -2321,6 +2331,13 @@ func TestStoreMigratesMalformedNoChange(t *testing.T) {
 	b, err := st.Bead("o/r#1")
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
+	}
+	b.ReviewNeeds = "x"
+	if err := st.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" {
+		t.Fatalf("review_needs not kept: %+v %v", b, err)
 	}
 }
 

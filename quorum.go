@@ -232,12 +232,13 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
+		needs := v.settle(pr)
 		body := formatVerdict(v, name)
 		log.Printf("%s: quorum reviewer %s (%s): %s", b.ID, name, fam, v.Verdict)
 		if v.Verdict != "APPROVE" {
 			// the quorum starts over on this head: n fresh approvals or none
 			_ = r.store.ClearApprovals(b.ID, sha)
-			b.ReviewSHA, b.Verdict, b.VerdictBody = sha, v.Verdict, body
+			b.ReviewSHA, b.Verdict, b.VerdictBody, b.ReviewNeeds = sha, v.Verdict, body, needs
 			if r.cfg.Governor.PostReviews == "all" {
 				if err := r.forge.PostReview(ctx, runID, b.Repo, pr.Number, sha, body); err == nil {
 					b.PostedReviewSHA = sha

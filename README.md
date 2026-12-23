@@ -52,7 +52,7 @@ and skips any that is resting: a usage limit rests an agent until the reset time
 | Role | Agents | Sees | Answers |
 |---|---|---|---|
 | worker | claude, claude-b, agy, kiro-sonnet, kiro-ergo, muse-spark, agy-gemini; fallback muse-ember, opencode | issue, discussion, ruling, CI logs or review | a summary; the daemon commits |
-| reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES |
+| reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES, with what it `needs` when no push can supply it (a re-run, a proof, PR metadata) |
 | decider | opus, opus-b, agy-opus, kiro-opus | issue, discussion, PR, checks, why it is stuck | DIRECT, MERGE, CLOSE_ISSUE, RUN, WAIT_UNTIL or ESCALATE, with evidence |
 | triager / scanner | the decider's / the reviewer's agents | an issue, or a repo | a verdict, or findings |
 | plumber | the workers, then a reviewer | the last 6 h of clogs | a fix to hive-lite itself |
@@ -87,6 +87,7 @@ issue labelled [labels] actionable or [intake] actionable_label
   → forge CI runs
   → independent reviewer runs on the head  (verdict in SQLite)
   → CI red / REQUEST_CHANGES → worker fix round          → 040 (stuck → decider → 045 needs-human)
+  → REQUEST_CHANGES that only `needs` a re-run         → one re-run per head (once its workflow run is over), then a new review; a proof, PR metadata (its author first, on a contributor's PR) or a dispatched run → decider; an edited PR text, or the park label taken off → a new review
   → CI green + APPROVE + not draft + no hold             → 050
   → merge gate: one merge per repo per tick              → 060
 ```
@@ -606,7 +607,8 @@ unchanged. The repository's tests run the real relay against it when `HIVE_LITE_
 - **Fix rounds:** hive-lite never pushes to the contributor's fork. A fix round goes back to the
   author as a `fix-pr` task. If the author has been gone 15 minutes, hive-lite adopts the PR into
   its own `hive-lite/<issue>` branch, with `Co-authored-by` credit, and closes the original with
-  a pointer.
+  a pointer. When a review asks only for another PR title or description, the author gets that as
+  a `fix-pr` task too; with the author gone, it goes to the decider and the PR stays as it is.
 - **Trust:** the full hive's tiers. A newcomer becomes a contributor after 5 verified PRs;
   trusted and merger are an operator's call.
 

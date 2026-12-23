@@ -604,7 +604,9 @@ func orDash(s string) string {
 // fix sends a fix round on a contributor's PR back to its author: hive-lite
 // may not push to their fork (a hive sign-off would break DCO). With the
 // author gone for offlineAdopt, hive-lite adopts the PR into a branch of its
-// own. handled false: not a contributor's PR, hive-lite's worker fixes it.
+// own. handled false: not a contributor's PR, hive-lite's worker fixes it; or
+// a "metadata" ask whose author is gone (a new PR would keep the title and
+// lose the description), which is the decider's.
 func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedback) (handled bool) {
 	cid, login, n, adopted, ok := h.store.ContribPR(b.ID)
 	if !ok || adopted || n != pr.Number {
@@ -626,6 +628,9 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		if c != nil && time.Since(time.Unix(c.LastActive, 0)) < offlineAdopt {
 			return true // it may be back soon
 		}
+		if fb.Why == "metadata" {
+			return false
+		}
 		if err := h.adopt(ctx, b, pr, login); err != nil {
 			log.Printf("contribute: adopt %s PR #%d: %v", b.ID, n, err)
 		}
@@ -639,7 +644,7 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 			fp.FailingChecks = append(fp.FailingChecks, c.Name)
 		}
 		b.CIHandledSHA = pr.Head.SHA
-	case "review":
+	case "review", "metadata":
 		fp.ReviewAsks, fp.ReviewSummary = []string{trunc(fb.Verdict, 4000)}, trunc(fb.Verdict, 4000)
 	case "human":
 		if fb.Human != nil {
@@ -654,6 +659,10 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		fp.ConflictDetail = "the PR conflicts with its base: merge the base branch in and resolve"
 		b.LastError = ""
 	}
+	prompt := fmt.Sprintf("Rework your PR %s#%d (head %s) so it can merge: %s. Push to the same branch; do not open a new PR.", b.Repo, n, short(pr.Head.SHA), fb.Why)
+	if fb.Why == "metadata" {
+		prompt = fmt.Sprintf("Edit the title or description of your PR %s#%d on GitHub as its review asks. The code needs no change and a push cannot fix this; do not open a new PR.", b.Repo, n)
+	}
 	now := time.Now()
 	id := "hl_" + randomHex(8)
 	if _, err := h.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at, conflict_head) VALUES (?,1,?,?,'fix-pr',?,?,?)`,
@@ -662,7 +671,7 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	}
 	t := &wsMsg{Type: "task_assign", TaskID: id, TaskGen: 1, Kind: "fix-pr", Repo: b.Repo, Number: n, Title: pr.Title,
 		URL: fmt.Sprintf("https://github.com/%s/pull/%d", b.Repo, n), Forge: "github", Host: "github.com", FixPRs: []wsFixPR{fp},
-		Prompt: fmt.Sprintf("Rework your PR %s#%d (head %s) so it can merge: %s. Push to the same branch; do not open a new PR.", b.Repo, n, short(pr.Head.SHA), fb.Why)}
+		Prompt: prompt}
 	if !s.takeIdle(t) {
 		_, _ = h.store.db.Exec(`UPDATE contrib_tasks SET state = 'declined', conflict_head = '' WHERE task_id = ?`, id)
 		return true // it took other work meanwhile; the next tick tries again
