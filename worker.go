@@ -103,6 +103,8 @@ type Feedback struct {
 	Human     *Review
 	Conflicts []string
 	Cause     string
+	Dirty     bool // GitHub reported a conflict with the base when the round was dispatched
+	Merged    bool // the round brought the base in
 }
 
 const errBaseMerged = "GitHub reports a conflict but the base is already merged in"
@@ -136,6 +138,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			log.Printf("%s: %s is already merged into PR #%d; retrying the merge", b.ID, pr.Base.Ref, pr.Number)
 			b.Retries++
 			b.ConflictTotal++
+			b.ConflictRuns++
 			b.LastError, b.BackoffUntil = errBaseMerged, time.Now().Add(2*time.Minute).Unix()
 			return nil
 		}
@@ -150,6 +153,10 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				workerAnswer{Summary: fmt.Sprintf("Merged `%s` into the branch; git resolved it without conflicts.", pr.Base.Ref)})
 		}
 		fb.Conflicts = conflicts
+	} else if fb != nil && mergesBase(fb.Why) && r.cfg.mode() != "advisory" {
+		if err := r.mergeBase(ctx, b, pr, fb, wt); err != nil {
+			return err
+		}
 	}
 
 	prompt, err := r.workerPrompt(ctx, b, issue, pr, fb, wt.Dir)
@@ -271,6 +278,29 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		return fmt.Errorf("%w: every worker agent is at max_parallel", errLimit)
 	}
 	return limitedErr(errs, limited, "every worker agent is cooling down")
+}
+
+func mergesBase(why string) bool {
+	return why == "review" || why == "decision" || why == "human"
+}
+
+// mergeBase brings the base into a fix round, so that its push does not leave a
+// head that still conflicts. A clean merge becomes a commit of its own: the
+// agent's change is then all that differs from wt.Base. Conflicts go to the agent.
+func (r *Roles) mergeBase(ctx context.Context, b *Bead, pr *PRState, fb *Feedback, wt *Worktree) error {
+	conflicts, err := wt.MergeIn(ctx, pr.Base.Ref)
+	if errors.Is(err, errAlreadyMerged) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	fb.Merged, fb.Conflicts = true, conflicts
+	log.Printf("%s: PR #%d: merged %s in for the %s round, %d files conflict", b.ID, pr.Number, pr.Base.Ref, fb.Why, len(conflicts))
+	if len(conflicts) > 0 {
+		return nil
+	}
+	return wt.CommitMerge(ctx, fmt.Sprintf("Merge %s into %s\n\nRefs: #%d\nHive-Lite-Agent: hive-lite\n", pr.Base.Ref, pr.Head.Ref, b.Issue))
 }
 
 func metadataFixable(why string) bool {
@@ -410,6 +440,9 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			b.countConflict(true)
 		} else {
 			b.Retries++
+			if f.Merged && (f.Dirty || len(f.Conflicts) > 0) {
+				b.countConflict(true)
+			}
 		}
 		if f.Why == "decision" {
 			b.DirectionPending = false
@@ -597,6 +630,13 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("</untrusted>\n")
 	case "metadata":
 		fmt.Fprintf(&s, "\n### The review asks for another PR title or description\nThe reviewer found no defect in the code:\n<untrusted>\n%s\n</untrusted>\n", fb.Verdict)
+	}
+	if mergesBase(fb.Why) && len(fb.Conflicts) > 0 {
+		fmt.Fprintf(&s, "\n### Also resolve the merge conflicts with %s\nThe branch conflicts with `%s`. hive-lite has started merging `%s` into the branch; these files hold conflict markers:\n", pr.Base.Ref, pr.Base.Ref, pr.Base.Ref)
+		for _, f := range fb.Conflicts {
+			fmt.Fprintf(&s, "- %s\n", f)
+		}
+		s.WriteString("\nResolve every conflict first, so the result keeps both what the base changed and what this PR does, and remove all markers. Then address the feedback above on the merged code. Do not abort the merge, stash, rebase, reset, or commit. hive-lite records the merge commit when you exit.\n")
 	}
 	if metadataFixable(fb.Why) && r.ownPR(b, pr) {
 		_, text, _ := splitDescription(pr.Body)
