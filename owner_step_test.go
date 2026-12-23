@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -933,4 +934,171 @@ func TestOwnerStepCannotLeaveItsBlock(t *testing.T) {
 	if s := cleanStep("a <!<!---- b"); strings.Contains(s, "<!--") {
 		t.Errorf("opens an HTML comment: %q", s)
 	}
+}
+
+// triageRow stores a judged issue, for setTriageStep to add a step to.
+func (r *rig) triageRow(t *testing.T, issue int, step *ownerStep) {
+	t.Helper()
+	id := beadID("o/r", issue)
+	r.a.store.SetTriageCat(id, "o/r", issue, "t1", "ACTIONABLE", "", "d")
+	if err := r.a.store.setTriageStep(id, step); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Triage's step may come on record after the last tick that saw the PR open. A
+// merge outside the merge gate must not lose it, also when the store cannot
+// read it at first.
+func TestOwnerStepFromTriageBeforeAMergeByHand(t *testing.T) {
+	for name, closes := range map[string]bool{"the merge closes the issue": true, "the issue stays open": false} {
+		for _, unreadable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, unreadable at first = %v", name, unreadable), func(t *testing.T) {
+				r := signRig(t, "", "")
+				r.tick(t)
+				b, pr := r.bead(t, 7), r.fk.onlyPR()
+				if b.PR != pr.Number || b.OwnerSteps != "" {
+					t.Fatalf("want an open PR without steps: %+v", b)
+				}
+				r.triageRow(t, 7, &ownerStep{Step: moveSecret})
+				r.fk.mu.Lock()
+				pr.Merged, pr.State = true, "closed"
+				if closes {
+					r.fk.issues[7].State, r.fk.issues[7].Labels = "closed", nil // off the list of actionable issues
+				}
+				r.fk.mu.Unlock()
+				if unreadable {
+					var good string
+					if err := r.a.store.db.QueryRow(`SELECT owner_step FROM triage WHERE id = ?`, b.ID).Scan(&good); err != nil {
+						t.Fatal(err)
+					}
+					r.a.store.db.Exec(`UPDATE triage SET owner_step = '{' WHERE id = ?`, b.ID)
+					r.tick(t)
+					if now := r.bead(t, 7); now.Stage != b.Stage || now.PR != b.PR {
+						t.Fatalf("moved on without triage's step: %+v", now)
+					}
+					r.a.store.db.Exec(`UPDATE triage SET owner_step = ? WHERE id = ?`, good, b.ID)
+				}
+				r.settle(t)
+				if got := r.ownerIssues(); len(got) != 1 {
+					t.Fatalf("want the step filed as one issue, got %d: %+v", len(got), r.bead(t, 7))
+				}
+				if s, err := r.a.store.triageStep(b.ID); err != nil || s != nil {
+					t.Fatalf("the issue's next PR would ask for the step again: %+v %v", s, err)
+				}
+			})
+		}
+	}
+}
+
+// The same for a bundle whose shared PR turns out to be merged when it is to be
+// split: the companions' steps count too.
+func TestOwnerStepFromTriageWhenASplitFindsAMerge(t *testing.T) {
+	r := bundleRig(t)
+	pr := bundledPR(t, r)
+	r.triageRow(t, 8, &ownerStep{Step: moveSecret})
+	r.fk.mu.Lock()
+	pr.Merged, pr.State = true, "closed"
+	r.fk.mu.Unlock()
+	id := beadID("o/r", 8)
+	var good string
+	if err := r.a.store.db.QueryRow(`SELECT owner_step FROM triage WHERE id = ?`, id).Scan(&good); err != nil {
+		t.Fatal(err)
+	}
+	b := r.bead(t, 7)
+	stage := b.Stage
+	r.a.store.db.Exec(`UPDATE triage SET owner_step = '{' WHERE id = ?`, id)
+	if !r.a.gov.splitBundle(t.Context(), b, "x") || b.Stage != stage || r.a.store.bundleState(id) != "open" {
+		t.Fatalf("moved on without the companion's step: %+v", b)
+	}
+	r.a.store.db.Exec(`UPDATE triage SET owner_step = ? WHERE id = ?`, good, id)
+	if !r.a.gov.splitBundle(t.Context(), b, "x") || b.Stage != StMerged {
+		t.Fatalf("not merged: %+v", b)
+	}
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.a.gov.fileOwnerSteps(t.Context())
+	if got := r.ownerIssues(); len(got) != 1 {
+		t.Fatalf("want the companion's step filed as one issue, got %d", len(got))
+	}
+	if s, err := r.a.store.triageStep(id); err != nil || s != nil {
+		t.Fatalf("still on triage's record: %+v %v", s, err)
+	}
+}
+
+// Triage withdraws the step a PR is parked for: the PR goes on without a word
+// from the owner, unless another step still holds it.
+func TestOwnerStepWithdrawnWhileParked(t *testing.T) {
+	const other = "Create the signing account."
+	parked := func(t *testing.T, worker, reviewer string) (*rig, *fakePR) {
+		t.Helper()
+		r := signRig(t, worker, reviewer)
+		r.triageRow(t, 7, &ownerStep{Step: moveSecret})
+		r.settle(t)
+		if b := r.bead(t, 7); !b.Escalated || !strings.HasPrefix(b.LastError, ownerStepWhy) || !hasLabel(r.fk.issues[7].Labels, "needs-human") {
+			t.Fatalf("not parked for the step: %+v", b)
+		}
+		// far longer than the stall sweep allows a PR stage
+		if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-2*stallAfter).Unix()); err != nil {
+			t.Fatal(err)
+		}
+		return r, r.fk.onlyPR()
+	}
+	withdraw := func(t *testing.T, r *rig) {
+		t.Helper()
+		if err := r.a.store.setTriageStep(beadID("o/r", 7), &ownerStep{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("the only step", func(t *testing.T) {
+		r, pr := parked(t, "", "")
+		reviewed := r.bead(t, 7).ReviewSHA
+		withdraw(t, r)
+		r.fk.mu.Lock()
+		r.fk.removeLabelFailures = 1
+		r.fk.mu.Unlock()
+		r.tick(t)
+		if b := r.bead(t, 7); pr.Merged || !b.Escalated || b.Stage != StNeedsHuman || !strings.HasPrefix(b.LastError, ownerStepWhy) {
+			t.Fatalf("released although the label stayed on: %+v", b)
+		}
+		r.fk.mu.Lock()
+		r.fk.checks[pr.Head.SHA] = "pending" // the normal gates still apply
+		r.fk.mu.Unlock()
+		r.tick(t)
+		if b := r.bead(t, 7); pr.Merged || b.Escalated || b.Stage != StPROpen || b.LastError != "" || b.Decisions != 0 ||
+			b.Verdict != "APPROVE" || b.ReviewSHA != reviewed || hasLabel(r.fk.issues[7].Labels, "needs-human") || r.a.gov.queued(b) {
+			t.Fatalf("not back in the pipeline with its review: %+v", b)
+		}
+		if c := comments(r, 7); !strings.Contains(c, "owner step was withdrawn") {
+			t.Fatalf("the status does not say why:\n%s", c)
+		}
+		r.settle(t)
+		if !pr.Merged || len(r.ownerIssues()) != 0 {
+			t.Fatalf("not merged, or a withdrawn step was filed: %+v", r.bead(t, 7))
+		}
+	})
+	second := `"owner_step":{"step":"` + other + `","main_works_without":false}`
+	for by, more := range map[string][2]string{byWorker: {second, ""}, byReviewer: {"", second}} {
+		t.Run("the "+by+" named another", func(t *testing.T) {
+			r, pr := parked(t, more[0], more[1])
+			withdraw(t, r)
+			r.settle(t)
+			if b := r.bead(t, 7); pr.Merged || !b.Escalated || b.openSteps(declaredStep.holds) != other || !hasLabel(r.fk.issues[7].Labels, "needs-human") {
+				t.Fatalf("released while a step still holds it: %+v", b)
+			}
+		})
+	}
+	t.Run("parked for another reason", func(t *testing.T) {
+		r, pr := parked(t, "", "")
+		b := r.bead(t, 7)
+		b.LastError = "the owner must choose a name"
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		withdraw(t, r)
+		r.settle(t)
+		if b := r.bead(t, 7); pr.Merged || !b.Escalated {
+			t.Fatalf("released from another park: %+v", b)
+		}
+	})
 }

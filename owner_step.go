@@ -246,6 +246,42 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 	return true
 }
 
+// stepWithdrawn: b is parked only for the owner's step, and no step holds its
+// PR any more.
+func (b *Bead) stepWithdrawn() bool {
+	return b.Stage == StNeedsHuman && b.Escalated && strings.HasPrefix(b.LastError, ownerStepWhy) && b.openSteps(declaredStep.holds) == ""
+}
+
+// releaseWithdrawn puts such a PR back into the pipeline with its review, and
+// reports whether it did. CI, the review and the merge gate decide as always.
+// When the label does not come off, nothing changes and the next tick tries again.
+func (g *Governor) releaseWithdrawn(ctx context.Context, b *Bead, is *Issue) bool {
+	if err := g.unlabel(ctx, "", b, is); err != nil {
+		log.Printf("%s: owner step withdrawn: take the park label off: %v", b.ID, err)
+		return false
+	}
+	log.Printf("%s: the owner step of PR #%d was withdrawn: back in the pipeline", b.ID, b.PR)
+	_ = g.store.RestartStage(b.ID) // else the stall sweep counts the time it was parked
+	b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
+	b.Stage = StPROpen
+	// That escalation is over: the same step, reported again, asks him again.
+	g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
+	g.queue(ctx, b, "", false)
+	g.status(ctx, "", b, "🐝 hive-lite: the owner step was withdrawn, so this PR no longer waits for the owner and goes back into the pipeline.", "")
+	return true
+}
+
+// stepsBeforeMerged puts triage's steps on b's record before b becomes merged
+// outside the merge gate, as fileOwnerSteps files only what is there. When it
+// reports false, the caller leaves b in its stage and the next tick tries again.
+func (g *Governor) stepsBeforeMerged(b *Bead) bool {
+	if err := g.store.syncTriageSteps(b); err != nil {
+		log.Printf("%s: PR #%d merged; owner steps from triage: %v", b.ID, b.PR, err)
+		return false
+	}
+	return true
+}
+
 // unasked: it holds the PR and the owner has yet to be asked.
 func (d declaredStep) unasked() bool { return d.holds() && d.State == "" }
 
@@ -275,6 +311,8 @@ func (f *Forge) leaveQueue(ctx context.Context, b *Bead, pr int) bool {
 // failure is tried again by the merge gate.
 func (r *Roles) reportStep(ctx context.Context, b *Bead, by, voice string, pr *PRState, s *ownerStep) {
 	b.declareStep(by, voice, pr.Head.SHA, s)
+	// Not in advisory mode: hive-lite writes only comments there, so a person
+	// who enqueues a PR must check for owner steps.
 	if s != nil && b.openSteps(declaredStep.unasked) != "" && r.cfg.mode() != "advisory" {
 		r.forge.leaveQueue(ctx, b, pr.Number)
 	}

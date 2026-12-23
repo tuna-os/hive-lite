@@ -471,6 +471,9 @@ func (g *Governor) splitBundle(ctx context.Context, b *Bead, why string) bool {
 			return true
 		}
 		if p.Merged {
+			if !g.stepsBeforeMerged(b) { // while the bundle is open: its companions' steps too
+				return true
+			}
 			b.Stage, b.DecideWhy = StMerged, ""
 			return true
 		}

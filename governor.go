@@ -451,6 +451,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		if p.Merged {
+			if !g.stepsBeforeMerged(b) {
+				continue
+			}
 			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
 			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {
@@ -489,6 +492,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	needsHuman := g.cfg.parkedFor(is.Labels)
 	if !(b.Stage == StNeedsHuman && b.Escalated && needsHuman) {
 		b.MergeWait = "" // it no longer waits for the owner's merge
+	}
+	if pr != nil && b.stepWithdrawn() {
+		if !g.releaseWithdrawn(ctx, b, is) {
+			return candidate{}, false
+		}
+		needsHuman = false
 	}
 	if b.Stage == StWaiting {
 		if issue, ok := mainBreakageWaitIssue(b.WaitThen); ok {
@@ -750,6 +759,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// merged outside the merge gate (from the merge queue) before
 			// GitHub closed the issue: done, not "start over"
 			if p, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil && p.Merged {
+				if !g.stepsBeforeMerged(b) {
+					return candidate{}, false
+				}
 				b.Stage = StMerged
 
 				b.resetConflicts()
