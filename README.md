@@ -316,6 +316,11 @@ hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
 - **Below the bar,** a finding becomes a public issue, `security-review: <title>`, with its details
   and `Refs #<gate>`. It gets no label. Mentions, issue references (`#14`, `GH-14`, issue and PR
   URLs) and HTML comments in the agent's text are made inert with an invisible space.
+- **Secrets:** a finding whose text seems to hold one (a known token format, a private key, a value
+  given to a `password`, `token` or the like, a password in a URL, a long random string) goes to an
+  advisory whatever its severity, with the secret masked as `[REDACTED]`. When in doubt it counts as
+  a secret. This is pattern matching: a secret that looks like an ordinary word, or that the agent
+  encoded, can pass. The saved report keeps the original text.
 - **At or above the bar,** it becomes a draft security advisory, plus a public issue that gives only
   the GHSA id and `Refs #<gate>`. hive-lite never publishes the advisory.
 - **App permission:** blocking findings need `repository_advisories: write` ("Repository security
@@ -561,6 +566,9 @@ security_max_findings = 5        # new findings one scan may file
   published and hive-lite tries again every 6 hours.
 - **Below the bar,** it becomes an issue, `security-scan: <title>`, without a label. One that names
   the file or title of a blocking finding from the same scan goes to a draft advisory too.
+- **Secrets are private at any severity:** a finding about a hard-coded or stored secret (by its CWE,
+  such as CWE-798), or whose text seems to hold one, goes to a draft advisory only. Secrets that code
+  recognises are masked there too; see [Filing the findings](#filing-the-findings) for what it can miss.
 - **No duplicates:** the fingerprint is the CWE, the file and the symbol, not the line or the wording.
   A known finding is not filed again, also when its issue was closed. The exception: one filed as an
   issue that a later scan rates as blocking gets an advisory. The issue stays: look at it.

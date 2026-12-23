@@ -3,7 +3,8 @@ package main
 // Filing the findings of a finished review-only run (tuna-os/hive-lite#262).
 // `hive-lite review-file` reads a saved report, runs no agent, and files each
 // finding once: as a public issue below the repository's blocking bar, and as
-// a draft security advisory plus a neutral public reference at or above it.
+// a draft security advisory plus a neutral public reference at or above it, or
+// when its text seems to hold a secret (finding_secrets.go).
 // The scheduled scan (security_scan.go) files its findings the same way.
 // It fails closed: a blocking finding that cannot be filed privately is
 // reported by its number alone, and nothing about it is published.
@@ -165,7 +166,8 @@ func (f *Forge) fileFindings(ctx context.Context, rep *CommitReview, gate int, b
 		if only != nil && !slices.Contains(only, i+1) {
 			continue
 		}
-		filed := FiledFinding{Number: i + 1, Private: fd.Private || slices.Index(severityRank, fd.Severity) >= limit}
+		filed := FiledFinding{Number: i + 1, Private: fd.Private || slices.Index(severityRank, fd.Severity) >= limit || fd.holdsSecret()}
+		fd = fd.withoutSecrets() // nothing below sees them
 		if filed.Private {
 			err = rf.private(ctx, fd, &filed)
 		} else {
@@ -254,7 +256,7 @@ func (rf *reviewFiler) private(ctx context.Context, fd SecurityFinding, filed *F
 		return err
 	}
 	if open > 0 {
-		return fmt.Errorf("an earlier run filed it publicly as #%d, under a higher -private-from: a person must decide", open)
+		return fmt.Errorf("an earlier run filed it publicly as #%d, under a higher -private-from or before its text was checked for secrets: a person must decide", open)
 	}
 	ref, err := rf.findIssue(filed.Number, kindReference)
 	if err != nil {

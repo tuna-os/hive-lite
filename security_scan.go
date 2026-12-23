@@ -7,8 +7,8 @@ package main
 // The agent gets a read-only checkout and answers with findings; code
 // scores them, drops the ones found before, and files the rest through the
 // path of `hive-lite review-file` (commit_review_file.go): a finding at or above
-// the blocking bar only as a draft security advisory, any other as an issue
-// without a label.
+// the blocking bar, or with a secret in it, only as a draft security advisory,
+// any other as an issue without a label.
 //
 // Nothing an agent wrote is logged here. A log is read by more people than an
 // advisory, and by the plumber, which files public issues.
@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS security_scans (
 CREATE TABLE IF NOT EXISTS security_findings (
     repo TEXT NOT NULL,
     fp TEXT NOT NULL,
-    private INTEGER NOT NULL,        -- 1: at or above the bar it was found under
+    private INTEGER NOT NULL,        -- 1: at or above the bar it was found under, or kept private for its text
     run TEXT NOT NULL,
     num INTEGER NOT NULL,
     filed INTEGER NOT NULL DEFAULT 0,
@@ -390,13 +390,14 @@ func parseSecurityScan(answer json.RawMessage, bar string) (*CommitReview, []str
 		f := SecurityFinding{Title: a.Title, Severity: cvssSeverity(score), Location: a.Location,
 			Description: a.Description, Evidence: a.Evidence, Verify: a.Verify}
 		f.CVSS.Score, f.CVSS.Vector = score, a.Vector
-		f.Private = slices.Index(severityRank, f.Severity) >= limit
+		// a secret is private at any severity: the text may quote it
+		f.Private = slices.Index(severityRank, f.Severity) >= limit || secretCWE(a.CWE) || f.holdsSecret()
 		all = append(all, scored{f, strings.ToLower(a.CWE) + "|" + locationPath(a.Location) + "|" + symbolRE.ReplaceAllString(strings.ToLower(strings.TrimSpace(a.Symbol)), "-")})
 	}
 	// The agent is told to keep its findings apart, but code checks: one that
 	// names a blocking one's title or file could give it away, so it is
 	// kept private too.
-	var blocking []SecurityFinding
+	var blocking []SecurityFinding // and those with a secret
 	for _, f := range all {
 		if f.Private {
 			blocking = append(blocking, f.SecurityFinding)
