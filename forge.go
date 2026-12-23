@@ -343,6 +343,9 @@ type CI struct {
 	Checks       []CheckRun // the checks that gate the merge, newest run of each
 	HeadFailures []CheckRun
 	Idle         bool // nothing on the sha is still running
+	// Stuck: the checks that hold the sha in pending and will not move
+	// (stuckChecks). State stays pending: a stuck check is never green.
+	Stuck []CheckRun
 }
 
 func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
@@ -373,9 +376,10 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		ci.HeadState, ci.Checks = headState, headChecks
 		ci.HeadFailures = failedHeadChecks(headChecks)
 		ci.Idle = idle(runs.CheckRuns, st.Statuses)
-		if ci.State == "pending" && ci.Idle {
-			// A required check is missing and nothing else runs, so it may
-			// never come (a renamed job). A failure the PR caused is worth
+		ci.Stuck = stuckChecks(runs.CheckRuns, st.Statuses, time.Now())
+		if ci.State == "pending" && (ci.Idle || len(ci.Stuck) > 0 && len(ci.Failed) == 0) {
+			// A required check is missing or stuck and nothing else runs, so
+			// it may never come (a renamed job). A failure the PR caused is worth
 			// a fix round meanwhile; one main shares is not (bst-ci#205).
 			var red []CheckRun
 			for _, c := range runs.CheckRuns {
@@ -384,12 +388,16 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 				}
 			}
 			if red = f.notOnBase(ctx, repo, red); len(red) > 0 {
-				ci.State, ci.Failed = "failure", red
+				ci.Failed = red
+				if ci.Idle {
+					ci.State = "failure"
+				}
 			}
 		}
 		return ci, nil
 	}
 	ci.Idle = idle(runs.CheckRuns, st.Statuses)
+	ci.Stuck = stuckChecks(runs.CheckRuns, st.Statuses, time.Now())
 	ci.HeadState = headState
 	ci.Checks = headChecks
 	ci.HeadFailures = failedHeadChecks(headChecks)
@@ -412,7 +420,7 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 			ci.Failed = append(ci.Failed, c)
 		}
 	}
-	if len(ci.Failed) > 0 && !pending {
+	if len(ci.Failed) > 0 && (!pending || len(ci.Stuck) > 0) {
 		ci.Failed = f.notOnBase(ctx, repo, ci.Failed)
 	}
 	switch {
@@ -1068,6 +1076,39 @@ func idle(runs []CheckRun, statuses []commitStatus) bool {
 		}
 	}
 	return true
+}
+
+// stuckChecks returns the unfinished checks of a sha when none of them will
+// move any more: each has been queued for over requiredGrace (or running for
+// over stallAfter, GitHub's own limit for a job), and nothing else on the sha
+// runs or finished within requiredGrace, so they do not wait for a runner that
+// another job holds. The clock is each check's own, not the bead's time in its
+// stage, which a push does not restart. A check with no start time, and a
+// pending commit status, may still move.
+func stuckChecks(runs []CheckRun, statuses []commitStatus, now time.Time) []CheckRun {
+	for _, s := range statuses {
+		if s.State == "pending" {
+			return nil
+		}
+	}
+	var stuck []CheckRun
+	for _, c := range runs {
+		if c.Status == "completed" {
+			if at, err := time.Parse(time.RFC3339, c.CompletedAt); err == nil && now.Sub(at) <= requiredGrace {
+				return nil
+			}
+			continue
+		}
+		grace := requiredGrace
+		if c.Status == "in_progress" {
+			grace = stallAfter
+		}
+		if at, err := time.Parse(time.RFC3339, c.StartedAt); err != nil || now.Sub(at) <= grace {
+			return nil
+		}
+		stuck = append(stuck, c)
+	}
+	return stuck
 }
 
 // gateOnRequired is the CI state as GitHub gates the merge: only required

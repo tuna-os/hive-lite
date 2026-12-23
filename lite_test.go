@@ -221,6 +221,14 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 		}
 		w.WriteHeader(http.StatusCreated)
+	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "cancel":
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		for i := range f.runs {
+			if f.runs[i].ID == id {
+				f.runs[i].Status, f.runs[i].Conclusion = "completed", "cancelled"
+			}
+		}
+		w.WriteHeader(http.StatusAccepted)
 	case f.runErr && len(seg) == 3 && seg[0] == "actions" && seg[1] == "runs":
 		http.Error(w, `{"message":"boom"}`, 500)
 	case len(seg) >= 3 && seg[0] == "actions" && seg[1] == "runs":

@@ -394,6 +394,8 @@ type CheckRun struct {
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	DetailsURL string `json:"details_url"`
+	// StartedAt of a queued Actions job is when it was queued.
+	StartedAt string `json:"started_at"`
 	// CompletedAt is "" while the check runs.
 	CompletedAt string `json:"completed_at"`
 	Output      struct {

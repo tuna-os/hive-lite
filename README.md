@@ -534,7 +534,7 @@ The item leaves the queue when the maintainer acts:
 - **They remove the needs-human label:** hive-lite tries again from the start.
 
 Only owner escalations reach that queue. hive-lite's own mechanical stops (the
-round cap, a required check that never reports, a MERGE the workflow safety check refuses, a
+round cap, a required check that never reports, a check that stays queued, a MERGE the workflow safety check refuses, a
 decider that keeps failing) and a decider's ESCALATE with `"who": "operator"` get the operator
 label instead, `labels.operator` (default `hive-lite/needs-operator`, created on first use): no
 assignment, no @-mention, and no board unless `governor.operator_project` names one. Any
@@ -569,6 +569,8 @@ The merge gate re-runs the deterministic gate before merging, and a decider MERG
 **WAIT_UNTIL** is a ruling for items that need time to pass, such as a 7- or 14-day before/after comparison. The decider gives `{"until": "<RFC 3339, at most 30 days ahead>", "then": "<what to check>"}`. The item rests in `046-waiting`: it is not escalated, not on the maintainer's board, uses no ruling, and the stall sweep ignores it. Nothing dispatches it before the date. After the date it goes back to the decider with the note, often for a RUN that takes the measurement. A date past 30 days, or a missing `until` or `then`, is refused.
 
 **The stall sweep** sends any item that has sat over 6 hours in a PR stage, with nothing running, to the decider (or to a person once its rulings are spent). No item stays in a stage forever.
+
+**A stuck check** does not hold a PR in "pending". GitHub can leave a check queued for good. When every unfinished check on the head has been queued for over an hour (or running for over 6) and nothing else there ran or finished within the hour, hive-lite cancels or re-runs its workflow run, once per head. If that does not clear it, the checks that failed get their usual fix round or ruling; with none, an operator is told which check is stuck. It never counts as green.
 
 **The plumber** is hive-lite's self-improvement loop (`plumber.go`), run hourly by one spoke (`[plumber] repo = "tuna-os/hive-lite"`). It diagnoses; the pipeline fixes:
 1. It reads the clogs of the last 6 hours: recurring failures from every spoke's log (counted once per kind), and items stuck or parked, from every spoke's database.
