@@ -878,6 +878,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			for i, c := range onBase {
 				names[i] = c.Name
 			}
+			if g.waitForRedBase(ctx, b, pr, names) {
+				return candidate{}, false
+			}
 			b.CIHandledSHA = pr.Head.SHA // ruled on once; not again for this head
 			return g.park(ctx, b, is, pr, fmt.Sprintf("CI check %s fail on the head and also fail on %s, the PR's base branch: the PR cannot fix them", strings.Join(names, ", "), pr.Base.Ref))
 		}
@@ -1494,6 +1497,67 @@ func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) (bool,
 	b.BackoffUntil = time.Now().Add(time.Minute).Unix() // GitHub makes the new head
 	log.Printf("%s: PR #%d: CI failed %d commits behind %s: updated the branch", b.ID, pr.Number, n, pr.Base.Ref)
 	return true, nil
+}
+
+const (
+	redBaseMark = "waiting for the base's CI: " // starts last_error while a PR waits on a red base
+	redBaseWait = 30 * time.Minute              // how often a waiting PR looks at its base again
+	redBaseMax  = 24 * time.Hour                // then the decider rules on it as before
+)
+
+// waitForRedBase parks a PR whose only CI failures are red on its base too:
+// a main-wide breakage. One issue per repo, base and checks tracks the
+// breakage (filed once, labelled actionable so hive-lite fixes main), and
+// every PR it holds up waits on it, looking at the base again every
+// redBaseWait, instead of each going to the decider and an operator
+// (hive-lite#148: tuna-desktop's orca-speech, gtk-office-suite's validators
+// on 2026-12-20). Once the base is green the PR's failures are its own again.
+// After redBaseMax, or when no issue can be filed, it reports false and the
+// decider rules as before.
+func (g *Governor) waitForRedBase(ctx context.Context, b *Bead, pr *PRState, names []string) bool {
+	since := time.Now().Unix()
+	if rest, ok := strings.CutPrefix(b.LastError, redBaseMark); ok {
+		if _, err := fmt.Sscanf(rest[strings.LastIndex(rest, " since ")+1:], "since %d", &since); err != nil {
+			since = time.Now().Unix()
+		}
+	}
+	if time.Since(time.Unix(since, 0)) > redBaseMax || g.cfg.mode() == "advisory" {
+		return false
+	}
+	n := g.redBaseIssue(ctx, b, pr.Base.Ref, names)
+	if n == 0 {
+		return false
+	}
+	if !strings.HasPrefix(b.LastError, redBaseMark) {
+		log.Printf("%s: PR #%d fails only checks red on %s too: waiting on #%d", b.ID, pr.Number, pr.Base.Ref, n)
+	}
+	b.Stage = StPROpen
+	b.LastError = fmt.Sprintf("%s%s red on %s too, tracked in #%d; since %d", redBaseMark, strings.Join(names, ", "), pr.Base.Ref, n, since)
+	b.BackoffUntil = time.Now().Add(redBaseWait).Unix()
+	return true
+}
+
+// redBaseIssue is the open issue tracking checks red on base in b's repo,
+// filed when there is none; 0 when it cannot be filed.
+func (g *Governor) redBaseIssue(ctx context.Context, b *Bead, base string, names []string) int {
+	names = slices.Sorted(slices.Values(names))
+	h := sha256.Sum256([]byte(base + "\x00" + strings.Join(names, "\x00")))
+	fp := "red-base-" + hex.EncodeToString(h[:8])
+	if n := g.store.FollowUp(b.Repo, fp); n > 0 {
+		if is, err := g.forge.GetIssue(ctx, b.Repo, n); err != nil || is.State != "closed" {
+			return n
+		}
+	}
+	title := trunc(fmt.Sprintf("CI is red on %s: %s", base, strings.Join(names, ", ")), 200)
+	body := fmt.Sprintf("The %s check(s) fail on the head of `%s`, so every PR that targets it fails them too, through no fault of its own. hive-lite found this on #%d and parks such PRs until these checks pass on `%s` again.\n\n**Done when:** %s pass on `%s`.\n\n<!-- hive-lite:follow-up fp=%s -->",
+		strings.Join(names, ", "), base, b.Issue, base, strings.Join(names, ", "), base, fp)
+	n, err := g.forge.CreateIssue(ctx, "", b.Repo, title, body, []string{g.cfg.Labels.Actionable})
+	if err != nil || n == 0 {
+		log.Printf("%s: filing the red-base issue: %v", b.ID, err)
+		return 0
+	}
+	g.store.SetFollowUp(b.Repo, fp, n, b.Repo, b.Issue)
+	return n
 }
 
 // rerunMark records "the failed jobs of a cancelled CI run were re-run on this

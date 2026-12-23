@@ -1060,6 +1060,7 @@ func TestCIFailureFixRound(t *testing.T) {
 func TestCIRedOnBaseGoesToDecider(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
+	r.fk.issuesOff = true // no issue can track the red base: the decider rules
 	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.onlyPR().Base.Ref = "v4"
