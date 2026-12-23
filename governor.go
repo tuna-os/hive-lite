@@ -100,6 +100,8 @@ type candidate struct {
 	fb    *Feedback
 	// covered: an open PR names the issue already (set where bundling is on)
 	covered bool
+	// upkeep: the item stays parked for the owner's merge (keepMergeable)
+	upkeep bool
 }
 
 func (g *Governor) Tick(ctx context.Context) {
@@ -482,6 +484,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false // a contributor holds it
 	}
 	needsHuman := g.cfg.parkedFor(is.Labels)
+	if !(b.Stage == StNeedsHuman && b.Escalated && needsHuman) {
+		b.MergeWait = "" // it no longer waits for the owner's merge
+	}
 	if b.Stage == StWaiting {
 		if issue, ok := mainBreakageWaitIssue(b.WaitThen); ok {
 			if needsHuman || time.Now().Unix() < b.WaitUntil {
@@ -587,8 +592,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.ConflictRounds, b.ConflictUnproven = 0, 0 // ConflictTotal stays: no person came
 			g.store.ForgetConflicts(b.ID)
 			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
-		} else if pr != nil && quorumParked(b.LastError) && g.unparkForQuorum(ctx, b, is, pr) {
+		} else if pr != nil && quorumParked(b.parkedWhy()) && g.unparkForQuorum(ctx, b, is, pr) {
 			needsHuman = false
+		} else if pr != nil && (b.MergeWait != "" || mergeOnly(b.LastError)) {
+			return g.keepMergeable(ctx, b, is, pr)
 		} else if !gateParked(b.LastError) || pr == nil {
 			return candidate{}, false
 		}
@@ -1883,12 +1890,16 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		// again continues that escalation: no new comment, no new ping
 		// (about 14 items re-pinged in 3 minutes on 2026-12-20)
 		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
+		why := deciderEscalated + d.Rationale
+		if pr != nil && d.who() == whoOwner && strings.HasSuffix(b.DecideWhy, guardedAsk) {
+			why += "\n\nThe PR is approved and changes a guarded path: " + ownerMerges
+		}
 		if d.DoneProbe != nil || !strings.HasPrefix(b.DecideWhy, unansweredWhy) { // unanswered: the old probe still holds
 			g.setProbe(b, d.DoneProbe, d.who())
 		}
 		b.DecideWhy = ""
 		wasEscalated := b.Escalated
-		g.escalateWith(ctx, b, d.who(), deciderEscalated+d.Rationale, formatFollowUps(filed), continuing)
+		g.escalateWith(ctx, b, d.who(), why, formatFollowUps(filed), continuing)
 		if wasEscalated && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
@@ -1947,7 +1958,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	if g.splitBundle(ctx, b, why) {
 		return
 	}
-	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, ""
+	b.Stage, b.LastError, b.DecideWhy, b.MergeWait = StNeedsHuman, why, "", ""
 	b.moveSteps(stepAnswered, stepAsked) // no ruling took the owner's answer as a go: it is spent
 	probe := probeNote(b)
 	m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker)
@@ -1993,7 +2004,11 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		if board != "" {
 			body += " ([" + g.cfg.Governor.QueueProject + "](" + board + "))"
 		}
-		body += ". No agent touches it until you act: " + act
+		if mergeOnly(why) {
+			body += ". " + mergeWaitHelp(label)
+		} else {
+			body += ". No agent touches it until you act: " + act
+		}
 	}
 	if !parked { // else the caller comments it
 		body += extra
@@ -2433,6 +2448,10 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 	}
 	go func() {
 		var err error
+		endUpkeep := func() {}
+		if c.upkeep {
+			endUpkeep = beginUpkeep(b)
+		}
 		switch c.role {
 		case "reviewer":
 			err = g.roles.Review(ctx, b, c.issue, c.pr)
@@ -2572,6 +2591,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				g.countMalformed(ctx, b, c.kind(), err)
 			}
 		}
+		endUpkeep()
 		if err := g.store.Save(b); err != nil {
 			log.Printf("%s: save: %v", b.ID, err)
 		}
@@ -2956,10 +2976,10 @@ func (g *Governor) guarded(ctx context.Context, b *Bead, pr *PRState, hit string
 	why := fmt.Sprintf("PR #%d changes the guarded path %s: only a person merges it", pr.Number, hit)
 	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 		b.Stage, b.LastError = StNeedsHuman, why
-		b.DecideWhy = why + ". If the issue's done-when does not need that change, DIRECT the worker to drop it so the rest can merge; if it does, ESCALATE to the owner, who merges guarded paths himself."
+		b.DecideWhy = why + guardedAsk
 		return
 	}
-	g.escalateWith(ctx, b, whoOwner, why+"; the owner reviews and merges it", "", false)
+	g.escalateWith(ctx, b, whoOwner, why+"; "+ownerMerges, "", false)
 }
 
 // quorumReady says whether a guarded PR the reviews approved may merge now:
@@ -2984,7 +3004,7 @@ func (g *Governor) quorumReady(ctx context.Context, b *Bead, pr *PRState, gs gat
 	if what == "" {
 		what = "a workflow the safety check flags"
 	}
-	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("PR #%d changes %s and its review quorum approved it, but no decider ruling is left to merge it; the owner reviews and merges it", pr.Number, what), "", false)
+	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("PR #%d changes %s and its review quorum approved it, but no decider ruling is left to merge it; %s", pr.Number, what, ownerMerges), "", false)
 	return false
 }
 

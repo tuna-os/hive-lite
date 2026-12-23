@@ -390,7 +390,17 @@ func (g *Governor) fixProbeComment(ctx context.Context, b *Bead, is *Issue) {
 		!hasLabel(is.Labels, label) || time.Since(time.Unix(m.At, 0)) < probeEvery {
 		return
 	}
+	mw := &mergeWait{}
+	if b.MergeWait != "" && json.Unmarshal([]byte(b.MergeWait), mw) == nil && mw.Note != "" {
+		if !g.writeMergeWait(ctx, b, mw.Why, mw.Note) {
+			m.At = time.Now().Unix()
+			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, m)
+		}
+		return
+	}
+	upkeep := b.MergeWait // it goes on: only the comment is corrected
 	g.escalateWith(ctx, b, who, b.LastError, "", false)
+	b.MergeWait = upkeep
 }
 
 // probeReleased runs a parked item's probe when it is due. On a pass it takes
