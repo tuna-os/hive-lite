@@ -178,6 +178,7 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		tok, gr, revoke := s.proxy.Grant(runID, repo, prov)
 		defer revoke()
 		g = gr
+		g.private = m.private
 		base := s.proxy.BaseURL(prov)
 		if walled {
 			base = "http://" + s.privateAddr() + "/p/" + prov.Name

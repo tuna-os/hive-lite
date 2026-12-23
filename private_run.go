@@ -18,6 +18,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -290,7 +291,13 @@ func privateGate(next http.Handler, tok, prov string) http.Handler {
 				return
 			}
 		}
-		// what is sent on is what was checked, not what came
+		// what is sent on is what was checked, not what came: of the URL the
+		// path alone, and the one query that claude sends
+		u := &url.URL{Path: r.URL.Path}
+		if r.URL.Query().Get("beta") == "true" {
+			u.RawQuery = "beta=true"
+		}
+		r.URL = u
 		r.Body, r.ContentLength, r.TransferEncoding = io.NopCloser(bytes.NewReader(b)), int64(len(b)), nil
 		r.Header.Del("Content-Length")
 		next.ServeHTTP(w, r)

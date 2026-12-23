@@ -386,6 +386,14 @@ no_training = true   # your word: a paid account with training on inputs off
   reproduced, it also sets the CVSS v3.1 vector and the affected and patched versions; the note keeps
   the values they replace. Each advisory is triaged once. Three tries without a result, an hour apart,
   leave it to a person.
+- **When you edit, close or publish meanwhile:** a result is written only if the advisory is still open
+  and its text, severity and versions are still what the agent got; otherwise it is dropped, and the
+  new text is triaged in the next try. GitHub has no conditional update for advisories, so a change in
+  the moment between that check and the write cannot be prevented. If the advisory turns out published
+  or closed by then, hive-lite puts back what it replaced at once. If that fails, the log says
+  `NEEDS A PERSON NOW` and `hive-lite status` names the advisory until the result is removed. An edit
+  saved in that same moment can be overwritten. Before you publish, reload the page: a result that was
+  written while it was open is published with it.
 - **Where the text goes:** into the advisory, and to the listed agents' vendors. The prompt, transcript
   and HOME of a run are deleted when it ends (or at the next start, if it was killed), and it does not
   get the shared build cache. `hive.db` keeps the GHSA id, the state and the number of tries, until the
@@ -396,7 +404,8 @@ no_training = true   # your word: a paid account with training on inputs off
 - **No way out of the sandbox** (`private_run.go`): the agent's container runs with `--network=none`.
   It reaches one thing, a model endpoint on its own loopback, which the daemon serves. That endpoint
   takes model calls only, and removes or refuses what would make the vendor contact others: web search
-  and other tools that run at the vendor, MCP servers, and URLs to fetch. If the endpoint cannot be
+  and other tools that run at the vendor, MCP servers, and URLs to fetch. It drops the URL's query, but
+  for `beta=true`, and a failed model call is logged without its error, which may quote text. If the endpoint cannot be
   set up, the try fails; there is no fallback to a network.
 - **Builds:** before the agent's container exists, one without the report downloads the Go modules,
   crates and npm packages that the lockfiles name, and runs no code of the repository. The agent then

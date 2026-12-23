@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -38,6 +39,7 @@ type grant struct {
 	last        atomic.Int64 // unix nanos of last traffic
 	inFlight    atomic.Int64
 	starting    atomic.Bool // the agent's container does not run yet
+	private     bool        // log nothing that the agent or the vendor wrote
 }
 
 func newProxy(cfg *Config, store *Store) *Proxy {
@@ -183,6 +185,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			resp.Body = activityReader{resp.Body, g}
 			return nil
 		},
+	}
+	if g.private {
+		// an error may quote the request or the vendor's answer
+		rp.ErrorLog = log.New(io.Discard, "", 0)
+		rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
+			log.Print(advisoryLog + "a model request of a private run failed: " + up.Host + " gave no valid answer")
+			w.WriteHeader(http.StatusBadGateway)
+		}
 	}
 	g.inFlight.Add(1)
 	defer g.inFlight.Add(-1)

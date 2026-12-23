@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,6 +39,10 @@ type advisoryRig struct {
 	mu      sync.Mutex
 	public  []string // every request to the forge that is not about an advisory
 	patches []string
+	// before, if set, sees each request about the one advisory before the forge
+	// does: n counts those of its method. With lost, the forge handles the
+	// request, but the answer is a 502.
+	before func(method string, n int) (lost bool)
 }
 
 func newAdvisoryRig(t *testing.T, script, answer string) *advisoryRig {
@@ -45,6 +50,7 @@ func newAdvisoryRig(t *testing.T, script, answer string) *advisoryRig {
 	r := &advisoryRig{rig: newRig(t, "auto-merge"), logs: &bytes.Buffer{}}
 	log.SetOutput(r.logs)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	seen := map[string]int{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		b, _ := io.ReadAll(q.Body)
 		q.Body = io.NopCloser(bytes.NewReader(b))
@@ -56,6 +62,14 @@ func newAdvisoryRig(t *testing.T, script, answer string) *advisoryRig {
 			r.patches = append(r.patches, line)
 		}
 		r.mu.Unlock()
+		if strings.HasSuffix(q.URL.Path, "/"+advGHSA) && r.before != nil {
+			seen[q.Method]++
+			if r.before(q.Method, seen[q.Method]) {
+				r.fk.ServeHTTP(httptest.NewRecorder(), q)
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+		}
 		r.fk.ServeHTTP(w, q)
 	}))
 	t.Cleanup(srv.Close)
@@ -274,22 +288,183 @@ func TestAdvisoryTriageFailuresLeakNothing(t *testing.T) {
 	}
 }
 
-// An advisory a person closed while the agent ran gets nothing written.
-func TestAdvisoryTriageClosedMeanwhile(t *testing.T) {
+// What a person does to the advisory while the agent runs wins: a verdict on
+// another text, or for an advisory that is no longer open, is not written.
+func TestAdvisoryTriageDropsAStaleResult(t *testing.T) {
+	vuln := func(rng string) []any {
+		return []any{map[string]any{"package": map[string]any{"ecosystem": "go", "name": canaryReport + "-pkg"}, "vulnerable_version_range": rng}}
+	}
+	for name, tc := range map[string]struct {
+		edit  map[string]any
+		write bool
+	}{
+		"closed":      {edit: map[string]any{"state": "closed"}},
+		"published":   {edit: map[string]any{"state": "published"}},
+		"summary":     {edit: map[string]any{"summary": "new"}},
+		"description": {edit: map[string]any{"description": "new"}},
+		"severity":    {edit: map[string]any{"severity": "low"}},
+		"vector":      {edit: map[string]any{"cvss_vector_string": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"}},
+		"versions":    {edit: map[string]any{"vulnerabilities": vuln("< 10")}},
+		"accepted":    {edit: map[string]any{"state": "draft"}, write: true}, // the same report
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newAdvisoryRig(t, answerAdvisory, advReproduced)
+			r.before = func(method string, n int) bool {
+				if method == "GET" && n == 2 { // the first is what the agent gets
+					maps.Copy(r.fk.advisories[0], tc.edit)
+				}
+				return false
+			}
+			r.t.Tick(context.Background())
+			if !r.ran() || (len(r.patches) == 1) != tc.write {
+				t.Errorf("patches: %v\n%s", r.patches, r.logs)
+			}
+			if st := r.state(t); !tc.write && (st.State != advRetry || st.Tries != 1) {
+				t.Errorf("%+v", st)
+			}
+			r.contained(t)
+			if tc.write || tc.edit["state"] != nil {
+				return
+			}
+			// the next try is about the new text
+			if _, err := r.a.store.db.Exec(`UPDATE advisories SET at = at - 7200`); err != nil {
+				t.Fatal(err)
+			}
+			r.t.Tick(context.Background())
+			if st := r.state(t); st.State != advTriaged || len(r.patches) != 1 {
+				t.Errorf("not triaged again: %+v\n%s", st, r.logs)
+			}
+		})
+	}
+}
+
+// The agent gets the report as it is when the run starts: the list may be
+// hours old after other advisories' runs.
+func TestAdvisoryTriageReadsTheReportAnew(t *testing.T) {
 	r := newAdvisoryRig(t, answerAdvisory, advReproduced)
-	stale := r.fk.advisories[0]
-	closed := map[string]any{"ghsa_id": advGHSA, "state": "closed", "description": "x"}
-	r.fk.advisories[0] = closed
-	b, _ := json.Marshal(stale)
-	var a advisoryReport
-	if err := json.Unmarshal(b, &a); err != nil {
-		t.Fatal(err)
+	r.before = func(method string, n int) bool {
+		if method == "GET" && n == 1 {
+			r.fk.advisories[0]["description"] = canaryReport + "-edited"
+		}
+		return false
 	}
-	if err := r.t.triage(context.Background(), "o/r", &a, AdvisoryState{}); err != nil {
-		t.Fatal(err)
+	r.t.Tick(context.Background())
+	b, _ := os.ReadFile(r.prompts)
+	if !strings.Contains(string(b), canaryReport+"-edited") || len(r.patches) != 1 {
+		t.Errorf("%s\n%s", b, r.logs)
 	}
-	if !r.ran() || len(r.patches) != 0 {
-		t.Errorf("%v", r.patches)
+
+	r = newAdvisoryRig(t, answerAdvisory, advReproduced)
+	r.before = func(string, int) bool { r.fk.advisories[0]["state"] = "closed"; return false }
+	r.t.Tick(context.Background())
+	if r.ran() || len(r.patches) != 0 {
+		t.Errorf("a closed advisory got a run: %s", r.logs)
+	}
+}
+
+// GitHub has no conditional update: an advisory published between the last
+// look at it and the write gets the result, and loses it again at once.
+func TestAdvisoryPublishedDuringTheWrite(t *testing.T) {
+	for name, tc := range map[string]struct {
+		vector, answer string
+		lost           int // this PATCH is applied, but answered with a 502
+	}{
+		"reproduced":            {answer: advReproduced},
+		"with a vector":         {answer: advReproduced, vector: "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"},
+		"refuted":               {answer: `{"result":"refuted","evidence":"canary-agent"}`},
+		"the answer is lost":    {answer: advReproduced, lost: 1},
+		"the take-back is lost": {answer: advReproduced, lost: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newAdvisoryRig(t, answerAdvisory, tc.answer)
+			ad := r.fk.advisories[0]
+			if tc.vector != "" {
+				ad["cvss_vector_string"] = tc.vector
+			}
+			norm := func() string { // absent and null are the same
+				m := maps.Clone(ad)
+				delete(m, "state")
+				var a advisoryReport
+				b, _ := json.Marshal(m)
+				if err := json.Unmarshal(b, &a); err != nil {
+					t.Fatal(err)
+				}
+				b, _ = json.Marshal(a)
+				return string(b)
+			}
+			want := norm()
+			r.before = func(method string, n int) bool {
+				if method == "PATCH" && n == 1 {
+					ad["state"] = "published"
+				}
+				return method == "PATCH" && n == tc.lost
+			}
+			r.t.Tick(context.Background())
+			if got := norm(); got != want || ad["state"] != "published" {
+				t.Errorf("state %v\n got %s\nwant %s", ad["state"], got, want)
+			}
+			if len(r.patches) != 2 || strings.Contains(strings.Join(r.patches, ""), `"state"`) {
+				t.Errorf("patches: %v\n%s", r.patches, r.logs)
+			}
+			r.contained(t)
+			r.t.Tick(context.Background())
+			if st := r.state(t); st.State != "" {
+				t.Errorf("kept: %+v", st)
+			}
+		})
+	}
+}
+
+// When the result cannot be taken back, a person is told until it is gone.
+func TestAdvisoryResultStaysPublic(t *testing.T) {
+	r := newAdvisoryRig(t, answerAdvisory, advReproduced)
+	ad := r.fk.advisories[0]
+	r.before = func(method string, n int) bool {
+		if method == "PATCH" {
+			ad["state"] = "published"
+			if n > 1 {
+				r.fk.advisoryPatchCode = 422
+			}
+		}
+		return false
+	}
+	r.t.Tick(context.Background())
+	r.t.Tick(context.Background())
+	if st := r.state(t); st.State != advUnsure || strings.Count(r.logs.String(), "NEEDS A PERSON NOW") != 1 {
+		t.Errorf("%+v\n%s", st, r.logs)
+	}
+	r.contained(t)
+	ad["description"] = "cleaned"
+	r.t.Tick(context.Background())
+	if st := r.state(t); st.State != "" {
+		t.Errorf("kept: %+v", st)
+	}
+}
+
+// A write whose answer is lost, or a daemon killed in it, is neither repeated
+// nor forgotten.
+func TestAdvisoryWriteOutcomeUnknown(t *testing.T) {
+	r := newAdvisoryRig(t, answerAdvisory, advReproduced)
+	r.before = func(method string, n int) bool { return method == "PATCH" }
+	r.t.Tick(context.Background())
+	if st := r.state(t); st.State != advTriaged || len(r.patches) != 1 {
+		t.Errorf("%+v %v\n%s", st, r.patches, r.logs)
+	}
+	for _, written := range []bool{true, false} {
+		if !written {
+			r.fk.advisories[0]["description"] = "x"
+		}
+		if err := r.a.store.SetAdvisory("o/r", advGHSA, advUnsure, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.a.store.db.Exec(`UPDATE advisories SET at = at - 7200`); err != nil {
+			t.Fatal(err)
+		}
+		r.t.Tick(context.Background())
+		want := map[bool]int{true: 1, false: 2}[written]
+		if st := r.state(t); st.State != advTriaged || len(r.patches) != want {
+			t.Errorf("written %v: %+v, %d patches", written, st, len(r.patches))
+		}
 	}
 }
 

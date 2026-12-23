@@ -12,6 +12,7 @@ package main
 // a log line, the store, an error or any other forge call.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -81,6 +82,10 @@ const (
 	advisoryEvery    = 10 * time.Minute
 	advisoryRetry    = time.Hour // between tries of one advisory
 	advisoryMaxTries = 3
+	advisoryPutTries = 5 // looks at an advisory after a write, 30 seconds in all
+
+	// advisoryNote starts the heading of a result in an advisory.
+	advisoryNote = "### hive-lite triage: "
 
 	// advisoryRunsDir, under data_dir, holds all a private run writes; the
 	// checkouts are work/<advisoryWork>*. Both are cleared after each run and,
@@ -99,6 +104,9 @@ const (
 	advWaiting = "waiting" // no allowed agent can run
 	advRetry   = "retry"   // a try failed; the next one comes later
 	advFailed  = "failed"  // every try failed: a person's turn
+	// advUnsure: a result was being written, and may be in an advisory that is
+	// public by now. Kept until the listing shows what came of it.
+	advUnsure = "unsure"
 )
 
 // advisoryVuln is one entry of an advisory's vulnerabilities.
@@ -211,6 +219,7 @@ type AdvisoryTriage struct {
 	store *Store
 	forge *Forge
 	roles *Roles
+	pause time.Duration // the first wait after a write that is not settled; doubles
 }
 
 // off says why advisories are not triaged, or "".
@@ -230,6 +239,7 @@ func (t *AdvisoryTriage) Loop(ctx context.Context) {
 		t.sweep() // what an earlier configuration may have left
 		return
 	}
+	t.pause = 2 * time.Second
 	tick := time.NewTicker(advisoryEvery)
 	defer tick.Stop()
 	for {
@@ -289,15 +299,33 @@ func (t *AdvisoryTriage) repo(ctx context.Context, repo string) error {
 		if !ghsaRE.MatchString(a.GHSA) {
 			continue
 		}
+		st, err := t.store.Advisory(repo, a.GHSA)
+		if err != nil {
+			return err
+		}
+		if st.State == advUnsure && strings.Contains(a.Description, advisoryNote) {
+			if !a.open() {
+				continue // hive-lite status shows it until a person removed the result
+			}
+			if err := t.store.SetAdvisory(repo, a.GHSA, advTriaged, st.Tries); err != nil {
+				return err
+			}
+			continue
+		}
 		if !a.open() {
 			if err := t.store.DropAdvisory(repo, a.GHSA); err != nil {
 				return err
 			}
 			continue
 		}
-		st, err := t.store.Advisory(repo, a.GHSA)
-		if err != nil {
-			return err
+		if st.State == advUnsure { // it was not written
+			st.State = advRetry
+			if st.Tries >= advisoryMaxTries {
+				st.State = advFailed
+				if err := t.store.SetAdvisory(repo, a.GHSA, st.State, st.Tries); err != nil {
+					return err
+				}
+			}
 		}
 		if st.State == advTriaged || st.State == advFailed || st.State == advRetry && time.Since(st.At) < advisoryRetry {
 			continue
@@ -310,7 +338,7 @@ func (t *AdvisoryTriage) repo(ctx context.Context, repo string) error {
 				return err
 			}
 		}
-		if err := t.triage(ctx, repo, a, st); err != nil {
+		if err := t.triage(ctx, repo, a.GHSA, st); err != nil {
 			return err
 		}
 	}
@@ -319,13 +347,13 @@ func (t *AdvisoryTriage) repo(ctx context.Context, repo string) error {
 
 // triage handles one advisory and records what came of it. An error means
 // that nothing was tried, or that the store failed.
-func (t *AdvisoryTriage) triage(ctx context.Context, repo string, a *advisoryReport, st AdvisoryState) error {
+func (t *AdvisoryTriage) triage(ctx context.Context, repo, ghsa string, st AdvisoryState) error {
 	order := t.roles.order("advisory", t.cfg.Advisories.Agents)
 	if len(order) == 0 {
 		if st.State != advWaiting { // say it once
 			log.Printf(advisoryLog+"%s: an advisory waits: no agent in advisories.agents can run now (see hive-lite status)", repo)
 		}
-		return t.store.SetAdvisory(repo, a.GHSA, advWaiting, st.Tries)
+		return t.store.SetAdvisory(repo, ghsa, advWaiting, st.Tries)
 	}
 	ref, err := t.forge.DefaultBranch(ctx, repo)
 	if err != nil {
@@ -347,13 +375,23 @@ func (t *AdvisoryTriage) triage(ctx context.Context, repo string, a *advisoryRep
 	if err != nil {
 		return err
 	}
-	prompt, err := t.prompt(repo, wt.Base, a)
-	if err != nil {
-		return err
-	}
 	limited := true // every agent hit its usage limit
 	for _, name := range order {
 		ag := t.cfg.Agents[name]
+		// the list, or what the agent before got, may be hours old
+		a, err := t.read(ctx, repo, ghsa)
+		if err != nil {
+			limited = false
+			log.Printf(advisoryLog+"%s: an advisory cannot be read: %s", repo, noID(err, ghsa))
+			break
+		}
+		if !a.open() {
+			return nil // the next listing drops it
+		}
+		prompt, err := t.prompt(repo, wt.Base, a)
+		if err != nil {
+			return err
+		}
 		res := t.roles.privateStep(ctx, owner, ag, wt.Dir, prompt, advisorySchema)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -379,35 +417,46 @@ func (t *AdvisoryTriage) triage(ctx context.Context, repo string, a *advisoryRep
 			log.Printf(advisoryLog+"%s: agent %s: %v", repo, name, err)
 			continue
 		}
-		if err := t.write(ctx, repo, a.GHSA, wt.Base, ag, v); err != nil {
-			log.Printf(advisoryLog+"%s: the result was not written: %s", repo, strings.ReplaceAll(bare(err).Error(), a.GHSA, "GHSA-…"))
+		if err := t.store.SetAdvisory(repo, ghsa, advUnsure, st.Tries+1); err != nil { // the daemon may be killed in it
+			return err
+		}
+		if err := t.write(ctx, repo, a, wt.Base, ag, v); errors.Is(err, errUnsure) {
+			log.Printf(advisoryLog+"%s: NEEDS A PERSON NOW: %v (see hive-lite status)", repo, err)
+			return nil // stays advUnsure
+		} else if err != nil {
+			log.Printf(advisoryLog+"%s: the result was not kept: %s", repo, noID(err, ghsa))
 			break
 		}
 		log.Printf(advisoryLog+"%s: one advisory triaged by %s; the result is in the advisory", repo, name)
-		return t.store.SetAdvisory(repo, a.GHSA, advTriaged, st.Tries+1)
+		return t.store.SetAdvisory(repo, ghsa, advTriaged, st.Tries+1)
 	}
 	if limited {
 		log.Printf(advisoryLog+"%s: an advisory waits: every allowed agent is at its usage limit", repo)
-		return t.store.SetAdvisory(repo, a.GHSA, advWaiting, st.Tries)
+		return t.store.SetAdvisory(repo, ghsa, advWaiting, st.Tries)
 	}
 	state := advRetry
 	if st.Tries+1 >= advisoryMaxTries {
 		state = advFailed
 		log.Printf(advisoryLog+"%s: an advisory needs a person: %d tries gave no result (see hive-lite status)", repo, st.Tries+1)
 	}
-	return t.store.SetAdvisory(repo, a.GHSA, state, st.Tries+1)
+	return t.store.SetAdvisory(repo, ghsa, state, st.Tries+1)
 }
 
 func (t *AdvisoryTriage) prompt(repo, sha string, a *advisoryReport) (string, error) {
-	// json.Marshal escapes < and >, so the report cannot close the tag
-	b, err := json.MarshalIndent(map[string]any{"summary": a.Summary, "description": a.Description, "severity": a.Severity,
-		"cvss_vector": a.vector(), "vulnerabilities": a.Vulnerabilities}, "", " ")
+	b, err := a.text()
 	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf(advisoryRules, repo, sha) + t.roles.envNote() +
 		"This run has none of the shared build caches.\n" +
 		"\n## The report\n<untrusted>\n" + string(b) + "\n</untrusted>\n", nil
+}
+
+// text is all an agent gets of the report, and so what its verdict is about.
+func (a *advisoryReport) text() ([]byte, error) {
+	// json.Marshal escapes < and >, so the report cannot close the tag
+	return json.MarshalIndent(map[string]any{"summary": a.Summary, "description": a.Description, "severity": a.Severity,
+		"cvss_vector": a.vector(), "vulnerabilities": a.Vulnerabilities}, "", " ")
 }
 
 func (a *advisoryReport) vector() string {
@@ -417,25 +466,57 @@ func (a *advisoryReport) vector() string {
 	return a.CVSS.Vector
 }
 
-// write puts the result into the advisory as it is now. Severity and versions
-// change only when the defect was reproduced, and the note keeps what they
-// replaced. The state is never sent.
-func (t *AdvisoryTriage) write(ctx context.Context, repo, ghsa, sha string, ag *Agent, v *advisoryVerdict) error {
-	path := "/repos/" + repo + "/security-advisories/" + ghsa
+func advisoryPath(repo, ghsa string) string { return "/repos/" + repo + "/security-advisories/" + ghsa }
+
+// noID is an error about one advisory for the log: a network error names the
+// URL.
+func noID(err error, ghsa string) string {
+	return strings.ReplaceAll(bare(err).Error(), ghsa, "GHSA-…")
+}
+
+// read gets one advisory as it is now.
+func (t *AdvisoryTriage) read(ctx context.Context, repo, ghsa string) (*advisoryReport, error) {
 	tok, err := t.forge.gh.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var a advisoryReport
+	if _, err := t.forge.gh.page(ctx, t.forge.gh.api+advisoryPath(repo, ghsa), tok, &a); err != nil { // page keeps no copy, unlike Do
+		return nil, err
+	}
+	if a.GHSA != ghsa {
+		return nil, errNotTheAdvisory
+	}
+	return &a, nil
+}
+
+var (
+	errNotTheAdvisory = errors.New("github: the answer is not the advisory")
+	errUnsure         = errors.New("a triage result may be in an advisory that is published or closed by now, and could not be taken back")
+)
+
+// write puts the result into the advisory, if that is still open and still
+// says what the agent was asked about. Severity and versions change only when
+// the defect was reproduced, and the note keeps what they replaced. The state
+// is never sent.
+func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisoryReport, sha string, ag *Agent, v *advisoryVerdict) error {
+	now, err := t.read(ctx, repo, asked.GHSA)
 	if err != nil {
 		return err
 	}
-	var now advisoryReport
-	if _, err := t.forge.gh.page(ctx, t.forge.gh.api+path, tok, &now); err != nil { // page keeps no copy, unlike Do
+	if !now.open() {
+		return errors.New("the advisory is no longer open")
+	}
+	was, err := asked.text()
+	if err != nil {
 		return err
 	}
-	if now.GHSA != ghsa || !now.open() {
-		return errors.New("the advisory is no longer open")
+	if is, err := now.text(); err != nil || !bytes.Equal(was, is) {
+		return errors.New("the report was edited while the agent worked on it")
 	}
 	in := map[string]any{}
 	var s strings.Builder
-	fmt.Fprintf(&s, "\n\n---\n\n### hive-lite triage: %s\n\nAn agent (%s, model %s) checked this report at commit %s. A person must confirm it.\n",
+	fmt.Fprintf(&s, "\n\n---\n\n"+advisoryNote+"%s\n\nAn agent (%s, model %s) checked this report at commit %s. A person must confirm it.\n",
 		v.Result, ag.Name, dash(agentModel(ag)), sha)
 	if v.Result == "reproduced" {
 		vulns := make([]advisoryVuln, 0, len(v.Vulns))
@@ -472,9 +553,63 @@ func (t *AdvisoryTriage) write(ctx context.Context, repo, ghsa, sha string, ag *
 	if room < 200 {
 		return errors.New("the advisory's description has no room for the result")
 	}
-	in["description"] = now.Description + s.String() + cutRunes(inertText(v.Evidence), room, "\n\n(cut here)")
-	return t.forge.write(ctx, "", "PATCH", path, repo, in, nil)
+	note := s.String() + cutRunes(inertText(v.Evidence), room, "\n\n(cut here)")
+	in["description"] = now.Description + note
+	return t.put(ctx, repo, now, note, in)
 }
+
+// put sends in, which adds note to the advisory now. GitHub has no conditional
+// update (If-Match) for advisories, so a person may publish or close it after
+// the last look at it. The answer tells: then what in replaced is put back at
+// once. The error is errUnsure when the result may still be there.
+func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryReport, note string, in map[string]any) error {
+	undo := map[string]any{"description": now.Description}
+	if _, ok := in["vulnerabilities"]; ok {
+		undo["vulnerabilities"] = append([]advisoryVuln{}, now.Vulnerabilities...) // [], never null
+		// GitHub takes a vector or a severity, not both
+		switch {
+		case now.vector() != "":
+			undo["cvss_vector_string"] = now.vector()
+		case now.Severity != "":
+			undo["severity"] = now.Severity
+		default:
+			undo["severity"] = nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute) // a shutdown must not split it
+	defer cancel()
+	path := advisoryPath(repo, now.GHSA)
+	after := &advisoryReport{}
+	err := t.forge.write(ctx, "", "PATCH", path, repo, in, after)
+	if he := (*HTTPError)(nil); errors.As(err, &he) && he.Status < 500 || errors.Is(err, errQuota) {
+		return err // not applied
+	}
+	if err == nil && after.GHSA != now.GHSA {
+		err = errNotTheAdvisory
+	}
+	for i := range advisoryPutTries {
+		if i > 0 {
+			time.Sleep(t.pause << (i - 1))
+		}
+		if err != nil { // the last write may have been applied, or not
+			if after, err = t.read(ctx, repo, now.GHSA); err != nil {
+				continue
+			}
+			if !strings.Contains(unixLines(after.Description), strings.TrimSpace(unixLines(note))) {
+				return errors.New("it is not in the advisory")
+			}
+		}
+		if after.open() {
+			return nil
+		}
+		if err = t.forge.write(ctx, "", "PATCH", path, repo, undo, nil); err == nil {
+			return errors.New("the advisory was published or closed during the write: the result was taken back")
+		}
+	}
+	return errUnsure
+}
+
+func unixLines(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
 // privateStep runs one agent on undisclosed content: read-only checkout, no
 // shared cache, no network but the model, no container log, and no copy of the
@@ -558,6 +693,7 @@ func printAdvisories(cfg *Config) {
 		advWaiting: "waits: no agent in advisories.agents can run",
 		advRetry:   "no result yet, tried again after an hour",
 		advFailed:  "needs a person: no try gave a result",
+		advUnsure:  "CHECK NOW: a triage result may be public in it; if so, remove it",
 	}
 	fmt.Println("\nsecurity advisories (private: do not post this)")
 	for _, a := range all {

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -262,6 +265,77 @@ func TestPrivateGateFiltersRequests(t *testing.T) {
 	}
 	if code := send("GET", "/p/p/v1/models", ""); code != 200 {
 		t.Errorf("models: %d", code)
+	}
+}
+
+// What the agent chose in a request, and what the vendor answered, stays out of
+// the host's log and the audit log, when the vendor cannot be reached too.
+func TestPrivateRunFailureLeaksNothing(t *testing.T) {
+	for name, answer := range map[string]string{"closes": "", "not HTTP": "HTTP/1.1 canary-agent\r\n\r\n", "cut short": "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nx"} {
+		t.Run(name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			var mu sync.Mutex
+			var got string
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					b := make([]byte, 64<<10)
+					n, _ := c.Read(b)
+					mu.Lock()
+					got += string(b[:n])
+					mu.Unlock()
+					_, _ = io.WriteString(c, answer)
+					c.Close()
+				}
+			}()
+			r := newRig(t, "auto-merge")
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			t.Setenv("REAL_KEY", "k-real")
+			prov := &Provider{Name: "p", Upstream: "http://" + ln.Addr().String(), KeyEnv: "REAL_KEY", Auth: "x-api-key", Allow: []string{"* /"}}
+			p := newProxy(r.a.cfg, r.a.store)
+			tok, g, revoke := p.Grant("", "o/r", prov) // the ledger refuses a run it does not know
+			defer revoke()
+			g.private = true
+			srv := httptest.NewUnstartedServer(privateGate(p, tok, "p"))
+			srv.Config.ErrorLog = log.New(io.Discard, "", 0) // as serve does
+			srv.Start()
+			defer srv.Close()
+			for _, target := range []string{"/p/p/v1/messages?canary-agent=canary-agent", "/p/p/v1/messages?beta=canary-agent", "/p/p/v1/messages?beta=true&x=canary-agent",
+				"http://canary-agent:canary-agent@canary-agent/p/p/v1/messages?beta=true"} {
+				c, err := net.Dial("tcp", srv.Listener.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprintf(c, "POST %s HTTP/1.1\r\nHost: canary-agent\r\nX-Api-Key: %s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", target, tok)
+				_, _ = io.ReadAll(c)
+				c.Close()
+			}
+			srv.Close()
+			mu.Lock()
+			defer mu.Unlock()
+			if strings.Contains(got, "canary") || !strings.Contains(got, "POST /v1/messages?beta=true HTTP/1.1") {
+				t.Errorf("the vendor got %q", got)
+			}
+			if strings.Contains(logs.String(), "canary") {
+				t.Errorf("the log: %s", &logs)
+			}
+			if name != "cut short" && !strings.Contains(logs.String(), "a model request of a private run failed") {
+				t.Errorf("the failure is not logged: %s", &logs)
+			}
+			var audit string
+			if err := r.a.store.db.QueryRow(`SELECT group_concat(method || path || reason) FROM audit_log`).Scan(&audit); err != nil || strings.Contains(audit, "canary") {
+				t.Errorf("the audit log: %v %s", err, audit)
+			}
+		})
 	}
 }
 

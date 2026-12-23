@@ -382,6 +382,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			out(map[string]string{"message": "refused: " + string(b)})
 			return
 		case r.Method == "PATCH":
+			if _, ok := in["severity"]; ok { // GitHub keeps one of the two
+				delete(f.advisories[i], "cvss_vector_string")
+			}
 			maps.Copy(f.advisories[i], in)
 		}
 		out(f.advisories[i])
