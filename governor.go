@@ -1641,6 +1641,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if b.DecideWhy == triageDecision && d.Decision != "ESCALATE" {
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision) // decided
 	}
+	if b.Decisions == 0 && b.ExtraRuling == extraDirected {
+		b.ExtraRuling = "" // the budget was reset since
+	}
 	b.Decisions++
 	switch d.Decision { // the decider has read the owner's answer about his step
 	case "MERGE":
@@ -1917,6 +1920,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage, b.DirectionPending = StPROpen, true
+			if b.ExtraRuling == pr.Head.SHA && b.Decisions >= g.cfg.Governor.MaxDecisions {
+				b.ExtraRuling = extraDirected
+			}
 		}
 	}
 	return nil
@@ -2669,9 +2675,13 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				_ = g.store.Save(b)
 				continue // never merged past the workflow gate
 			}
-			if gs.quorum(n) && !g.quorumReady(ctx, b, p, gs) {
-				_ = g.store.Save(b)
-				continue
+			extra := false // only a ruling past max_decisions is missing: asked for below, once CI is green
+			if gs.quorum(n) {
+				var ready bool
+				if ready, extra = g.quorumReady(ctx, b, p, gs); !ready && !extra {
+					_ = g.store.Save(b)
+					continue
+				}
 			}
 			ci, err := g.forge.CIState(ctx, repo, p.Head.SHA)
 			if err != nil {
@@ -2689,6 +2699,11 @@ func (g *Governor) mergeGate(ctx context.Context) {
 						continue // GitHub merges or drops it; a fix round could not push
 					}
 					if g.handleRefusedCheckNames(ctx, b, p, names) {
+						_ = g.store.Save(b)
+						continue
+					}
+					if extra && b.CIHandledSHA == p.Head.SHA {
+						g.noRulingLeft(ctx, b, p, gs) // acted on at this head already: no fix round follows
 						_ = g.store.Save(b)
 						continue
 					}
@@ -2719,6 +2734,11 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			}
 			if queued(b, p.Head.SHA) {
 				continue // in the merge queue at this head: GitHub merges it
+			}
+			if extra {
+				g.extraRuling(b, p, gs)
+				_ = g.store.Save(b)
+				continue // never merged without the decider's MERGE
 			}
 			if g.store.Paused("merge") {
 				continue // a person paused merges: approved PRs wait here
@@ -2991,28 +3011,56 @@ func (g *Governor) guarded(ctx context.Context, b *Bead, pr *PRState, hit string
 
 // quorumReady says whether a guarded PR the reviews approved may merge now:
 // its review quorum approved this head and the decider ruled MERGE on it.
-// Otherwise it sends the head back to its quorum, or to the decider.
-func (g *Governor) quorumReady(ctx context.Context, b *Bead, pr *PRState, gs gateState) bool {
+// Otherwise it sends the head back to its quorum, to the decider, or, with no
+// ruling left, to the owner. extra: the item used up max_decisions but may get
+// one more ruling at this head (extraRuling); the merge gate checks CI first.
+func (g *Governor) quorumReady(ctx context.Context, b *Bead, pr *PRState, gs gateState) (ready, extra bool) {
 	n := g.cfg.quorumN()
 	if !quorumMet(g.store, b, pr.Head.SHA, n) {
 		// approved before the quorum, or by one reviewer: review it again
 		b.Stage, b.Verdict, b.ReviewSHA = StPROpen, "", ""
-		return false
+		return false, false
 	}
 	if deciderMerged(g.store, b, pr.Head.SHA) {
-		return true
+		return true, false
 	}
 	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 		why := quorumWhy(pr, gs, n)
 		b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, why
-		return false
+		return false, false
 	}
+	if g.deciderOn() && b.ExtraRuling != extraDirected && b.ExtraRuling != pr.Head.SHA {
+		return false, true
+	}
+	g.noRulingLeft(ctx, b, pr, gs)
+	return false, false
+}
+
+// noRulingLeft gives the owner a PR its quorum approved when no decider ruling
+// can merge it.
+func (g *Governor) noRulingLeft(ctx context.Context, b *Bead, pr *PRState, gs gateState) {
 	what := gs.hit
 	if what == "" {
 		what = "a workflow the safety check flags"
 	}
 	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("PR #%d changes %s and its review quorum approved it, but no decider ruling is left to merge it; %s", pr.Number, what, ownerMerges), "", false)
-	return false
+}
+
+// extraDirected in Bead.ExtraRuling: the extra ruling was a DIRECT, so the
+// item gets no other until its budget is reset.
+const extraDirected = "directed"
+
+// extraRuling asks the decider for one ruling past max_decisions on a head its
+// quorum approved and the merge gate found green: the budget stops loops, and
+// this PR has converged (hive-lite#305). Each head gets one, and none follows
+// an extra ruling that was a DIRECT (quorumReady). The ruling is given back in
+// b.Decisions, so what uses a ruling, and what does not (RUN, WAIT_UNTIL),
+// stays as for any other.
+func (g *Governor) extraRuling(b *Bead, pr *PRState, gs gateState) {
+	b.ExtraRuling, b.Decisions = pr.Head.SHA, g.cfg.Governor.MaxDecisions-1
+	why := quorumWhy(pr, gs, g.cfg.quorumN()) + ". The item's rulings were used up; this is one more, for this approved head only"
+	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, why
+	log.Printf("%s: rulings used up, but the quorum approved %s and CI is green: one more ruling", b.ID, short(pr.Head.SHA))
 }
 
 // errGuarded: a MERGE ruling on a PR that only the owner may merge.
