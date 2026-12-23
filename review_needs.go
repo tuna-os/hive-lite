@@ -178,7 +178,7 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 	case len(failed) == 0 && (n.Rerun || !spent):
 		// green now, whoever re-ran it: that approves nothing, so the head is
 		// reviewed again, once
-		b.CIHandledSHA = rerunMark(pr.Head.SHA)
+		markRerun(b, pr.Head.SHA)
 		dropBlocker(b, pr)
 		return candidate{}, false, true
 	case len(failed) == 0:
@@ -193,7 +193,8 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 		n.Old[c.ID] = c.CompletedAt
 	}
 	// also when GitHub refuses: one try per head
-	b.ReviewNeeds, b.CIHandledSHA = n.String(), rerunMark(pr.Head.SHA)
+	b.ReviewNeeds = n.String()
+	markRerun(b, pr.Head.SHA)
 	if (len(ids) > 0 && !g.rerunRuns(ctx, b, pr, ids, "the review asks for a re-run of "+asked)) ||
 		(len(pipelines) > 0 && !g.retestPaC(ctx, b, pr, pipelines, "the review asks for a re-run")) {
 		return decide("a re-run of " + asked + ", which GitHub refused to start")

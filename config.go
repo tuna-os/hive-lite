@@ -114,6 +114,11 @@ type Config struct {
 		// hourly ("Reply with exactly: OK"); a success clears it. A Go
 		// duration, default "2h"; a huge value turns probing off.
 		ProbeAfter string `toml:"probe_after"`
+		// CarryOnAfter: how long a person's PR that names an issue sits
+		// untouched before hive-lite continues it on its own branch and
+		// CLOSES the original (stale.go). A Go duration, default "48h";
+		// "off" leaves such PRs alone.
+		CarryOnAfter string `toml:"carry_on_after"`
 	} `toml:"governor"`
 
 	// Tune lets hive-lite choose max_parallel itself (tune.go). Off by default.
@@ -421,6 +426,9 @@ func (c *Config) defaults() {
 	if g.ProbeAfter == "" {
 		g.ProbeAfter = "2h"
 	}
+	if g.CarryOnAfter == "" {
+		g.CarryOnAfter = "48h"
+	}
 	if g.IdleTimeoutSec == 0 {
 		g.IdleTimeoutSec = 120
 	}
@@ -576,6 +584,11 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("governor.autonomy_mode %q: advisory | pr-hold | auto-merge", c.Governor.AutonomyMode)
 	}
+	if v := c.Governor.CarryOnAfter; v != "off" {
+		if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+			return fmt.Errorf("governor.carry_on_after %q: a duration above 0, such as \"48h\", or \"off\"", v)
+		}
+	}
 	switch c.Governor.PostReviews {
 	case "final", "all":
 	default:
@@ -669,6 +682,28 @@ func (c *Config) probeAfter() time.Duration {
 		return d
 	}
 	return 2 * time.Hour
+}
+
+// carryOnAfter is how long a PR sits untouched before hive-lite takes it
+// over (stale.go); 0 when it takes over none.
+func (c *Config) carryOnAfter() time.Duration {
+	if c.mode() == "advisory" {
+		return 0
+	}
+	v := c.Governor.CarryOnAfter
+	if v == "" {
+		return 48 * time.Hour
+	}
+	d, _ := time.ParseDuration(v) // "off", and anything validate refuses: 0
+	return max(d, 0)
+}
+
+// carryOnStatus is carry-on's part of the startup log.
+func (c *Config) carryOnStatus() string {
+	if d := c.carryOnAfter(); d > 0 {
+		return fmt.Sprintf("on after %s: an untouched PR that names an issue is continued on a hive-lite/ branch and the original is closed ([governor] carry_on_after = \"off\" stops this)", d)
+	}
+	return "off"
 }
 
 func (c *Config) mode() string { return c.Governor.AutonomyMode }

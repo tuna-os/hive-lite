@@ -36,6 +36,7 @@ type Governor struct {
 	unslotted int      // items this tick that found every slot taken (under mu)
 
 	triedLeft map[string]bool // left PRs already tried this start (stale.go)
+	covered   map[string]bool // bead id -> a live open PR covered its issue when last asked: logs a change once (under mu)
 
 	lastTick, tickTook time.Time
 	tickDur            time.Duration
@@ -52,7 +53,7 @@ type Job struct {
 
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
-		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{},
+		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{},
 		tune: newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
 	if g.tune != nil {
 		g.tuned = g.tune.limit
@@ -197,6 +198,65 @@ func (g *Governor) running(id string) bool {
 	return g.jobs[id] != nil
 }
 
+// covers is one tick's answers to: does someone's live open PR cover this
+// issue, by intake's rule (OpenPRCovers)? A worker run beside one would open a
+// second PR for the same fix. Admission and dispatch ask the same thing, so
+// each issue is asked about once per tick and both act on one answer. The next
+// tick asks again, until the PR is closed or goes stale.
+type covers struct {
+	g     *Governor
+	repo  string
+	asked map[int]coverAnswer
+}
+
+type coverAnswer struct {
+	covered bool
+	err     error // the forge could not say: no run starts on a guess
+}
+
+func (c *covers) ask(ctx context.Context, issue int) (bool, error) {
+	if a, ok := c.asked[issue]; ok {
+		return a.covered, a.err
+	}
+	covered, err := c.g.forge.OpenPRCovers(ctx, c.repo, issue)
+	c.asked[issue] = coverAnswer{covered, err}
+	id := beadID(c.repo, issue)
+	if err != nil {
+		log.Printf("%s: waits: does an open PR cover it: %v", id, err)
+		return covered, err
+	}
+	c.g.mu.Lock()
+	was := c.g.covered[id]
+	if covered {
+		c.g.covered[id] = true
+	} else {
+		delete(c.g.covered, id)
+	}
+	c.g.mu.Unlock()
+	if covered && !was {
+		log.Printf("%s: waits: an open PR covers it", id)
+	}
+	return covered, nil
+}
+
+// freesSlot says whether an issue that has not started holds no queue slot
+// because a PR covers it. Without an answer it keeps its slot.
+func (c *covers) freesSlot(ctx context.Context, issue int) bool {
+	covered, err := c.ask(ctx, issue)
+	return covered && err == nil
+}
+
+// count is how many issues wait for a PR that covers them.
+func (c *covers) count() int {
+	n := 0
+	for _, a := range c.asked {
+		if a.covered && a.err == nil {
+			n++
+		}
+	}
+	return n
+}
+
 // reconcile reads one repo from the forge and moves beads through the
 // state machine; it returns the runs this tick wants.
 func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, error) {
@@ -221,9 +281,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			}
 		}
 	}
-	if g.cfg.mode() != "advisory" {
-		g.carryOnLeft(ctx, repo, prs, all)
-	}
+	g.carryOnLeft(ctx, repo, prs, all)
 	mainBreakages, err := g.groupMainBreakages(ctx, repo, issues, prs)
 	if err != nil {
 		log.Printf("%s: main-wide failure grouping: %v", repo, err)
@@ -267,6 +325,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		return nil, err
 	}
 	room := g.cfg.queueCap(repo)
+	cover := &covers{g: g, repo: repo, asked: map[int]coverAnswer{}}
 	listed := map[int]*Issue{}
 	for i := range issues {
 		listed[issues[i].Number] = &issues[i]
@@ -283,6 +342,8 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		case is != nil && g.cfg.parkedFor(is.Labels):
 			// a person parked it: it waits on them, not in the queue
 			b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, parkedByLabel
+		case prs[b.Issue] == nil && !(g.contrib != nil && g.store.Leased(b.ID)) && cover.freesSlot(ctx, b.Issue):
+			continue // it waits on someone's PR, and holds no slot meanwhile
 		default:
 			room--
 			continue
@@ -318,7 +379,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 				waiting++
 				continue // not admitted yet: no slot in the queue
 			}
-			room--
+			if prs[is.Number] != nil || !cover.freesSlot(ctx, is.Number) {
+				room--
+			}
 		}
 		b, err := g.store.Ensure(repo, is.Number, is.Title, is.HTMLURL)
 		if err != nil {
@@ -338,7 +401,14 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		}
 		if c, ok := g.step(ctx, b, is, pr, load); ok && !g.guardedBundle(ctx, c) {
 			c.covered = named[is.Number]
-			out = append(out, c)
+			wait := false
+			if c.role == "worker" && c.pr == nil {
+				byPR, err := cover.ask(ctx, is.Number)
+				wait = byPR || err != nil
+			}
+			if !wait {
+				out = append(out, c)
+			}
 		}
 		if err := g.store.Save(b); err != nil {
 			return out, err
@@ -354,6 +424,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	if waiting > 0 {
 		show += fmt.Sprintf(" · %d waiting for a queue slot", waiting)
+	}
+	if covered := cover.count(); covered > 0 {
+		show += fmt.Sprintf(" · %d waiting for an open PR that covers it", covered)
 	}
 	g.mu.Lock()
 	g.load[repo] = show
@@ -538,7 +611,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// passes goes back into the pipeline by itself instead of holding
 		// the slot until someone notices (tunaOS PR #5820).
 		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
-		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" {
+		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" &&
+			!(strings.HasPrefix(b.LastError, parkStuck+" ") && g.stuckHolds(b, pr.Head.SHA, ci)) { // else it would be parked again
 			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
@@ -685,24 +759,30 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if b.DirectionPending {
 			directed = directedNoChangeWhy(pr.Head.SHA) // Decide refuses another DIRECT at this head
 		}
+		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
+			// No ruling clears this cap, so none is spent on it: MERGE and
+			// DIRECT both came straight back here (tuna-desktop#2034).
+			why := fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(pr.Head.SHA))
+			if conflictNoChange(b, pr.Head.SHA) {
+				why += "; the last round made no change: " + b.LastError
+			}
+			g.escalate(ctx, b, why)
+			return candidate{}, false
+		}
+		// a failed conflict round counts in ConflictRounds, not in Retries
+		ran := b.Retries > 0 || conflictNoChange(b, pr.Head.SHA)
 		// A fix round that changed nothing says why: the decider rules on
 		// that instead of the worker being re-dispatched blindly. PR-body-
 		// shaped reports are the exception: they get one bounded retry.
-		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
+		if ran && alreadyDone(b) && g.deciderOn() {
 			return g.park(ctx, b, is, pr, alreadyDoneWhy+directed+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError)
 		}
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
+		if ran && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
 			why := directed + fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 			if fb.Why == "review" && fb.Verdict != "" {
 				why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
 			}
 			return g.park(ctx, b, is, pr, why)
-		}
-		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
-			// No ruling clears this cap, so none is spent on it: MERGE and
-			// DIRECT both came straight back here (tuna-desktop#2034).
-			g.escalate(ctx, b, fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(pr.Head.SHA)))
-			return candidate{}, false
 		}
 		if fb.Why == "conflict" && g.contrib != nil {
 			// the author's rounds that pushed nothing: ConflictRounds has none of them
@@ -766,7 +846,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		return fix(&Feedback{Why: "ci", Checks: failed})
 	}
-	if conflicted(b, pr.Head.SHA) {
+	if conflicted(b, pr.Head.SHA) || conflictNoChange(b, pr.Head.SHA) {
 		return fix(&Feedback{Why: "conflict"})
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
@@ -790,6 +870,45 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks) {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
 			return conflictRound(" and has no checks")
+		}
+	}
+	// GitHub can leave a check queued for good, and CI then reads pending
+	// forever: tuna-os/hive#428 waited 28 hours with a dozen red checks beside
+	// four queued ones. Try to clear it (once per head), then act on what
+	// failed. Also when this head's CI was ruled on before: the check may have
+	// stuck since.
+	if g.stuckHolds(b, pr.Head.SHA, ci) {
+		if inQueue() || g.awaitProof(ctx, b, pr, proof) {
+			return candidate{}, false
+		}
+		b.Stage = StPROpen
+		if g.clearStuck(ctx, b, pr, ci) {
+			return candidate{}, false
+		}
+		if ci.State == "success" && neededAt(b, pr.Head.SHA) == nil && !g.cfg.requiredChecksOnly(b.Repo) {
+			// what the merge gate would act on if the stuck check let it
+			red := slices.DeleteFunc(slices.Clone(ci.HeadFailures), func(c CheckRun) bool { return c.Conclusion == "pending" }) // a commit status
+			ci.Failed = g.forge.notOnBase(ctx, b.Repo, red)
+		}
+		if len(ci.Failed) == 0 || b.CIHandledSHA == pr.Head.SHA {
+			beside := "nothing else runs there"
+			if len(ci.Failed) > 0 {
+				names := make([]string, len(ci.Failed))
+				for i, c := range ci.Failed {
+					names[i] = c.Name
+				}
+				beside = "what failed beside it was already acted on at this head (" + strings.Join(names, ", ") + ")"
+			}
+			c := ci.Stuck[0]
+			g.escalate(ctx, b, fmt.Sprintf("%s %q has been %s since %s on %s and hive-lite could not clear it, and %s: re-run or cancel its workflow run, or check that its runners exist", parkStuck, c.Name, c.Status, c.Since, short(pr.Head.SHA), beside))
+			return candidate{}, false
+		}
+		ci.State = "failure" // for the paths below only: the merge gate reads CI itself
+	} else if ci.State == "failure" && b.StuckMark == cancelMark(pr.Head.SHA) && b.CIHandledSHA != pr.Head.SHA {
+		// The cancel landed. The jobs it ended get their re-run before anyone
+		// is asked to fix what failed: they are not the change's failures.
+		if inQueue() || g.awaitProof(ctx, b, pr, proof) || g.clearStuck(ctx, b, pr, ci) {
+			return candidate{}, false
 		}
 	}
 	// CI that tests the PR merged into its base (Pipelines-as-Code on the
@@ -1070,9 +1189,120 @@ func (g *Governor) rerunRuns(ctx context.Context, b *Bead, pr *PRState, ids []in
 	if !ok {
 		return false
 	}
-	b.CIHandledSHA = rerunMark(pr.Head.SHA)
+	markRerun(b, pr.Head.SHA)
 	log.Printf("%s: PR #%d: %s: re-ran %v", b.ID, pr.Number, why, ids)
 	return true
+}
+
+// stuckHolds: the head has stuck checks and the PR waits for one of them. That
+// is so while CI reads pending; when the required checks are green, for an
+// approved head at the merge gate, which waits for every check on it, and for a
+// review that waits for the re-run of a check.
+func (g *Governor) stuckHolds(b *Bead, sha string, ci CI) bool {
+	if len(ci.Stuck) == 0 {
+		return false
+	}
+	if ci.State != "success" {
+		return ci.State == "pending"
+	}
+	if n := neededAt(b, sha); n != nil {
+		// a check it names, or a job of the same run: supplyNeeds waits for both
+		var runs []int64
+		for _, c := range ci.Checks {
+			if slices.Contains(n.Checks, c.Name) {
+				ids, _, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix)
+				runs = append(runs, ids...)
+			}
+		}
+		return n.Kind == "rerun" && slices.ContainsFunc(ci.Stuck, func(c CheckRun) bool {
+			ids, _, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix)
+			return slices.Contains(n.Checks, c.Name) || len(ids) == 1 && slices.Contains(runs, ids[0])
+		})
+	}
+	if b.Verdict != "APPROVE" || b.ReviewSHA != sha {
+		return false // its review or fix round goes first
+	}
+	return rerunTried(b, sha) || !g.cfg.requiredChecksOnly(b.Repo)
+}
+
+// clearStuck tries to get the stuck checks of a head moving, in two steps, each
+// once per head: it cancels their workflow runs that have not finished (GitHub
+// re-runs only a finished run), and on a later look it re-runs what is still
+// stuck and finished, with the jobs cancelled on the head, as that uses up the
+// head's one re-run. With nothing to cancel it re-runs at once. It reports
+// whether to wait for the result; that is news, so a head whose CI was handled
+// before is no longer. StuckMark keeps each step to once per head all the same.
+func (g *Governor) clearStuck(ctx context.Context, b *Bead, pr *PRState, ci CI) bool {
+	sha := pr.Head.SHA
+	if rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
+		return false
+	}
+	cancelled := b.StuckMark == cancelMark(sha) // on an earlier look
+	var open, over []int64
+	var pipelines []string
+	seen := map[int64]bool{}
+	for _, c := range ci.Stuck {
+		// one at a time: a check that is neither kind, or a run that cannot be
+		// read, must not keep the others from their try
+		ids, names, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix)
+		pipelines = append(pipelines, names...)
+		for _, id := range ids {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			run, err := g.forge.Run(ctx, b.Repo, id)
+			switch {
+			case forgeRefused(err): // gone, or not ours to read
+			case err != nil:
+				return true // an outage: look again next tick
+			case run.Event == "workflow_dispatch": // may publish, and gates no PR
+			case run.Status == "completed":
+				over = append(over, id)
+			default:
+				open = append(open, id)
+			}
+		}
+	}
+	wait := false
+	if len(open) > 0 && !cancelled {
+		log.Printf("%s: PR #%d: %q is stuck: cancelling runs %v", b.ID, pr.Number, ci.Stuck[0].Name, open)
+		for _, id := range open {
+			if err := g.forge.CancelRun(ctx, b.Repo, id); err != nil {
+				log.Printf("%s: cancel run %d: %v", b.ID, id, err)
+				continue
+			}
+			wait = true
+		}
+		b.StuckMark = cancelMark(sha) // also when refused: one try per head
+	}
+	if !wait && (cancelled || len(over)+len(pipelines) > 0) {
+		for _, c := range ci.HeadFailures {
+			if c.Conclusion != "cancelled" {
+				continue
+			}
+			pipelines = append(pipelines, pacInfraOnly([]CheckRun{c}, g.cfg.PaC().Prefix)...)
+			if ids, _, _ := rerunTargets([]CheckRun{c}, g.cfg.PaC().Prefix); len(ids) == 1 && !seen[ids[0]] {
+				seen[ids[0]] = true
+				over = append(over, g.forge.CancelledOnly(ctx, b.Repo, []CheckRun{c})...)
+			}
+		}
+		slices.Sort(pipelines)
+		// one at a time: a refused one does not undo the others
+		for _, id := range over {
+			wait = g.rerunRuns(ctx, b, pr, []int64{id}, "a check is stuck") || wait
+		}
+		for _, n := range slices.Compact(pipelines) {
+			wait = g.retestPaC(ctx, b, pr, []string{n}, "stuck") || wait
+		}
+	}
+	if wait {
+		if b.CIHandledSHA == sha {
+			b.CIHandledSHA = ""
+		}
+		b.BackoffUntil = time.Now().Add(stuckWait).Unix()
+	}
+	return wait
 }
 
 // pacInfraRE: what Pipelines-as-Code writes into a check the cluster ended
@@ -1110,7 +1340,7 @@ func (g *Governor) retestPaC(ctx context.Context, b *Bead, pr *PRState, names []
 			return false
 		}
 	}
-	b.CIHandledSHA = rerunMark(pr.Head.SHA)
+	markRerun(b, pr.Head.SHA)
 	log.Printf("%s: PR #%d: Pipelines-as-Code %s: %s: posted /retest", b.ID, pr.Number, strings.Join(names, ", "), why)
 	return true
 }
@@ -1214,6 +1444,15 @@ func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) (bool,
 // round on the head (which sets it to the sha) still follows.
 func rerunMark(sha string) string { return "rerun@" + sha }
 
+// markRerun records that the head had its one re-run.
+func markRerun(b *Bead, sha string) {
+	b.CIHandledSHA, b.StuckMark = rerunMark(sha), rerunMark(sha)
+}
+
+// cancelMark records in stuck_mark that the stuck runs of this head were
+// cancelled. It is not rerunMark: the head still has its one re-run.
+func cancelMark(sha string) string { return "cancel@" + sha }
+
 func rerunTried(b *Bead, sha string) bool { return b.CIHandledSHA == rerunMark(sha) }
 
 // markConflict records a conflicting head. Rounds are counted (ConflictRounds)
@@ -1224,6 +1463,14 @@ func (g *Governor) markConflict(b *Bead, sha string) {
 }
 
 func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
+
+// conflictNoChange: the last conflict round at this head made no change, and
+// last_error holds the worker's reason behind the conflict mark. The head still
+// conflicts. Marking it again (markConflict) would lose the reason and send the
+// worker out once more (hive-lite#293).
+func conflictNoChange(b *Bead, sha string) bool {
+	return strings.HasPrefix(b.LastError, conflictMark(sha)+": ") && strings.Contains(b.LastError, errNoChange.Error())
+}
 
 // noCIGrace is how long an approved PR waits for CI to appear at all.
 var noCIGrace = 30 * time.Minute
@@ -2128,6 +2375,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			tries := &b.Retries
 			if c.role == "worker" && c.fb != nil && c.fb.Why == "conflict" && !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
 				tries = &b.ConflictRounds // it ran and failed; publish counts the pushed ones
+				if errors.Is(err, errNoChange) {
+					b.LastError = conflictMark(c.pr.Head.SHA) + ": " + b.LastError
+				}
 			}
 			*tries++
 			// exponential backoff: 1, 2, 4 … minutes
@@ -2463,6 +2713,12 @@ const parkNoRequired = "the required check"
 // requiredGrace: how long a PR waits on a required check that never reports.
 const requiredGrace = time.Hour
 
+// parkStuck starts the reason for parking a PR whose check stays queued.
+const parkStuck = "the check"
+
+// stuckWait: how long a cancel or re-run of a stuck check gets to show.
+const stuckWait = 10 * time.Minute
+
 // missingRequired names a required check that has not reported while
 // nothing else on the head is running.
 func missingRequired(ci CI) string {
@@ -2482,6 +2738,7 @@ func missingRequired(ci CI) string {
 // decision. These reasons are hive-lite's own wording.
 func gateParked(lastErr string) bool {
 	return strings.Contains(lastErr, "(last feedback: ci)") || strings.HasPrefix(lastErr, parkNoCI) || strings.HasPrefix(lastErr, parkNoRequired+" ") ||
+		strings.HasPrefix(lastErr, parkStuck+" ") ||
 		strings.Contains(lastErr, "MERGE refused: CI is failing")
 }
 

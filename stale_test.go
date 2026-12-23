@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -116,5 +118,87 @@ func TestCarryOnRespectsPRCap(t *testing.T) {
 	defer r.fk.mu.Unlock()
 	if r.fk.prs[55].State != "open" {
 		t.Fatal("a left PR was carried on at the PR cap")
+	}
+}
+
+// [governor] carry_on_after = "off" leaves a stale PR that closes an issue
+// open and untouched, and its issue out of the pipeline; a duration sets how
+// long a PR must sit first; unset is 48h, as before the setting existed.
+func TestCarryOnAfterSetting(t *testing.T) {
+	for _, tc := range []struct {
+		after string
+		idle  time.Duration
+		taken bool
+	}{
+		{"off", 1000 * time.Hour, false},
+		{"", 47 * time.Hour, false},
+		{"", 49 * time.Hour, true},
+		{"168h", 72 * time.Hour, false},
+		{"168h", 169 * time.Hour, true},
+	} {
+		t.Run(tc.after+"/"+tc.idle.String(), func(t *testing.T) {
+			r := newRig(t, "pr-hold")
+			r.a.cfg.Governor.CarryOnAfter = tc.after
+			sh(t, r.remote, "git", "update-ref", "refs/pull/55/head", "main")
+			p := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "feat: x", Body: "Closes #7"}, State: "open"}}
+			p.Head.Ref, p.Head.SHA, p.Base.Ref = "feat/x", "abc", "main"
+			p.Head.Repo = &struct {
+				FullName string `json:"full_name"`
+			}{"o/r"}
+			p.User, p.UpdatedAt = User{"boss"}, time.Now().Add(-tc.idle)
+			r.fk.issues[7] = &Issue{Number: 7, Title: "issue", Body: "x", State: "open"}
+			r.fk.prs[55] = p
+			r.tick(t)
+			r.fk.mu.Lock()
+			defer r.fk.mu.Unlock()
+			if taken := r.fk.prs[55].State != "open"; taken != tc.taken {
+				t.Fatalf("PR taken over = %v, want %v", taken, tc.taken)
+			}
+			if tc.taken {
+				return
+			}
+			if len(r.fk.prs) != 1 || len(r.fk.prs[55].Labels) != 0 || len(r.fk.issues[7].Labels) != 0 {
+				t.Fatalf("not left untouched: %d PRs, PR labels %v, issue labels %v", len(r.fk.prs), r.fk.prs[55].Labels, r.fk.issues[7].Labels)
+			}
+		})
+	}
+}
+
+// The setting is read from hive.toml, a value that is neither "off" nor a
+// positive duration is refused (never taken as the default), and the startup
+// line says what is in force.
+func TestCarryOnAfterConfig(t *testing.T) {
+	base, err := os.ReadFile("deploy/hive.toml.reef") // auto-merge mode
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := func(line string) (*Config, error) {
+		path := filepath.Join(t.TempDir(), "hive.toml")
+		if err := os.WriteFile(path, []byte(strings.Replace(string(base), "[governor]\n", "[governor]\n"+line+"\n", 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return loadConfig(path)
+	}
+	for line, want := range map[string]string{
+		"":                       "on after 48h0m0s",
+		`carry_on_after = "72h"`: "on after 72h0m0s",
+		`carry_on_after = "off"`: "off",
+	} {
+		c, err := load(line)
+		if err != nil {
+			t.Fatalf("%q: %v", line, err)
+		}
+		if got := c.carryOnStatus(); !strings.HasPrefix(got, want) {
+			t.Errorf("%q: %q, want %q", line, got, want)
+		}
+		c.Governor.AutonomyMode = "advisory"
+		if got := c.carryOnStatus(); !strings.HasPrefix(got, "off") {
+			t.Errorf("%q in advisory mode: %q", line, got)
+		}
+	}
+	for _, v := range []string{"0", "-1h", "never", "48"} {
+		if _, err := load(`carry_on_after = "` + v + `"`); err == nil || !strings.Contains(err.Error(), "carry_on_after") {
+			t.Errorf("%q: error %v", v, err)
+		}
 	}
 }
