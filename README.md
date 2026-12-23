@@ -236,8 +236,9 @@ dispatch = false           # true: start the workflow on a head that has no run 
 
 **Pause.** `hive-lite pause merge|close|all [why]` stops that class of write until `hive-lite resume`. While merges are paused, approved PRs wait. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal for a person. The pause is kept in SQLite, so only a person lifts it; a restart does not. The status view shows it.
 
-**Backpressure.** Three rules keep a full repo from backing up the pipeline:
+**Backpressure.** Four rules keep a full repo from backing up the pipeline:
 - **Admission:** a repo takes at most `max_queued` issues that have not started (default `max_open_prs` + 2). `max_open_prs_repo = { "owner/name" = N }` gives one repo its own PR cap, and that repo then queues N + 2. Further labelled issues wait on the forge, outside the pipeline, and the status page counts them ("N waiting for a queue slot").
+- **An open PR covers it:** an actionable issue without a PR of hive-lite's gets no worker run, and is not offered to a contributor, while someone's live open PR closes it (the rule and `covered_stale_days` of [intake](#intake-the-top-of-the-funnel)). It holds no queue slot, and the status page counts it ("N waiting for an open PR that covers it"). Once that PR is closed or stale, the issue is worked, or the PR is carried on.
 - **Parked PRs resume:** a parked PR still holds one of its repo's PR slots. If it was parked only because the merge gate could not pass (red CI after the fix rounds, or no CI), hive-lite rechecks it every 10 minutes. Once its required checks pass, hive-lite removes `needs-human`, says so on the issue, and the PR goes back for review and the merge gate. A PR parked for a person's decision stays parked. The status page says when a repo drains because its slots wait on a person.
 - **Only worked repos are counted:** the chart counts only the repos in `forge.repos`. Beads of a held repo are frozen where they were, so they are listed apart instead of showing as a clog.
 

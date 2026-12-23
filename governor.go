@@ -36,6 +36,7 @@ type Governor struct {
 	unslotted int      // items this tick that found every slot taken (under mu)
 
 	triedLeft map[string]bool // left PRs already tried this start (stale.go)
+	covered   map[string]bool // bead id -> a live open PR covered its issue when last checked (under mu)
 
 	lastTick, tickTook time.Time
 	tickDur            time.Duration
@@ -52,7 +53,7 @@ type Job struct {
 
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
-		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{},
+		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{},
 		tune: newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
 	if g.tune != nil {
 		g.tuned = g.tune.limit
@@ -197,6 +198,41 @@ func (g *Governor) running(id string) bool {
 	return g.jobs[id] != nil
 }
 
+// coveredByPR says whether c is a worker run on an issue without a PR of
+// hive-lite's that someone's live open PR covers, by intake's rule
+// (OpenPRCovers): a run would open a second PR for the same fix. The item
+// waits, and each tick looks again until the PR is closed or goes stale.
+// wait without covered: the forge could not say, so no run starts on a guess.
+func (g *Governor) coveredByPR(ctx context.Context, c candidate) (covered, wait bool) {
+	if c.role != "worker" || c.fb != nil || c.pr != nil {
+		return false, false
+	}
+	b := c.bead
+	covered, err := g.forge.OpenPRCovers(ctx, b.Repo, b.Issue)
+	if err != nil {
+		log.Printf("%s: waits: does an open PR cover it: %v", b.ID, err)
+		return false, true
+	}
+	g.mu.Lock()
+	was := g.covered[b.ID]
+	if covered {
+		g.covered[b.ID] = true
+	} else {
+		delete(g.covered, b.ID)
+	}
+	g.mu.Unlock()
+	if covered && !was {
+		log.Printf("%s: waits: an open PR covers it", b.ID)
+	}
+	return covered, covered
+}
+
+func (g *Governor) wasCovered(id string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.covered[id]
+}
+
 // reconcile reads one repo from the forge and moves beads through the
 // state machine; it returns the runs this tick wants.
 func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, error) {
@@ -283,6 +319,8 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		case is != nil && g.cfg.parkedFor(is.Labels):
 			// a person parked it: it waits on them, not in the queue
 			b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, parkedByLabel
+		case g.wasCovered(b.ID):
+			continue // it waits on someone's PR, and holds no slot meanwhile
 		default:
 			room--
 			continue
@@ -292,7 +330,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			return nil, err
 		}
 	}
-	waiting := 0
+	waiting, covered := 0, 0
 
 	var out []candidate
 	var named map[int]bool
@@ -338,7 +376,13 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		}
 		if c, ok := g.step(ctx, b, is, pr, load); ok && !g.guardedBundle(ctx, c) {
 			c.covered = named[is.Number]
-			out = append(out, c)
+			byPR, wait := g.coveredByPR(ctx, c)
+			if byPR {
+				covered++
+			}
+			if !wait {
+				out = append(out, c)
+			}
 		}
 		if err := g.store.Save(b); err != nil {
 			return out, err
@@ -354,6 +398,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	if waiting > 0 {
 		show += fmt.Sprintf(" · %d waiting for a queue slot", waiting)
+	}
+	if covered > 0 {
+		show += fmt.Sprintf(" · %d waiting for an open PR that covers it", covered)
 	}
 	g.mu.Lock()
 	g.load[repo] = show
