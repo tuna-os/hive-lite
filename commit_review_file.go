@@ -4,6 +4,7 @@ package main
 // `hive-lite review-file` reads a saved report, runs no agent, and files each
 // finding once: as a public issue below the repository's blocking bar, and as
 // a draft security advisory plus a neutral public reference at or above it.
+// The scheduled scan (security_scan.go) files its findings the same way.
 // It fails closed: a blocking finding that cannot be filed privately is
 // reported by its number alone, and nothing about it is published.
 
@@ -87,7 +88,7 @@ type reviewFiler struct {
 	f    *Forge
 	rep  *CommitReview
 	repo string
-	gate int
+	gate int    // 0: a scheduled scan's report, which has no gate issue
 	self string // the login hive-lite writes as
 
 	issues   func() ([]Issue, error)
@@ -98,6 +99,16 @@ type reviewFiler struct {
 // request does not check out. A finding that fails does not stop the others;
 // the error then names each one that failed, by its number.
 func (f *Forge) FileCommitReview(ctx context.Context, rep *CommitReview, gate int, bar string) ([]FiledFinding, error) {
+	if gate <= 0 {
+		return nil, errors.New("-gate: give the number of the gate issue")
+	}
+	return f.fileFindings(ctx, rep, gate, bar, nil)
+}
+
+// fileFindings files the findings of rep whose numbers are in only; nil: all.
+// Gate 0 is for a scheduled scan: there is no gate issue to refer to, and a
+// blocking finding gets its draft advisory alone, with no public reference.
+func (f *Forge) fileFindings(ctx context.Context, rep *CommitReview, gate int, bar string, only []int) ([]FiledFinding, error) {
 	limit := slices.Index(severityRank, bar)
 	if limit < 1 {
 		return nil, fmt.Errorf("-private-from %q: give the repository's blocking bar: low, medium, high or critical", bar)
@@ -113,8 +124,6 @@ func (f *Forge) FileCommitReview(ctx context.Context, rep *CommitReview, gate in
 		return nil, errors.New("the report's commit is not a full 40-character commit SHA")
 	case len(rep.RunID) > 100 || !reviewRunRE.MatchString(rep.RunID):
 		return nil, errors.New("the report's run_id is missing or malformed")
-	case gate <= 0:
-		return nil, errors.New("-gate: give the number of the gate issue")
 	}
 	// The report is a file anyone may have edited: score and severity come
 	// from the vectors. The errors quote nothing, as the finding may be a
@@ -131,14 +140,16 @@ func (f *Forge) FileCommitReview(ctx context.Context, rep *CommitReview, gate in
 		}
 		fd.CVSS.Score, fd.Severity = score, cvssSeverity(score)
 	}
-	is, err := f.GetIssue(ctx, repo, gate)
-	switch {
-	case err != nil:
-		return nil, fmt.Errorf("read the gate issue %s#%d: %w", repo, gate, err)
-	case is.Number != gate:
-		return nil, fmt.Errorf("the gate %s#%d is not an issue of that repository", repo, gate)
-	case is.PullRequest != nil:
-		return nil, fmt.Errorf("the gate %s#%d is a pull request, not an issue", repo, gate)
+	if gate > 0 {
+		is, err := f.GetIssue(ctx, repo, gate)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("read the gate issue %s#%d: %w", repo, gate, err)
+		case is.Number != gate:
+			return nil, fmt.Errorf("the gate %s#%d is not an issue of that repository", repo, gate)
+		case is.PullRequest != nil:
+			return nil, fmt.Errorf("the gate %s#%d is a pull request, not an issue", repo, gate)
+		}
 	}
 	self, err := f.gh.self(ctx)
 	if err != nil {
@@ -151,7 +162,10 @@ func (f *Forge) FileCommitReview(ctx context.Context, rep *CommitReview, gate in
 	out := []FiledFinding{}
 	var errs []error
 	for i, fd := range findings {
-		filed := FiledFinding{Number: i + 1, Private: slices.Index(severityRank, fd.Severity) >= limit}
+		if only != nil && !slices.Contains(only, i+1) {
+			continue
+		}
+		filed := FiledFinding{Number: i + 1, Private: fd.Private || slices.Index(severityRank, fd.Severity) >= limit}
 		if filed.Private {
 			err = rf.private(ctx, fd, &filed)
 		} else {
@@ -207,8 +221,12 @@ func (rf *reviewFiler) public(ctx context.Context, fd SecurityFinding, filed *Fi
 	default:
 		unseen = rf.draftsUnseen()
 	}
+	prefix := "security-review: "
+	if rf.gate == 0 {
+		prefix = "security-scan: "
+	}
 	filed.Issue, err = rf.createIssue(ctx, filed.Number, kindIssue,
-		"security-review: "+inertLine(fd.Title, 200), rf.details(fd))
+		prefix+inertLine(fd.Title, 200), rf.details(fd))
 	if err == nil && unseen != "" {
 		filed.Warning = "an earlier private filing by another host may have gone unnoticed, as the repository's draft security advisories were not checked: " + unseen
 	}
@@ -266,6 +284,10 @@ func (rf *reviewFiler) private(ctx context.Context, fd SecurityFinding, filed *F
 		return errors.New("the draft advisory exists, but GitHub's answer has no valid GHSA id for it: run the command again")
 	}
 	filed.GHSA = ghsa
+	if rf.gate == 0 { // no public reference: it would tell that there is a hole
+		filed.Existed = held
+		return nil
+	}
 	if ref > 0 {
 		filed.Issue = ref
 		return nil
@@ -288,8 +310,8 @@ func (rf *reviewFiler) createAdvisory(ctx context.Context, fd SecurityFinding, n
 		return "", err
 	}
 	// The advisory has no issue number: only that the row is not 0 counts.
-	intent := reviewFP(rf.rep.RunID, n, kindIntent)
-	if err := rf.f.store.SetFollowUp(rf.repo, intent, rf.gate, rf.repo, rf.gate); err != nil {
+	intent, mark := reviewFP(rf.rep.RunID, n, kindIntent), max(rf.gate, 1)
+	if err := rf.f.store.SetFollowUp(rf.repo, intent, mark, rf.repo, rf.gate); err != nil {
 		return "", fmt.Errorf("blocking, and not filed: the store cannot record it: %w", err)
 	}
 	var made advisory
@@ -310,7 +332,7 @@ func (rf *reviewFiler) createAdvisory(ctx context.Context, fd SecurityFinding, n
 		}
 		return "", fmt.Errorf("blocking, and not filed: the draft advisory was not created (%w); %s", bare(err), advisoryPermission)
 	}
-	_ = rf.f.store.SetFollowUp(rf.repo, reviewFP(rf.rep.RunID, n, kindAdvisory), rf.gate, rf.repo, rf.gate) // the intent already keeps it private
+	_ = rf.f.store.SetFollowUp(rf.repo, reviewFP(rf.rep.RunID, n, kindAdvisory), mark, rf.repo, rf.gate) // the intent already keeps it private
 	return made.GHSA, nil
 }
 
@@ -384,7 +406,12 @@ func (rf *reviewFiler) wroteAdvisory(a advisory) bool {
 // unclosed code block in the agent's description cannot swallow it.
 func (rf *reviewFiler) details(fd SecurityFinding) string {
 	var s strings.Builder
-	fmt.Fprintf(&s, "Refs #%d\n\n", rf.gate)
+	source := "an independent security review"
+	if rf.gate > 0 {
+		fmt.Fprintf(&s, "Refs #%d\n\n", rf.gate)
+	} else {
+		source = "a scheduled security scan"
+	}
 	for _, kv := range [][2]string{
 		{"Severity", fmt.Sprintf("%s (CVSS v3.1 score %.1f)", fd.Severity, fd.CVSS.Score)},
 		{"CVSS vector", "`" + fd.CVSS.Vector + "`"},
@@ -394,11 +421,20 @@ func (rf *reviewFiler) details(fd SecurityFinding) string {
 		{"Reviewed commit", rf.rep.Commit},
 		{"Reviewer", fmt.Sprintf("model %s, family %s", inertLine(rf.rep.Model, 200), inertLine(rf.rep.Family, 200))},
 	} {
-		fmt.Fprintf(&s, "- **%s:** %s\n", kv[0], kv[1])
+		if kv[1] != "" { // a scan gives no enforcement point or milestone
+			fmt.Fprintf(&s, "- **%s:** %s\n", kv[0], kv[1])
+		}
 	}
 	// GitHub takes 65,535 characters
-	fmt.Fprintf(&s, "\nAn agent wrote this finding in an independent security review (run %s).\n\n### Description\n\n%s\n",
-		rf.rep.RunID, cutRunes(inertText(fd.Description), 50000, "\n\n(cut here: the saved report has the rest)"))
+	const cut = "\n\n(cut here: the saved report has the rest)"
+	fmt.Fprintf(&s, "\nAn agent wrote this finding in %s (run %s).\n\n### Description\n\n%s\n",
+		source, rf.rep.RunID, cutRunes(inertText(fd.Description), 50000, cut))
+	if fd.Evidence != "" {
+		fmt.Fprintf(&s, "\n### Evidence\n\n%s\n", cutRunes(inertText(fd.Evidence), 6000, cut))
+	}
+	if fd.Verify != "" {
+		fmt.Fprintf(&s, "\n### How to verify\n\n%s\n", cutRunes(inertText(fd.Verify), 3000, cut))
+	}
 	return s.String()
 }
 

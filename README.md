@@ -55,6 +55,7 @@ and skips any that is resting: a usage limit rests an agent until the reset time
 | reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES, with what it `needs` when no push can supply it (a re-run, a proof, PR metadata) |
 | decider | opus, opus-b, agy-opus, kiro-opus | issue, discussion, PR, checks, why it is stuck | DIRECT, MERGE, CLOSE_ISSUE, RUN, WAIT_UNTIL or ESCALATE, with evidence |
 | triager / scanner | the decider's / the reviewer's agents | an issue, or a repo | a verdict, or findings |
+| security | the reviewer's agents; off by default | a repo read-only, whole or what changed | findings with a CVSS vector; code decides where each is filed |
 | plumber | the workers, then a reviewer | the last 6 h of clogs | a fix to hive-lite itself |
 
 The plumber keeps the pipeline itself healthy: it finds the *cause* of a clog in hive-lite's own
@@ -514,6 +515,10 @@ A scan files at most `max_findings` (default 3) issues, labelled
 fingerprint is kept in SQLite (`findings`) and in a marker in the issue body.
 Scans skip anything an open issue already names.
 
+**Security findings are left to a person.** Triage never judges an issue that a
+security review or scan filed, so it never becomes actionable by itself. To have
+the agents work one, put the actionable label on it.
+
 `hive-lite status` shows a 24-hour count of verdicts and filed findings, and
 every verdict kept per repo, a CLOSE split by category (a)-(e). It also counts
 the open issues marked covered by a PR: how many have a live PR, how many are
@@ -524,6 +529,48 @@ last fetched, so it is missing when the daemon is not running.
 The triage eval (`triage_eval_test.go`, `testdata/triage-eval/`) holds real
 tunaOS and tuna-desktop issues judged by hand; it runs a real agent in a
 checkout when `HIVE_LITE_TRIAGE_EVAL=1` and `HIVE_LITE_EVAL_AGENT` are set.
+
+## Scheduled security scan (off by default)
+
+A standing security review of each listed repo, whatever the size of its backlog
+(`security_scan.go`). **Before you turn it on for a real repo, a person must review the disclosure
+path, and the App needs `repository_advisories: write`** (#281).
+
+```toml
+[roles]
+security = ["opus"]              # default: the reviewer's agents
+
+[intake]
+security_scan_hours   = 24       # between two scans of a repo; 0 (default): off
+security_repos        = ["owner/name"]  # only these are scanned; each must be in forge.repos
+security_private_from = "high"   # the blocking bar: low | medium | high | critical; no default
+security_full_days    = 30       # between two scans of the whole tree
+security_max_findings = 5        # new findings one scan may file
+```
+
+- **Scope:** the first scan reads the whole tree. Later ones read the diff since the last scanned
+  commit, and an unchanged repo costs no run. The whole tree is read again every
+  `security_full_days`, after a force push, and when more than 500 files changed.
+- **What it looks for:** injection and path handling, authentication and authorization, secrets in the
+  tree, CI workflow risks, and dependencies with known vulnerabilities. The agent does all of this by
+  reading; there are no deterministic secret or dependency scanners yet.
+- **Sandbox:** as in a [review-only run](#review-only-runs-an-independent-security-review): a
+  read-only checkout, no forge credentials, and an answer that is dropped if the checkout changed.
+- **At or above the bar,** a finding becomes a draft security advisory and nothing else. Unlike
+  `review-file`, there is no public reference to it. If the advisory cannot be created, nothing is
+  published and hive-lite tries again every 6 hours.
+- **Below the bar,** it becomes an issue, `security-scan: <title>`, without a label. One that names
+  the file or title of a blocking finding from the same scan goes to a draft advisory too.
+- **No duplicates:** the fingerprint is the CWE, the file and the symbol, not the line or the wording.
+  A known finding is not filed again, also when its issue was closed. The exception: one filed as an
+  issue that a later scan rates as blocking gets an advisory. The issue stays: look at it.
+- **Changing the bar:** a finding not filed yet is held to the lower of the old and the new bar.
+- **Limits:** scans run one at a time, and none starts once `budget_usd_daily` is spent. If a scan finds
+  more than the cap, the blocking and most severe come first, and the next scan covers the same
+  commits again. A failed scan is tried again after 6 hours, or after `security_scan_hours` if shorter.
+- **Logs** give counts, run ids and finding numbers, never an agent's text. The full report is in
+  `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only.
+- **Advisory mode** (`autonomy_mode = "advisory"`) may file nothing, so it does not scan.
 
 ## The maintainer's queue: what truly needs you
 

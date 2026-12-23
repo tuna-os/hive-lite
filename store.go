@@ -266,6 +266,9 @@ func openStore(path string) (*Store, error) {
 	if _, err := db.Exec(bundleSchema); err != nil {
 		return nil, fmt.Errorf("store: bundles: %w", err)
 	}
+	if _, err := db.Exec(securitySchema); err != nil {
+		return nil, fmt.Errorf("store: security scans: %w", err)
+	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}

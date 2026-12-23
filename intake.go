@@ -264,7 +264,7 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 		in.mu.Lock()
 		busy := in.running[id]
 		in.mu.Unlock()
-		if busy || !in.untriaged(is) {
+		if busy || !in.untriaged(is) || in.securityFinding(is) {
 			continue
 		}
 		verdict, updated, at := in.store.Triage(id)
@@ -320,6 +320,13 @@ func (in *Intake) untriaged(is *Issue) bool {
 		}
 	}
 	return true
+}
+
+// securityFinding: a security review or scan filed it, and nobody admitted it.
+// A person decides whether it is worked, by labelling it: triage never does.
+func (in *Intake) securityFinding(is *Issue) bool {
+	return strings.Contains(is.Body, "<!-- hive-lite:security-review ") &&
+		!slices.ContainsFunc(in.cfg.admissionLabels(), func(l string) bool { return hasLabel(is.Labels, l) })
 }
 
 // ---- the backlog ----
@@ -383,7 +390,7 @@ func (in *Intake) backlogOrder() []string {
 func (in *Intake) backlogCandidate(ctx context.Context, repo string, issues []Issue) *Issue {
 	var cands []*Issue
 	for i := range issues {
-		if is := &issues[i]; !in.untriaged(is) && in.backlogOK(is) {
+		if is := &issues[i]; !in.untriaged(is) && in.backlogOK(is) && !in.securityFinding(is) {
 			cands = append(cands, is)
 		}
 	}

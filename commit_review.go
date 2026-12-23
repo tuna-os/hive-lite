@@ -71,6 +71,10 @@ type SecurityFinding struct {
 	Location         string `json:"location"`
 	TargetMilestone  string `json:"target_milestone"`
 	Description      string `json:"description"`
+	// Only a scheduled scan (security_scan.go) sets these.
+	Evidence string `json:"evidence,omitempty"`
+	Verify   string `json:"verify,omitempty"`
+	Private  bool   `json:"private,omitempty"` // keep it private below the bar too: it may give a blocking one away
 }
 
 // The agent gives the CVSS vector only; the score and severity follow from it.
