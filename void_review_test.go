@@ -4,9 +4,6 @@ import (
 	"testing"
 )
 
-// A reviewer answer of REQUEST_CHANGES that names no change (codex without
-// a tool its prompt expected, 2026-12-20) is a failed run, not a review:
-// the next reviewer is asked, and no fix round runs on it (hive-lite#149).
 func TestVoidRequestChangesIsAFailedReview(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	void := *r.a.cfg.Agents["fake"]
@@ -16,9 +13,9 @@ func TestVoidRequestChangesIsAFailedReview(t *testing.T) {
 	r.a.cfg.Roles.Reviewer = []string{"void", "fake"}
 	r.a.cfg.Roles.InOrder = append(r.a.cfg.Roles.InOrder, "reviewer")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // review: void, then the next reviewer approves
+	r.tick(t)
 	if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.Retries != 0 {
 		t.Fatalf("an empty REQUEST_CHANGES counted as a review: %+v", b)
 	}

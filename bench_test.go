@@ -11,16 +11,6 @@ import (
 	"time"
 )
 
-// TestBenchReplay replays issues another factory (the full Hive) already
-// solved: each case starts from the PR's base commit with the real issue
-// text, runs hive-lite's worker and reviewer offline (fake forge, local
-// remote; nothing is posted anywhere) and appends one JSON line of metrics.
-//
-//	LITE_BENCH_CASES=cases.json LITE_BENCH_OUT=results.jsonl \
-//	CLAUDE_CODE_OAUTH_TOKEN=... [LITE_REAL_PODMAN_IMAGE=img] go test -run BenchReplay -timeout 0
-//
-// cases.json: [{"repo","issue","title","body","base_sha","ref_pr","ref_files":[...],
-// "ref_additions","ref_deletions","ref_hours","ref_commits","mirror": "/path/to/bare.git"}]
 type benchCase struct {
 	Repo     string   `json:"repo"`
 	Issue    int      `json:"issue"`
@@ -34,7 +24,7 @@ type benchCase struct {
 	RefHours float64  `json:"ref_hours"`
 	RefCmts  int      `json:"ref_commits"`
 	Mirror   string   `json:"mirror"`
-	RefHead  string   `json:"ref_head"` // the merged PR's head sha: must be absent
+	RefHead  string   `json:"ref_head"`
 }
 
 type benchResult struct {
@@ -53,14 +43,14 @@ type benchResult struct {
 	Files       []string `json:"files"`
 	Additions   int      `json:"additions"`
 	Deletions   int      `json:"deletions"`
-	FileJaccard float64  `json:"file_jaccard"` // overlap with the files the merged PR touched
+	FileJaccard float64  `json:"file_jaccard"`
 	RefFiles    []string `json:"ref_files"`
 	RefAdd      int      `json:"ref_additions"`
 	RefDel      int      `json:"ref_deletions"`
 	RefHours    float64  `json:"ref_hours"`
 	RefCommits  int      `json:"ref_commits"`
 	ForgeWrites int      `json:"forge_writes"`
-	Tokens      int64    `json:"tokens_total"` // in + out + cache read + cache write
+	Tokens      int64    `json:"tokens_total"`
 	TokensOut   int64    `json:"tokens_out"`
 }
 
@@ -104,10 +94,6 @@ func runBenchCase(t *testing.T, c benchCase, model string) benchResult {
 	res := benchResult{Repo: c.Repo, Issue: c.Issue, RefPR: c.RefPR, Model: model, RefFiles: c.RefFiles,
 		RefAdd: c.RefAdd, RefDel: c.RefDel, RefHours: c.RefHours, RefCommits: c.RefCmts}
 	r := newRig(t, "auto-merge")
-	// Point the rig's remote o/r at the real repo, reset to the base commit.
-	// Only the base commit's history may exist in the replay remote: a full
-	// clone would carry the merged fix on other refs (and as loose objects),
-	// and an agent can find it with git log --all.
 	_ = os.RemoveAll(r.remote)
 	sh(t, c.Mirror, "git", "update-ref", "refs/heads/hive-lite-bench-base", c.BaseSHA)
 	sh(t, filepath.Dir(r.remote), "git", "clone", "-q", "--bare", "--no-local", "--no-tags", "--single-branch",

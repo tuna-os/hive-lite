@@ -8,10 +8,6 @@ import (
 	"time"
 )
 
-// A PR its author left (same repo, untouched for two days, naming its
-// issue) becomes that issue's item: hive-lite continues it on its own
-// branch with the author credited and closes the original. Fresh PRs, bot
-// PRs, held PRs and PRs that name no issue are left alone.
 func TestLeftPRsAreCarriedOn(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	old := time.Now().Add(-72 * time.Hour)
@@ -32,11 +28,11 @@ func TestLeftPRsAreCarriedOn(t *testing.T) {
 		r.fk.issues[n] = &Issue{Number: n, Title: "issue", Body: "x", State: "open"}
 	}
 	add(55, "boss", "feat/x", "Does the thing.\n\nCloses #7", old)
-	add(56, "boss", "feat/y", "Closes #8", time.Now())                // fresh: its author may be on it
-	add(57, "renovate[bot]", "renovate/z", "Closes #9", old)          // a bot's
-	add(58, "boss", "feat/w", "Closes #10", old, r.a.cfg.Labels.Hold) // held
-	add(59, "boss", "feat/v", "no issue named here", old)             // nothing to attach it to
-	r.a.cfg.Governor.MaxOpenPRs = 1                                   // under the cap: carry on
+	add(56, "boss", "feat/y", "Closes #8", time.Now())
+	add(57, "renovate[bot]", "renovate/z", "Closes #9", old)
+	add(58, "boss", "feat/w", "Closes #10", old, r.a.cfg.Labels.Hold)
+	add(59, "boss", "feat/v", "no issue named here", old)
+	r.a.cfg.Governor.MaxOpenPRs = 1
 	r.tick(t)
 
 	b := r.bead(t, 7)
@@ -92,13 +88,11 @@ func TestLeftDoesNotTreatSuffixedHiveLiteBranchAsOwned(t *testing.T) {
 	}
 }
 
-// A carried-on PR is one of hive-lite's: at the repo's PR cap nothing more is
-// carried on (tunaOS reached 6 against its cap of 3 on 2026-12-19).
 func TestCarryOnRespectsPRCap(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Governor.MaxOpenPRs = 1
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // hive-lite opens its own PR: the repo is at its cap
+	r.tick(t)
 	if r.bead(t, 7).PR == 0 {
 		t.Fatal("setup: no PR of hive-lite's")
 	}
@@ -121,9 +115,6 @@ func TestCarryOnRespectsPRCap(t *testing.T) {
 	}
 }
 
-// [governor] carry_on_after = "off" leaves a stale PR that closes an issue
-// open and untouched, and its issue out of the pipeline; a duration sets how
-// long a PR must sit first; unset is 48h, as before the setting existed.
 func TestCarryOnAfterSetting(t *testing.T) {
 	for _, tc := range []struct {
 		after string
@@ -164,11 +155,8 @@ func TestCarryOnAfterSetting(t *testing.T) {
 	}
 }
 
-// The setting is read from hive.toml, a value that is neither "off" nor a
-// positive duration is refused (never taken as the default), and the startup
-// line says what is in force.
 func TestCarryOnAfterConfig(t *testing.T) {
-	base, err := os.ReadFile("deploy/hive.toml.reef") // auto-merge mode
+	base, err := os.ReadFile("deploy/hive.toml.reef")
 	if err != nil {
 		t.Fatal(err)
 	}

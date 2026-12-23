@@ -9,8 +9,6 @@ import (
 	"testing"
 )
 
-// answerAdvisoryList puts h in front of the fake forge for the listing of the
-// repository's security advisories; every other request reaches the forge.
 func (r *rig) answerAdvisoryList(t *testing.T, h http.HandlerFunc) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
@@ -24,13 +22,12 @@ func (r *rig) answerAdvisoryList(t *testing.T, h http.HandlerFunc) {
 	r.a.gh.api = srv.URL
 }
 
-// A next page on another host is refused: the token goes to the API alone.
 func TestReviewFileNextPageOnAnotherHostIsRefused(t *testing.T) {
 	r, rep := fileRig(t, fileFinding("med", vecMedium))
 	var listed, leaked atomic.Int32
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		leaked.Add(1)
-		fmt.Fprint(w, "[]") // a good last page: only the host is wrong
+		fmt.Fprint(w, "[]")
 	}))
 	t.Cleanup(other.Close)
 	r.answerAdvisoryList(t, func(w http.ResponseWriter, q *http.Request) {
@@ -47,12 +44,9 @@ func TestReviewFileNextPageOnAnotherHostIsRefused(t *testing.T) {
 	}
 }
 
-// A 403 for the rate limit is no missing permission: a retry can still see the
-// advisory that holds the finding, so nothing is published. It belongs to
-// TestReviewFileHigherBarNeverPublishesAnAdvisory's "empty store" cases.
 func TestReviewFileHigherBarRateLimitedListPublishesNothing(t *testing.T) {
 	r, rep := fileRig(t, fileFinding("hole", vecHigh))
-	r.fk.archived = true // the advisory is created, the public reference is not
+	r.fk.archived = true
 	if got, err := fileReview(r, rep, "high"); err == nil || len(r.fk.advisories) != 1 || got[0].Issue != 0 {
 		t.Fatalf("%+v %v", got, err)
 	}
@@ -61,7 +55,6 @@ func TestReviewFileHigherBarRateLimitedListPublishesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.answerAdvisoryList(t, func(w http.ResponseWriter, _ *http.Request) {
-		// requests are left, so that hive-lite's own pause cannot stop the write
 		w.Header().Set("X-RateLimit-Remaining", "4000")
 		http.Error(w, `{"message":"API rate limit exceeded"}`, 403)
 	})

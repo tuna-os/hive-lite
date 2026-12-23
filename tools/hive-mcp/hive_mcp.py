@@ -190,9 +190,9 @@ class Manager:
         if not s.task:
             raise ValueError(f"no task held on {spoke}")
         task = summary(s.task)
-        if failed:  # frees lease, 10-min cooldown
+        if failed:
             s.finish("task_failed", failure_reason=reason or "agent failed task")
-        else:       # frees lease, no cooldown
+        else:
             s.finish("task_declined", reason=reason or "released by agent")
         return {"spoke": s.spoke, "released": task, "failed": failed}
 

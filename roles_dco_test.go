@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// The DCO waiver reaches only the repositories that have it: a general line
-// made Sonnet stop escalating an unrelated security case (hive-operator-172).
 func TestDeciderPromptDCOWaiverOnlyWhereWaived(t *testing.T) {
 	cfg := &Config{}
 	var sizes []string

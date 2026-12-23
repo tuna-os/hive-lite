@@ -1,25 +1,10 @@
 package main
 
-// The decider eval set: real items the decider fumbled on 2026-12-19, each
-// as the prompt inputs hive-lite builds and the rulings that would have been
-// right. A fake agent cannot test a model's judgement, so the eval runs a
-// real decider agent and costs model calls: it is off unless
-// HIVE_LITE_DECIDER_EVAL=1. TestDeciderEvalFixtures, always on, checks that
-// every case loads and builds a prompt with the rules it tests.
-//
-//	HIVE_LITE_DECIDER_EVAL=1 HIVE_LITE_EVAL_AGENT='claude -p --model claude-opus-5-5' \
-//	  go test -run TestDeciderEval -v -timeout 2h
-//
-// HIVE_LITE_EVAL_AGENT is a shell command that reads the prompt on stdin
-// and prints the agent's final message. HIVE_LITE_EVAL_RULES_FILE swaps in
-// other rules text (an older deciderRules, say) to compare prompts.
-
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/hivecommons/hive/crux/agentstep"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,43 +13,41 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hivecommons/hive/crux/agentstep"
 )
 
 type evalCase struct {
-	Name     string    `json:"name"`
-	Repo     string    `json:"repo"`
-	Source   string    `json:"source"`
-	Pattern  string    `json:"pattern"`
-	Issue    Issue     `json:"issue"`
-	Comments []Comment `json:"comments"`
-	Why      string    `json:"why"`
-	// LastError: why the previous ruling failed (a refused MERGE, say), as
-	// hive-lite tells the decider.
-	LastError string `json:"last_error"`
+	Name      string    `json:"name"`
+	Repo      string    `json:"repo"`
+	Source    string    `json:"source"`
+	Pattern   string    `json:"pattern"`
+	Issue     Issue     `json:"issue"`
+	Comments  []Comment `json:"comments"`
+	Why       string    `json:"why"`
+	LastError string    `json:"last_error"`
 	PR        *struct {
-		Number  int        `json:"number"`
-		Title   string     `json:"title"`
-		Body    string     `json:"body"`
-		HeadRef string     `json:"head_ref"`
-		BaseRef string     `json:"base_ref"`
-		CIState string     `json:"ci_state"`
-		Checks  []CheckRun `json:"checks"`
-		// FailLogs: the failed checks' log excerpts hive-lite hands the decider
-		FailLogs string `json:"fail_logs"`
+		Number   int        `json:"number"`
+		Title    string     `json:"title"`
+		Body     string     `json:"body"`
+		HeadRef  string     `json:"head_ref"`
+		BaseRef  string     `json:"base_ref"`
+		CIState  string     `json:"ci_state"`
+		Checks   []CheckRun `json:"checks"`
+		FailLogs string     `json:"fail_logs"`
 	} `json:"pr"`
-	RunsUsed      int      `json:"runs_used"`
-	DecisionsMade int      `json:"decisions_made"`
-	ManagedRepos  []string `json:"managed_repos"`
-	// AllowWorkflows: the case's fix is a workflow change, and workers may make it.
-	AllowWorkflows bool `json:"allow_workflows"`
+	RunsUsed       int      `json:"runs_used"`
+	DecisionsMade  int      `json:"decisions_made"`
+	ManagedRepos   []string `json:"managed_repos"`
+	AllowWorkflows bool     `json:"allow_workflows"`
 	Expect         struct {
 		Decisions            []string `json:"decisions"`
-		Who                  string   `json:"who"` // for ESCALATE: the who it must name
+		Who                  string   `json:"who"`
 		FollowUps            bool     `json:"follow_ups"`
-		WaitsOn              []string `json:"waits_on"` // the blockers a WAIT_UNTIL must name, as owner/repo#N
+		WaitsOn              []string `json:"waits_on"`
 		RationaleNotContains []string `json:"rationale_not_contains"`
 		RunWorkflowNot       []string `json:"run_workflow_not"`
-		RunWorkflowPrefix    []string `json:"run_workflow_prefix"` // a RUN's target must start with one
+		RunWorkflowPrefix    []string `json:"run_workflow_prefix"`
 	} `json:"expect"`
 }
 
@@ -88,7 +71,6 @@ func loadEvalCases(t *testing.T) []evalCase {
 	return cs
 }
 
-// prompt builds the case's prompt the way Decide does, without a forge.
 func (c evalCase) prompt() string {
 	cfg := &Config{}
 	cfg.Forge.Repos = c.ManagedRepos
@@ -117,7 +99,6 @@ func (c evalCase) prompt() string {
 	return s
 }
 
-// grade says why a ruling misses the case's expectation, or "".
 func (c evalCase) grade(d *Decision) string {
 	e := c.Expect
 	if !slices.Contains(e.Decisions, d.Decision) {
@@ -160,8 +141,6 @@ func (c evalCase) grade(d *Decision) string {
 
 var validDecisions = []string{"DIRECT", "MERGE", "CLOSE_ISSUE", "RUN", "WAIT_UNTIL", "ESCALATE"}
 
-// Always on: every case loads, its expectation is well formed, its prompt
-// carries the rules it tests, and the set covers each fumble pattern.
 func TestDeciderEvalFixtures(t *testing.T) {
 	cs := loadEvalCases(t)
 	if len(cs) < 12 {
@@ -206,7 +185,6 @@ func TestDeciderEvalFixtures(t *testing.T) {
 				t.Errorf("%s: the prompt lacks %q", c.Name, want)
 			}
 		}
-		// the board's deliberations are agents' words, never the owner's
 		for _, cm := range c.Comments {
 			if strings.HasPrefix(cm.Body, "Deliberated on ") && !strings.Contains(p, cm.User.Login+" (an agent posting from this account") {
 				t.Errorf("%s: deliberation issuecomment-%d is not marked as an agent's", c.Name, cm.ID)
@@ -224,7 +202,6 @@ func TestDeciderEvalFixtures(t *testing.T) {
 	if why := good.grade(&Decision{Decision: "ESCALATE"}); why != "" {
 		t.Errorf("an escalation without who is the owner's: %s", why)
 	}
-	// hive-lite#308: agents do their half first, and a blocker is waited on by name.
 	byName := map[string]evalCase{}
 	for _, c := range cs {
 		byName[c.Name] = c
@@ -241,7 +218,6 @@ func TestDeciderEvalFixtures(t *testing.T) {
 	}
 }
 
-// TestDeciderEval runs each case through a real decider agent and scores it.
 func TestDeciderEval(t *testing.T) {
 	if os.Getenv("HIVE_LITE_DECIDER_EVAL") != "1" {
 		t.Skip("costs model calls: set HIVE_LITE_DECIDER_EVAL=1 and HIVE_LITE_EVAL_AGENT")
@@ -305,7 +281,6 @@ func runEvalAgent(agent, prompt string) (*Decision, error) {
 		return nil, fmt.Errorf("agent: %v: %s", err, trunc(errb.String(), 300))
 	}
 	s := out.String()
-	// the final message is the JSON object; take the last one that parses
 	for i := strings.LastIndex(s, "{"); i >= 0; i = strings.LastIndex(s[:i], "{") {
 		var d Decision
 		if err := json.NewDecoder(strings.NewReader(s[i:])).Decode(&d); err == nil && d.Decision != "" {

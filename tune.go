@@ -16,49 +16,26 @@ import (
 	"time"
 )
 
-// The tuner sets how many agents run at once ([tune]); max_parallel is then
-// only where it starts. It has two loops:
-//
-//   - The slow one looks for the best limit. It holds a limit for an hour,
-//     counts the worker runs that succeeded, and compares the limits next to
-//     each other. A higher limit has to earn its extra agents; when it does
-//     not, the lower one wins.
-//   - The fast one guards the host. When disk or memory pressure is high it
-//     cuts the limit at once, and gives it back in steps when the host is calm.
-//
-// Hours in which too little work waited for a slot say nothing about the
-// limit, so they are kept for the report but not compared.
-
 const (
-	tuneSettle   = 15 * time.Minute // after a change: runs started under the old limit finish
+	tuneSettle   = 15 * time.Minute
 	tuneWindow   = time.Hour
-	tuneKeep     = 7 * 24 * time.Hour // older samples are not compared: the work and the host change
-	tuneSamples  = 6                  // busy hours a limit needs before it is compared
-	tuneBusy     = 0.5                // share of ticks with work waiting that makes an hour busy
-	tuneGain     = 1.05               // a higher limit must finish 5% more
-	tuneSure     = 1.5                // and beat the noise: this many standard errors
+	tuneKeep     = 7 * 24 * time.Hour
+	tuneSamples  = 6
+	tuneBusy     = 0.5
+	tuneGain     = 1.05
+	tuneSure     = 1.5
 	tuneCutEvery = 10 * time.Minute
-	tuneCalm     = 5 * time.Minute  // calm for this long gives back one step: at 15, a cut from 18 to 6 took over an hour to undo
-	tuneMaxGap   = 10 * time.Minute // no tick for this long: the window is void
+	tuneCalm     = 5 * time.Minute
+	tuneMaxGap   = 10 * time.Minute
 )
 
-// TuneConfig is the [tune] section.
 type TuneConfig struct {
-	Enabled bool `toml:"enabled"`
-	// Min and Max bound the limit. Max defaults to [governor].max_parallel, so
-	// the tuner goes above that number only when told it may.
-	Min int `toml:"min_parallel"`
-	Max int `toml:"max_parallel"`
-	// Step is the distance between two limits compared.
-	Step int `toml:"step"`
-	// IOHigh and MemHigh: the share of the last minute (percent) in which some
-	// task waited for the disk or for memory (/proc/pressure, "some avg60")
-	// at which the limit is cut. The host's figure, also inside a container.
-	IOHigh  float64 `toml:"io_pressure_high"`
-	MemHigh float64 `toml:"memory_pressure_high"`
-	// OpenPRs lowers a repo's PR cap while CI jobs wait longer than
-	// CIWaitHigh minutes (median) for a GitHub runner (tune_ci.go). It works
-	// with or without Enabled.
+	Enabled    bool    `toml:"enabled"`
+	Min        int     `toml:"min_parallel"`
+	Max        int     `toml:"max_parallel"`
+	Step       int     `toml:"step"`
+	IOHigh     float64 `toml:"io_pressure_high"`
+	MemHigh    float64 `toml:"memory_pressure_high"`
 	OpenPRs    bool    `toml:"open_prs"`
 	CIWaitHigh float64 `toml:"ci_wait_high_min"`
 }
@@ -106,15 +83,14 @@ func (t *TuneConfig) validate() error {
 	return nil
 }
 
-// tuneSample is one window at one limit.
 type tuneSample struct {
 	At      time.Time
 	Limit   int
-	Busy    float64 // share of ticks with work waiting for a slot
-	Running float64 // mean agents running
-	Done    float64 // worker runs that succeeded, per hour
-	Merged  float64 // items merged, per hour
-	IO      float64 // mean disk pressure
+	Busy    float64
+	Running float64
+	Done    float64
+	Merged  float64
+	IO      float64
 }
 
 type tuner struct {
@@ -123,18 +99,17 @@ type tuner struct {
 	pressure func() (io, mem float64, err error)
 	output   func(from, to time.Time) (done, merged float64, err error)
 
-	target int // the slow loop's choice
-	limit  int // what applies now: target, or less while the host is under pressure
+	target int
+	limit  int
 
-	from               time.Time // when the window starts counting
-	last               time.Time // the last tick
+	from               time.Time
+	last               time.Time
 	ticks, busy        int
 	running, io        float64
 	lastCut, calmSince time.Time
-	blind              bool // pressure could not be read; said once
+	blind              bool
 }
 
-// newTuner returns nil when tuning is off.
 func newTuner(cfg *Config, store *Store) *tuner {
 	if !cfg.Tune.Enabled {
 		return nil
@@ -164,7 +139,6 @@ func (t *tuner) restart(now time.Time) {
 	t.ticks, t.busy, t.running, t.io = 0, 0, 0, 0
 }
 
-// tick takes one reading; waiting is how many items found no free slot.
 func (t *tuner) tick(now time.Time, running, waiting int) {
 	if t.last.IsZero() || now.Sub(t.last) > tuneMaxGap {
 		t.restart(now)
@@ -174,7 +148,6 @@ func (t *tuner) tick(now time.Time, running, waiting int) {
 
 	disk, mem, err := t.pressure()
 	if err != nil {
-		// No brake, no raises: hold what is known to work.
 		if !t.blind {
 			log.Printf("tune: cannot read host pressure, holding at %d: %v", t.limit, err)
 		}
@@ -192,7 +165,6 @@ func (t *tuner) tick(now time.Time, running, waiting int) {
 			t.set(now, t.target, cut, fmt.Sprintf("host under pressure (disk %.0f%%, memory %.0f%%)", disk, mem))
 		}
 	} else if t.limit < t.target {
-		// Give slots back only well below the threshold, or it would flap.
 		if disk > t.cfg.IOHigh*0.6 || mem > t.cfg.MemHigh*0.6 {
 			t.calmSince = time.Time{}
 		} else if t.calmSince.IsZero() {
@@ -235,13 +207,10 @@ func (t *tuner) tick(now time.Time, running, waiting int) {
 		t.set(now, next, next, why)
 		return
 	}
-	// The same limit again: nothing has to settle.
 	t.restart(now)
 	t.from = now
 }
 
-// next picks the limit to hold after a window at cur. busy: work waited for
-// slots in that window.
 func (c TuneConfig) next(cur int, busy bool, samples []tuneSample) (int, string) {
 	sum, sq, n := map[int]float64{}, map[int]float64{}, map[int]int{}
 	for _, s := range samples {
@@ -257,7 +226,6 @@ func (c TuneConfig) next(cur int, busy bool, samples []tuneSample) (int, string)
 		return cur, ""
 	}
 	up, down := min(c.Max, cur+c.Step), max(c.Min, cur-c.Step)
-	// errSq is the squared standard error of a limit's mean.
 	errSq := func(l int) float64 {
 		k := float64(n[l])
 		return max(0, sq[l]/k-mean(l)*mean(l)) / max(1, k-1)
@@ -281,7 +249,6 @@ func (c TuneConfig) next(cur int, busy bool, samples []tuneSample) (int, string)
 	return cur, ""
 }
 
-// hostPressure reads "some avg60" for disk and memory.
 func hostPressure() (disk, mem float64, err error) {
 	var v [2]float64
 	for i, n := range []string{"io", "memory"} {
@@ -314,15 +281,12 @@ func parsePressure(s string) (float64, error) {
 	return 0, errors.New("no avg60")
 }
 
-// ---- store ----
-
 func (s *Store) addTuneEvent(at time.Time, target, limit int, why string) {
 	if _, err := s.db.Exec(`INSERT INTO tune_events (at, target, slots, why) VALUES (?, ?, ?, ?)`, at.Unix(), target, limit, why); err != nil {
 		log.Printf("tune: %v", err)
 	}
 }
 
-// tuneTarget is the limit last aimed for, so a restart does not start over.
 func (s *Store) tuneTarget() (int, bool) {
 	var n int
 	err := s.db.QueryRow(`SELECT target FROM tune_events ORDER BY id DESC LIMIT 1`).Scan(&n)
@@ -354,7 +318,6 @@ func (s *Store) tuneSamples(since time.Time) ([]tuneSample, error) {
 	return out, rows.Err()
 }
 
-// tuneOutput is what the hive finished between from and to, per hour.
 func (s *Store) tuneOutput(from, to time.Time) (done, merged float64, err error) {
 	h := to.Sub(from).Hours()
 	if h <= 0 {
@@ -368,8 +331,6 @@ func (s *Store) tuneOutput(from, to time.Time) (done, merged float64, err error)
 		StMerged, from.Unix(), to.Unix()).Scan(&merged)
 	return done / h, merged / h, err
 }
-
-// ---- report ----
 
 func cmdTune(cfgPath string) error {
 	cfg, err := loadConfig(cfgPath)

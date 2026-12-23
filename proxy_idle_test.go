@@ -84,19 +84,14 @@ func TestProxyInFlightRequestDoesNotCountAsIdle(t *testing.T) {
 	}
 }
 
-// Pod lists a session's pod goes through on the kube engine.
 const (
 	podUnschedulable = `{"items":[{"metadata":{"name":"p"},"spec":{},"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False","reason":"Unschedulable","message":"0/3 nodes are available: 3 Insufficient cpu."}]}}]}`
-	// The pod's sandbox is up, so PodReadyToStartContainers is True, but the
-	// kubelet is still pulling the runner image: no agent runs yet.
-	podPulling = `{"items":[{"metadata":{"name":"p"},"spec":{"nodeName":"n1"},"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"True"},{"type":"PodReadyToStartContainers","status":"True"}],"containerStatuses":[{"name":"kick","state":{"waiting":{"reason":"ContainerCreating"}}}]}}]}`
-	podRunning = `{"items":[{"metadata":{"name":"p"},"spec":{"nodeName":"n1"},"status":{"phase":"Running","conditions":[{"type":"PodScheduled","status":"True"},{"type":"PodReadyToStartContainers","status":"True"}],"containerStatuses":[{"name":"kick","state":{"running":{}}}]}}]}`
+	podPulling       = `{"items":[{"metadata":{"name":"p"},"spec":{"nodeName":"n1"},"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"True"},{"type":"PodReadyToStartContainers","status":"True"}],"containerStatuses":[{"name":"kick","state":{"waiting":{"reason":"ContainerCreating"}}}]}}]}`
+	podRunning       = `{"items":[{"metadata":{"name":"p"},"spec":{"nodeName":"n1"},"status":{"phase":"Running","conditions":[{"type":"PodScheduled","status":"True"},{"type":"PodReadyToStartContainers","status":"True"}],"containerStatuses":[{"name":"kick","state":{"running":{}}}]}}]}`
 )
 
-// fakeKube is an API server with one unfinished Job, whose pod is what pods
-// says it is.
 type fakeKube struct {
-	pods          atomic.Value // the pod list served, a string
+	pods          atomic.Value
 	jobs, deletes atomic.Int64
 }
 
@@ -119,7 +114,7 @@ func newFakeKube(t *testing.T, sb *Sandbox, pods string) *fakeKube {
 			_, _ = io.WriteString(w, f.pods.Load().(string))
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
 			_, _ = io.WriteString(w, `{"items":[]}`)
-		default: // pod logs, service accounts
+		default:
 			http.NotFound(w, r)
 		}
 	}))
@@ -133,9 +128,6 @@ func newFakeKube(t *testing.T, sb *Sandbox, pods string) *fakeKube {
 	return f
 }
 
-// A session's pod may wait for a node or an image longer than
-// idle_timeout_sec: no agent runs yet, so that is not silence. Once the
-// agent's container runs, silence kills the run as on the other engines.
 func TestWatchLauncherIdleClockStartsWithTheAgent(t *testing.T) {
 	for name, waiting := range map[string]string{"unschedulable": podUnschedulable, "pulling the image": podPulling} {
 		t.Run(name, func(t *testing.T) {
@@ -182,7 +174,6 @@ func TestWatchLauncherIdleClockStartsWithTheAgent(t *testing.T) {
 	}
 }
 
-// The local engine's process starts with the launch, so its clock runs from there.
 func TestWatchLauncherLocalSilenceIsKilled(t *testing.T) {
 	cfg := &Config{DataDir: t.TempDir()}
 	cfg.Sandbox.Engine, cfg.Governor.IdleTimeoutSec = "local", 1
@@ -196,9 +187,6 @@ func TestWatchLauncherLocalSilenceIsKilled(t *testing.T) {
 	}
 }
 
-// A session no node takes is the cluster's failure: it is reported by its own
-// reason, no fallback agent queues for the same nodes, and nothing counts
-// against the agent.
 func TestSessionThatNeverStartedIsNotBlamedOnTheAgent(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	other := *r.a.cfg.Agents["fake"]
