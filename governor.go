@@ -353,7 +353,19 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		return out, err
 	}
 	for _, b := range open {
-		if b.PR == 0 || prs[b.Issue] != nil || g.running(b.ID) || follows[b.Issue] {
+		if g.running(b.ID) || follows[b.Issue] {
+			continue
+		}
+		if b.PR == 0 && b.Stage == StNeedsHuman && listed[b.Issue] == nil && prs[b.Issue] == nil {
+			// A parked item without a PR has no other way out once its issue is closed by hand.
+			if is, err := g.forge.GetIssue(ctx, repo, b.Issue); err == nil && is.State == "closed" {
+				b.Stage, b.Escalated, b.DecideWhy, b.LastError = StClosed, false, "", "the issue is closed"
+				log.Printf("%s: parked, but its issue is closed: %s", b.ID, b.Stage)
+				_ = g.store.Save(b)
+			}
+			continue
+		}
+		if b.PR == 0 || prs[b.Issue] != nil {
 			continue
 		}
 		p, err := g.forge.GetPR(ctx, repo, b.PR)
