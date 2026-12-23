@@ -321,6 +321,11 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 		if b, err := in.store.Bead(id); verdict == "CLOSE" && (err != nil || b != nil && beadBusy(b)) {
 			verdict, why = "SKIP", fmt.Sprintf("bad (%s) but hive-lite is working it", v.Category)
 		}
+		// closes paused: say nothing on the issue. A "Closing" comment on an
+		// issue that stays open is wrong, and the failed close was retried.
+		if verdict == "CLOSE" && in.store.Paused("close") {
+			verdict, why = "SKIP", fmt.Sprintf("bad (%s) but closes are paused: left open for a person", v.Category)
+		}
 		if verdict == "CLOSE" && v.Category == "low_value" && !in.insider(is) {
 			verdict = "NEEDS_DECISION"
 			v.Question = fmt.Sprintf("Triage reads this as low value or out of scope for this repository: %s Keep it (and say what done looks like), or close it as not planned?", strings.TrimSpace(v.Rationale))
