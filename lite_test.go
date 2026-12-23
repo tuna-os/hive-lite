@@ -9337,6 +9337,36 @@ func TestWorkerAlreadyDoneIsVerifiedNotEscalated(t *testing.T) {
 	}
 }
 
+// Issue #317: a worker copies the final-message template, so a field that only
+// the rules above it name is left out, and its claim reads as a stuck worker.
+func TestWorkerTemplateListsEverySchemaField(t *testing.T) {
+	_, tail, ok := strings.Cut(workerRules, "Your final message must be only this JSON object:")
+	if !ok {
+		t.Fatal("worker rules lack the final-message template")
+	}
+	var tmpl map[string]any
+	if err := json.NewDecoder(strings.NewReader(tail)).Decode(&tmpl); err != nil {
+		t.Fatalf("the template is not JSON: %v", err)
+	}
+	var schema struct {
+		Properties map[string]any `json:"properties"`
+	}
+	if err := json.Unmarshal(workerSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := schema.Properties["already_done"]; !ok {
+		t.Fatal("the worker schema lacks already_done")
+	}
+	for f := range schema.Properties {
+		if _, ok := tmpl[f]; !ok {
+			t.Errorf("the final-message template lacks %q", f)
+		}
+	}
+	if tmpl["already_done"] == true {
+		t.Error("the template must not claim already_done by default")
+	}
+}
+
 func (r *rig) verifyAlreadyDone(t *testing.T, plog string, decisions int) {
 	t.Helper()
 	b := r.bead(t, 7)
