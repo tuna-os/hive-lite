@@ -2301,7 +2301,7 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 
 // A database that lacks only the newest beads columns is rebuilt with them.
 func TestStoreMigratesNewestColumns(t *testing.T) {
-	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped"} {
+	for _, last := range []string{",  -- merged-and-still-open", ", -- a PR-description-shaped", ",          -- what a REQUEST_CHANGES"} {
 		t.Run(last, func(t *testing.T) { migratesFrom(t, last) })
 	}
 }
@@ -9401,6 +9401,117 @@ func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
 		r.tick(t)
 		if b := r.bead(t, 8); b.Decisions != 2 || !b.DirectionPending {
 			t.Fatalf("no way left to start CI again: %+v", b)
+		}
+	})
+}
+
+// hive-lite#301: the refusal of another DIRECT lived in the text of the
+// question, which the end of a RUN or a WAIT_UNTIL rewrites, so the next DIRECT
+// at the same head bought one more worker round with nothing to do.
+func TestDirectStaysRefusedAtTheHeadAfterOtherRulings(t *testing.T) {
+	const evidence = `"evidence":[{"kind":"file","ref":"README.md","claim":"the changed file"}]}`
+	rule := func(t *testing.T, r *rig, decision string) *Bead {
+		t.Helper()
+		if decision == "" {
+			delete(r.a.cfg.Agents["judge"].Env, "DECISION_JSON") // the fake's default: DIRECT
+		} else {
+			r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = decision
+		}
+		r.clearBackoff(t)
+		r.tick(t)
+		return r.bead(t, 8)
+	}
+	start := func(t *testing.T) (*rig, int) {
+		r := noChangeAfterDirect(t, "WORKER_NOCHANGE", "WORKER_NOCHANGE_ALWAYS")
+		return r, roleRuns(t, r, "worker")
+	}
+	run := func(t *testing.T, r *rig) {
+		t.Helper()
+		old := time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+		r.fk.runs = []WorkflowRun{{ID: 42, Status: "in_progress", Event: "pull_request", RunAttempt: 1, CreatedAt: old}}
+		b := rule(t, r, `{"decision":"RUN","run":{"workflow":"ci.yml","ref":"hive-lite/8","dispatch":false},"rationale":"Wait for CI.",`+evidence)
+		if b.Plumb == "" || b.RunsUsed != 1 {
+			t.Fatalf("no RUN under way: %+v", b)
+		}
+		r.fk.runs[0].Status, r.fk.runs[0].Conclusion = "completed", "failure"
+	}
+	refused := func(t *testing.T, r *rig, b *Bead, workers int, why string) {
+		t.Helper()
+		if b.Decisions != 1 || b.Stage != StNeedsHuman || b.Escalated || !strings.Contains(b.DecideWhy, why) || !strings.Contains(b.LastError, directRefused) {
+			t.Fatalf("DIRECT at the same head was not refused at no ruling: %+v", b)
+		}
+		if note := rejectedNote(b.LastError); !strings.Contains(note, "A DIRECT ruling was refused") {
+			t.Fatalf("the decider is not told why: %q", note)
+		}
+		if n := roleRuns(t, r, "worker"); n != workers {
+			t.Fatalf("%d more worker runs at the same head", n-workers)
+		}
+	}
+	t.Run("RUN", func(t *testing.T) {
+		r, workers := start(t)
+		run(t, r)
+		log := filepath.Join(t.TempDir(), "prompts")
+		r.a.cfg.Agents["judge"].Env["PROMPT_LOG"] = log
+		refused(t, r, rule(t, r, ""), workers, "the ci.yml run you asked for") // the run ends: DIRECT
+		if p, err := os.ReadFile(log); err != nil || !strings.Contains(string(p), "another DIRECT at this head is refused") {
+			t.Fatalf("the decider is not told before it rules (%v): %s", err, p)
+		}
+		refused(t, r, rule(t, r, ""), workers, "the ci.yml run you asked for") // asked again: DIRECT
+	})
+	t.Run("WAIT_UNTIL", func(t *testing.T) {
+		r, workers := start(t)
+		b := rule(t, r, fmt.Sprintf(`{"decision":"WAIT_UNTIL","until":%q,"then":"look at CI","rationale":"Wait.",`+evidence, time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339)))
+		if b.Stage != StWaiting {
+			t.Fatalf("not waiting: %+v", b)
+		}
+		b.WaitUntil = time.Now().Unix() - 1
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, r, rule(t, r, ""), workers, "check what you noted")
+	})
+	t.Run("rejected evidence", func(t *testing.T) {
+		r, workers := start(t)
+		run(t, r)
+		b := rule(t, r, `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Done.","evidence":[{"kind":"file","ref":"no/such/file","claim":"x"}]}`)
+		if evidenceRejections(b.LastError) != 1 {
+			t.Fatalf("the evidence was not rejected: %+v", b)
+		}
+		refused(t, r, rule(t, r, ""), workers, "the ci.yml run you asked for")
+	})
+	t.Run("a person takes the label off: DIRECT again", func(t *testing.T) {
+		r, _ := start(t)
+		run(t, r)
+		var b *Bead
+		for i := 0; i < maxDeciderRejections; i++ {
+			b = rule(t, r, "")
+		}
+		if !b.Escalated {
+			t.Fatalf("the refusals did not reach a person: %+v", b)
+		}
+		r.fk.mu.Lock()
+		r.fk.issues[8].Labels = []Label{{"hive/actionable"}}
+		r.fk.mu.Unlock()
+		if b = rule(t, r, ""); b.Decisions != 2 || !b.DirectionPending {
+			t.Fatalf("DIRECT still refused after a person's reset: %+v", b)
+		}
+	})
+	t.Run("a person answers: DIRECT again", func(t *testing.T) {
+		r, _ := start(t)
+		run(t, r)
+		for i := 0; i < maxDeciderRejections; i++ {
+			rule(t, r, "")
+		}
+		r.a.cfg.Governor.Maintainer = "boss"
+		r.fk.mu.Lock()
+		at := time.Now().Add(10 * time.Minute)
+		c := Comment{ID: 99, Body: "Try it once more.", CreatedAt: at, AuthorAssociation: "OWNER"}
+		c.User.Login = "boss"
+		r.fk.comments[8] = append(r.fk.comments[8], c)
+		r.fk.issues[8].UpdatedAt = at.UTC().Format(time.RFC3339)
+		r.fk.mu.Unlock()
+		if b := rule(t, r, ""); b.Decisions != 1 || !b.DirectionPending || b.Escalated {
+			t.Fatalf("DIRECT still refused after a person's answer: %+v", b)
 		}
 	})
 }
