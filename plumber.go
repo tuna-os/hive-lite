@@ -198,7 +198,7 @@ func (p *Plumber) ownerBead() (*Bead, error) {
 
 var (
 	clogRE  = regexp.MustCompile(`failed:|made no change|evidence does not check out|refused|escalated|needs a human|did not converge|watchdog|timeout|closed without merge|conflict`)
-	quietRE = regexp.MustCompile(`usage limit|cooling until`)
+	quietRE = regexp.MustCompile(`usage limit|cooling until|` + advisoryLog) // the last: what may tell of an undisclosed advisory
 	normRE  = regexp.MustCompile(`[0-9a-f]{7,40}|\d+`)
 )
 

@@ -70,25 +70,38 @@ const watchdogMark = "watchdog: "
 // agent, so the worker passes 0 (its product is the worktree, the JSON is
 // only the PR text) and the reviewer 1 (its product is the verdict).
 func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int) StepResult {
-	return s.run(ctx, runID, repo, a, dir, prompt, schema, retries, false)
+	return s.run(ctx, runID, repo, a, dir, prompt, schema, retries, runMode{})
 }
 
-// run is Run; readOnly mounts dir read-only in a container, all but .crux,
+// runMode is how a run differs from a worker's.
+type runMode struct {
+	readOnly bool // the checkout is mounted read-only
+	// private: the prompt is undisclosed. What the run writes goes to a
+	// directory of its own that is deleted with it, transcript included, and
+	// the shared build cache, which other models' runs read, is not mounted.
+	private bool
+}
+
+// run is Run; m.readOnly mounts dir read-only in a container, all but .crux,
 // where crux puts the prompt and answer files.
-func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int, readOnly bool) StepResult {
-	if readOnly {
+func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int, m runMode) StepResult {
+	if m.readOnly {
 		// .crux is mounted writable: a link the repository put there would
 		// mount its target
 		if fi, err := os.Lstat(filepath.Join(dir, ".crux")); err == nil && !fi.IsDir() {
 			return StepResult{Err: errors.New("the repository's .crux is not a directory")}
 		}
 	}
-	home := filepath.Join(s.cfg.DataDir, "homes", runID)
+	home, runDir := filepath.Join(s.cfg.DataDir, "homes", runID), filepath.Join(s.cfg.DataDir, "runs", runID)
+	if m.private {
+		base := filepath.Join(s.cfg.DataDir, advisoryRunsDir, runID)
+		home, runDir = filepath.Join(base, "home"), filepath.Join(base, "run")
+		defer func() { _ = removeTree(base) }() // a module cache in HOME is read-only
+	}
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
 		return StepResult{Err: err}
 	}
 	defer os.RemoveAll(home)
-	runDir := filepath.Join(s.cfg.DataDir, "runs", runID)
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return StepResult{Err: err}
 	}
@@ -120,9 +133,12 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		delete(env, "PATH")
 		delete(env, "TMPDIR")
 	}
-	cache, err := s.cacheEnv(repo, env)
-	if err != nil {
-		return StepResult{Err: err}
+	var cache string
+	if !m.private {
+		var err error
+		if cache, err = s.cacheEnv(repo, env); err != nil {
+			return StepResult{Err: err}
+		}
 	}
 	for k, v := range a.Env {
 		env[k] = v
@@ -160,7 +176,7 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	_ = s.own(filepath.Join(dir, ".crux"))
 	defer os.RemoveAll(filepath.Join(dir, ".crux"))
 
-	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: readOnly}
+	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: m.readOnly}
 	host := agentstep.Host{
 		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
 		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,

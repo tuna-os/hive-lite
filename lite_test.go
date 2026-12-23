@@ -95,6 +95,7 @@ type fakeGH struct {
 	checksErr                                  bool                       // reading a commit's check runs answers 502
 	advisories                                 []map[string]any           // repository security advisories, oldest first
 	advisoryListCode, advisoryPostCode         int                        // listing / creating an advisory answers this error status
+	advisoryPatchCode                          int                        // updating an advisory answers this error status
 	advisoryLost                               bool                       // creating an advisory works, but answers 502
 	advisoryHidden                             bool                       // the token has no advisory permission: a public repository lists the published ones only
 	tokenPerms                                 map[string]string          // what an installation token's answer says it grants; nil leaves it out
@@ -344,6 +345,21 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		w.WriteHeader(201)
 		out(in)
+	case len(seg) == 2 && seg[0] == "security-advisories":
+		i := slices.IndexFunc(f.advisories, func(a map[string]any) bool { return a["ghsa_id"] == seg[1] })
+		switch {
+		case i < 0:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case r.Method == "PATCH" && f.advisoryPatchCode != 0:
+			b, _ := json.Marshal(in) // GitHub may quote what it refuses
+			w.WriteHeader(f.advisoryPatchCode)
+			out(map[string]string{"message": "refused: " + string(b)})
+			return
+		case r.Method == "PATCH":
+			maps.Copy(f.advisories[i], in)
+		}
+		out(f.advisories[i])
 	case p == "/issues" && r.Method == "GET" && r.URL.Query().Get("state") == "all":
 		if f.issueListCode != 0 {
 			w.WriteHeader(f.issueListCode)

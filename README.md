@@ -105,6 +105,7 @@ issue labelled [labels] actionable or [intake] actionable_label
 | Footprint | `footprint.go` | samples each run's memory and CPU inside its sandbox, reports them by day and agent |
 | Policy proxy | `proxy.go` | model traffic only: per-run token → real key, method/path allowlist, `audit_log`, idle-watchdog signal |
 | Review-only run | `commit_review.go` | independent security review of a fixed commit ([below](#review-only-runs-an-independent-security-review)) |
+| Advisory triage | `advisory.go` | off by default: triages undisclosed security advisories, privately ([below](#security-advisories-private-triage)) |
 | Roles | `roles.go` | `worker` and `reviewer`; prompts inject ≤25 bullets of `.hive/facts.md` |
 | Git broker | `workspace.go` | bare mirror per repo + fresh worktree per run; only the daemon fetches/pushes |
 
@@ -340,6 +341,55 @@ hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
   made) and, if it failed, `error`.
 - **The gate issue is not changed,** and the approval stays pending. Advisory mode
   (`autonomy_mode = "advisory"`) refuses the command.
+
+## Security advisories: private triage
+
+hive-lite can triage the repository security advisories of the repos in `forge.repos`, its own drafts
+and reports from outside alike (`advisory.go`, #311). This is phase 1 only: it reads, reproduces and
+rates. It writes no fix, and never accepts, closes, merges, releases or publishes anything: that takes
+a maintainer.
+
+**Off by default.** No advisory is even listed until an operator names the agents that may read
+undisclosed details:
+
+```toml
+[advisories]
+agents = ["claude-private"]
+
+[agents.claude-private]
+backend  = "claude"
+model    = "claude-sonnet-5-5"
+provider = "anthropic"
+
+[providers.anthropic]
+upstream    = "https://api.anthropic.com"
+key_env     = "ANTHROPIC_API_KEY"
+no_training = true   # your word: a paid account with training on inputs off
+```
+
+- **Which agents:** hive-lite refuses to start with a listed agent that does not go straight to its
+  vendor through the proxy: `claude` on `api.anthropic.com`, or `codex` on `api.openai.com`. So no
+  reseller, no `process` harness, no `env` or `home_files` (they can redirect the CLI), and no engine
+  `local`. Google's models are allowed by policy, but need a backend that hive-lite does not have yet.
+- **No substitute:** if no listed agent can run, the advisory waits. No other agent gets it.
+- **What it does:** every 10 minutes it looks for advisories in the states triage and draft. An agent
+  gets the report and a read-only checkout of the default branch, and answers `reproduced`, `refuted`
+  or `inconclusive`, with evidence. hive-lite adds that to the advisory's description. When it was
+  reproduced, it also sets the CVSS v3.1 vector and the affected and patched versions; the note keeps
+  the values they replace. Each advisory is triaged once. Three tries without a result, an hour apart,
+  leave it to a person.
+- **Where the text goes:** into the advisory, and to the listed agents' vendors. The prompt, transcript
+  and HOME of a run are deleted when it ends (or at the next start, if it was killed), and it does not
+  get the shared build cache. `hive.db` keeps the GHSA id, the state and the number of tries, until the
+  advisory is published or closed. The log and the status page give neither text nor id, and the
+  plumber's digest skips those log lines.
+- **What waits for you:** `hive-lite status`, on the host, lists the open advisories and their state.
+  hive-lite sends no reminder yet.
+- **Limits:** the sandbox has network access, which builds need, so the agent is told, not forced, to
+  send no detail out. With engine `kube`, whoever can read the pods or collects their logs can see a
+  run: keep the session pods out of log shipping.
+- **Needs:** the App permission `repository_advisories: write`, and an `autonomy_mode` other than
+  `advisory`. `budget_usd_daily` and `hive-lite pause all` hold it too.
 
 ## Footprint of agent runs
 

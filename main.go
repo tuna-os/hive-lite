@@ -202,6 +202,7 @@ func cmdRun(cfgPath string) error {
 	log.Printf("hive-lite: admits issues labelled %q", a.cfg.admissionLabels())
 	log.Printf("hive-lite: carry-on of stale PRs: %s", a.cfg.carryOnStatus())
 	go a.intake.Loop(ctx)
+	go (&AdvisoryTriage{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}).Loop(ctx)
 	go (&Plumber{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}).Loop(ctx)
 	a.gov.Loop(ctx)
 	for _, s := range servers {
@@ -346,6 +347,7 @@ func cmdStatus(cfgPath string) error {
 	if err != nil {
 		return err
 	}
+	defer printAdvisories(cfg)
 	// Ask the running daemon first (it knows jobs and load); else read the DB.
 	if resp, err := http.Get("http://" + strings.Replace(cfg.Listen, "0.0.0.0", "127.0.0.1", 1) + "/api/status"); err == nil {
 		defer resp.Body.Close()

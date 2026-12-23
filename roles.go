@@ -895,14 +895,14 @@ func (r *Roles) reviewStep(ctx context.Context, b *Bead, a *Agent, dir, prompt s
 		return StepResult{Err: err}, ""
 	}
 	defer release()
-	return r.record(ctx, b, "reviewer", a, dir, prompt, schema, true)
+	return r.record(ctx, b, "reviewer", a, dir, prompt, schema, runMode{readOnly: true})
 }
 
 func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
-	return r.record(ctx, b, role, a, dir, prompt, schema, false)
+	return r.record(ctx, b, role, a, dir, prompt, schema, runMode{})
 }
 
-func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage, readOnly bool) (StepResult, string) {
+func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage, m runMode) (StepResult, string) {
 	retries := 0 // the worker's product is the worktree; a rerun for JSON alone wastes a run
 	if role != "worker" {
 		retries = 1
@@ -913,13 +913,15 @@ func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir,
 		return StepResult{Err: err}, run.ID
 	}
 	defer r.noteUsed(a.Name) // a long run must not look like a long rest
-	res := r.sb.run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries, readOnly)
+	res := r.sb.run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries, m)
 	run.Cost, run.Status = res.Cost, res.Status
 	run.TokIn, run.TokOut = res.Usage.InputTokens, res.Usage.OutputTokens
 	run.TokCacheR, run.TokCacheW = res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens
 	if res.Err != nil {
 		run.Exit, run.Detail = 1, res.Err.Error()
-		if !readOnly {
+		if m.private { // the error may quote the agent
+			run.Detail = dash(res.Status)
+		} else if !m.readOnly {
 			run.Detail += " | " + tail(res.Out, 1200)
 		}
 		// A session that never started is the cluster's failure, not the

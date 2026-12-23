@@ -169,6 +169,10 @@ type Config struct {
 		Decisions []string `toml:"decisions"`
 	} `toml:"intake"`
 
+	// Advisories: triage of undisclosed security advisories (advisory.go). Off
+	// while its list of agents is empty.
+	Advisories AdvisoryConfig `toml:"advisories"`
+
 	// E2EProof: "owner/name" -> the required check that wants the URL of a
 	// green end-to-end run in the PR's description (e2e_proof.go). Off for a
 	// repo that is not listed.
@@ -309,6 +313,9 @@ type Provider struct {
 	Auth     string `toml:"auth"`     // x-api-key | bearer | anthropic-oauth
 	// Allow lists "METHOD /path-prefix" a sandbox may call.
 	Allow []string `toml:"allow"`
+	// NoTraining: the operator's word that this is a paid account whose vendor
+	// does not train on inputs. [advisories] needs it.
+	NoTraining bool `toml:"no_training"`
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -624,6 +631,9 @@ func (c *Config) validate() error {
 		if err := c.validateAgent(n); err != nil {
 			return err
 		}
+	}
+	if err := c.validateAdvisories(); err != nil {
+		return err
 	}
 	switch c.Sandbox.Engine {
 	case "podman":
