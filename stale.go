@@ -2,7 +2,7 @@ package main
 
 // stale.go: hive-lite carries on PRs their authors left. An open PR in a
 // managed repo that is not on a hive-lite/ branch, has not changed for
-// leftAfter and names the issue it closes becomes that issue's item. Its
+// [governor] carry_on_after and names the issue it closes becomes that issue's item. Its
 // commits move to hive-lite/<issue> with the author credited, the original
 // closes with a pointer, and the pipeline drives the rest: rebase, CI
 // fixes, review, merge. The maintainer, 2026-12-19: "Can hive-lite drive
@@ -18,9 +18,6 @@ import (
 	"strings"
 	"time"
 )
-
-// leftAfter: how long a PR sits untouched before hive-lite takes it over.
-const leftAfter = 48 * time.Hour
 
 // leftInFlight: how many carried-on PRs a repo works at once (1: each one
 // costs a full CI run per push, and CI minutes are the scarce thing). A
@@ -57,7 +54,8 @@ func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
 	if _, ok := issueOfBranch(p.Head.Ref); ok {
 		return false
 	}
-	if p.UpdatedAt.IsZero() || now.Sub(p.UpdatedAt) < leftAfter || strings.HasSuffix(p.User.Login, "[bot]") || p.User.Login == "" {
+	after := g.cfg.carryOnAfter()
+	if after <= 0 || p.UpdatedAt.IsZero() || now.Sub(p.UpdatedAt) < after || strings.HasSuffix(p.User.Login, "[bot]") || p.User.Login == "" {
 		return false
 	}
 	for _, l := range p.Labels {
@@ -73,7 +71,7 @@ func (g *Governor) left(repo string, p *PRState, now time.Time) bool {
 // than leftInFlight carried-on PRs are open there and the repo is under its
 // PR cap.
 func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[int]*PRState) {
-	if len(ours) >= g.openPRCap(repo) {
+	if g.cfg.carryOnAfter() <= 0 || len(ours) >= g.openPRCap(repo) {
 		return
 	}
 	busy, err := g.store.Beads("repo = ? AND author_agent LIKE 'adopted:%' AND stage IN (?, ?, ?)", repo, StPROpen, StFixing, StMergeReady)
