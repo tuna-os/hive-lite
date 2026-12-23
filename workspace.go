@@ -28,18 +28,27 @@ type Git struct {
 
 var errNoChange = errors.New("the agent made no change")
 
-func (g *Git) run(ctx context.Context, dir string, args ...string) (string, error) {
+// command is git with args, ready to start in dir.
+func (g *Git) command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	pre := []string{"-c", "safe.directory=*", "-c", "user.name=" + g.cfg.Commit.Name, "-c", "user.email=" + g.cfg.Commit.Email}
 	if args[0] == "fetch" || args[0] == "push" || args[0] == "clone" {
 		tok, err := g.gh.Token(ctx)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		pre = append(pre, "-c", "http.extraheader=AUTHORIZATION: basic "+base64.StdEncoding.EncodeToString([]byte("x-access-token:"+tok)))
 	}
 	cmd := exec.CommandContext(ctx, "git", append(pre, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return cmd, nil
+}
+
+func (g *Git) run(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd, err := g.command(ctx, dir, args...)
+	if err != nil {
+		return "", err
+	}
 	b, err := cmd.CombinedOutput()
 	if err != nil {
 		err = fmt.Errorf("git %s: %v: %s", args[0], err, tail(strings.TrimSpace(string(b)), 400))
@@ -49,6 +58,48 @@ func (g *Git) run(ctx context.Context, dir string, args ...string) (string, erro
 		return string(b), err
 	}
 	return string(b), nil
+}
+
+// Git loads both sides of a file to compare them, however little of the diff is
+// read. Of a file above this size runHead's git only says that it differs.
+const headFileSize = "8m"
+
+// emptyTree is the tree without files, which every repository has.
+const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// runHead is run for output of any size, of a local command: it returns the
+// first limit bytes of what git prints, and never holds more. cut tells that
+// there was more; git is stopped there. The repository's .gitattributes do not
+// count: they could lift headFileSize, or hide a file's change.
+func (g *Git) runHead(ctx context.Context, dir string, limit int, args ...string) (out string, cut bool, err error) {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	cmd, err := g.command(ctx, dir, append([]string{"-c", "core.bigFileThreshold=" + headFileSize}, args...)...)
+	if err != nil {
+		return "", false, err
+	}
+	cmd.Env = append(cmd.Env, "GIT_ATTR_SOURCE="+emptyTree)
+	var stderr tailBuf
+	cmd.Stderr = &stderr
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", false, fmt.Errorf("git %s: %w", args[0], err)
+	}
+	b, readErr := io.ReadAll(io.LimitReader(pipe, int64(limit)+1))
+	if cut = len(b) > limit; cut || readErr != nil {
+		stop()
+	}
+	err = cmd.Wait()
+	if cut { // Wait's error is that git was stopped
+		return string(b[:limit]), true, nil
+	}
+	if err = errors.Join(readErr, err); err != nil {
+		return "", false, fmt.Errorf("git %s: %w: %s", args[0], err, tail(strings.TrimSpace(stderr.String()), 400))
+	}
+	return string(b), false, nil
 }
 
 // netDownRE: git could not reach the forge at all.

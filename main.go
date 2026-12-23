@@ -124,6 +124,7 @@ type app struct {
 	roles   *Roles
 	gov     *Governor
 	intake  *Intake
+	secscan *SecurityScan
 	contrib *ContributeHub
 	start   time.Time
 }
@@ -161,6 +162,7 @@ func (a *app) wire() {
 	a.wireRoles()
 	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
 	a.intake = newIntake(a.cfg, a.store, a.forge, a.roles)
+	a.secscan = &SecurityScan{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}
 	if a.contrib = newContributeHub(a.cfg, a.store, a.forge, a.gh, a.roles.git); a.contrib != nil {
 		a.gov.contrib = a.contrib
 		a.contrib.kick = a.gov.Poke
@@ -209,6 +211,7 @@ func cmdRun(cfgPath string) error {
 	log.Printf("hive-lite: carry-on of stale PRs: %s", a.cfg.carryOnStatus())
 	go a.intake.Loop(ctx)
 	go (&AdvisoryTriage{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}).Loop(ctx)
+	go a.secscan.Loop(ctx)
 	go (&Plumber{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}).Loop(ctx)
 	a.gov.Loop(ctx)
 	for _, s := range servers {
