@@ -553,10 +553,10 @@ func (g *Governor) startPaC(ctx context.Context, b *Bead, d *Decision, p plumbin
 	return nil
 }
 
-func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) (string, bool) {
+func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) (result string, failed, neverStarted bool) {
 	runs, err := g.forge.CheckRuns(ctx, b.Repo, p.SHA)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	age := time.Since(time.Unix(p.Since, 0))
 	var mine []CheckRun
@@ -567,19 +567,20 @@ func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) (string, 
 	}
 	if len(mine) == 0 {
 		if age > plumbStart {
-			return fmt.Sprintf("the /retest of %s started no check within %s.", p.Workflow, plumbStart), true
+			return fmt.Sprintf("the /retest of %s started no check within %s.", p.Workflow, plumbStart), true, false
 		}
-		return "", false
+		return "", false, false
 	}
 	var s strings.Builder
 	done := true
-	failed := false
+	neverStarted = true
 	for _, c := range mine {
 		if c.Status != "completed" {
 			done = false
 		}
 		if c.Status == "completed" && runConclusionFailed(c.Conclusion) {
 			failed = true
+			neverStarted = neverStarted && g.forge.pacNeverStarted(ctx, b.Repo, c)
 		}
 		fmt.Fprintf(&s, "\n- %s: %s %s", c.Name, c.Status, c.Conclusion)
 		if c.Status == "completed" && c.Conclusion != "success" && c.Output.Summary != "" {
@@ -588,11 +589,15 @@ func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) (string, 
 	}
 	if !done {
 		if age <= plumbWait {
-			return "", false
+			return "", false, false
 		}
-		return fmt.Sprintf("the re-run of %s did not finish within %s.%s", p.Workflow, plumbWait, s.String()), true
+		return fmt.Sprintf("the re-run of %s did not finish within %s.%s", p.Workflow, plumbWait, s.String()), true, false
 	}
-	return "the re-run of " + p.Workflow + " finished:" + s.String(), failed
+	neverStarted = neverStarted && failed
+	if neverStarted {
+		s.WriteString("\n" + neverStartedNote)
+	}
+	return "the re-run of " + p.Workflow + " finished:" + s.String(), failed, neverStarted
 }
 
 func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRState) (candidate, bool) {
@@ -607,9 +612,9 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 	}
 	age := time.Since(time.Unix(p.Since, 0))
 	result := ""
-	failed := false
+	failed, neverStarted := false, false
 	if p.PaC {
-		if result, failed = g.followPaC(ctx, b, p); result == "" {
+		if result, failed, neverStarted = g.followPaC(ctx, b, p); result == "" {
 			return candidate{}, false
 		}
 		g.status(ctx, "", b, fmt.Sprintf("🐝 hive-lite: the `%s` re-run the decider asked for finished. The decider rules again with its result.", p.Workflow), "the decider rules again with its result.")
@@ -660,10 +665,15 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 	b.Plumb, b.BackoffUntil = "", 0
 	specKey := runSpecKey(p.RunSpec)
 	repeatedSpec := specKey != "" && specKey == b.RunsLastSpec
-	if !failed && !repeatedSpec {
+	switch {
+	case neverStarted:
+		b.RunsUsed = max(0, b.RunsUsed-1)
+	case !failed && !repeatedSpec:
 		b.RunsUsed = 0
+		fallthrough
+	default:
+		b.RunsLastSpec = specKey
 	}
-	b.RunsLastSpec = specKey
 	if b.Decisions >= g.cfg.Governor.MaxDecisions {
 		g.escalate(ctx, b, why)
 		return candidate{}, false

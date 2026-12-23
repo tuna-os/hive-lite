@@ -656,6 +656,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			c := CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"}
 			c.Output.Text = "PipelineRun tunaos-lint-x7 failed: PipelineRunTimeout: the pipelinerun timed out after 40m0s"
 			runs = append(runs, c)
+		case "pac-never-started":
+			c := CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"}
+			c.Output.Text = "<b>Namespace</b>: <a href=\"x\">pac-tuna-os</a> <b>PipelineRun:</b> <a href=\"x\">tunaos-lint-x7</a> PipelineRunTimeout"
+			runs = append(runs, c)
 		case "pac-old":
 			runs = append(runs, CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
 		case "pac-new":

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -721,11 +722,11 @@ func TestRunRetestsPipelinesAsCodeCheck(t *testing.T) {
 	if !p.PaC || p.MinID != 5 {
 		t.Fatalf("plumbing %+v", p)
 	}
-	if res, _ := r.a.gov.followPaC(ctx, b, p); res != "" {
+	if res, _, _ := r.a.gov.followPaC(ctx, b, p); res != "" {
 		t.Fatalf("the old failed check ended the wait: %s", res)
 	}
 	r.fk.checks[pr.Head.SHA] = "pac-new"
-	if res, failed := r.a.gov.followPaC(ctx, b, p); !strings.Contains(res, "tunaos-lint: completed success") || failed {
+	if res, failed, _ := r.a.gov.followPaC(ctx, b, p); !strings.Contains(res, "tunaos-lint: completed success") || failed {
 		t.Fatalf("the re-run's result: %q", res)
 	}
 }
@@ -984,4 +985,77 @@ func TestDeciderRulesRerunChecksWithRun(t *testing.T) {
 			t.Errorf("the DIRECT rule lacks %q:\n%s", want, direct)
 		}
 	}
+}
+
+func TestPaCRunThatNeverStartedIsNotATestFailure(t *testing.T) {
+	const noPod, withPod = `{"items":[{"status":{"podName":""}}]}`, `{"items":[{"status":{"podName":"lint-pod"}}]}`
+	tekton := func(t *testing.T, taskRuns string) {
+		fakeKubeAPI(t, func(w http.ResponseWriter, q *http.Request) {
+			switch {
+			case strings.HasSuffix(q.URL.Path, "/namespaces/pac-tuna-os/pipelineruns/tunaos-lint-x7"):
+				fmt.Fprint(w, `{"status":{"completionTime":"2026-12-20T06:00:00Z"}}`)
+			case strings.HasSuffix(q.URL.Path, "/taskruns") && taskRuns != "" && q.URL.Query().Get("labelSelector") == "tekton.dev/pipelineRun=tunaos-lint-x7":
+				fmt.Fprint(w, taskRuns)
+			case strings.HasSuffix(q.URL.Path, "/pods"):
+				fmt.Fprint(w, `{"items":[]}`)
+			default:
+				w.WriteHeader(http.StatusForbidden)
+			}
+		})
+	}
+	for name, tc := range map[string]struct {
+		taskRuns string
+		never    bool
+	}{
+		"no pod":        {noPod, true},
+		"no task":       {`{"items":[]}`, true},
+		"a pod existed": {withPod, false},
+		"no permission": {"", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			path := os.Getenv("PATH")
+			tekton(t, tc.taskRuns)
+			t.Setenv("PATH", path)
+			r.fk.syncHeads(t, r.remote, "pac-never-started")
+			pr := r.fk.onlyPR()
+
+			b := r.bead(t, 8)
+			p, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: ".tekton/lint.yaml", Check: "tunaos-lint", Ref: pr.Head.Ref}, PaC: true, SHA: pr.Head.SHA, Since: time.Now().Unix()})
+			b.Plumb, b.RunsUsed, b.RunsTotal = string(p), 1, 1
+			r.a.gov.followRun(context.Background(), b, r.fk.issues[8], &pr.PRState)
+			if spent := b.RunsUsed == 1; spent == tc.never || b.RunsTotal != 1 {
+				t.Fatalf("never started %v, but RUNs used %d of %d", tc.never, b.RunsUsed, b.RunsTotal)
+			}
+			if told := strings.Contains(b.DecideWhy, neverStartedNote); told != tc.never {
+				t.Fatalf("the decider is told %q", b.DecideWhy)
+			}
+			if c := (CheckRun{Name: "Pipelines as Code CI / tunaos-lint", Conclusion: "failure"}); r.a.forge.pacNeverStarted(context.Background(), "o/r", c) {
+				t.Fatal("a plain failure counts as never started")
+			}
+			runs, _ := r.a.forge.CheckRuns(context.Background(), "o/r", pr.Head.SHA)
+			if told := r.a.forge.CheckLog(context.Background(), "o/r", runs[0]) == neverStartedNote; told != tc.never {
+				t.Fatalf("the fix worker is told %q", r.a.forge.CheckLog(context.Background(), "o/r", runs[0]))
+			}
+		})
+	}
+	t.Run("without rulings left it goes to a person, not to a worker", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		path := os.Getenv("PATH")
+		tekton(t, noPod)
+		t.Setenv("PATH", path)
+		r.fk.syncHeads(t, r.remote, "pac-never-started")
+		for range 4 {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		b := r.bead(t, 8)
+		if n := strings.Count(comments(r, r.fk.onlyPR().Number), "/retest tunaos-lint"); n != 1 || b.Retries != 0 || !b.Escalated || !strings.Contains(b.LastError, neverStartedNote) {
+			t.Fatalf("%d re-runs: %+v", n, b)
+		}
+	})
 }

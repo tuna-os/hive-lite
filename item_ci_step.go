@@ -128,9 +128,10 @@ func (s *itemStep) actOnCI(ctx context.Context) *outcome {
 			}
 			if names := pacInfraOnly(s.ci.Failed, g.cfg.PaC().Prefix); len(names) > 0 {
 				if rerunTried(b, pr.Head.SHA) {
-					if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+					neverRan := s.neverStarted(ctx)
+					if neverRan != "" || g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 						b.CIHandledSHA = pr.Head.SHA
-						return decided(g.park(ctx, b, is, pr, "CI failed again through the cluster (cancelled or timed out) after hive-lite re-ran "+strings.Join(names, ", ")+" on this head"))
+						return decided(g.park(ctx, b, is, pr, "CI failed again through the cluster (cancelled or timed out) after hive-lite re-ran "+strings.Join(names, ", ")+" on this head"+neverRan))
 					}
 				} else if g.retestPaC(ctx, b, pr, names, "ended by the cluster") {
 					return rest()
@@ -141,6 +142,15 @@ func (s *itemStep) actOnCI(ctx context.Context) *outcome {
 		return rest()
 	}
 	return nil
+}
+
+func (s *itemStep) neverStarted(ctx context.Context) string {
+	for _, c := range s.ci.Failed {
+		if !s.g.forge.pacNeverStarted(ctx, s.b.Repo, c) {
+			return ""
+		}
+	}
+	return ". " + neverStartedNote
 }
 
 func (s *itemStep) supplyMissingNeeds(ctx context.Context) *outcome {

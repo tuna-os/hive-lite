@@ -228,6 +228,70 @@ func pacClusterLog(ctx context.Context, text string) (string, error) {
 	return lg, err
 }
 
+const neverStartedNote = "This check never ran: its PipelineRun ended before any step started. That is infrastructure, not a test failure."
+
+func (f *Forge) pacNeverStarted(ctx context.Context, repo string, c CheckRun) bool {
+	if !isPaCCheck(c, "", f.cfg.PaC()) || !endedByCluster(c) {
+		return false
+	}
+	ns, run := pacRun(c.Output.Text)
+	if run == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, pacLogTimeout)
+	defer cancel()
+	never, err := pipelineRunNeverStarted(ctx, ns, run)
+	if err != nil {
+		f.pacLogFailed(repo, c, fmt.Errorf("did a step start: %w", err))
+	}
+	return never
+}
+
+func pipelineRunNeverStarted(ctx context.Context, ns, run string) (bool, error) {
+	tekton := "/apis/tekton.dev/v1/namespaces/" + url.PathEscape(ns)
+	var pipelineRun struct {
+		Status struct{ CompletionTime string }
+	}
+	if err := kubeJSON(ctx, tekton+"/pipelineruns/"+url.PathEscape(run), &pipelineRun); err != nil {
+		return false, err
+	}
+	var taskRuns struct {
+		Items []struct {
+			Status struct{ PodName string }
+		}
+	}
+	if err := kubeJSON(ctx, tekton+"/taskruns?labelSelector="+url.QueryEscape("tekton.dev/pipelineRun="+run), &taskRuns); err != nil {
+		return false, err
+	}
+	for _, t := range taskRuns.Items {
+		if t.Status.PodName != "" {
+			return false, nil
+		}
+	}
+	return pipelineRun.Status.CompletionTime != "", nil
+}
+
+func kubeJSON(ctx context.Context, path string, out any) error {
+	if !pacKube.inCluster() {
+		raw, err := kubectl(ctx, "get", "--raw", path)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal([]byte(raw), out)
+	}
+	hc, err := pacKube.client()
+	if err != nil {
+		return err
+	}
+	defer hc.CloseIdleConnections()
+	body, err := pacKube.get(ctx, hc, path)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	return json.NewDecoder(io.LimitReader(body, pacLogMax)).Decode(out)
+}
+
 func (f *Forge) pacLogFailed(repo string, c CheckRun, err error) {
 	ns, run := pacRun(c.Output.Text)
 	key := fmt.Sprintf("%s %d %s %s/%s", repo, c.ID, c.Name, ns, run)
