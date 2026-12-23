@@ -65,10 +65,22 @@ CREATE TABLE IF NOT EXISTS beads (
     direction_pending INTEGER NOT NULL DEFAULT 0, -- an open PR still has to act on it
     stage_since INTEGER NOT NULL DEFAULT 0,         -- when the bead entered its stage
     plumb TEXT NOT NULL DEFAULT '',                 -- a CI run the decider asked for (RUN), as JSON
-    runs_used INTEGER NOT NULL DEFAULT 0,           -- RUNs since the last reset (they use no ruling)
+    runs_used INTEGER NOT NULL DEFAULT 0,           -- RUNs in the current failure streak
+    runs_total INTEGER NOT NULL DEFAULT 0,          -- hard per-item RUN loop guard
+    runs_last_spec TEXT NOT NULL DEFAULT '',        -- last RUN's normalized spec, for repeat detection
     wait_until INTEGER NOT NULL DEFAULT 0,          -- unix time a WAIT_UNTIL ruling wakes
     wait_then TEXT NOT NULL DEFAULT '',             -- what to check when wait_until arrives
-    merged_open_rounds INTEGER NOT NULL DEFAULT 0  -- merged-and-still-open questions given a fresh ruling budget
+    conflict_rounds INTEGER NOT NULL DEFAULT 0,     -- conflict rounds that count toward max_retries (Bead.ConflictRounds)
+    conflict_unproven INTEGER NOT NULL DEFAULT 0,   -- those of them that pushed, with no head reported mergeable since
+    conflict_total INTEGER NOT NULL DEFAULT 0,      -- every conflict round; only a merge or a person resets it
+    merged_open_rounds INTEGER NOT NULL DEFAULT 0,  -- merged-and-still-open questions given a fresh ruling budget
+    malformed_no_change INTEGER NOT NULL DEFAULT 0, -- a PR-description-shaped no-change report: 1 = corrective retry owed, 2 = retry used
+    review_needs TEXT NOT NULL DEFAULT '',          -- what a REQUEST_CHANGES verdict waits for that no push supplies (reviewNeeds), as JSON
+    directed_no_change_sha TEXT NOT NULL DEFAULT '', -- PR head where the worker made no change under a DIRECT; only a person resets it
+    merge_wait TEXT NOT NULL DEFAULT '',            -- the upkeep of a PR that waits for the owner's merge (mergeWait), as JSON
+    stuck_mark TEXT NOT NULL DEFAULT '',            -- the head whose stuck runs were cancelled (cancelMark) or that had its one re-run (rerunMark)
+    done_probe TEXT NOT NULL DEFAULT '',            -- the check that tells that an escalated step is done (pendingProbe), as JSON
+    extra_ruling TEXT NOT NULL DEFAULT ''           -- the head whose quorum got a ruling past max_decisions, or extraDirected
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -89,6 +101,17 @@ CREATE TABLE IF NOT EXISTS runs (
     posted TEXT NOT NULL DEFAULT ''  -- the full text of the ruling the run made (GitHub shows only the latest, in short)
 );
 
+-- What a run's sandbox used (footprint.go); no row when nothing was sampled.
+CREATE TABLE IF NOT EXISTS run_footprints (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    peak_rss_mib REAL NOT NULL,
+    median_rss_mib REAL NOT NULL,
+    cpu_sec REAL NOT NULL,           -- 0: not measured
+    peak_cpu_pct REAL NOT NULL,      -- of one core
+    samples INTEGER NOT NULL,
+    wall_sec REAL NOT NULL           -- between the first and the last sample
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
@@ -98,6 +121,29 @@ CREATE TABLE IF NOT EXISTS audit_log (
     repo TEXT NOT NULL,
     decision TEXT NOT NULL CHECK(decision IN ('ALLOW', 'DENY')),
     reason TEXT NOT NULL
+);
+
+-- The tuner (tune.go): each change of the limit, and each hour measured.
+CREATE TABLE IF NOT EXISTS tune_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    target INTEGER NOT NULL,         -- the limit being measured
+    slots INTEGER NOT NULL,          -- the limit applied: lower under host pressure
+    why TEXT NOT NULL
+);
+-- PR caps the CI tuner holds below the configured ones (tune_ci.go).
+CREATE TABLE IF NOT EXISTS tune_caps (
+    repo TEXT PRIMARY KEY,
+    cap INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tune_samples (
+    at INTEGER NOT NULL,             -- the end of the hour
+    slots INTEGER NOT NULL,
+    busy REAL NOT NULL,              -- share of ticks with work waiting for a slot
+    running REAL NOT NULL,           -- mean agents running
+    done REAL NOT NULL,              -- worker runs that succeeded, per hour
+    merged REAL NOT NULL,            -- items merged, per hour
+    io REAL NOT NULL                 -- mean disk pressure, percent
 );
 
 -- A person's stop on one class of write (merge, close, or all); only a
@@ -192,10 +238,44 @@ type Bead struct {
 	Decisions                        int
 	DirectionPending                 bool
 	Plumb                            string // a CI run the decider asked for (RUN), as JSON
-	RunsUsed                         int    // RUNs since the last reset; they use no ruling
+	RunsUsed                         int    // RUNs in the current failure streak; they use no ruling
+	RunsTotal                        int    // every RUN ruling started; never reset
+	RunsLastSpec                     string // last RUN spec, for detecting consecutive repeats
 	WaitUntil                        int64  // unix time a WAIT_UNTIL ruling wakes
 	WaitThen                         string // what to check when wait_until arrives
+	ConflictRounds                   int    // conflict rounds that failed, or that pushed with no head reported mergeable since (proveConflicts); never zeroed by the merge gate or a ruling
+	ConflictUnproven                 int    // the pushed rounds in ConflictRounds: a mergeable head forgives them
+	ConflictTotal                    int    // every conflict round, forgiven or not; only a merge or a person resets it
 	MergedOpenRounds                 int    // merged-and-open questions that got a fresh ruling budget
+	MalformedNoChange                int    // malformed no-change report: 0 = none, 1 = one corrective retry owed, 2 = retry used
+	ReviewNeeds                      string // reviewNeeds as JSON when Verdict is REQUEST_CHANGES and no push can satisfy it, else ""
+	DirectedNoChangeSHA              string // PR head where the worker made no change under a DIRECT ruling (refuseDirect); only a person resets it
+	StuckMark                        string // cancelMark or rerunMark of the last head that got one; unlike CIHandledSHA, a ruling or fix round does not overwrite it
+	MergeWait                        string // mergeWait as JSON while the item waits only for the owner to merge its PR, else ""
+	DoneProbe                        string // pendingProbe as JSON: what tells that the escalated step is done, else ""
+	ExtraRuling                      string // PR head whose quorum approval got a ruling past max_decisions (extraRuling), or extraDirected
+}
+
+// countConflict counts a conflict round that pushed, or that ran and failed.
+func (b *Bead) countConflict(pushed bool) {
+	b.ConflictRounds++
+	b.ConflictTotal++
+	if pushed {
+		b.ConflictUnproven++
+	}
+}
+
+// proveConflicts forgives the pushed conflict rounds: GitHub reported a head
+// mergeable since, so they resolved their conflict. Failed rounds still count.
+func (b *Bead) proveConflicts() {
+	b.ConflictRounds = max(0, b.ConflictRounds-b.ConflictUnproven)
+	b.ConflictUnproven = 0
+}
+
+// resetConflicts gives a fresh conflict-round budget: the PR merged, or a
+// person said go on.
+func (b *Bead) resetConflicts() {
+	b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal = 0, 0, 0
 }
 
 // storePragmas are applied to every store connection. Tests add
@@ -215,11 +295,20 @@ func openStore(path string) (*Store, error) {
 	if _, err := db.Exec(contributeSchema); err != nil {
 		return nil, fmt.Errorf("store: contribute: %w", err)
 	}
+	if _, err := db.Exec(bundleSchema); err != nil {
+		return nil, fmt.Errorf("store: bundles: %w", err)
+	}
+	if _, err := db.Exec(securitySchema); err != nil {
+		return nil, fmt.Errorf("store: security scans: %w", err)
+	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
 	// columns added to tables an earlier build created
-	for _, c := range [][3]string{{"triage", "category", `TEXT NOT NULL DEFAULT ''`}} {
+	for _, c := range [][3]string{
+		{"triage", "category", `TEXT NOT NULL DEFAULT ''`},
+		{"contrib_tasks", "conflict_head", `TEXT NOT NULL DEFAULT ''`},
+	} {
 		var n int
 		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c[0], c[1]).Scan(&n)
 		if n == 0 {
@@ -246,7 +335,7 @@ func migrate(db *sql.DB) error {
 	}
 	var runsDDL string
 	_ = db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'`).Scan(&runsDDL)
-	if strings.Contains(ddl, "merged_open_rounds") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") && strings.Contains(runsDDL, "posted") {
+	if strings.Contains(ddl, "extra_ruling") && strings.Contains(ddl, "done_probe") && strings.Contains(ddl, "merge_wait") && strings.Contains(ddl, "directed_no_change_sha") && strings.Contains(ddl, "stuck_mark") && strings.Contains(ddl, "review_needs") && strings.Contains(ddl, "malformed_no_change") && strings.Contains(ddl, "merged_open_rounds") && strings.Contains(ddl, "conflict_rounds") && strings.Contains(ddl, "conflict_total") && strings.Contains(ddl, "runs_total") && strings.Contains(ddl, "runs_last_spec") && strings.Contains(ddl, "'046-waiting'") && strings.Contains(ddl, "'decider'") && strings.Contains(runsDDL, "posted") {
 		return nil
 	}
 	if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
@@ -293,6 +382,8 @@ func migrate(db *sql.DB) error {
 	for _, q := range []string{
 		`CREATE INDEX IF NOT EXISTS idx_beads_stage ON beads(stage)`,
 		`CREATE INDEX IF NOT EXISTS idx_runs_bead ON runs(bead_id)`,
+		`UPDATE beads SET runs_total = runs_used WHERE runs_total < runs_used`,
+		`UPDATE beads SET conflict_total = conflict_rounds WHERE conflict_total < conflict_rounds`,
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			return err
@@ -322,14 +413,14 @@ func (s *Store) Close() error { return s.db.Close() }
 
 const beadCols = `id, external_ref, title, stage, COALESCE(owner_role,''), COALESCE(lease_expires_at,0), COALESCE(pr_number,0), retries, updated_at,
  repo, issue, head_sha, review_sha, verdict, verdict_body, ci_handled_sha, human_review_id, author_agent, backoff_until, last_error, escalated, posted_review_sha,
- decide_why, decisions, direction, direction_pending, plumb, runs_used, wait_until, wait_then, merged_open_rounds`
+ decide_why, decisions, direction, direction_pending, plumb, runs_used, runs_total, runs_last_spec, wait_until, wait_then, merged_open_rounds, conflict_rounds, conflict_unproven, conflict_total, malformed_no_change, review_needs, directed_no_change_sha, stuck_mark, merge_wait, done_probe, extra_ruling`
 
 func scanBead(r interface{ Scan(...any) error }) (*Bead, error) {
 	b := &Bead{}
 	err := r.Scan(&b.ID, &b.Ref, &b.Title, &b.Stage, &b.OwnerRole, &b.Lease, &b.PR, &b.Retries, &b.Updated,
 		&b.Repo, &b.Issue, &b.HeadSHA, &b.ReviewSHA, &b.Verdict, &b.VerdictBody, &b.CIHandledSHA, &b.HumanReviewID,
 		&b.AuthorAgent, &b.BackoffUntil, &b.LastError, &b.Escalated, &b.PostedReviewSHA,
-		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds)
+		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.RunsTotal, &b.RunsLastSpec, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds, &b.ConflictRounds, &b.ConflictUnproven, &b.ConflictTotal, &b.MalformedNoChange, &b.ReviewNeeds, &b.DirectedNoChangeSHA, &b.StuckMark, &b.MergeWait, &b.DoneProbe, &b.ExtraRuling)
 	return b, err
 }
 
@@ -456,10 +547,10 @@ func (s *Store) Save(b *Bead) error {
 	// stage_since moves only when the stage changes (SET reads the old row)
 	_, err := s.db.Exec(`UPDATE beads SET stage_since = CASE WHEN stage != ? THEN ? ELSE stage_since END, title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
-		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, wait_until=?, wait_then=?, merged_open_rounds=? WHERE id=?`,
+		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, runs_total=?, runs_last_spec=?, wait_until=?, wait_then=?, merged_open_rounds=?, conflict_rounds=?, conflict_unproven=?, conflict_total=?, malformed_no_change=?, review_needs=?, directed_no_change_sha=?, stuck_mark=?, merge_wait=?, done_probe=?, extra_ruling=? WHERE id=?`,
 		b.Stage, b.Updated, b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
-		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ID)
+		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.RunsTotal, b.RunsLastSpec, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal, b.MalformedNoChange, b.ReviewNeeds, b.DirectedNoChangeSHA, b.StuckMark, b.MergeWait, b.DoneProbe, b.ExtraRuling, b.ID)
 	return err
 }
 
@@ -470,10 +561,13 @@ func nullZero(v int64) any {
 	return v
 }
 
-// ClearLeases releases every claim: on start, nothing can be running.
+// ClearLeases releases every claim: on start, nothing can be running. A
+// bundle's companion stays claimed until the governor's first tick sees
+// whether its lead has a PR.
 func (s *Store) ClearLeases() error {
 	_, err := s.db.Exec(`UPDATE beads SET owner_role = NULL, lease_expires_at = NULL,
-		stage = CASE WHEN stage = ? THEN ? ELSE stage END WHERE owner_role IS NOT NULL OR stage = ?`, StClaimed, StActionable, StClaimed)
+		stage = CASE WHEN stage = ? AND id NOT IN (SELECT bead_id FROM bundles WHERE state = 'open' AND bead_id != lead) THEN ? ELSE stage END
+		WHERE owner_role IS NOT NULL OR stage = ?`, StClaimed, StActionable, StClaimed)
 	return err
 }
 
@@ -679,16 +773,36 @@ func (s *Store) Pauses() []string {
 
 // FollowUp returns the issue number already filed for (repo, fp), or 0.
 func (s *Store) FollowUp(repo, fp string) int {
-	var n int
-	_ = s.db.QueryRow(`SELECT issue FROM follow_ups WHERE repo = ? AND fp = ?`, strings.ToLower(repo), fp).Scan(&n)
+	n, _ := s.LookupFollowUp(repo, fp)
 	return n
 }
 
+// LookupFollowUp is FollowUp for a caller that must tell "not filed" from "the
+// store cannot say".
+func (s *Store) LookupFollowUp(repo, fp string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT issue FROM follow_ups WHERE repo = ? AND fp = ?`, strings.ToLower(repo), fp).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return n, err
+}
+
 // SetFollowUp records a filed follow-up issue so retries do not duplicate it.
-func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue int) {
-	_, _ = s.db.Exec(`INSERT INTO follow_ups (repo, fp, issue, source_repo, source_issue, at) VALUES (?, ?, ?, ?, ?, ?)
+func (s *Store) SetFollowUp(repo, fp string, issue int, srcRepo string, srcIssue int) error {
+	_, err := s.db.Exec(`INSERT INTO follow_ups (repo, fp, issue, source_repo, source_issue, at) VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(repo, fp) DO UPDATE SET issue = excluded.issue, source_repo = excluded.source_repo, source_issue = excluded.source_issue, at = excluded.at`,
 		strings.ToLower(repo), fp, issue, srcRepo, srcIssue, time.Now().Unix())
+	return err
+}
+
+// SecurityIssue: hive-lite filed the issue for a finding of a security review
+// or scan. The rows of an advisory hold no number of an issue it filed.
+func (s *Store) SecurityIssue(repo string, issue int) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM follow_ups WHERE repo = ? AND issue = ? AND (fp LIKE 'security-review:%:'||? OR fp LIKE 'security-review:%:'||?)`,
+		strings.ToLower(repo), issue, kindIssue, kindReference).Scan(&n)
+	return n > 0, err
 }
 
 // CommentMark is hive-lite's own marked comment on an item: the living status
@@ -731,11 +845,12 @@ func (s *Store) SetRunPosted(runID, text string) {
 type ItemRun struct {
 	Role, Agent, Status, Posted string
 	Started                     int64
+	Watchdog                    bool // the idle watchdog killed it
 }
 
 // ItemRuns lists an item's runs, oldest first.
 func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
-	rows, err := s.db.Query(`SELECT role, agent_cli, status, posted, started_at FROM runs WHERE bead_id = ? ORDER BY started_at, rowid`, bead)
+	rows, err := s.db.Query(`SELECT role, agent_cli, status, posted, started_at, detail LIKE ? FROM runs WHERE bead_id = ? ORDER BY started_at, rowid`, watchdogMark+"%", bead)
 	if err != nil {
 		return nil, err
 	}
@@ -743,7 +858,7 @@ func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
 	var out []ItemRun
 	for rows.Next() {
 		var r ItemRun
-		if err := rows.Scan(&r.Role, &r.Agent, &r.Status, &r.Posted, &r.Started); err != nil {
+		if err := rows.Scan(&r.Role, &r.Agent, &r.Status, &r.Posted, &r.Started, &r.Watchdog); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

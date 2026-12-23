@@ -19,7 +19,7 @@ import (
 // someone else made actionable. It does two things:
 //
 //   - triage: an open issue with no stage label (or one marked covered by a
-//     PR when no open PR covers it any more) gets a verdict: actionable,
+//     PR when no live PR covers it any more) gets a verdict: actionable,
 //     needs a person's decision, close, or skip. The verdict is kept in
 //     SQLite until the issue changes, so each issue costs one run.
 //   - backlog: an open issue that already carries a stage label (the full
@@ -42,14 +42,22 @@ type Intake struct {
 	mu      sync.Mutex
 	running map[string]bool // job key -> in flight
 	lists   map[string]issueList
-	prs     map[string]prList    // repo -> issues with an open hive-lite PR
-	drained map[string]time.Time // repo -> the list in which its backlog had nothing to judge
+	prs     map[string]prList         // repo -> issues with an open hive-lite PR
+	drained map[string]time.Time      // repo -> the list in which its backlog had nothing to judge
+	covered map[string][]coveredIssue // repo -> its issues marked covered when last listed; forget keeps it
 	rr      int
+	self    string // the login hive-lite writes as, once known
 }
 
 type prList struct {
 	at   time.Time
 	nums map[int]bool
+}
+
+// coveredIssue is an open issue that carries the covered label.
+type coveredIssue struct {
+	num  int
+	held bool // its labels keep both triage and the backlog off it
 }
 
 type issueList struct {
@@ -70,7 +78,7 @@ var trackerTitleRE = regexp.MustCompile(`(?i)\[epic\]|\[owner\]|\bmeta:|\btracke
 
 func newIntake(cfg *Config, store *Store, forge *Forge, roles *Roles) *Intake {
 	return &Intake{cfg: cfg, store: store, forge: forge, roles: roles, running: map[string]bool{}, lists: map[string]issueList{},
-		prs: map[string]prList{}, drained: map[string]time.Time{}}
+		prs: map[string]prList{}, drained: map[string]time.Time{}, covered: map[string][]coveredIssue{}}
 }
 
 func (in *Intake) on() bool { return in.cfg.Intake.Triage || in.cfg.Intake.ScanHours > 0 }
@@ -192,10 +200,53 @@ func (in *Intake) list(ctx context.Context, repo string) ([]Issue, error) {
 	if err != nil {
 		return nil, err
 	}
+	var covered []coveredIssue
+	for i := range is {
+		if hasLabel(is[i].Labels, in.cfg.Intake.Covered) {
+			covered = append(covered, coveredIssue{is[i].Number, !in.untriaged(&is[i]) && !in.backlogOK(&is[i])})
+		}
+	}
 	in.mu.Lock()
 	in.lists[repo] = issueList{time.Now(), is}
+	in.covered[repo] = covered
 	in.mu.Unlock()
 	return is, nil
+}
+
+// coveredCounts splits the open issues marked covered by a PR by what is
+// known of that PR.
+type coveredCounts struct {
+	Total       int `json:"total"`
+	Live        int `json:"live"`        // a live PR, seen within coverRecheck
+	Held        int `json:"held"`        // skipped by triage, or held by a label
+	Unconfirmed int `json:"unconfirmed"` // no live PR confirmed: they wait for triage
+}
+
+// coveredCounts counts over the repos, from the last lists intake fetched and
+// the triage table: no GitHub calls. nil: no such issue.
+func (in *Intake) coveredCounts() *coveredCounts {
+	var c coveredCounts
+	for _, repo := range in.cfg.Forge.Repos {
+		in.mu.Lock()
+		issues := in.covered[repo] // list replaces it whole, never changes it
+		in.mu.Unlock()
+		for _, is := range issues {
+			c.Total++
+			verdict, _, at := in.store.Triage(beadID(repo, is.num))
+			switch {
+			case verdict == "COVERED" && time.Since(at) < coverRecheck:
+				c.Live++
+			case verdict == "SKIP" || is.held:
+				c.Held++
+			default:
+				c.Unconfirmed++
+			}
+		}
+	}
+	if c.Total == 0 {
+		return nil
+	}
+	return &c
 }
 
 // forget drops a repo's cached list after intake changed it.
@@ -214,7 +265,7 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 		in.mu.Lock()
 		busy := in.running[id]
 		in.mu.Unlock()
-		if busy || !in.untriaged(is) {
+		if busy || !in.untriaged(is) || in.securityFinding(ctx, repo, is) {
 			continue
 		}
 		verdict, updated, at := in.store.Triage(id)
@@ -270,6 +321,49 @@ func (in *Intake) untriaged(is *Issue) bool {
 		}
 	}
 	return true
+}
+
+// securityFinding: a security review or scan filed it, and nobody admitted it.
+// A person decides whether it is worked, by labelling it: triage never does.
+// The store knows the ones this host filed. For another host's there is the
+// marker, which anyone can write, so it counts only as the first line of an
+// issue by hive-lite's own account.
+func (in *Intake) securityFinding(ctx context.Context, repo string, is *Issue) bool {
+	if slices.ContainsFunc(in.cfg.admissionLabels(), func(l string) bool { return hasLabel(is.Labels, l) }) {
+		return false
+	}
+	filed, err := in.store.SecurityIssue(repo, is.Number)
+	if err != nil {
+		log.Printf("%s: intake: is it a security finding? It waits: %v", beadID(repo, is.Number), err)
+		return true
+	}
+	if filed || !filedMarkerRE.MatchString(is.Body) {
+		return filed
+	}
+	self, err := in.login(ctx)
+	if err != nil {
+		log.Printf("%s: intake: it has a security finding's marker, and waits until hive-lite can tell its own login: %v", beadID(repo, is.Number), bare(err))
+		return true
+	}
+	return strings.EqualFold(is.User.Login, self)
+}
+
+// login is the login that hive-lite's writes carry, asked for once.
+func (in *Intake) login(ctx context.Context) (string, error) {
+	in.mu.Lock()
+	self := in.self
+	in.mu.Unlock()
+	if self != "" {
+		return self, nil
+	}
+	self, err := in.forge.gh.self(ctx)
+	if err != nil {
+		return "", err
+	}
+	in.mu.Lock()
+	in.self = self
+	in.mu.Unlock()
+	return self, nil
 }
 
 // ---- the backlog ----
@@ -333,7 +427,7 @@ func (in *Intake) backlogOrder() []string {
 func (in *Intake) backlogCandidate(ctx context.Context, repo string, issues []Issue) *Issue {
 	var cands []*Issue
 	for i := range issues {
-		if is := &issues[i]; !in.untriaged(is) && in.backlogOK(is) {
+		if is := &issues[i]; !in.untriaged(is) && in.backlogOK(is) && !in.securityFinding(ctx, repo, is) {
 			cands = append(cands, is)
 		}
 	}
@@ -396,9 +490,11 @@ func (in *Intake) backlogCandidate(ctx context.Context, repo string, issues []Is
 }
 
 // backlogOK: not held, skipped, never-close or escalated by its labels.
-func (in *Intake) backlogOK(is *Issue) bool {
-	c := in.cfg
-	for _, l := range is.Labels {
+func (in *Intake) backlogOK(is *Issue) bool { return in.cfg.mayAdmit(is.Labels) }
+
+// mayAdmit: no label holds the issue, skips it or leaves it to a person.
+func (c *Config) mayAdmit(ls []Label) bool {
+	for _, l := range ls {
 		n := strings.ToLower(l.Name)
 		if l.Name == c.Labels.Hold || l.Name == c.Labels.NeedsHuman || l.Name == c.Labels.Operator ||
 			strings.Contains(n, "needs-human") || strings.Contains(n, "needs-operator") ||

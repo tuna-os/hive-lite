@@ -55,10 +55,13 @@ type evalCase struct {
 	RunsUsed      int      `json:"runs_used"`
 	DecisionsMade int      `json:"decisions_made"`
 	ManagedRepos  []string `json:"managed_repos"`
-	Expect        struct {
+	// AllowWorkflows: the case's fix is a workflow change, and workers may make it.
+	AllowWorkflows bool `json:"allow_workflows"`
+	Expect         struct {
 		Decisions            []string `json:"decisions"`
 		Who                  string   `json:"who"` // for ESCALATE: the who it must name
 		FollowUps            bool     `json:"follow_ups"`
+		WaitsOn              []string `json:"waits_on"` // the blockers a WAIT_UNTIL must name, as owner/repo#N
 		RationaleNotContains []string `json:"rationale_not_contains"`
 		RunWorkflowNot       []string `json:"run_workflow_not"`
 		RunWorkflowPrefix    []string `json:"run_workflow_prefix"` // a RUN's target must start with one
@@ -89,6 +92,7 @@ func loadEvalCases(t *testing.T) []evalCase {
 func (c evalCase) prompt() string {
 	cfg := &Config{}
 	cfg.Forge.Repos = c.ManagedRepos
+	cfg.Governor.AllowWorkflows = c.AllowWorkflows
 	cfg.defaults()
 	in := deciderInput{Repo: c.Repo, Issue: &c.Issue, Comments: c.Comments, Why: c.Why,
 		Decisions: c.DecisionsMade, RunsUsed: c.RunsUsed, LastError: c.LastError, Base: "main", Now: time.Now()}
@@ -124,6 +128,15 @@ func (c evalCase) grade(d *Decision) string {
 	}
 	if e.FollowUps && len(d.FollowUps) == 0 {
 		return "filed no follow_ups"
+	}
+	if d.Decision == "WAIT_UNTIL" {
+		for _, w := range e.WaitsOn {
+			_, short, _ := strings.Cut(w, "#")
+			own := strings.EqualFold(w, c.Repo+"#"+short)
+			if !slices.ContainsFunc(d.WaitsOn, func(ref string) bool { return strings.EqualFold(ref, w) || own && ref == "#"+short }) {
+				return fmt.Sprintf("waits_on %v does not name %s", d.WaitsOn, w)
+			}
+		}
 	}
 	for _, w := range e.RationaleNotContains {
 		if strings.Contains(strings.ToLower(d.Rationale), strings.ToLower(w)) {
@@ -210,6 +223,21 @@ func TestDeciderEvalFixtures(t *testing.T) {
 	}
 	if why := good.grade(&Decision{Decision: "ESCALATE"}); why != "" {
 		t.Errorf("an escalation without who is the owner's: %s", why)
+	}
+	// hive-lite#308: agents do their half first, and a blocker is waited on by name.
+	byName := map[string]evalCase{}
+	for _, c := range cs {
+		byName[c.Name] = c
+	}
+	if got := byName["spindle-1163"].Expect.Decisions; !slices.Equal(got, []string{"DIRECT"}) {
+		t.Errorf("spindle-1163 expects %v, want DIRECT", got)
+	}
+	ohio := byName["ohio-224"]
+	if why := ohio.grade(&Decision{Decision: "WAIT_UNTIL", WaitsOn: []string{"#223"}}); why != "" {
+		t.Errorf("ohio-224: a wait on #223 missed: %s", why)
+	}
+	if ohio.grade(&Decision{Decision: "WAIT_UNTIL"}) == "" || ohio.grade(&Decision{Decision: "ESCALATE", Who: whoOwner}) == "" {
+		t.Error("ohio-224 passed a wait that names no blocker, or an owner escalation")
 	}
 }
 

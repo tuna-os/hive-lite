@@ -383,6 +383,9 @@ func (h *ContributeHub) offerable() []*Bead {
 // lease hands the contributor the longest-waiting ready item.
 func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 	for _, b := range h.offerable() {
+		if covered, err := h.forge.OpenPRCovers(context.Background(), b.Repo, b.Issue); covered || err != nil {
+			continue // someone's open PR works it already, or GitHub could not say
+		}
 		now := time.Now()
 		id := "hl_" + randomHex(8)
 		res, err := h.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at)
@@ -604,7 +607,9 @@ func orDash(s string) string {
 // fix sends a fix round on a contributor's PR back to its author: hive-lite
 // may not push to their fork (a hive sign-off would break DCO). With the
 // author gone for offlineAdopt, hive-lite adopts the PR into a branch of its
-// own. handled false: not a contributor's PR, hive-lite's worker fixes it.
+// own. handled false: not a contributor's PR, hive-lite's worker fixes it; or
+// a "metadata" ask whose author is gone (a new PR would keep the title and
+// lose the description), which is the decider's.
 func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedback) (handled bool) {
 	cid, login, n, adopted, ok := h.store.ContribPR(b.ID)
 	if !ok || adopted || n != pr.Number {
@@ -626,19 +631,23 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		if c != nil && time.Since(time.Unix(c.LastActive, 0)) < offlineAdopt {
 			return true // it may be back soon
 		}
+		if fb.Why == "metadata" {
+			return false
+		}
 		if err := h.adopt(ctx, b, pr, login); err != nil {
 			log.Printf("contribute: adopt %s PR #%d: %v", b.ID, n, err)
 		}
 		return true
 	}
 	fp := wsFixPR{Repo: b.Repo, Number: n, HeadSHA: pr.Head.SHA}
+	conflictHead := "" // counted in ConflictRounds once the author pushes (ConflictPushed)
 	switch fb.Why {
 	case "ci":
 		for _, c := range fb.Checks {
 			fp.FailingChecks = append(fp.FailingChecks, c.Name)
 		}
 		b.CIHandledSHA = pr.Head.SHA
-	case "review":
+	case "review", "metadata":
 		fp.ReviewAsks, fp.ReviewSummary = []string{trunc(fb.Verdict, 4000)}, trunc(fb.Verdict, 4000)
 	case "human":
 		if fb.Human != nil {
@@ -649,23 +658,29 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		fp.ReviewAsks = []string{trunc(fb.Verdict, 4000)}
 		b.DirectionPending = false
 	case "conflict":
+		conflictHead = pr.Head.SHA
 		fp.ConflictDetail = "the PR conflicts with its base: merge the base branch in and resolve"
 		b.LastError = ""
 	}
+	prompt := fmt.Sprintf("Rework your PR %s#%d (head %s) so it can merge: %s. Push to the same branch; do not open a new PR.", b.Repo, n, short(pr.Head.SHA), fb.Why)
+	if fb.Why == "metadata" {
+		prompt = fmt.Sprintf("Edit the title or description of your PR %s#%d on GitHub as its review asks. The code needs no change and a push cannot fix this; do not open a new PR.", b.Repo, n)
+	}
 	now := time.Now()
 	id := "hl_" + randomHex(8)
-	if _, err := h.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at) VALUES (?,1,?,?,'fix-pr',?,?)`,
-		id, cid, b.ID, now.Unix(), now.Unix()); err != nil {
+	if _, err := h.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at, conflict_head) VALUES (?,1,?,?,'fix-pr',?,?,?)`,
+		id, cid, b.ID, now.Unix(), now.Unix(), conflictHead); err != nil {
 		return true
 	}
-	b.Retries++ // each round counts toward max_retries, as a worker's would
 	t := &wsMsg{Type: "task_assign", TaskID: id, TaskGen: 1, Kind: "fix-pr", Repo: b.Repo, Number: n, Title: pr.Title,
 		URL: fmt.Sprintf("https://github.com/%s/pull/%d", b.Repo, n), Forge: "github", Host: "github.com", FixPRs: []wsFixPR{fp},
-		Prompt: fmt.Sprintf("Rework your PR %s#%d (head %s) so it can merge: %s. Push to the same branch; do not open a new PR.", b.Repo, n, short(pr.Head.SHA), fb.Why)}
+		Prompt: prompt}
 	if !s.takeIdle(t) {
-		_, _ = h.store.db.Exec(`UPDATE contrib_tasks SET state = 'declined' WHERE task_id = ?`, id)
-		b.Retries--
+		_, _ = h.store.db.Exec(`UPDATE contrib_tasks SET state = 'declined', conflict_head = '' WHERE task_id = ?`, id)
 		return true // it took other work meanwhile; the next tick tries again
+	}
+	if fb.Why != "conflict" {
+		b.Retries++ // counts toward max_retries, as a worker's would; ConflictPushed and ConflictUnpushed count the conflict rounds
 	}
 	if s.send(*t) != nil {
 		s.setTask(nil)

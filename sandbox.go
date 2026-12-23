@@ -36,6 +36,9 @@ import (
 type Sandbox struct {
 	cfg   *Config
 	proxy *Proxy
+
+	tuneKube func(*kubejob.Launcher) // tests point the launcher at a fake API server
+	idlePoll time.Duration           // how often the idle watchdog looks; 0 is 5s
 }
 
 const sandboxHome = "/home/lite"
@@ -49,13 +52,37 @@ type StepResult struct {
 	Cost   float64
 	Usage  api.StepUsage
 	Idle   bool // killed by the idle watchdog
-	Err    error
+	// Footprint: the memory and CPU the run used (footprint.go); Samples is 0
+	// when none was recorded.
+	Footprint Footprint
+	// NotStarted: the cluster never started the session's container
+	// (waiting_for_node, job_never_started, job_start_stalled), so the run
+	// says nothing about the agent.
+	NotStarted bool
+	Err        error
 }
+
+// watchdogMark starts the error, and so the stored detail, of a run the idle
+// watchdog killed: its status is any backend failure's, backend_error.
+const watchdogMark = "watchdog: "
 
 // retries is crux's RetryOnMismatch: a corrective attempt reruns the whole
 // agent, so the worker passes 0 (its product is the worktree, the JSON is
 // only the PR text) and the reviewer 1 (its product is the verdict).
 func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int) StepResult {
+	return s.run(ctx, runID, repo, a, dir, prompt, schema, retries, false)
+}
+
+// run is Run; readOnly mounts dir read-only in a container, all but .crux,
+// where crux puts the prompt and answer files.
+func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int, readOnly bool) StepResult {
+	if readOnly {
+		// .crux is mounted writable: a link the repository put there would
+		// mount its target
+		if fi, err := os.Lstat(filepath.Join(dir, ".crux")); err == nil && !fi.IsDir() {
+			return StepResult{Err: errors.New("the repository's .crux is not a directory")}
+		}
+	}
 	home := filepath.Join(s.cfg.DataDir, "homes", runID)
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
 		return StepResult{Err: err}
@@ -133,7 +160,7 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	_ = s.own(filepath.Join(dir, ".crux"))
 	defer os.RemoveAll(filepath.Join(dir, ".crux"))
 
-	l := &watchLauncher{s: s, g: g, home: home, cache: cache}
+	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: readOnly}
 	host := agentstep.Host{
 		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
 		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,
@@ -147,8 +174,8 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		OutputSchema: schema, RetryOnMismatch: retries,
 	}
 	step, err := agentstep.Run(ctx, host, req)
-	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load()}
-	res.Usage = step.Usage
+	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load(), NotStarted: l.notStarted != nil}
+	res.Usage, res.Footprint = step.Usage, l.foot
 	// Prefer the backend's own cost figure (claude reports it, cache
 	// included); else estimate from the price table, cache reads at 10%
 	// and cache writes at 125% of the input price.
@@ -162,7 +189,10 @@ func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	case err != nil && step.Status == "":
 		res.Err = err
 	case res.Idle:
-		res.Err = fmt.Errorf("watchdog: no model traffic for %ds", s.cfg.Governor.IdleTimeoutSec)
+		res.Err = fmt.Errorf(watchdogMark+"no model traffic for %ds (in-flight requests: %d)", s.cfg.Governor.IdleTimeoutSec, l.idleKillInFlight.Load())
+	case res.NotStarted:
+		// crux's step has only "command exited -1" for it
+		res.Err = l.notStarted
 	case step.Status == api.StepSucceeded || step.Status == api.StepSchemaMismatch:
 	default:
 		res.Err = fmt.Errorf("%s: %s", step.Status, step.Reason)
@@ -217,21 +247,35 @@ func (s *Sandbox) own(path string) error {
 
 // watchLauncher adapts crux's launch to the configured engine and runs the
 // idle watchdog: polled every 5s, it kills a run whose model traffic (seen
-// by the proxy) has been silent for idle_timeout_sec.
+// by the proxy) has been silent for idle_timeout_sec. On the kube engine the
+// silence counts from the start of the agent's container, not of the Job:
+// until then kubejob's schedule timeout and start grace bound the wait.
 type watchLauncher struct {
-	s        *Sandbox
-	g        *grant
-	home     string
-	cache    string // shared build cache, mounted at the same path
-	idleKill atomic.Bool
+	s                *Sandbox
+	g                *grant
+	home             string
+	cache            string // shared build cache, mounted at the same path
+	readOnly         bool   // the workspace is mounted read-only
+	idleKill         atomic.Bool
+	idleKillInFlight atomic.Int64
+	notStarted       error // why the last launch's container never started
+	foot             Footprint
 }
 
 func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	l.notStarted = nil
+	if l.g != nil && l.s.cfg.Sandbox.Engine == "kube" {
+		l.g.hold()
+	}
 	if idle := time.Duration(l.s.cfg.Governor.IdleTimeoutSec) * time.Second; l.g != nil && idle > 0 {
+		poll := l.s.idlePoll
+		if poll <= 0 {
+			poll = 5 * time.Second
+		}
 		go func() {
-			t := time.NewTicker(5 * time.Second)
+			t := time.NewTicker(poll)
 			defer t.Stop()
 			for {
 				select {
@@ -239,6 +283,7 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 					return
 				case <-t.C:
 					if l.g.idle() > idle {
+						l.idleKillInFlight.Store(l.g.inFlight.Load())
 						l.idleKill.Store(true)
 						cancel()
 						return
@@ -247,12 +292,26 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 			}
 		}()
 	}
+	if l.sampled(spec.Command) {
+		command, done := l.sample(spec.Command)
+		defer done()
+		spec.Command = command
+	}
 	if l.s.cfg.Sandbox.Engine == "podman" {
 		spec.ReadOnly = true
 		spec.MemoryLimit = l.s.cfg.Sandbox.MemoryMB << 20
 		spec.CPUs = l.s.cfg.Sandbox.CPUs
 		if l.home != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: l.home, Target: sandboxHome})
+			// podman puts a tmpfs on a read-only container's /tmp, and what a
+			// build writes there counts against memory_mb: 11 of 12 GB when
+			// claude was OOM-killed (2026-12-21). Keep it on disk, in the
+			// run's HOME, which is deleted with the run.
+			tmp := filepath.Join(l.home, ".tmp")
+			if err := os.MkdirAll(tmp, 0o700); err != nil {
+				return sandbox.Result{}, err
+			}
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: tmp, Target: "/tmp"})
 		}
 		// A worktree's .git names its metadata in the repo's mirror by host
 		// path; without the mirror git fails in the run ("not a git
@@ -267,6 +326,10 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		// concurrent runs needs; a plain Mount gets :Z, private to the
 		// newest container, and would lock the others out mid-build.
 		spec.VenvEntryDir = l.cache
+		if l.readOnly {
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: spec.Workspace, Target: sandbox.DefaultWorkspaceMount, ReadOnly: true})
+			spec = cruxDirOnly(spec)
+		}
 		return sandbox.PodmanLauncher{Binary: "podman"}.Run(ctx, spec)
 	}
 	if l.s.cfg.Sandbox.Engine == "kube" {
@@ -274,9 +337,32 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		if err != nil {
 			return sandbox.Result{}, err
 		}
-		return lr.Run(ctx, spec)
+		if l.s.tuneKube != nil {
+			l.s.tuneKube(lr)
+		}
+		if l.g != nil {
+			lr.Options.OnAgentStarted = l.g.started
+		}
+		if l.readOnly {
+			spec = cruxDirOnly(spec) // kubeLauncher added the read-only checkout
+		}
+		res, err := lr.Run(ctx, spec)
+		if fe := (*sandbox.FailError)(nil); errors.As(err, &fe) {
+			l.notStarted = fe
+		}
+		return res, err
 	}
 	return l.local(ctx, spec)
+}
+
+// cruxDirOnly narrows a launch's writable workspace to its .crux directory;
+// the caller mounts the whole workspace read-only around it. The container
+// runtime sorts mounts by path, so the inner one is mounted last.
+func cruxDirOnly(spec sandbox.LaunchSpec) sandbox.LaunchSpec {
+	spec.Workspace = filepath.Join(spec.Workspace, ".crux")
+	spec.WorkspaceMount = sandbox.DefaultWorkspaceMount + "/.crux"
+	spec.WorkDir = sandbox.DefaultWorkspaceMount
+	return spec
 }
 
 // kubeLauncher is crux's Job launcher for one run. Every path the podman
@@ -295,17 +381,29 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 		WorkspaceClaimMount: c.DataDir,
 		ServiceAccount:      k.ServiceAccount,
 		TTLSeconds:          600,
+		PriorityClassName:   k.PriorityClass,
 		PodLabels:           map[string]string{"app.kubernetes.io/part-of": "hive-lite", "app.kubernetes.io/component": "session"},
 		Resources:           kubejob.Resources{Requests: map[string]string{"cpu": "500m", "memory": "1Gi"}, Limits: map[string]string{}},
 	}
+	// cpus and memory_mb are ceilings a build may reach, not what a session
+	// holds: reserving them let one 12Gi session fill a 16Gi quota.
 	if c.Sandbox.CPUs > 0 {
 		o.Resources.Limits["cpu"] = strconv.FormatFloat(c.Sandbox.CPUs, 'f', -1, 64)
+		if c.Sandbox.CPUs < 0.5 {
+			o.Resources.Requests["cpu"] = o.Resources.Limits["cpu"]
+		}
 	}
 	if c.Sandbox.MemoryMB > 0 {
 		o.Resources.Limits["memory"] = fmt.Sprintf("%dMi", c.Sandbox.MemoryMB)
+		if c.Sandbox.MemoryMB < 1024 {
+			o.Resources.Requests["memory"] = o.Resources.Limits["memory"]
+		}
 	}
 	if k.Node != "" {
 		o.NodeSelector = map[string]string{"kubernetes.io/hostname": k.Node}
+	}
+	for _, key := range k.Tolerate {
+		o.Tolerations = append(o.Tolerations, kubejob.Toleration{Key: key, Operator: "Exists"})
 	}
 	mount := func(path string, ro bool) error {
 		for _, cl := range []struct{ claim, root string }{{k.Claim, c.DataDir}, {k.CacheClaim, c.Sandbox.CacheDir}} {
@@ -326,6 +424,19 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 			return nil, fmt.Errorf("the run's HOME %s is not under data_dir", l.home)
 		}
 		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: sandboxHome, SubPath: rel})
+		// Its own /tmp beside it, as with podman: agents build there, and 34 GB
+		// per session went into the container layer on the node's system disk.
+		if err := os.MkdirAll(filepath.Join(l.home, ".tmp"), 0o700); err != nil {
+			return nil, err
+		}
+		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: "/tmp", SubPath: filepath.Join(rel, ".tmp")})
+	}
+	if l.readOnly {
+		rel, err := filepath.Rel(c.DataDir, spec.Workspace)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return nil, fmt.Errorf("the checkout %s is not under data_dir", spec.Workspace)
+		}
+		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: sandbox.DefaultWorkspaceMount, ReadOnly: true, SubPath: rel})
 	}
 	if gd := gitCommonDir(spec.Workspace); gd != "" {
 		if err := mount(gd, true); err != nil {
@@ -419,6 +530,10 @@ func facts(cfg *Config, dir string) string {
 // can spin for a day: 52 of them held ~27 of 32 cores on 2026-12-19
 // (tuna-os/hive#378). Both spokes reaping is harmless.
 func (s *Sandbox) Reap(ctx context.Context) {
+	if s.cfg.Sandbox.Engine == "kube" {
+		s.reapKube(ctx, &kubejob.Launcher{})
+		return
+	}
 	if s.cfg.Sandbox.Engine != "podman" {
 		return
 	}
@@ -441,6 +556,18 @@ func (s *Sandbox) Reap(ctx context.Context) {
 		if err := exec.CommandContext(ctx, "podman", "rm", "-f", "-t", "5", c.Names[0]).Run(); err == nil {
 			log.Printf("sandbox: removed %s, left running since %s", c.Names[0], time.Unix(c.Created, 0).UTC().Format(time.RFC3339))
 		}
+	}
+}
+
+func (s *Sandbox) reapKube(ctx context.Context, launcher *kubejob.Launcher) {
+	swept, err := launcher.SweepOrphans(ctx, kubejob.SweepOptions{
+		MaxAge: 2*s.cfg.runTimeout() + 10*time.Minute,
+	})
+	if err != nil {
+		log.Printf("sandbox: Kubernetes Job reaper failed: %v", err)
+	}
+	for _, job := range swept {
+		log.Printf("sandbox: removed Kubernetes Job %s, left running for %s (%s)", job.Name, job.Age.Round(time.Second), job.Reason)
 	}
 }
 

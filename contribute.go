@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS contrib_tasks (    -- one row per assignment: rate li
     assigned_at INTEGER NOT NULL,
     progress_at INTEGER NOT NULL,
     state TEXT NOT NULL DEFAULT 'leased',     -- leased | done | failed | declined | expired | revoked
-    pr INTEGER NOT NULL DEFAULT 0
+    pr INTEGER NOT NULL DEFAULT 0,
+    conflict_head TEXT NOT NULL DEFAULT ''    -- a conflict round's head, until the author pushes and the round is counted
 );
 CREATE INDEX IF NOT EXISTS idx_contrib_tasks_bead ON contrib_tasks(bead, state);
 CREATE TABLE IF NOT EXISTS contrib_prs (      -- a contributor's PR adopted into a bead
@@ -237,6 +238,36 @@ func (s *Store) Leased(bead string) bool {
 	var n int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM contrib_tasks WHERE bead = ? AND state = 'leased'`, bead).Scan(&n)
 	return n > 0
+}
+
+// ConflictPushed says, once, that the author moved PR pr on from the head
+// their last task, a conflict round, was for. A declined, failed or expired
+// round that pushed nothing leaves the head as it was and never counts.
+func (s *Store) ConflictPushed(bead string, pr int, head string) bool {
+	if _, _, n, adopted, ok := s.ContribPR(bead); !ok || adopted || n != pr {
+		return false // hive-lite's own branch: its worker counts what it pushes
+	}
+	res, err := s.db.Exec(`UPDATE contrib_tasks SET conflict_head = ''
+		WHERE rowid = (SELECT MAX(rowid) FROM contrib_tasks WHERE bead = ?) AND conflict_head NOT IN ('', ?)`, bead, head)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+// ConflictUnpushed counts the conflict rounds at this head that the author of
+// PR pr ended (failed, declined, done or expired) without a push. An adopted PR
+// has none: hive-lite's worker takes it on, perhaps at the same head.
+func (s *Store) ConflictUnpushed(bead string, pr int, head string) (n int) {
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM contrib_tasks t JOIN contrib_prs p ON p.bead = t.bead
+		WHERE t.bead = ? AND p.pr = ? AND p.adopted = 0 AND t.conflict_head = ? AND t.state <> 'leased'`, bead, pr, head).Scan(&n)
+	return n
+}
+
+// ForgetConflicts drops a bead's unpushed conflict rounds: a person re-opened it.
+func (s *Store) ForgetConflicts(bead string) {
+	_, _ = s.db.Exec(`UPDATE contrib_tasks SET conflict_head = '' WHERE bead = ?`, bead)
 }
 
 func (s *Store) ContribPR(bead string) (contributor, login string, pr int, adopted bool, ok bool) {

@@ -159,15 +159,17 @@ func (e *Env) remotePS(ctx context.Context, c *api.Client, args []string) int {
 	rows := make([]processRow, 0, len(procs))
 	for _, p := range procs {
 		rows = append(rows, processRow{
-			Name:         p.Name,
-			ID:           p.ID,
-			State:        p.State,
-			Backend:      p.Backend,
-			Model:        p.Model,
-			Paused:       p.Paused,
-			StartedAt:    p.StartedAt,
-			LastKick:     p.LastKick,
-			RestartCount: p.RestartCount,
+			Name:                  p.Name,
+			ID:                    p.ID,
+			State:                 p.State,
+			Backend:               p.Backend,
+			Model:                 p.Model,
+			Paused:                p.Paused,
+			StartedAt:             p.StartedAt,
+			LastKick:              p.LastKick,
+			RestartCount:          p.RestartCount,
+			SessionPeakRSSMB:      p.SessionPeakRSSMB,
+			SessionPeakCPUPercent: p.SessionPeakCPUPercent,
 		})
 	}
 	if *asJSON {

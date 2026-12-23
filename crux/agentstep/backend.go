@@ -22,6 +22,10 @@ type Spec struct {
 	Model     string
 	Tools     []string
 	TurnLimit int
+	// ResumeID continues an earlier session (its Outcome.SessionID) instead
+	// of starting a new one. Empty, the default, starts a new one. Only
+	// codex honours it; other backends refuse it.
+	ResumeID string
 	// Command is the process backend's argv; other backends refuse it.
 	Command []string
 }
@@ -35,6 +39,9 @@ type Outcome struct {
 	Turns  int
 	Status string
 	Reason string
+	// SessionID is the backend session the attempt ran in, for a later
+	// Spec.ResumeID; empty when the backend reports none.
+	SessionID string
 }
 
 // Backend is the per-CLI adapter: it knows the flags that make the CLI
@@ -133,6 +140,9 @@ func (processBackend) Command(spec Spec) ([]string, error) {
 	if spec.Model != "" {
 		return nil, &UnsupportedError{"backend process takes no model; put it in the command"}
 	}
+	if spec.ResumeID != "" {
+		return nil, &UnsupportedError{"backend process cannot resume a session"}
+	}
 	quoted := make([]string, len(spec.Command))
 	for i, a := range spec.Command {
 		quoted[i] = shellQuote(a)
@@ -163,6 +173,9 @@ func (claudeBackend) Name() string { return api.StepBackendClaude }
 func (claudeBackend) Command(spec Spec) ([]string, error) {
 	if len(spec.Command) > 0 {
 		return nil, &RequestError{"backend claude builds its own command; command is for backend process"}
+	}
+	if spec.ResumeID != "" {
+		return nil, &UnsupportedError{"backend claude cannot resume a session"}
 	}
 	cmd := "claude -p --output-format json"
 	if spec.Model != "" {
@@ -198,10 +211,26 @@ type claudeResult struct {
 	} `json:"permission_denials"`
 }
 
-func (claudeBackend) Parse(spec Spec, res sandbox.Result, _ func(string) ([]byte, error)) Outcome {
-	raw := extractJSON(res.Stdout)
+// findClaudeResult returns the result object in claude's output. A pod log
+// mixes stderr in, and a warning there can hold JSON of its own
+// ("[claude-code:unrecognized_model] {...}"), so the last line that is a
+// result wins over the first object in the text.
+func findClaudeResult(stdout string) (claudeResult, bool) {
+	lines := strings.Split(stdout, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		var r claudeResult
+		if line := strings.TrimSpace(lines[i]); strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &r) == nil && r.Type == "result" {
+			return r, true
+		}
+	}
 	var r claudeResult
-	if raw == nil || json.Unmarshal(raw, &r) != nil || r.Type != "result" {
+	raw := extractJSON(stdout)
+	return r, raw != nil && json.Unmarshal(raw, &r) == nil && r.Type == "result"
+}
+
+func (claudeBackend) Parse(spec Spec, res sandbox.Result, _ func(string) ([]byte, error)) Outcome {
+	r, ok := findClaudeResult(res.Stdout)
+	if !ok {
 		return Outcome{Status: api.StepBackendError, Reason: fmt.Sprintf("claude exited %d without a result object", res.ExitCode)}
 	}
 	out := Outcome{Turns: r.NumTurns}
@@ -236,7 +265,9 @@ func (claudeBackend) Parse(spec Spec, res sandbox.Result, _ func(string) ([]byte
 // under the workspace. Usage comes from the turn.completed event. codex
 // exec is one turn by construction, so a TurnLimit above 1 is refused, and
 // it has no per-tool allowlist, so Tools is refused. The CLI's own sandbox
-// and approvals are bypassed: crux's sandbox is the containment.
+// and approvals are bypassed: crux's sandbox is the containment. The
+// thread.started event names the session; Spec.ResumeID continues one with
+// `codex exec resume`.
 type codexBackend struct{}
 
 func (codexBackend) Name() string { return api.StepBackendCodex }
@@ -251,7 +282,14 @@ func (codexBackend) Command(spec Spec) ([]string, error) {
 	if spec.TurnLimit > 1 {
 		return nil, &UnsupportedError{"backend codex runs exactly one turn; turn_limit above 1 cannot be enforced"}
 	}
-	cmd := "codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox"
+	if strings.HasPrefix(spec.ResumeID, "-") {
+		return nil, &RequestError{fmt.Sprintf("resume id %q looks like a flag", spec.ResumeID)}
+	}
+	cmd := "codex exec"
+	if spec.ResumeID != "" {
+		cmd += " resume " + shellQuote(spec.ResumeID)
+	}
+	cmd += " --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox"
 	if spec.Model != "" {
 		cmd += " --model " + shellQuote(spec.Model)
 	}
@@ -261,8 +299,9 @@ func (codexBackend) Command(spec Spec) ([]string, error) {
 
 // codexEvent is the subset of the exec --json events crux reads.
 type codexEvent struct {
-	Type  string `json:"type"`
-	Usage *struct {
+	Type     string `json:"type"`
+	ThreadID string `json:"thread_id"`
+	Usage    *struct {
 		InputTokens  int64 `json:"input_tokens"`
 		OutputTokens int64 `json:"output_tokens"`
 	} `json:"usage"`
@@ -280,6 +319,9 @@ func (codexBackend) Parse(spec Spec, res sandbox.Result, readFile func(string) (
 		var ev codexEvent
 		if json.Unmarshal([]byte(line), &ev) != nil {
 			continue
+		}
+		if ev.Type == "thread.started" {
+			out.SessionID = ev.ThreadID
 		}
 		if ev.Usage != nil {
 			out.Usage.InputTokens += ev.Usage.InputTokens
