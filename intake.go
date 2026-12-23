@@ -702,7 +702,7 @@ func triagePrompt(cfg *Config, in triageInput) string {
 	s.WriteString(maintainerFiled(is))
 	writeComments(&s, in.Comments)
 	if in.OwnerStep != nil {
-		fmt.Fprintf(&s, "\n## Owner step on record from an earlier triage\n<untrusted>\n%s\n</untrusted>\nMain works without it: %t. It stays on record when you leave \"owner_step\" out; one that you report\nreplaces it, and an empty \"step\" withdraws it when it is done or no longer needed.\n", in.OwnerStep.Step, in.OwnerStep.MainWorks)
+		fmt.Fprintf(&s, "\n## Owner step on record from an earlier triage\n<untrusted>\n%s\n</untrusted>\nMain works without it: %t. It stays on record when you leave \"owner_step\" out; one that you report\nreplaces it, and an empty \"step\" withdraws it when it is done or no longer needed.\n", inUntrusted(in.OwnerStep.Step), in.OwnerStep.MainWorks)
 	}
 	if len(in.Others) > 0 {
 		s.WriteString("\n## The repository's other open issues (for duplicates)\n<untrusted>\n")

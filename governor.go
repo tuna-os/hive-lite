@@ -455,7 +455,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
-			b.OwnerSteps = ""
+			g.endPRSteps(b)
 		}
 		_ = g.store.Save(b)
 	}
@@ -468,7 +468,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	if pr != nil { // whoever opened it, and whenever triage judged the issue
 		if err := g.store.syncTriageSteps(b); err != nil {
 			log.Printf("%s: owner steps from triage: %v", b.ID, err)
-			return candidate{}, false // it must not merge past a step we could not read
+			return candidate{}, false // holdForOwner reads it again before a merge
+		}
+		if b.openSteps(declaredStep.unasked) != "" && g.cfg.mode() != "advisory" && !g.leaveQueue(ctx, b, pr.Number) {
+			return candidate{}, false // GitHub would merge it from the queue, whatever our merge gate says
 		}
 	}
 	// Before all else, so that a parked PR and one whose RUN is the E2E run get
@@ -695,8 +698,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		// to do, so start again. The grace keeps an issue list read just
 		// before our own close from restarting it.
 		log.Printf("%s: reopened: starting again", b.ID)
-		totalRuns := b.RunsTotal
+		totalRuns, steps := b.RunsTotal, b.carried()
 		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns}
+		b.setOwnerSteps(steps)
 	}
 	if b.Stage == StMerged && b.OwnerSteps != "" {
 		return candidate{}, false // fileOwnerSteps files them first
@@ -754,7 +758,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		if b.Stage != StActionable && b.Stage != StClaimed {
 			b.Stage = StActionable // PR gone (closed/deleted branch): start over
-			b.PR, b.HeadSHA, b.OwnerSteps = 0, "", ""
+			b.PR, b.HeadSHA = 0, ""
+			g.endPRSteps(b)
 		}
 		malformedReport := b.MalformedNoChange == 1 // its one corrective retry is owed
 		// "No change" normally needs a ruling, but a PR-description-shaped
@@ -1093,9 +1098,11 @@ func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead) bool {
 	return true
 }
 
+const queuedPrefix = "in merge queue @"
+
 // queuedMark records "enqueued at this head, at this time" in last_error.
 func queuedMark(sha string) string {
-	return fmt.Sprintf("in merge queue @%s since %d", sha, time.Now().Unix())
+	return fmt.Sprintf(queuedPrefix+"%s since %d", sha, time.Now().Unix())
 }
 
 // inMergeQueue asks GitHub whether the PR is in the merge queue, whoever put it
@@ -1127,7 +1134,7 @@ func (g *Governor) inMergeQueue(ctx context.Context, b *Bead, pr *PRState) bool 
 func queued(b *Bead, sha string) bool {
 	var at string
 	var ts int64
-	if n, _ := fmt.Sscanf(b.LastError, "in merge queue @%s since %d", &at, &ts); n != 2 || at != sha {
+	if n, _ := fmt.Sscanf(b.LastError, queuedPrefix+"%s since %d", &at, &ts); n != 2 || at != sha {
 		return false
 	}
 	return time.Since(time.Unix(ts, 0)) < 45*time.Minute
@@ -2706,12 +2713,12 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					continue
 				}
 			}
-			if queued(b, p.Head.SHA) {
-				continue // in the merge queue at this head: GitHub merges it
-			}
-			if g.holdForOwner(ctx, b) {
+			if g.holdForOwner(ctx, b) { // before the next line: it also takes the PR out of the queue
 				_ = g.store.Save(b)
 				continue
+			}
+			if queued(b, p.Head.SHA) {
+				continue // in the merge queue at this head: GitHub merges it
 			}
 			if g.store.Paused("merge") {
 				continue // a person paused merges: approved PRs wait here

@@ -1065,6 +1065,30 @@ func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method stri
 	return errQueued
 }
 
+// Dequeue takes the PR out of the repo's merge queue.
+func (f *Forge) Dequeue(ctx context.Context, repo string, pr int) error {
+	p, err := f.GetPR(ctx, repo, pr)
+	if err != nil {
+		return err
+	}
+	if p.NodeID == "" {
+		return errors.New("merge queue: PR has no node id")
+	}
+	var out struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	q := `mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { position } } }`
+	if err := f.write(ctx, "", "POST", "/graphql", repo, map[string]any{"query": q, "variables": map[string]string{"id": p.NodeID}}, &out); err != nil {
+		return fmt.Errorf("merge queue: %w", err)
+	}
+	if len(out.Errors) > 0 {
+		return fmt.Errorf("merge queue: %s", out.Errors[0].Message)
+	}
+	return nil
+}
+
 func hasHold(cfg *Config, ls []Label) bool { return hasLabel(ls, cfg.Labels.Hold) }
 
 func since(t int64) string {

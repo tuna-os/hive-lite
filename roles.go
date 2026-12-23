@@ -1302,7 +1302,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		}
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
-	b.OwnerSteps = "" // an earlier PR's
+	b.setOwnerSteps(b.carried()) // the others are an earlier PR's
 	b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
 	for _, n := range others {
@@ -1413,6 +1413,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		}
 		if r.store != nil {
 			found := &Bead{ID: b.ID} // the PR's own record starts when it opens
+			found.setOwnerSteps(b.carried())
 			if err := r.store.syncTriageSteps(found); err != nil {
 				return "", err
 			}
@@ -1843,7 +1844,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	section("issue")
 	writeCommentsN(&s, in.Comments, lim.comments, lim.comment)
 	section("comments")
-	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", trunc(in.Why, lim.why))
+	fmt.Fprintf(&s, "\n## Why it is stuck\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(trunc(in.Why, lim.why)))
 	fmt.Fprintf(&s, "\nCurrent time (UTC): %s.\nLatest accepted until (UTC): %s.\nAttempts so far: %d worker/fix runs since the last ruling; rulings made already: %d of %d.\n",
 		in.Now.UTC().Format(time.RFC3339), in.Now.Add(maxWait+waitGrace).UTC().Format(time.RFC3339), in.Retries, in.Decisions, cfg.Governor.MaxDecisions)
 	fmt.Fprintf(&s, "%s", runsNote(in.RunsUsed, in.RunsTotal))

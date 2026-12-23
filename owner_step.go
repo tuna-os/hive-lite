@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 )
 
@@ -52,7 +53,7 @@ type declaredStep struct {
 	ownerStep
 	By    string `json:"by"`              // byTriage, byWorker or byReviewer
 	Voice string `json:"voice,omitempty"` // which of a role's reporters on one head; triage's is the issue's bead
-	Head  string `json:"head"`            // the PR head it was reported for; triage has none
+	Head  string `json:"head"`            // the PR head it was reported for; triage has none, nor has a carried one
 	State string `json:"state,omitempty"`
 }
 
@@ -82,8 +83,46 @@ func (b *Bead) setOwnerSteps(ds []declaredStep) {
 	}
 }
 
+// isCarried: it comes from the shared PR of a bundle that was split.
+func (d declaredStep) isCarried() bool { return d.By != byTriage && d.Head == "" }
+
+// carried are the steps on record that outlive b's PR: those that were carried
+// over to b from a bundle. The PR's own end with it, and triage's come back
+// from the triage row (syncTriageSteps).
+func (b *Bead) carried() []declaredStep {
+	return slices.DeleteFunc(b.ownerSteps(), func(d declaredStep) bool { return !d.isCarried() })
+}
+
+// carryOver are the steps that each issue of b's bundle takes along when the
+// bundle ends without a merge. Nobody knows which issue a step of the shared PR
+// is about, so every PR that follows declares it until its own agents withdraw
+// it. The owner is asked anew, with that PR ready, unless he settled the step.
+func (b *Bead) carryOver() []declaredStep {
+	ds := slices.DeleteFunc(b.ownerSteps(), func(d declaredStep) bool { return d.By == byTriage })
+	for i := range ds {
+		ds[i].Head = ""
+		if ds[i].State != stepSettled {
+			ds[i].State = ""
+		}
+	}
+	return ds
+}
+
+// endPRSteps takes the steps of b's PR, which is gone without a merge, off the
+// record. For a bundle, releaseBundle hands them to its issues.
+func (g *Governor) endPRSteps(b *Bead) {
+	if g.store.bundleState(b.ID) == "open" {
+		b.setOwnerSteps(b.carryOver())
+	} else {
+		b.setOwnerSteps(b.carried())
+	}
+}
+
+// cleanStep is a reported step as hive-lite stores and shows it: its text can
+// neither open an HTML comment (hive-lite's markers) nor close the <untrusted>
+// block of a prompt, also when it comes back in a comment or an issue.
 func cleanStep(step string) string {
-	return trunc(strings.TrimSpace(strings.ReplaceAll(step, "<!--", "")), 1500)
+	return trunc(strings.TrimSpace(inUntrusted(strings.ReplaceAll(step, "<!--", "<\u200b!--"))), 1500)
 }
 
 // declareStep records what by reported for head. No report (nil) changes
@@ -164,9 +203,16 @@ func (b *Bead) stepsNote() string {
 		} else if !d.holds() {
 			state = "the owner has answered: do not report it again"
 		}
-		fmt.Fprintf(&s, "- from the %s (%s): %s\n", d.By, state, d.Step)
+		from := d.By
+		if d.isCarried() {
+			from += " of an earlier PR that also covered other issues"
+		}
+		fmt.Fprintf(&s, "- from the %s (%s): %s\n", from, state, inUntrusted(d.Step))
 	}
 	s.WriteString("</untrusted>\nThey stay on record when you leave \"owner_step\" out. One that you report replaces your\nown last report and what your role reported for earlier heads, so name every step still needed; an empty\n\"step\" withdraws them when the change no longer needs one. One from triage is not yours to withdraw: when the\nchange does not need it, say so in the summary.\n")
+	if slices.ContainsFunc(ds, declaredStep.isCarried) {
+		s.WriteString("One from an earlier PR may be about another issue: when it is from your role and this change does not need it,\nwithdraw it with an empty \"step\".\n")
+	}
 	return s.String()
 }
 
@@ -174,11 +220,22 @@ func (b *Bead) stepsNote() string {
 const ownerStepWhy = "a step of yours comes first"
 
 // holdForOwner asks the owner for the steps the default branch does not work
-// without, and reports whether the approved, green PR must wait for them.
+// without, and reports whether the approved, green PR must wait for them. The
+// PR leaves the merge queue first: until it has, the bead stays merge-ready and
+// the merge gate tries again.
 func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
+	if err := g.store.syncTriageSteps(b); err != nil { // triage runs beside the tick
+		log.Printf("%s: owner steps from triage: %v", b.ID, err)
+		b.Stage = StMergeReady
+		return true
+	}
 	step := b.openSteps(declaredStep.holds)
 	if step == "" {
 		return false
+	}
+	if !g.leaveQueue(ctx, b, b.PR) {
+		b.Stage = StMergeReady
+		return true
 	}
 	b.moveSteps("", stepAsked)
 	if !b.Escalated {
@@ -187,6 +244,29 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("%s: PR #%d is approved and ready to merge, but the default branch does not work until this is done:\n\n%s\n\nhive-lite merges it after your answer.",
 		ownerStepWhy, b.PR, step), "", false)
 	return true
+}
+
+// unasked: it holds the PR and the owner has yet to be asked.
+func (d declaredStep) unasked() bool { return d.holds() && d.State == "" }
+
+// leaveQueue takes PR pr out of GitHub's merge queue, whoever put it there, and
+// reports whether it is open and outside the queue now. When GitHub does not
+// say so, the caller must not go on as if it were.
+func (g *Governor) leaveQueue(ctx context.Context, b *Bead, pr int) bool {
+	in, open, _, err := g.forge.QueueState(ctx, b.Repo, pr)
+	if err == nil && in {
+		if err = g.forge.Dequeue(ctx, b.Repo, pr); err == nil {
+			log.Printf("%s: PR #%d taken out of the merge queue: it needs a step of the owner first", b.ID, pr)
+		}
+	}
+	if err != nil {
+		log.Printf("%s: taking PR #%d out of the merge queue: %v", b.ID, pr, err)
+		return false
+	}
+	if open && strings.HasPrefix(b.LastError, queuedPrefix) {
+		b.LastError = ""
+	}
+	return open
 }
 
 // answersStep reports whether login's comment is the owner's word on his step.
@@ -210,7 +290,7 @@ func (b *Bead) answeredStepNote() string {
 	if step == "" {
 		return ""
 	}
-	return "the PR is approved and waited only for this owner step: " + trunc(step, 800) +
+	return "the PR is approved and waited only for this owner step: " + inUntrusted(trunc(step, 800)) +
 		"\nMERGE if the answer says that it is done or to merge without it, DIRECT if it asks for a change, else ESCALATE to the owner again; "
 }
 

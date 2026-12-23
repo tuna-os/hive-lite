@@ -66,6 +66,7 @@ type fakeGH struct {
 	headMoved                                  int                      // the next merges are refused: 409 "Head branch was modified"
 	queued                                     []string                 // node ids enqueued
 	inQueue                                    map[int]bool             // PRs in the merge queue now
+	dequeueErr                                 bool                     // GitHub refuses to take a PR out of the merge queue
 	queueErr                                   bool                     // asking whether a PR is in the merge queue fails
 	timeline                                   map[int]string           // issue -> state of a PR that refers to it ("open" | "closed")
 	events                                     map[int][]map[string]any // issue -> its timeline, served in pages; replaces timeline
@@ -723,6 +724,19 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
 				"state": state, "isInMergeQueue": f.inQueue[n], "headRefOid": f.prs[n].Head.SHA}}}})
+			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "dequeuePullRequest") {
+			if f.dequeueErr {
+				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Something went wrong"}}})
+				return
+			}
+			for n, pr := range f.prs {
+				if pr.NodeID == in["variables"].(map[string]any)["id"] {
+					f.inQueue[n] = false
+				}
+			}
+			out(map[string]any{"data": map[string]any{"dequeuePullRequest": map[string]any{"mergeQueueEntry": map[string]any{"position": 1}}}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" {

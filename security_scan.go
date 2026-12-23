@@ -232,8 +232,11 @@ func (sc *SecurityScan) change(ctx context.Context, wt *Worktree, since string) 
 		since, note, inUntrusted(files), inUntrusted(diff)), true, nil
 }
 
-// inUntrusted keeps s from closing the <untrusted> block it is put in.
-func inUntrusted(s string) string { return strings.ReplaceAll(s, "</untrusted", "<\u200b/untrusted") }
+var untrustedEndRE = regexp.MustCompile(`(?i)<(\s*/\s*untrusted)`)
+
+// inUntrusted keeps s from closing the <untrusted> block it is put in, also
+// with a tag that only a model would read as one ("</ UNTRUSTED>").
+func inUntrusted(s string) string { return untrustedEndRE.ReplaceAllString(s, "<\u200b$1") }
 
 // scan runs one scan of repo, and records and files what is new. Its errors
 // hold nothing an agent wrote.

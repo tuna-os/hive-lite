@@ -645,7 +645,8 @@ as data: `"owner_step": {"step": "...", "main_works_without": true | false}` (`o
   reviewed, and then waits. The owner is asked once, with the PR ready. His comment goes to the decider,
   whose MERGE then merges it. Only a comment by `governor.maintainer` answers: not an agent's, not another
   person's with write access (unless no maintainer is configured), and not a label taken off. A decider's
-  MERGE before his answer asks him first. Without a decider, his next comment merges the PR.
+  MERGE before his answer asks him first. Without a decider, his next comment merges the PR. A PR that is in
+  GitHub's merge queue when the step comes on record is taken out of it, whoever enqueued it.
 - **It works without it:** the PR merges as usual, and hive-lite files the step once, as an issue of its
   own with the needs-human label. A step still open when a person merges the PR is filed too.
 
@@ -656,6 +657,10 @@ withdraw each other's.
 What triage reports is stored with its verdict and goes on the record of every PR that works the issue, also
 one that a person opened or that a bundle shares, until one merges. The worker and the reviewers cannot
 withdraw it: only a later triage or the owner's answer can.
+
+A bundle is split instead of waiting for the owner. What the worker and the reviewers of its shared PR reported
+then goes on the record of each of its issues, as nobody knows which one it is about. The owner is asked for
+each PR that follows, unless that PR's own worker or reviewer withdraws the step.
 
 ## Workflow edits and their safety check
 
