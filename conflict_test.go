@@ -1,0 +1,762 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hivecommons/hive/crux/api"
+)
+
+func TestConflictRoundAfterWorkerTimeout(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	b := &Bead{ID: beadID("o/r", 1), Repo: "o/r"}
+	r.a.store.Ensure("o/r", 1, "t", "u")
+	run := &Run{ID: "run1", Bead: b.ID, Role: "worker", Agent: "fake", Status: api.StepTimeout}
+	if err := errors.Join(r.a.store.StartRun(run), r.a.store.FinishRun(run)); err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.a.roles.workerPrompt(context.Background(), b, &Issue{Number: 1, Title: "t"}, &PRState{PR: PR{Number: 2}}, &Feedback{Why: "conflict", Conflicts: []string{"a.go"}}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p, "previous attempt hit the run timeout") || strings.Contains(p, "smaller slice") {
+		t.Fatalf("conflict round after a timeout:\n%s", p)
+	}
+}
+
+func TestDeciderMergingGuardedPRResetsConflictRounds(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatal("worker did not open a PR")
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	b := r.bead(t, 7)
+	b.ConflictRounds = 2
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < r.a.cfg.quorumN(); i++ {
+		if err := r.a.store.AddApproval(b.ID, pr.Head.SHA, fmt.Sprintf("reviewer-%d", i), fmt.Sprintf("family-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "Approved.", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if !pr.Merged || b.Stage != StMerged {
+		t.Fatalf("guarded PR was not merged: %+v", b)
+	}
+	if b.ConflictRounds != 0 {
+		t.Fatalf("conflict rounds after merge = %d, want 0", b.ConflictRounds)
+	}
+}
+
+func TestConflictRoundMergesBaseIn(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	ps := parents(t, r.remote, pr.Head.Ref)
+	if len(ps) != 2 || ps[0] != oldHead || ps[1] != mainTip {
+		t.Fatalf("want a merge commit of %s and %s, got parents %v", oldHead, mainTip, ps)
+	}
+	readme := sh(t, r.remote, "git", "show", pr.Head.Ref+":README.md")
+	if strings.Contains(readme, "<<<<<<<") || !strings.Contains(readme, "a line someone else landed") {
+		t.Fatalf("README after the conflict round:\n%s", readme)
+	}
+	if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+		t.Fatalf("escalated: %+v", b)
+	}
+	for _, w := range r.fk.writes {
+		if strings.Contains(w, "--force") {
+			t.Fatal("force push")
+		}
+	}
+	r.fk.conflict = false
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("stage %s, last error %q", b.Stage, b.LastError)
+	}
+}
+
+func TestConflictInOneTableRowMergesByWord(t *testing.T) {
+	const row = "| P-1 | Tiling works | pass | cargo:one | The first proof covers tiling. The last proof covers closing. | none |\n"
+	const head = "# Ledger\n\n| ID | What | Status | Tests | Notes | Owner |\n|---|---|---|---|---|---|\n"
+	edit := func(old, new string) string { return head + strings.Replace(row, old, new, 1) }
+	for _, c := range []struct{ name, ours, theirs, want string }{
+		{"different sentences", edit("covers tiling.", "covers tiling. Ours adds this."), edit("cargo:one", "cargo:one, cargo:two"),
+			head + strings.Replace(strings.Replace(row, "covers tiling.", "covers tiling. Ours adds this.", 1), "cargo:one", "cargo:one, cargo:two", 1)},
+		{"the same words", edit("| pass |", "| partial |"), edit("| pass |", "| fail |"), ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			ctx := context.Background()
+			dir := filepath.Join(t.TempDir(), "c")
+			sh(t, "", "git", "clone", "-q", r.remote, dir)
+			commit := func(branch, text string) {
+				if err := os.WriteFile(filepath.Join(dir, "LEDGER.md"), []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				sh(t, dir, "git", "add", "-A")
+				sh(t, dir, "git", "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", branch)
+				sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/"+branch)
+			}
+			sh(t, dir, "git", "checkout", "-q", "main")
+			commit("main", head+row)
+			sh(t, dir, "git", "checkout", "-q", "-b", "pr")
+			commit("pr", c.ours)
+			sh(t, dir, "git", "checkout", "-q", "main")
+			commit("main", c.theirs)
+			wt, err := r.a.roles.git.Checkout(ctx, "o/r", "pr", "words")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer wt.Remove()
+			conflicts, err := wt.MergeIn(ctx, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, _ := os.ReadFile(filepath.Join(wt.Dir, "LEDGER.md"))
+			if c.want == "" {
+				if len(conflicts) != 1 || !strings.Contains(string(got), "<<<<<<<") {
+					t.Fatalf("a real conflict must stay: %v\n%s", conflicts, got)
+				}
+				return
+			}
+			if len(conflicts) != 0 || string(got) != c.want {
+				t.Fatalf("conflicts %v\n got %q\nwant %q", conflicts, got, c.want)
+			}
+		})
+	}
+}
+
+func TestCleanConflictRoundNeedsNoAgent(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "OTHER.md", "unrelated")
+	r.fk.conflict = true
+	count := func() int {
+		rs, _ := r.a.store.Runs(1000)
+		return len(rs)
+	}
+	before := count()
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("parents %v", ps)
+	}
+	if after := count(); after != before {
+		t.Fatalf("a clean merge ran an agent: %d -> %d runs", before, after)
+	}
+}
+
+func TestConflictRoundAcceptsOursWhenTreeMatchesBranch(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	ctx := context.Background()
+
+	branchDir := filepath.Join(t.TempDir(), "branch")
+	sh(t, filepath.Dir(branchDir), "git", "clone", "-q", r.remote, branchDir)
+	if err := os.WriteFile(filepath.Join(branchDir, "README.md"), []byte("branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, branchDir, "git", "add", "README.md")
+	sh(t, branchDir, "git", "-c", "user.name=b", "-c", "user.email=b@b", "commit", "-qm", "branch change")
+	sh(t, branchDir, "git", "push", "-q", "origin", "HEAD:refs/heads/feature")
+
+	baseDir := filepath.Join(t.TempDir(), "base")
+	sh(t, filepath.Dir(baseDir), "git", "clone", "-q", r.remote, baseDir)
+	if err := os.WriteFile(filepath.Join(baseDir, "README.md"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, baseDir, "git", "add", "README.md")
+	sh(t, baseDir, "git", "-c", "user.name=b", "-c", "user.email=b@b", "commit", "-qm", "base change")
+	sh(t, baseDir, "git", "push", "-q", "origin", "main")
+	mainTip := strings.TrimSpace(sh(t, baseDir, "git", "rev-parse", "HEAD"))
+
+	aborted, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "aborted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aborted.Remove()
+	if _, err := aborted.MergeIn(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.roles.git.run(ctx, aborted.Dir, "merge", "--abort"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aborted.Accept(ctx, nil); err == nil {
+		t.Fatal("Accept after aborting the merge succeeded")
+	}
+	if got := aborted.Head(ctx); got != aborted.Base {
+		t.Fatalf("HEAD moved after aborted merge: %q, want %q", got, aborted.Base)
+	}
+
+	plain, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.Remove()
+	if _, err := plain.Accept(ctx, nil); !errors.Is(err, errNoChange) {
+		t.Fatalf("outside merge, empty change error = %v, want %v", err, errNoChange)
+	}
+
+	wt, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wt.Remove()
+	conflicts, err := wt.MergeIn(ctx, "main")
+	if err != nil || len(conflicts) != 1 || conflicts[0] != "README.md" {
+		t.Fatalf("MergeIn = %v, %v; want README.md conflict", conflicts, err)
+	}
+
+	marked, err := r.a.roles.git.Checkout(ctx, "o/r", "feature", "markers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer marked.Remove()
+	if _, err := marked.MergeIn(ctx, "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := marked.Accept(ctx, nil); err == nil || !strings.Contains(err.Error(), "conflict markers left in: README.md") {
+		t.Fatalf("Accept with unresolved markers = %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wt.Dir, "README.md"), []byte("branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.a.roles.git.run(ctx, wt.Dir, "add", "README.md"); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := r.a.roles.git.run(ctx, wt.Dir, "write-tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTree := strings.TrimSpace(sh(t, wt.Dir, "git", "rev-parse", wt.Base+"^{tree}"))
+	if strings.TrimSpace(tree) != baseTree {
+		t.Fatalf("resolved tree %s differs from branch tree %s", strings.TrimSpace(tree), baseTree)
+	}
+	if _, err := wt.Accept(ctx, nil); err != nil {
+		t.Fatalf("Accept branch-side resolution: %v", err)
+	}
+	if err := wt.Commit(ctx, "merge base"); err != nil {
+		t.Fatal(err)
+	}
+	gotParents := strings.Fields(sh(t, wt.Dir, "git", "log", "-1", "--format=%P", "HEAD"))
+	if len(gotParents) != 2 || gotParents[0] != wt.Base || gotParents[1] != mainTip {
+		t.Fatalf("merge parents = %v, want %s %s", gotParents, wt.Base, mainTip)
+	}
+}
+
+func TestStaleConflictAddsNoEmptyMerge(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	oldHead := pr.Head.SHA
+	r.pushToMain(t, "OTHER.md", "unrelated")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	merged := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+	if merged == oldHead {
+		t.Fatal("no conflict round")
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 6; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != merged {
+		t.Fatalf("a stale conflict pushed again: %s -> %s (parents %v)", merged, now, parents(t, r.remote, pr.Head.Ref))
+	}
+	r.fk.conflict = false
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StMerged {
+		t.Fatalf("stage %s, last error %q", b.Stage, b.LastError)
+	}
+}
+
+func TestConflictedPRWithNoChecksGetsConflictRound(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "")
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
+	}
+}
+
+func TestConflictedPRWithOnlyAnOutsideCheckGetsConflictRound(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "matrix-no-lint")
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	b := r.bead(t, 7)
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-2*time.Hour).Unix(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
+	}
+}
+
+func TestAlreadyMergedConflictRoundsAreBounded(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "")
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "")
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+6; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if b.Retries < r.a.cfg.Governor.MaxRetries {
+				t.Fatalf("parked after %d retries: %+v", b.Retries, b)
+			}
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason does not say the base is merged in: %+v", b)
+			}
+			return
+		}
+	}
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+func TestMergeGateAlreadyMergedConflictIsBounded(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	oldHead := pr.Head.SHA
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	mergesBefore := r.fk.merges
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason does not say the base is merged in: %+v", b)
+			}
+			if n := r.fk.merges - mergesBefore; n > 2*r.a.cfg.Governor.MaxRetries+2 {
+				t.Fatalf("%d merge attempts before parking; want a bounded number", n)
+			}
+			return
+		}
+	}
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+func TestDeciderMergeAlreadyMergedConflictEscalates(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	r.fk.conflict = true
+	b := r.bead(t, 7)
+	b.LastError = errBaseMerged + " (3 rounds at abc)"
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "already merged in") {
+		t.Fatalf("not escalated: %+v", b)
+	}
+}
+
+func TestMergeGateAlreadyMergedConflictParksForDecider(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	pr := approvedPR(t, r)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	oldHead := pr.Head.SHA
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 3*r.a.cfg.Governor.MaxRetries+8; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+			if b.Escalated {
+				t.Fatalf("paged a person with the decider on: %+v", b)
+			}
+			if !strings.Contains(b.LastError+b.DecideWhy, "already merged in") {
+				t.Fatalf("reason missing: %+v", b)
+			}
+			return
+		}
+	}
+	t.Fatalf("never parked: %+v", r.bead(t, 7))
+}
+
+func TestConflictedPRWithFailedChecksGetsConflictRound(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.required = []string{"Lint"}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "failure")
+	pr := r.fk.onlyPR()
+	oldHead := pr.Head.SHA
+	mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	for i := 0; i < 4 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == oldHead; i++ {
+		r.tick(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
+	}
+}
+
+func TestCommitLogIsBounded(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 20000; i++ {
+		fmt.Fprintf(&b, "%07x a commit subject long enough to matter in a prompt, number %d\n", i, i)
+	}
+	got := commitLog(b.String())
+	if len(got) > commitLogBytes+100 {
+		t.Fatalf("commit list is %d bytes, want at most about %d", len(got), commitLogBytes)
+	}
+	if !strings.HasPrefix(got, "0000000 ") || !strings.Contains(got, "older commits not shown") {
+		t.Fatalf("want the newest commits and a note of what was left out:\n%s", got[len(got)-200:])
+	}
+	if small := "abc1234 one commit\n"; commitLog(small) != small {
+		t.Fatal("a short list changed")
+	}
+}
+
+func TestConflictRoundsAcrossMergeGateResetsAreBounded(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	max := r.a.cfg.Governor.MaxRetries
+	r.fk.conflict = true
+	for i := 0; i < max+3; i++ {
+		head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+		r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+		for j := 0; j < 6 && strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) == head; j++ {
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+				if !strings.Contains(b.LastError+b.DecideWhy, fmt.Sprintf("%d conflict rounds", max)) {
+					t.Fatalf("park reason lacks the round count: %+v", b)
+				}
+				parkedHead := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+				if !strings.Contains(b.LastError+b.DecideWhy, "last head "+short(parkedHead)) {
+					t.Fatalf("park reason lacks the last head SHA %s: %+v", short(parkedHead), b)
+				}
+				if b.ConflictRounds != max {
+					t.Fatalf("conflict rounds = %d, want %d", b.ConflictRounds, max)
+				}
+				return
+			}
+		}
+		r.fk.syncHeads(t, r.remote, "success")
+		r.tick(t)
+	}
+	t.Fatalf("conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+func TestConflictCapSkipsTheDecider(t *testing.T) {
+	for name, ruling := range map[string]string{
+		"MERGE":  `DECISION_JSON={"decision":"MERGE","rationale":"The change is sound.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`,
+		"DIRECT": `DECISION_JSON={"decision":"DIRECT","rationale":"Keep going.","direction":"Finish the change.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", ruling))
+			pr := approvedPR(t, r)
+			max := r.a.cfg.Governor.MaxRetries
+			remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+			r.fk.conflict = true
+			for i := 0; i < max+8 && !r.bead(t, 7).Escalated; i++ {
+				head := remoteHead()
+				r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+				for j := 0; j < 6 && remoteHead() == head && !r.bead(t, 7).Escalated; j++ {
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+				if !r.bead(t, 7).Escalated {
+					r.fk.syncHeads(t, r.remote, "success")
+					r.tick(t)
+				}
+			}
+			check := func() {
+				t.Helper()
+				b := r.bead(t, 7)
+				if n := roleRuns(t, r, "decider"); n != 0 || b.Decisions != 0 {
+					t.Fatalf("%d decider runs and %d rulings at the conflict cap, want none: %+v", n, b.Decisions, b)
+				}
+				if b.Stage != StNeedsHuman || !b.Escalated || b.ConflictRounds != max || !r.a.cfg.parkedFor(r.fk.issues[7].Labels) {
+					t.Fatalf("not with a person at the conflict cap (labels %v): %+v", r.fk.issues[7].Labels, b)
+				}
+				for _, want := range []string{fmt.Sprintf("%d conflict rounds", max), "last head " + short(remoteHead())} {
+					if !strings.Contains(b.LastError, want) {
+						t.Fatalf("reason lacks %q: %+v", want, b)
+					}
+				}
+			}
+			check()
+			for i := 0; i < 3; i++ {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			check()
+
+			r.fk.mu.Lock()
+			r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+			r.fk.mu.Unlock()
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Escalated || b.Stage == StNeedsHuman || b.ConflictRounds >= max || roleRuns(t, r, "decider") != 0 {
+				t.Fatalf("removing the label did not start the PR again: %+v", b)
+			}
+		})
+	}
+}
+
+func TestFailedConflictRoundsAreBounded(t *testing.T) {
+	r := newRig(t, "auto-merge", "CONFLICT_UNRESOLVED=1")
+	pr := approvedPR(t, r)
+	max := r.a.cfg.Governor.MaxRetries
+	r.fk.conflict = true
+	head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	for i := 0; i < 2*max+4; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.Stage != StNeedsHuman || !b.Escalated {
+			continue
+		}
+		if b.ConflictRounds != max {
+			t.Fatalf("conflict rounds = %d, want %d", b.ConflictRounds, max)
+		}
+		if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != head {
+			t.Fatalf("a failed round moved the head from %s to %s", short(head), short(now))
+		}
+		for _, want := range []string{fmt.Sprintf("%d conflict rounds", max), "last head " + short(head)} {
+			if !strings.Contains(b.LastError+b.DecideWhy, want) {
+				t.Fatalf("park reason lacks %q: %+v", want, b)
+			}
+		}
+		return
+	}
+	t.Fatalf("failed conflict rounds never parked: %+v", r.bead(t, 7))
+}
+
+func TestPartlyResolvedConflictIsRetried(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	approvedPR(t, r)
+	conflictWorker(t, r, "echo half >> README.md", "Kept both sides.")
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	r.fk.conflict = true
+	for i := 0; i < 10 && !r.bead(t, 7).Escalated; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); !b.Escalated || b.ConflictRounds != r.a.cfg.Governor.MaxRetries || roleRuns(t, r, "decider") != 0 {
+		t.Fatalf("failed rounds did not run to the cap: %+v", b)
+	}
+}
+
+func TestConflictRoundsSpendNoFixRounds(t *testing.T) {
+	r := newRig(t, "auto-merge", `VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"still wrong"}`)
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	max := r.a.cfg.Governor.MaxRetries
+	remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+	round := func(kind string, retries, conflicts int) {
+		t.Helper()
+		head := remoteHead()
+		for i := 0; i < 6 && remoteHead() == head; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.Escalated {
+				t.Fatalf("parked before %s round (want %d fix and %d conflict rounds): %+v", kind, retries, conflicts, b)
+			}
+		}
+		if remoteHead() == head {
+			t.Fatalf("no %s round pushed: %+v", kind, r.bead(t, 7))
+		}
+		if n := len(parents(t, r.remote, pr.Head.Ref)); (n == 2) != (kind == "conflict") {
+			t.Fatalf("%s round pushed a commit with %d parents", kind, n)
+		}
+		if b := r.bead(t, 7); b.Retries != retries || b.ConflictRounds != conflicts {
+			t.Fatalf("after a %s round: %d fix and %d conflict rounds counted, want %d and %d", kind, b.Retries, b.ConflictRounds, retries, conflicts)
+		}
+	}
+	for i := 1; i <= max; i++ {
+		r.fk.conflict = false
+		r.fk.syncHeads(t, r.remote, "success")
+		round("review", i, i-1)
+		r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+		r.fk.conflict = true
+		r.fk.syncHeads(t, r.remote, "")
+		round("conflict", i, i)
+	}
+	r.fk.conflict = false
+	r.fk.syncHeads(t, r.remote, "success")
+	for i := 0; i < 4 && !r.bead(t, 7).Escalated; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	b := r.bead(t, 7)
+	if want := fmt.Sprintf("%d fix rounds did not converge (last feedback: review)", max); !b.Escalated || !strings.Contains(b.LastError, want) {
+		t.Fatalf("not parked with %q: %+v", want, b)
+	}
+}
+
+func TestFailedConflictRoundsSpendNoFixRounds(t *testing.T) {
+	r := newRig(t, "auto-merge", "CONFLICT_UNRESOLVED=1")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	max := r.a.cfg.Governor.MaxRetries
+	r.pushToMain(t, "README.md", "a conflicting line on main")
+	r.fk.conflict = true
+	r.fk.syncHeads(t, r.remote, "")
+	for i := 1; i <= max; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.Retries != 0 || b.ConflictRounds != i || b.Escalated {
+			t.Fatalf("after failed conflict round %d: %+v", i, b)
+		}
+		if wait := time.Until(time.Unix(b.BackoffUntil, 0)); wait > time.Minute<<(i-1) || wait < time.Minute<<(i-1)-30*time.Second {
+			t.Fatalf("backoff after failed conflict round %d is %s", i, wait)
+		}
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, fmt.Sprintf("%d conflict rounds did not converge", max)) {
+		t.Fatalf("not parked at the conflict cap: %+v", b)
+	}
+}
+
+func TestConflictRoundsStayBoundedByRetries(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	r.fk.conflict = true
+	r.fk.syncHeads(t, r.remote, "")
+	b := r.bead(t, 7)
+	b.Retries = 2 * r.a.cfg.Governor.MaxRetries
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || b.ConflictRounds != 0 {
+		t.Fatalf("not parked: %+v", b)
+	}
+}
+
+func TestOvertakenConflictRoundsDoNotReachTheCap(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	for i := 1; i <= r.a.cfg.Governor.MaxRetries+1; i++ {
+		if !overtaken(t, r, pr, i, "clean") {
+			t.Fatalf("conflict round %d was not dispatched: %+v", i, r.bead(t, 7))
+		}
+	}
+	if b := r.bead(t, 7); b.Escalated || b.ConflictRounds != 0 || b.ConflictTotal != r.a.cfg.Governor.MaxRetries+1 {
+		t.Fatalf("after the overtaken conflict rounds: %+v", b)
+	}
+}
+
+func TestOvertakenConflictRoundsHaveAHardLimit(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	pr := approvedPR(t, r)
+	limit := conflictTotalFactor * r.a.cfg.Governor.MaxRetries
+	for i := 1; i <= limit; i++ {
+		if !overtaken(t, r, pr, i, "blocked") {
+			t.Fatalf("conflict round %d of %d was not dispatched: %+v", i, limit, r.bead(t, 7))
+		}
+	}
+	if overtaken(t, r, pr, limit+1, "blocked") {
+		t.Fatalf("a conflict round ran past the hard limit of %d: %+v", limit, r.bead(t, 7))
+	}
+	b := r.bead(t, 7)
+	if b.Stage != StNeedsHuman || !b.Escalated || roleRuns(t, r, "decider") != 0 || !strings.Contains(b.LastError, fmt.Sprintf("%d %s", limit, parkConflictCap)) {
+		t.Fatalf("not with a person at the hard limit: %+v", b)
+	}
+
+	r.fk.mu.Lock()
+	r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+	r.fk.mu.Unlock()
+	if !overtaken(t, r, pr, limit+2, "clean") {
+		t.Fatalf("removing the label did not start the PR again: %+v", r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); b.ConflictTotal != 1 || roleRuns(t, r, "decider") != 0 {
+		t.Fatalf("no fresh budget after the label came off: %+v", b)
+	}
+}
+
+func TestOnlyAMergeableHeadForgivesPushedConflictRounds(t *testing.T) {
+	for state, want := range map[string]int{
+		"clean": 1, "unstable": 1, "has_hooks": 1, "behind": 1, "blocked": 1,
+		"": 2, "unknown": 2, "dirty": 2, "draft": 2,
+	} {
+		t.Run("state "+state, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			b := r.bead(t, 7)
+			b.countConflict(false)
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			if !overtaken(t, r, pr, 1, state) {
+				t.Fatalf("no conflict round: %+v", r.bead(t, 7))
+			}
+			if b := r.bead(t, 7); b.ConflictRounds != want || b.ConflictTotal != 2 {
+				t.Fatalf("%d rounds count of %d, want %d of 2: %+v", b.ConflictRounds, b.ConflictTotal, want, b)
+			}
+		})
+	}
+}
