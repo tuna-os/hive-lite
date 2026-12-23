@@ -221,21 +221,24 @@ const ownerStepWhy = "a step of yours comes first"
 
 // holdForOwner asks the owner for the steps the default branch does not work
 // without, and reports whether the approved, green PR must wait for them. The
-// PR leaves the merge queue first: until it has, the bead stays merge-ready and
-// the merge gate tries again.
+// PR leaves the merge queue first: until it has, and while the steps cannot be read,
+// the bead stays merge-ready and the merge gate tries again.
 func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
-	if err := g.store.syncTriageSteps(b); err != nil { // triage runs beside the tick
-		log.Printf("%s: owner steps from triage: %v", b.ID, err)
+	if !g.enforceSteps(ctx, b, b.PR) { // triage runs beside the tick
 		b.Stage = StMergeReady
 		return true
 	}
 	step := b.openSteps(declaredStep.holds)
 	if step == "" {
+		// The caller merges now, and may be a run that saves b only when it
+		// ends. dequeueForSteps goes by the store: a settled step must not hold
+		// the PR there any more.
+		if err := g.store.saveOwnerSteps(b); err != nil {
+			log.Printf("%s: save the owner steps: %v", b.ID, err)
+			b.Stage = StMergeReady
+			return true
+		}
 		return false
-	}
-	if !g.forge.leaveQueue(ctx, b, b.PR) {
-		b.Stage = StMergeReady
-		return true
 	}
 	b.moveSteps("", stepAsked)
 	if !b.Escalated {
@@ -282,8 +285,24 @@ func (g *Governor) stepsBeforeMerged(b *Bead) bool {
 	return true
 }
 
-// unasked: it holds the PR and the owner has yet to be asked.
-func (d declaredStep) unasked() bool { return d.holds() && d.State == "" }
+// enforceSteps reads triage's steps for b and takes PR pr out of the merge queue
+// when a step holds it, also one the owner was asked for already: anyone may
+// have put it back. When the steps cannot be read, one may hold it, so it leaves
+// the queue as well. It reports whether b's steps are current and no PR that
+// they hold is in the queue; if not, the caller must not go on. (In advisory
+// mode the queue is left alone, see reportStep.)
+func (g *Governor) enforceSteps(ctx context.Context, b *Bead, pr int) bool {
+	err := g.store.syncTriageSteps(b)
+	if err != nil {
+		log.Printf("%s: owner steps from triage: %v", b.ID, err)
+	} else if b.openSteps(declaredStep.holds) == "" {
+		return true
+	}
+	if g.cfg.mode() == "advisory" {
+		return err == nil
+	}
+	return g.forge.leaveQueue(ctx, b, pr) && err == nil
+}
 
 // leaveQueue takes PR pr out of GitHub's merge queue, whoever put it there, and
 // reports whether it is open and outside the queue now. When GitHub does not
@@ -292,7 +311,7 @@ func (f *Forge) leaveQueue(ctx context.Context, b *Bead, pr int) bool {
 	in, open, _, err := f.QueueState(ctx, b.Repo, pr)
 	if err == nil && in {
 		if err = f.Dequeue(ctx, b.Repo, pr); err == nil {
-			log.Printf("%s: PR #%d taken out of the merge queue: it needs a step of the owner first", b.ID, pr)
+			log.Printf("%s: PR #%d taken out of the merge queue: a step of the owner comes first, or that cannot be ruled out", b.ID, pr)
 		}
 	}
 	if err != nil {
@@ -313,7 +332,7 @@ func (r *Roles) reportStep(ctx context.Context, b *Bead, by, voice string, pr *P
 	b.declareStep(by, voice, pr.Head.SHA, s)
 	// Not in advisory mode: hive-lite writes only comments there, so a person
 	// who enqueues a PR must check for owner steps.
-	if s != nil && b.openSteps(declaredStep.unasked) != "" && r.cfg.mode() != "advisory" {
+	if s != nil && b.openSteps(declaredStep.holds) != "" && r.cfg.mode() != "advisory" {
 		r.forge.leaveQueue(ctx, b, pr.Number)
 	}
 }
@@ -321,7 +340,8 @@ func (r *Roles) reportStep(ctx context.Context, b *Bead, by, voice string, pr *P
 // dequeueForSteps takes the repo's PRs that a step holds out of the merge
 // queue, ready or not: GitHub does not wait for our merge gate, so nothing that
 // makes the gate skip a PR may keep it in the queue. A run may own the bead, so
-// this saves nothing; holdForOwner asks the owner and records it.
+// this saves only that the PR is no longer queued; holdForOwner asks the owner
+// and records it.
 func (g *Governor) dequeueForSteps(ctx context.Context, repo string) {
 	bs, err := g.store.Beads("repo = ? AND pr_number > 0 AND stage NOT IN (?, ?)", repo, StMerged, StClosed)
 	if err != nil {
@@ -329,11 +349,21 @@ func (g *Governor) dequeueForSteps(ctx context.Context, repo string) {
 		return
 	}
 	for _, b := range bs {
-		if err := g.store.syncTriageSteps(b); err != nil {
-			log.Printf("%s: owner steps from triage: %v", b.ID, err)
+		// Read again: a run may have settled the step and enqueued the PR since.
+		now, err := g.store.Bead(b.ID)
+		if err != nil {
+			log.Printf("%s: owner steps: %v", b.ID, err) // b as listed is recent enough to go by
+		} else if now == nil || now.PR != b.PR {
+			continue // no longer this PR's
+		} else {
+			b = now
 		}
-		if b.openSteps(declaredStep.unasked) != "" {
-			g.forge.leaveQueue(ctx, b, b.PR)
+		mark := b.LastError
+		g.enforceSteps(ctx, b, b.PR)
+		if b.LastError != mark { // else the merge gate would take it for queued for a while yet
+			if err := g.store.clearLastError(b.ID, mark); err != nil {
+				log.Printf("%s: owner steps: %v", b.ID, err)
+			}
 		}
 	}
 }
@@ -405,6 +435,19 @@ func (g *Governor) fileOwnerSteps(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// saveOwnerSteps stores only the steps of b, whose other fields a run may still
+// be changing.
+func (s *Store) saveOwnerSteps(b *Bead) error {
+	_, err := s.db.Exec(`UPDATE beads SET owner_steps = ? WHERE id = ?`, b.OwnerSteps, b.ID)
+	return err
+}
+
+// clearLastError empties a bead's last error if it is still was.
+func (s *Store) clearLastError(id, was string) error {
+	_, err := s.db.Exec(`UPDATE beads SET last_error = '' WHERE id = ? AND last_error = ?`, id, was)
+	return err
 }
 
 // ---- what triage found ----

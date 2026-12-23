@@ -469,11 +469,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
 	gc := g.cfg.Governor
 	if pr != nil { // whoever opened it, and whenever triage judged the issue
-		if err := g.store.syncTriageSteps(b); err != nil {
-			log.Printf("%s: owner steps from triage: %v", b.ID, err)
-			return candidate{}, false // holdForOwner reads it again before a merge
-		}
-		if b.openSteps(declaredStep.unasked) != "" && g.cfg.mode() != "advisory" && !g.forge.leaveQueue(ctx, b, pr.Number) {
+		if !g.enforceSteps(ctx, b, pr.Number) {
 			return candidate{}, false // GitHub would merge it from the queue, whatever our merge gate says
 		}
 	}

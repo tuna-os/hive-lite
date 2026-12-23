@@ -647,7 +647,9 @@ as data: `"owner_step": {"step": "...", "main_works_without": true | false}` (`o
   person's with write access (unless no maintainer is configured), and not a label taken off. A decider's
   MERGE before his answer asks him first. Without a decider, his next comment merges the PR. A PR that is in
   GitHub's merge queue when the step comes on record is taken out of it at once, whoever enqueued it and also
-  when CI or a review is still pending. The owner is asked only when the PR is ready. In `advisory` mode
+  when CI or a review is still pending. That goes on until the owner's answer settles the step: a PR that anyone,
+  the owner too, puts back into the queue before that comes out again. So does one for which triage's record
+  cannot be read, until it can. The owner is asked only when the PR is ready. In `advisory` mode
   hive-lite does not take a PR out of the merge queue, because it writes only comments there, so a person who
   enqueues a PR in that mode must check for owner steps.
 - **It works without it:** the PR merges as usual, and hive-lite files the step once, as an issue of its

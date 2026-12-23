@@ -782,7 +782,7 @@ func TestOwnerStepLeavesTheQueueWhenReported(t *testing.T) {
 	if err := r.a.roles.Review(t.Context(), b, r.fk.issues[7], &pr.PRState); err == nil {
 		t.Fatal("the security review did not fail")
 	}
-	if r.fk.inQueue[pr.Number] || b.openSteps(declaredStep.unasked) == "" {
+	if r.fk.inQueue[pr.Number] || b.openSteps(declaredStep.holds) == "" {
 		t.Fatalf("in the queue = %v after the reviewer's report: %s", r.fk.inQueue[pr.Number], b.OwnerSteps)
 	}
 }
@@ -1101,4 +1101,142 @@ func TestOwnerStepWithdrawnWhileParked(t *testing.T) {
 			t.Fatalf("released from another park: %+v", b)
 		}
 	})
+}
+
+// Asking the owner does not end the hold: whoever puts the PR back into the
+// merge queue while he is to answer, or while the decider reads his answer, the
+// PR comes out again. Only a settled step lets it stay there.
+func TestOwnerStepKeepsAnAskedPROutOfTheQueue(t *testing.T) {
+	for state, in := range map[string]bool{"": false, stepAsked: false, stepAnswered: false, stepSettled: true} {
+		for name, enforce := range map[string]func(r *rig, b *Bead, pr *fakePR){
+			"the merge gate": func(r *rig, _ *Bead, _ *fakePR) { r.a.gov.mergeGate(t.Context()) },
+			"the step":       func(r *rig, b *Bead, pr *fakePR) { r.a.gov.step(t.Context(), b, r.fk.issues[7], &pr.PRState, "ok") },
+			"a later report of another step": func(r *rig, b *Bead, pr *fakePR) {
+				r.a.roles.reportStep(t.Context(), b, byReviewer, "", &pr.PRState, &ownerStep{Step: "Write the news.", MainWorks: true})
+			},
+		} {
+			t.Run(fmt.Sprintf("%s, state %q", name, state), func(t *testing.T) {
+				r := signRig(t, breaksMain, "")
+				r.fk.mq = true
+				r.settle(t)
+				b, pr := r.bead(t, 7), r.fk.onlyPR()
+				if !b.Escalated || b.ownerSteps()[0].State != stepAsked {
+					t.Fatalf("the owner was not asked: %+v", b)
+				}
+				b.moveSteps(stepAsked, state)
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				r.fk.inQueue[pr.Number] = true
+				enforce(r, b, pr)
+				if r.fk.inQueue[pr.Number] != in {
+					t.Fatalf("in the queue = %v, want %v", !in, in)
+				}
+			})
+		}
+	}
+	t.Run("his answer still merges it", func(t *testing.T) {
+		r := signRig(t, breaksMain, "")
+		r.fk.mq = true
+		r.settle(t)
+		pr := r.fk.onlyPR()
+		r.fk.inQueue[pr.Number] = true
+		r.settle(t)
+		if b := r.bead(t, 7); r.fk.inQueue[pr.Number] || !b.Escalated || strings.Count(comments(r, 7), "@boss") != 1 {
+			t.Fatalf("in the queue = %v, or he was asked again: %+v", r.fk.inQueue[pr.Number], b)
+		}
+		r.says(t, "boss", "OWNER", "Done.")
+		r.settle(t)
+		if !r.fk.inQueue[pr.Number] {
+			t.Fatalf("not in the queue after his answer: %+v", r.bead(t, 7))
+		}
+	})
+}
+
+// The decider's run saves its bead only when it ends. The merge gate, which
+// runs beside it, must see that the step is settled before the PR is enqueued,
+// or it takes the PR out again.
+func TestOwnerStepIsSettledInTheStoreBeforeTheMerge(t *testing.T) {
+	r := signRig(t, breaksMain, "")
+	r.fk.mq = true
+	r.settle(t)
+	b, pr := r.bead(t, 7), r.fk.onlyPR()
+	b.moveSteps(stepAsked, stepAnswered)
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &pr.PRState, &Decision{Decision: "MERGE", Rationale: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if !r.fk.inQueue[pr.Number] {
+		t.Fatalf("not enqueued: %+v", b)
+	}
+	r.a.gov.mergeGate(t.Context()) // before the run's own save
+	if !r.fk.inQueue[pr.Number] {
+		t.Fatal("the merge gate took out a PR whose step is settled")
+	}
+}
+
+// When triage's steps cannot be read, nobody knows whether one holds the PR: it
+// leaves the queue until they can, and goes back without delay if none does.
+func TestOwnerStepUnreadableTakesThePROutOfTheQueue(t *testing.T) {
+	for name, enforce := range map[string]func(r *rig, b *Bead, pr *fakePR){
+		"the merge gate": func(r *rig, _ *Bead, _ *fakePR) { r.a.gov.mergeGate(t.Context()) },
+		"the merge gate, not ready": func(r *rig, b *Bead, _ *fakePR) {
+			b.BackoffUntil = time.Now().Add(time.Hour).Unix()
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.a.gov.mergeGate(t.Context())
+		},
+		"the step": func(r *rig, b *Bead, pr *fakePR) {
+			r.a.gov.step(t.Context(), b, r.fk.issues[7], &pr.PRState, "ok")
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"the last check before a merge": func(r *rig, b *Bead, _ *fakePR) {
+			if !r.a.gov.holdForOwner(t.Context(), b) {
+				t.Fatal("went on to merge")
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		for _, holds := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, a step holds it = %v", name, holds), func(t *testing.T) {
+				r := signRig(t, "", "")
+				r.fk.mq = true
+				r.triageRow(t, 7, nil)
+				r.settle(t)
+				b, pr := r.bead(t, 7), r.fk.onlyPR()
+				if !r.fk.inQueue[pr.Number] || !queued(b, pr.Head.SHA) {
+					t.Fatalf("not in the merge queue: %+v", b)
+				}
+				r.a.store.db.Exec(`UPDATE triage SET owner_step = '{' WHERE id = ?`, b.ID)
+				r.a.cfg.Governor.AutonomyMode = "advisory" // changes nothing on the forge
+				r.a.gov.mergeGate(t.Context())
+				if !r.fk.inQueue[pr.Number] {
+					t.Fatal("taken out of the queue in advisory mode")
+				}
+				r.a.cfg.Governor.AutonomyMode = "auto-merge"
+				enforce(r, b, pr)
+				if b := r.bead(t, 7); r.fk.inQueue[pr.Number] || b.Escalated || queued(b, pr.Head.SHA) {
+					t.Fatalf("in the queue = %v, or still marked as queued: %+v", r.fk.inQueue[pr.Number], b)
+				}
+				step := &ownerStep{}
+				if holds {
+					step.Step = moveSecret
+				}
+				if err := r.a.store.setTriageStep(b.ID, step); err != nil {
+					t.Fatal(err)
+				}
+				r.settle(t)
+				if b := r.bead(t, 7); r.fk.inQueue[pr.Number] == holds || b.Escalated != holds {
+					t.Fatalf("in the queue = %v once the steps can be read: %+v", r.fk.inQueue[pr.Number], b)
+				}
+			})
+		}
+	}
 }
