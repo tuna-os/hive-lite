@@ -446,9 +446,11 @@ func (in *Intake) backlogCandidate(ctx context.Context, repo string, issues []Is
 }
 
 // backlogOK: not held, skipped, never-close or escalated by its labels.
-func (in *Intake) backlogOK(is *Issue) bool {
-	c := in.cfg
-	for _, l := range is.Labels {
+func (in *Intake) backlogOK(is *Issue) bool { return in.cfg.mayAdmit(is.Labels) }
+
+// mayAdmit: no label holds the issue, skips it or leaves it to a person.
+func (c *Config) mayAdmit(ls []Label) bool {
+	for _, l := range ls {
 		n := strings.ToLower(l.Name)
 		if l.Name == c.Labels.Hold || l.Name == c.Labels.NeedsHuman || l.Name == c.Labels.Operator ||
 			strings.Contains(n, "needs-human") || strings.Contains(n, "needs-operator") ||
