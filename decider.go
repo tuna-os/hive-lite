@@ -36,6 +36,7 @@ type Decision struct {
 	Rationale    string     `json:"rationale"`
 	Evidence     []Evidence `json:"evidence"`
 	Run          *RunSpec   `json:"run,omitempty"`
+	InputFiles   *InputSpec `json:"input_files,omitempty"`
 	Agent        string     `json:"-"`
 	RunID        string     `json:"-"`
 	waitDeadline time.Time  `json:"-"`
@@ -103,6 +104,13 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			res.Err = errors.New(directRefused)
 			infra = false
 			prompt += rejectedNote(directRefused)
+		}
+		if res.Err == nil {
+			if err := r.forge.checkInputs(ctx, &d); err != nil {
+				res.Err = err
+				infra = infra && errors.Is(err, errInfra)
+				prompt += rejectedNote(err.Error())
+			}
 		}
 		if res.Err == nil && d.Decision == "RUN" {
 			why := checkRun(d.Run, wt.Dir, base, pr, r.cfg.Governor.AllowPublish, r.cfg.PaC())

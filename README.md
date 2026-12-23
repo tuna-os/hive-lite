@@ -32,6 +32,19 @@ Items labelled `needs_human` wait for you:
 - Merge the PR, if the item waits only for that. The decider then rules on what is left.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
 
+## Input files
+
+A ruling can give the worker files from CI runs and releases of managed repositories (`input_files`).
+The worker gets their paths, read-only and outside the checkout. It gets no token.
+
+- An artifact is unpacked. A release asset stays as it is, also when it is an archive.
+- It needs `sandbox.engine` `podman` or `kube`. `local` cannot keep the files read-only, so hive-lite refuses the ruling.
+- The limit for each ruling is 512 MiB, 5000 files and 5000 directories, counted unpacked. The artifact downloads have their own limit of 576 MiB compressed.
+- The files are deleted after the run. If that fails, the item gets no worker until they are gone.
+- Empty directories in an artifact are left out.
+- A change that adds an exact copy of an input file is refused, also when the file is empty. In a conflict round, files that the base branch brought in are allowed. A modified copy is not detected.
+- `claude` agents can open the PNG files as images. For other agents it depends on their file tool.
+
 ## Owner steps
 
 Triage, the worker and the reviewers report a step only you can do as `owner_step`.
@@ -72,6 +85,7 @@ security_osv          = false
 | Agents | `triage.go`, `worker.go`, `reviewer.go`, `decider.go` |
 | Rulings and escalation | `rulings.go`, `escalation.go` |
 | Merge gate | `merge_gate.go`, `quorum.go` |
+| Input files | `inputs.go` |
 | Owner steps | `owner_step.go` |
 | GitHub | `forge.go`, `checks.go`, `github.go` |
 | Security scan | `security_scan.go`, `security_secrets.go`, `security_deps.go` |

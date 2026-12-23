@@ -18,7 +18,7 @@ const sandboxEnv = `Your environment: a container with git, Rust (cargo, clippy,
 rust-toolchain.toml pin installs itself), gcc/clang, pkg-config with the GTK 4, libadwaita, GStreamer
 and WebKitGTK headers, Go, Node, Python, just, headless LibreOffice (soffice), xvfb-run, ImageMagick
 and poppler. Build caches are shared between runs, so cargo builds are incremental. There is no
-podman, KVM or GPU, and no CI artifacts.
+podman, KVM or GPU, and no CI artifacts but those an "Input files" section lists.
 `
 
 func (r *Roles) envNote() string {

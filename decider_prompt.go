@@ -21,6 +21,13 @@ var deciderSchema = json.RawMessage(`{
     "then":         {"type": "string"},
     "waits_on":     {"type": "array", "items": {"type": "string"}},
     "direction":    {"type": "string"},
+    "input_files":  {"type": "object",
+                     "properties": {"artifacts": {"type": "array", "items": {"type": "object", "required": ["repo", "run_id", "names"],
+                                      "properties": {"repo": {"type": "string"}, "run_id": {"type": "integer"},
+                                                     "names": {"type": "array", "items": {"type": "string"}}}}},
+                                    "releases":  {"type": "array", "items": {"type": "object", "required": ["repo", "tag", "patterns"],
+                                      "properties": {"repo": {"type": "string"}, "tag": {"type": "string"},
+                                                     "patterns": {"type": "array", "items": {"type": "string"}}}}}}},
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "keep_issue_open": {"type": "boolean"},
     "who":          {"type": "string", "enum": ["owner", "operator"]},
@@ -124,6 +131,19 @@ Rule exactly one way:
   left, there is nothing to tell it: rule RUN to re-run that check ("workflow":
   ".tekton/<file>.yaml" for a Pipelines-as-Code check, "rerun": true for an Actions run), not DIRECT.
   Once the worker made no change under a DIRECT, hive-lite refuses another DIRECT on that PR head.
+  When the work needs files that a CI run or a release holds (screenshots to look at, a baseline
+  to compare with), name them: "input_files": {"artifacts": [{"repo": "owner/name",
+  "run_id": 123456, "names": ["<artifact name>"]}], "releases": [{"repo": "owner/name",
+  "tag": "<tag>", "patterns": ["*.png", "manifest.json"]}]}. Give either list or both, from managed
+  repositories only, at most 20 artifacts and releases, 512 MiB, 5000 files and 5000 directories in total
+  once unpacked, and 576 MiB of compressed artifacts.
+  hive-lite downloads them before each worker run and gives the worker their paths, read-only and
+  outside the checkout: each artifact unpacked in its own directory, and the assets of a release
+  as they are, in one directory. Say in "direction" what to do with them. They can never be
+  committed to the PR. Artifacts expire (often after 14 days), so name a recent finished run; the
+  ruling comes back to you with the reason when one is missing, expired, unsafe or too large.
+  Never tell the worker to download such files, and never ESCALATE because it lacks them, unless
+  hive-lite refused input_files because its sandbox engine cannot keep them read-only.
 - MERGE: there is an open PR, you have read its diff, and you would merge it now as the
   maintainer: for example the repo reports no CI and the change is sound, or the reviewer's
   remaining objections are not worth another round. Never with failing or pending CI.
@@ -239,7 +259,8 @@ Principles:
 
 Your final message must be only this JSON object:
   {"decision": "DIRECT" | "MERGE" | "CLOSE_ISSUE" | "RUN" | "WAIT_UNTIL" | "ESCALATE",
-   "direction": "<for DIRECT>", "run": {"workflow": "...", "dispatch": true | false},
+   "direction": "<for DIRECT>", "input_files": {"artifacts": [], "releases": []},
+   "run": {"workflow": "...", "dispatch": true | false},
    "until": "<RFC 3339 for WAIT_UNTIL>", "then": "<what to check for WAIT_UNTIL>",
    "waits_on": ["<owner/repo#123, for WAIT_UNTIL>"],
    "close_reason": "completed" | "not_planned", "keep_issue_open": true | false,
@@ -423,6 +444,10 @@ func ciNote(ci CI) string {
 func rejectedNote(lastErr string) string {
 	if i := strings.Index(lastErr, "follow_ups refused: "); i >= 0 {
 		return "\nYour last ruling's follow_ups were refused: " + lastErr[i+len("follow_ups refused: "):] + ".\n"
+	}
+	if mark := errInputs.Error() + ": "; strings.Contains(lastErr, mark) {
+		_, why, _ := strings.Cut(lastErr, mark)
+		return "\nYour last ruling's input_files were refused: " + why + ". Name files that exist now, or rule without them.\n"
 	}
 	if i := strings.Index(lastErr, "run refused: "); i >= 0 {
 		return "\nYour last ruling was a RUN that hive-lite refused: " + lastErr[i+len("run refused: "):] + ".\n"
