@@ -138,6 +138,9 @@ const (
 )
 
 func (g *Governor) operatorRetryDue(b *Bead, is *Issue) bool {
+	if g.conflictsSpent(b) && strings.Contains(b.LastError, parkConflictCap) {
+		return false
+	}
 	if !g.deciderOn() || g.running(b.ID) || b.LastError == parkedByLabel || b.DecideWhy != "" ||
 		hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) || !hasLabel(is.Labels, g.cfg.Labels.Operator) {
 		return false

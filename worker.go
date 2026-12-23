@@ -94,6 +94,7 @@ type Feedback struct {
 	Verdict   string
 	Human     *Review
 	Conflicts []string
+	Cause     string
 }
 
 const errBaseMerged = "GitHub reports a conflict but the base is already merged in"
@@ -117,6 +118,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if errors.Is(err, errAlreadyMerged) {
 			log.Printf("%s: %s is already merged into PR #%d; retrying the merge", b.ID, pr.Base.Ref, pr.Number)
 			b.Retries++
+			b.ConflictTotal++
 			b.LastError, b.BackoffUntil = errBaseMerged, time.Now().Add(2*time.Minute).Unix()
 			return nil
 		}

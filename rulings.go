@@ -238,6 +238,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA)
 			} else if errors.Is(err, errConflict) {
+				if g.conflictCapped(ctx, b, pr.Head.SHA) {
+					return nil
+				}
 				b.Stage = StPROpen
 				g.markConflict(b, pr.Head.SHA)
 			} else if err != nil {
@@ -280,9 +283,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				g.escalate(ctx, b, fmt.Sprintf("%s: the decider ruled MERGE but GitHub still refuses it", errBaseMerged))
 				return nil
 			}
+			if g.conflictCapped(ctx, b, pr.Head.SHA) {
+				return nil
+			}
 			b.Stage = StPROpen
 			g.markConflict(b, pr.Head.SHA)
-			log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, pr.Number)
 			return nil
 		}
 		if err != nil {

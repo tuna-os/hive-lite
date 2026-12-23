@@ -294,18 +294,6 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if b.DirectionPending {
 			directed = directedNoChangeWhy(pr.Head.SHA)
 		}
-		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
-			why := fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(pr.Head.SHA))
-			if conflictNoChange(b, pr.Head.SHA) {
-				why += "; the last round made no change: " + b.LastError
-			}
-			g.escalate(ctx, b, why)
-			return candidate{}, false
-		}
-		if limit := conflictTotalFactor * gc.MaxRetries; fb.Why == "conflict" && b.ConflictTotal >= limit {
-			g.escalate(ctx, b, fmt.Sprintf("%d %s: that is the limit for one PR, also when rounds resolve the conflict and the base then moves on (last head %s)", b.ConflictTotal, parkConflictCap, short(pr.Head.SHA)))
-			return candidate{}, false
-		}
 		ran := b.Retries > 0 || conflictNoChange(b, pr.Head.SHA)
 		if ran && b.DirectionPending && !malformedReport && strings.Contains(b.LastError, errNoChange.Error()) {
 			b.DirectedNoChangeSHA = pr.Head.SHA
@@ -342,16 +330,17 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		b.Stage = StFixing
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
 	}
-	conflictRound := func(why string) (candidate, bool) {
-		if inQueue() {
+	conflictRound := func(cause string) (candidate, bool) {
+		if inQueue() || g.conflictCapped(ctx, b, pr.Head.SHA) {
 			return candidate{}, false
 		}
-		log.Printf("%s: PR #%d conflicts with its base%s: conflict round", b.ID, pr.Number, why)
 		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
 			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
 		}
-		g.markConflict(b, pr.Head.SHA)
-		return fix(&Feedback{Why: "conflict"})
+		if !conflictNoChange(b, pr.Head.SHA) {
+			g.markConflict(b, pr.Head.SHA)
+		}
+		return fix(&Feedback{Why: "conflict", Cause: cause})
 	}
 	ciFix := func(failed []CheckRun) (candidate, bool) {
 		own, onBase := g.forge.splitOnBase(ctx, b.Repo, pr.Base.Ref, failed)
@@ -376,7 +365,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return fix(&Feedback{Why: "ci", Checks: failed})
 	}
 	if conflicted(b, pr.Head.SHA) || conflictNoChange(b, pr.Head.SHA) {
-		return fix(&Feedback{Why: "conflict"})
+		return conflictRound("")
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
 		if inQueue() || g.awaitProof(ctx, b, pr, proof) {
@@ -568,3 +557,32 @@ const conflictTotalFactor = 3
 const stallAfter = 6 * time.Hour
 
 const reopenGrace = 10 * time.Minute
+
+func (g *Governor) conflictCap(b *Bead, sha string) string {
+	why := ""
+	switch {
+	case g.conflictsSpent(b):
+		why = fmt.Sprintf("%d %s: that is the limit for one PR, also when rounds resolve the conflict and the base then moves on (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
+	case b.ConflictRounds >= g.cfg.Governor.MaxRetries:
+		why = fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(sha))
+	default:
+		return ""
+	}
+	if conflictNoChange(b, sha) {
+		why += "; the last round made no change: " + b.LastError
+	}
+	return why
+}
+
+func (g *Governor) conflictsSpent(b *Bead) bool {
+	return b.ConflictTotal >= conflictTotalFactor*g.cfg.Governor.MaxRetries
+}
+
+func (g *Governor) conflictCapped(ctx context.Context, b *Bead, sha string) bool {
+	why := g.conflictCap(b, sha)
+	if why == "" {
+		return false
+	}
+	g.escalate(ctx, b, why)
+	return true
+}

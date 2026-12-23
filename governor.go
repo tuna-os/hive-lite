@@ -407,6 +407,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		b.Stage = StClaimed
 	}
 	_ = g.store.Save(b)
+	if j.Why == "conflict" {
+		log.Printf("%s: PR #%d conflicts with its base at %s%s: conflict round", b.ID, c.pr.Number, short(c.pr.Head.SHA), c.fb.Cause)
+	}
 	log.Printf("%s: dispatch %s %s", b.ID, c.kind(), j.Why)
 	if fresh {
 		g.openBundle(c, peers)

@@ -166,6 +166,21 @@ func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
 			t.Fatalf("a round ran past the cap, or the cap is not in the reason: %+v", b)
 		}
 	})
+	t.Run("hard limit reached", func(t *testing.T) {
+		r, _ := ownerMergeRig(t)
+		b := r.bead(t, 7)
+		b.ConflictTotal = conflictTotalFactor * r.a.cfg.Governor.MaxRetries
+		_ = r.a.store.Save(b)
+		runs := roleRuns(t, r, "worker")
+		r.pushToMain(t, "README.md", "a line from main")
+		r.setConflict(true)
+		r.look(t)
+		stillParked(t, r)
+		wantComment(t, r, "could not keep PR")
+		if b := r.bead(t, 7); !strings.Contains(b.LastError, parkConflictCap) || roleRuns(t, r, "worker") != runs {
+			t.Fatalf("a round ran past the hard limit, or the limit is not in the reason: %+v", b)
+		}
+	})
 	t.Run("round fails", func(t *testing.T) {
 		r, _ := ownerMergeRig(t, "CONFLICT_UNRESOLVED=1")
 		r.pushToMain(t, "README.md", "a line from main")

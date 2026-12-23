@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -754,9 +755,135 @@ func TestOnlyAMergeableHeadForgivesPushedConflictRounds(t *testing.T) {
 			if !overtaken(t, r, pr, 1, state) {
 				t.Fatalf("no conflict round: %+v", r.bead(t, 7))
 			}
-			if b := r.bead(t, 7); b.ConflictRounds != want || b.ConflictTotal != 2 {
-				t.Fatalf("%d rounds count of %d, want %d of 2: %+v", b.ConflictRounds, b.ConflictTotal, want, b)
+			total := 2
+			if state == "dirty" {
+				total++
+			}
+			if b := r.bead(t, 7); b.ConflictRounds != want || b.ConflictTotal != total {
+				t.Fatalf("%d rounds count of %d, want %d of %d: %+v", b.ConflictRounds, b.ConflictTotal, want, total, b)
 			}
 		})
+	}
+}
+
+func TestConflictRoundsAreBoundedAcrossOperatorRetries(t *testing.T) {
+	var buf syncBuf
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	r := withDecider(newRig(t, "auto-merge", `DECISION_JSON={"decision":"MERGE","rationale":"The change is sound.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`))
+	pr := approvedPR(t, r)
+	limit := conflictTotalFactor * r.a.cfg.Governor.MaxRetries
+	pushed, retries := 0, 0
+	unanswered := func() {
+		t.Helper()
+		at := time.Now().Add(-operatorRetryMax - time.Hour).Unix()
+		for _, q := range []string{`UPDATE beads SET stage_since = ?`, `UPDATE comment_marks SET at = ? WHERE marker = '` + operatorRetryMark + `'`} {
+			if _, err := r.a.store.db.Exec(q, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	for i := 0; i < 3*limit && r.bead(t, 7).ConflictTotal < limit; i++ {
+		state := ""
+		if i%4 == 0 {
+			state = "clean"
+		}
+		if overtaken(t, r, pr, i, state) {
+			pushed++
+		} else if r.bead(t, 7).Escalated {
+			retries++
+			unanswered()
+		} else {
+			t.Fatalf("no round and not parked: %+v", r.bead(t, 7))
+		}
+	}
+	if pushed != limit || retries == 0 {
+		t.Fatalf("%d rounds pushed and %d operator retries, want %d and some: %+v", pushed, retries, limit, r.bead(t, 7))
+	}
+	if overtaken(t, r, pr, 3*limit, "clean") {
+		t.Fatalf("a round ran past the hard limit: %+v", r.bead(t, 7))
+	}
+	parked := func() {
+		t.Helper()
+		if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || b.ConflictTotal != limit || !strings.Contains(b.LastError, fmt.Sprintf("%d %s", limit, parkConflictCap)) {
+			t.Fatalf("not parked at the hard limit: %+v", b)
+		}
+	}
+	parked()
+	rulings, said := roleRuns(t, r, "decider"), comments(r, 7)
+	for range 3 {
+		unanswered()
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	parked()
+	if n := roleRuns(t, r, "decider"); n != rulings || comments(r, 7) != said {
+		t.Fatalf("%d more rulings at the hard limit, or a new comment:\n%s", n-rulings, comments(r, 7))
+	}
+	out := buf.String()
+	if n := strings.Count(out, "dispatch fix conflict"); n != pushed {
+		t.Fatalf("%d conflict dispatches for %d pushed heads:\n%s", n, pushed, out)
+	}
+	if n := strings.Count(out, ": conflict round"); n != pushed {
+		t.Fatalf("%d conflict round lines for %d dispatches:\n%s", n, pushed, out)
+	}
+}
+
+func TestEveryConflictEntryPointChecksTheCap(t *testing.T) {
+	for name, enter := range map[string]func(t *testing.T, r *rig, pr *fakePR){
+		"merge gate": func(t *testing.T, r *rig, pr *fakePR) { r.tick(t) },
+		"decider MERGE": func(t *testing.T, r *rig, pr *fakePR) {
+			b := r.bead(t, 7)
+			if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "fake"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"no checks":   func(t *testing.T, r *rig, pr *fakePR) { delete(r.fk.checks, pr.Head.SHA); r.tick(t) },
+		"checks fail": func(t *testing.T, r *rig, pr *fakePR) { r.fk.syncHeads(t, r.remote, "build-red"); r.tick(t) },
+		"stale update": func(t *testing.T, r *rig, pr *fakePR) {
+			r.fk.conflict, r.fk.behind, r.fk.updateRefuse = false, 1, true
+			r.fk.syncHeads(t, r.remote, "build-red")
+			r.tick(t)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			pr := approvedPR(t, r)
+			b := r.bead(t, 7)
+			b.ConflictTotal = conflictTotalFactor * r.a.cfg.Governor.MaxRetries
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.pushToMain(t, "README.md", "a line from main")
+			r.fk.conflict = true
+			var buf syncBuf
+			log.SetOutput(&buf)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			runs := roleRuns(t, r, "worker")
+			enter(t, r, pr)
+			if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || !strings.Contains(b.LastError, parkConflictCap) {
+				t.Fatalf("not with a person: %+v", b)
+			}
+			if out := buf.String(); strings.Contains(out, ": conflict round") || roleRuns(t, r, "worker") != runs {
+				t.Fatalf("a round past the cap was logged or run:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestAlreadyMergedConflictRoundCountsInTheTotal(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	approvedPR(t, r)
+	r.fk.conflict = true
+	for i := 0; i < 4 && !strings.HasPrefix(r.bead(t, 7).LastError, errBaseMerged); i++ {
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); !strings.HasPrefix(b.LastError, errBaseMerged) || b.ConflictTotal != 1 || b.ConflictRounds != 0 {
+		t.Fatalf("want one round in the total only: %+v", b)
 	}
 }

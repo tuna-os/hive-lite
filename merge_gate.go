@@ -165,8 +165,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
 				b.LastError = queuedMark(p.Head.SHA)
 			} else if errors.Is(err, errConflict) {
-				log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, b.PR)
-				if g.baseMergedLoop(ctx, b) {
+				if g.conflictCapped(ctx, b, p.Head.SHA) || g.baseMergedLoop(ctx, b) {
 					_ = g.store.Save(b)
 					continue
 				}
