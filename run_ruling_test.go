@@ -1068,7 +1068,7 @@ func TestPaCRunThatNeverStartedIsNotATestFailure(t *testing.T) {
 		r, _ := stuck(t)
 		r.fk.refuseRetest = true
 		r.tick(t)
-		if b := r.bead(t, 8); !b.Escalated || !strings.Contains(b.LastError, "could not post /retest") {
+		if b := r.bead(t, 8); b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "could not post /retest") {
 			t.Fatalf("not escalated: %+v", b)
 		}
 	})

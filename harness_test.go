@@ -444,6 +444,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			f.prs[num(1)].Title = b
 		}
 		out(map[string]any{})
+	case len(seg) == 3 && seg[2] == "comments" && r.Method == "POST" && f.refuseRetest && strings.HasPrefix(fmt.Sprint(in["body"]), "/retest"):
+		http.Error(w, `{"message":"no"}`, 403)
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "comments":
 		if r.Method == "POST" {
 			f.commentID++
@@ -568,8 +570,6 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.baseMoved > 0:
 		f.baseMoved--
 		http.Error(w, `{"message":"Base branch was modified. Review and try the merge again."}`, 405)
-	case len(seg) == 3 && seg[2] == "comments" && r.Method == "POST" && f.refuseRetest && strings.HasPrefix(fmt.Sprint(in["body"]), "/retest"):
-		http.Error(w, `{"message":"no"}`, 403)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.headMoved > 0:
 		f.headMoved--
 		http.Error(w, `{"message":"Head branch was modified. Review and try the merge again."}`, 409)
