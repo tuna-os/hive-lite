@@ -799,20 +799,6 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if b.DirectionPending {
 			directed = directedNoChangeWhy(pr.Head.SHA)
 		}
-		if fb.Why == "conflict" && b.ConflictRounds >= gc.MaxRetries {
-			// No ruling clears this cap, so none is spent on it: MERGE and
-			// DIRECT both came straight back here (tuna-desktop#2034).
-			why := fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(pr.Head.SHA))
-			if conflictNoChange(b, pr.Head.SHA) {
-				why += "; the last round made no change: " + b.LastError
-			}
-			g.escalate(ctx, b, why)
-			return candidate{}, false
-		}
-		if limit := conflictTotalFactor * gc.MaxRetries; fb.Why == "conflict" && b.ConflictTotal >= limit {
-			g.escalate(ctx, b, fmt.Sprintf("%d %s: that is the limit for one PR, also when rounds resolve the conflict and the base then moves on (last head %s)", b.ConflictTotal, parkConflictCap, short(pr.Head.SHA)))
-			return candidate{}, false
-		}
 		// a failed conflict round counts in ConflictRounds, not in Retries
 		ran := b.Retries > 0 || conflictNoChange(b, pr.Head.SHA)
 		if ran && b.DirectionPending && !malformedReport && strings.Contains(b.LastError, errNoChange.Error()) {
@@ -857,16 +843,19 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		b.Stage = StFixing
 		return candidate{bead: b, issue: is, pr: pr, role: "worker", fb: fb}, true
 	}
-	conflictRound := func(why string) (candidate, bool) {
-		if inQueue() {
+	// conflictRound is the only way into a conflict round here: the caps come
+	// before anything marks or dispatches one. cause is for the log.
+	conflictRound := func(cause string) (candidate, bool) {
+		if inQueue() || g.conflictCapped(ctx, b, pr.Head.SHA) {
 			return candidate{}, false
 		}
-		log.Printf("%s: PR #%d conflicts with its base%s: conflict round", b.ID, pr.Number, why)
 		if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= gc.MaxRetries {
 			return g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA)))
 		}
-		g.markConflict(b, pr.Head.SHA)
-		return fix(&Feedback{Why: "conflict"})
+		if !conflictNoChange(b, pr.Head.SHA) {
+			g.markConflict(b, pr.Head.SHA)
+		}
+		return fix(&Feedback{Why: "conflict", Cause: cause})
 	}
 	// ciFix hands a worker the checks that fail on the head only. A check that
 	// also fails on the PR's base is not the PR's to fix: that goes to the
@@ -894,7 +883,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return fix(&Feedback{Why: "ci", Checks: failed})
 	}
 	if conflicted(b, pr.Head.SHA) || conflictNoChange(b, pr.Head.SHA) {
-		return fix(&Feedback{Why: "conflict"})
+		return conflictRound("")
 	}
 	if names := refusedChecks(b, pr.Head.SHA); len(names) > 0 && b.CIHandledSHA != pr.Head.SHA {
 		if inQueue() || g.awaitProof(ctx, b, pr, proof) {
@@ -1513,6 +1502,42 @@ func (g *Governor) markConflict(b *Bead, sha string) {
 	b.LastError = conflictMark(sha)
 }
 
+// conflictCap says why the bead gets no further conflict round, or "". Every
+// way into a round asks it before it logs, marks or dispatches one.
+func (g *Governor) conflictCap(b *Bead, sha string) string {
+	why := ""
+	switch {
+	case g.conflictsSpent(b):
+		why = fmt.Sprintf("%d %s: that is the limit for one PR, also when rounds resolve the conflict and the base then moves on (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
+	case b.ConflictRounds >= g.cfg.Governor.MaxRetries:
+		why = fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(sha))
+	default:
+		return ""
+	}
+	if conflictNoChange(b, sha) {
+		why += "; the last round made no change: " + b.LastError
+	}
+	return why
+}
+
+// conflictsSpent: the PR is at the hard limit, which only a merge or a person
+// resets.
+func (g *Governor) conflictsSpent(b *Bead) bool {
+	return b.ConflictTotal >= conflictTotalFactor*g.cfg.Governor.MaxRetries
+}
+
+// conflictCapped escalates a bead that gets no further conflict round, and
+// reports whether it did. No ruling clears the caps, so none is spent on them:
+// MERGE and DIRECT both came straight back here (tuna-desktop#2034).
+func (g *Governor) conflictCapped(ctx context.Context, b *Bead, sha string) bool {
+	why := g.conflictCap(b, sha)
+	if why == "" {
+		return false
+	}
+	g.escalate(ctx, b, why)
+	return true
+}
+
 func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
 
 // conflictNoChange: the last conflict round at this head made no change, and
@@ -1729,6 +1754,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
 				b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA)
 			} else if errors.Is(err, errConflict) {
+				if g.conflictCapped(ctx, b, pr.Head.SHA) {
+					return nil
+				}
 				b.Stage = StPROpen
 				g.markConflict(b, pr.Head.SHA)
 			} else if err != nil {
@@ -1780,9 +1808,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				g.escalate(ctx, b, fmt.Sprintf("%s: the decider ruled MERGE but GitHub still refuses it", errBaseMerged))
 				return nil
 			}
+			if g.conflictCapped(ctx, b, pr.Head.SHA) {
+				return nil
+			}
 			b.Stage = StPROpen
 			g.markConflict(b, pr.Head.SHA)
-			log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, pr.Number)
 			return nil
 		}
 		if err != nil {
@@ -2049,8 +2079,12 @@ const (
 
 // operatorRetryDue reports, once per wait, that an operator's item went
 // unanswered long enough. The owner's items wait for the owner, and so does an
-// item that a person parked by hand.
+// item that a person parked by hand. So does a PR parked at the hard limit on
+// conflict rounds: no ruling gives it another round.
 func (g *Governor) operatorRetryDue(b *Bead, is *Issue) bool {
+	if g.conflictsSpent(b) && strings.Contains(b.LastError, parkConflictCap) {
+		return false
+	}
 	if !g.deciderOn() || g.running(b.ID) || b.LastError == parkedByLabel || b.DecideWhy != "" ||
 		hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) || !hasLabel(is.Labels, g.cfg.Labels.Operator) {
 		return false
@@ -2403,6 +2437,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		b.Stage = StClaimed
 	}
 	_ = g.store.Save(b)
+	if j.Why == "conflict" { // here, so that there is one line for each round
+		log.Printf("%s: PR #%d conflicts with its base at %s%s: conflict round", b.ID, c.pr.Number, short(c.pr.Head.SHA), c.fb.Cause)
+	}
 	log.Printf("%s: dispatch %s %s", b.ID, c.kind(), j.Why)
 	if fresh {
 		g.openBundle(c, peers)
@@ -2691,8 +2728,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
 				b.LastError = queuedMark(p.Head.SHA)
 			} else if errors.Is(err, errConflict) {
-				log.Printf("%s: PR #%d conflicts with its base: conflict round", b.ID, b.PR)
-				if g.baseMergedLoop(ctx, b) {
+				if g.conflictCapped(ctx, b, p.Head.SHA) || g.baseMergedLoop(ctx, b) {
 					_ = g.store.Save(b)
 					continue
 				}

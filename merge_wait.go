@@ -123,19 +123,19 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 	maxTries := g.cfg.Governor.MaxRetries
 	ours := pr.Head.Repo != nil && strings.EqualFold(pr.Head.Repo.FullName, b.Repo)
 	conflict := func() (candidate, bool) {
+		capped := g.conflictCap(b, sha)
 		switch {
 		case !ours:
 			return stuck("it conflicts with its base, and its branch is on a fork that hive-lite does not push to")
 		case conflictNoChange(&Bead{LastError: mw.Err}, sha):
 			return stuck("it conflicts with its base, and the conflict round made no change: " + mw.Err)
-		case b.ConflictRounds >= maxTries:
-			return stuck(fmt.Sprintf("%d %s: it keeps conflicting with its base", b.ConflictRounds, parkConflictCap))
+		case capped != "":
+			return stuck(capped)
 		case mw.Tries >= 2*maxTries || (strings.HasPrefix(mw.Err, errBaseMerged) && mw.Tries >= maxTries):
 			return stuck("it conflicts with its base, and the conflict rounds failed: " + mw.Err)
 		}
 		g.noteMergeWait(ctx, b, mw, refreshing)
-		log.Printf("%s: PR #%d waits for the owner's merge and conflicts with its base: conflict round", b.ID, pr.Number)
-		return run("worker", &Feedback{Why: "conflict"})
+		return run("worker", &Feedback{Why: "conflict", Cause: " while it waits for the owner's merge"})
 	}
 
 	switch p.MergeableState {

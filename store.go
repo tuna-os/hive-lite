@@ -245,7 +245,7 @@ type Bead struct {
 	WaitThen                         string // what to check when wait_until arrives
 	ConflictRounds                   int    // conflict rounds that failed, or that pushed with no head reported mergeable since (proveConflicts); never zeroed by the merge gate or a ruling
 	ConflictUnproven                 int    // the pushed rounds in ConflictRounds: a mergeable head forgives them
-	ConflictTotal                    int    // every conflict round, forgiven or not; only a merge or a person resets it
+	ConflictTotal                    int    // every conflict round, forgiven or not, also one that found the base already merged in; only a merge or a person resets it
 	MergedOpenRounds                 int    // merged-and-open questions that got a fresh ruling budget
 	MalformedNoChange                int    // malformed no-change report: 0 = none, 1 = one corrective retry owed, 2 = retry used
 	ReviewNeeds                      string // reviewNeeds as JSON when Verdict is REQUEST_CHANGES and no push can satisfy it, else ""
