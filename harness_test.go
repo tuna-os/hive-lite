@@ -55,7 +55,7 @@ type fakeGH struct {
 	headMoved                                  int
 	queued                                     []string
 	inQueue                                    map[int]bool
-	dequeueErr                                 bool
+	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
 	timeline                                   map[int]string
 	events                                     map[int][]map[string]any
@@ -730,6 +730,20 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			out(map[string]any{"data": map[string]any{"dequeuePullRequest": map[string]any{"mergeQueueEntry": map[string]any{"position": 1}}}})
 			return
 		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "PullRequest") && !strings.Contains(in["query"].(string), "enqueuePullRequest") {
+			draft := strings.Contains(in["query"].(string), "convertPullRequestToDraft")
+			if draft && f.draftErr || !draft && f.readyErr {
+				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Something went wrong"}}})
+				return
+			}
+			for _, pr := range f.prs {
+				if pr.NodeID == in["variables"].(map[string]any)["id"] {
+					pr.Draft = draft
+				}
+			}
+			out(map[string]any{"data": map[string]any{}})
+			return
+		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" {
 			v := in["variables"].(map[string]any)
 			f.queued = append(f.queued, v["id"].(string)+"@"+v["sha"].(string))
@@ -751,6 +765,9 @@ var queueInputs = map[string]struct {
 }{
 	"enqueuePullRequest": {"pullRequestId", []string{"clientMutationId", "expectedHeadOid", "jump", "pullRequestId"}},
 	"dequeuePullRequest": {"id", []string{"clientMutationId", "id"}},
+
+	"convertPullRequestToDraft":     {"pullRequestId", []string{"clientMutationId", "pullRequestId"}},
+	"markPullRequestReadyForReview": {"pullRequestId", []string{"clientMutationId", "pullRequestId"}},
 }
 
 var (
@@ -790,6 +807,16 @@ func (f *fakeGH) syncHeads(t *testing.T, remote string, state string) {
 		pr.Head.SHA = strings.TrimSpace(sh(t, remote, "git", "rev-parse", pr.Head.Ref))
 		if state != "" {
 			f.checks[pr.Head.SHA] = state
+		}
+	}
+}
+
+func (f *fakeGH) runQueue() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for n, pr := range f.prs {
+		if f.inQueue[n] && pr.State == "open" && !pr.Draft && f.checks[pr.Head.SHA] == "success" {
+			pr.Merged, pr.State, f.inQueue[n] = true, "closed", false
 		}
 	}
 }

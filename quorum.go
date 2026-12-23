@@ -199,7 +199,9 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		if runs[name] > 0 {
 			key = fmt.Sprintf("%s#%d", name, runs[name]+1)
 		}
-		r.reportStep(ctx, b, byReviewer, key, pr, v.OwnerStep)
+		if err := r.reportStep(ctx, b, byReviewer, key, pr, v.OwnerStep); err != nil {
+			return err
+		}
 		needs := v.settle(pr)
 		body := formatVerdict(v, name)
 		log.Printf("%s: quorum reviewer %s (%s): %s", b.ID, name, fam, v.Verdict)

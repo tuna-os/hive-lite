@@ -821,7 +821,9 @@ func TestOwnerStepLeavesTheQueueWhenReported(t *testing.T) {
 		c := *b
 		r.a.cfg.Governor.AutonomyMode = rep.mode
 		r.fk.inQueue[pr.Number] = true
-		r.a.roles.reportStep(t.Context(), &c, byWorker, "", &pr.PRState, rep.step)
+		if err := r.a.roles.reportStep(t.Context(), &c, byWorker, "", &pr.PRState, rep.step); err != nil {
+			t.Fatal(err)
+		}
 		if r.fk.inQueue[pr.Number] != rep.in {
 			t.Errorf("%s: in the queue = %v, want %v", name, !rep.in, rep.in)
 		}
@@ -836,6 +838,133 @@ func TestOwnerStepLeavesTheQueueWhenReported(t *testing.T) {
 	}
 	if r.fk.inQueue[pr.Number] || b.openSteps(declaredStep.holds) == "" {
 		t.Fatalf("in the queue = %v after the reviewer's report: %s", r.fk.inQueue[pr.Number], b.OwnerSteps)
+	}
+}
+
+// GitHub refuses to take a green PR out of the queue, or does not say whether
+// it is in there, when a step is reported. The queue merges green PRs on its
+// own, so the PR must be unable to merge until it is out.
+func TestOwnerStepHoldsAPRThatCannotLeaveTheQueue(t *testing.T) {
+	reviewed := func(t *testing.T) (*rig, *Bead, *fakePR) {
+		t.Helper()
+		r := signRig(t, "", breaksMain)
+		r.tick(t)
+		r.fk.mq = true
+		r.fk.syncHeads(t, r.remote, "success")
+		b, pr := r.bead(t, 7), r.fk.onlyPR()
+		r.fk.inQueue[pr.Number] = true
+		return r, b, pr
+	}
+	inTheQueue := func(t *testing.T, r *rig, pr *fakePR) {
+		t.Helper()
+		if r.fk.runQueue(); pr.Merged {
+			t.Fatal("the queue merged it without the owner's answer")
+		}
+	}
+	// while the run goes on, a tick takes the PR out by what the store says
+	tickBeside := func(t *testing.T, r *rig, b *Bead, pr *fakePR) {
+		t.Helper()
+		r.a.gov.jobs[b.ID] = &Job{Bead: b.ID, Role: "reviewer"}
+		r.a.gov.mergeGate(t.Context())
+		delete(r.a.gov.jobs, b.ID)
+	}
+	for name, fails := range map[string]func(f *fakeGH, on bool){
+		"the dequeue is refused":      func(f *fakeGH, on bool) { f.dequeueErr = on },
+		"the queue cannot be read":    func(f *fakeGH, on bool) { f.queueErr = on },
+		"the first undraft fails too": func(f *fakeGH, on bool) { f.dequeueErr, f.readyErr = on, on },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, b, pr := reviewed(t)
+			fails(r.fk, true)
+			if err := r.a.roles.Review(t.Context(), b, r.fk.issues[7], &pr.PRState); err != nil {
+				t.Fatal(err)
+			}
+			inTheQueue(t, r, pr)
+			tickBeside(t, r, b, pr) // the run has not saved b
+			inTheQueue(t, r, pr)
+			if name == "the first undraft fails too" {
+				r.fk.dequeueErr = false
+				tickBeside(t, r, b, pr)
+				if r.fk.inQueue[pr.Number] || !pr.Draft {
+					t.Fatal("want it out of the queue and still a draft")
+				}
+			}
+			fails(r.fk, false)
+			tickBeside(t, r, b, pr)
+			if r.fk.inQueue[pr.Number] || pr.Draft {
+				t.Fatalf("in the queue = %v, draft = %v once GitHub works", r.fk.inQueue[pr.Number], pr.Draft)
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.settle(t)
+			if b := r.bead(t, 7); !b.Escalated || strings.Count(comments(r, 7), "@boss") != 1 {
+				t.Fatalf("the owner was not asked once: %+v", b)
+			}
+			r.says(t, "boss", "OWNER", "Done.")
+			r.settle(t)
+			if r.fk.runQueue(); !pr.Merged {
+				t.Fatalf("not merged after his answer: %+v", r.bead(t, 7))
+			}
+		})
+	}
+	t.Run("nothing can stop it", func(t *testing.T) {
+		r, b, pr := reviewed(t)
+		r.fk.dequeueErr, r.fk.draftErr = true, true
+		if err := r.a.roles.Review(t.Context(), b, r.fk.issues[7], &pr.PRState); !errors.Is(err, errForgeDown) || b.Verdict != "" || len(pr.reviews) != 0 {
+			t.Fatalf("the review went on: %v, %+v", err, b)
+		}
+		r.fk.dequeueErr, r.fk.draftErr = false, false
+		tickBeside(t, r, b, pr)
+		if r.fk.inQueue[pr.Number] || pr.Draft {
+			t.Fatal("the next tick did not take it out of the queue")
+		}
+	})
+	t.Run("the step is withdrawn while it is a draft", func(t *testing.T) {
+		r, b, pr := reviewed(t)
+		r.fk.dequeueErr = true
+		if err := r.a.roles.reportStep(t.Context(), b, byReviewer, "fake", &pr.PRState, &ownerStep{Step: moveSecret}); err != nil || !pr.Draft {
+			t.Fatalf("draft = %v: %v", pr.Draft, err)
+		}
+		if err := r.a.roles.reportStep(t.Context(), b, byReviewer, "fake", &pr.PRState, &ownerStep{}); err != nil {
+			t.Fatal(err)
+		}
+		r.a.gov.mergeGate(t.Context())
+		if pr.Draft {
+			t.Fatal("left as a draft that nothing holds")
+		}
+	})
+	t.Run("a person's draft stays one", func(t *testing.T) {
+		r, b, pr := reviewed(t)
+		r.fk.dequeueErr, pr.Draft = true, true
+		if err := r.a.roles.reportStep(t.Context(), b, byReviewer, "fake", &pr.PRState, &ownerStep{Step: moveSecret}); err != nil {
+			t.Fatal(err)
+		}
+		r.fk.dequeueErr = false
+		r.a.gov.mergeGate(t.Context())
+		if r.fk.inQueue[pr.Number] || !pr.Draft {
+			t.Fatalf("in the queue = %v, draft = %v", r.fk.inQueue[pr.Number], pr.Draft)
+		}
+	})
+}
+
+// A fix round that fails after its push has changed the PR all the same: the
+// step its worker reported for the new head must not get lost.
+func TestOwnerStepOutlivesAFixRoundThatFailsAfterItsPush(t *testing.T) {
+	r := signRig(t, "", "")
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pending")
+	b, pr := r.bead(t, 7), r.fk.onlyPR()
+	env := r.a.cfg.Agents["fake"].Env
+	env["SIGN"], env["WORKER_MORE"] = signEnv+"# again\n", `,"partial":true,`+breaksMain
+	r.fk.patchPRErr = true // "Closes #7" cannot be taken off the PR
+	if err := r.a.roles.Work(t.Context(), b, r.fk.issues[7], &pr.PRState, &Feedback{Why: "review", Verdict: "x"}); err == nil {
+		t.Fatal("the round did not fail")
+	}
+	old := pr.Head.SHA
+	r.fk.syncHeads(t, r.remote, "pending")
+	if ds := b.ownerSteps(); pr.Head.SHA == old || len(ds) != 1 || !ds[0].holds() || ds[0].Head != pr.Head.SHA {
+		t.Fatalf("pushed = %v, but the step is not on record: %+v", pr.Head.SHA != old, ds)
 	}
 }
 
@@ -1164,7 +1293,9 @@ func TestOwnerStepKeepsAnAskedPROutOfTheQueue(t *testing.T) {
 			"the merge gate": func(r *rig, _ *Bead, _ *fakePR) { r.a.gov.mergeGate(t.Context()) },
 			"the step":       func(r *rig, b *Bead, pr *fakePR) { r.a.gov.step(t.Context(), b, r.fk.issues[7], &pr.PRState, "ok") },
 			"a later report of another step": func(r *rig, b *Bead, pr *fakePR) {
-				r.a.roles.reportStep(t.Context(), b, byReviewer, "", &pr.PRState, &ownerStep{Step: "Write the news.", MainWorks: true})
+				if err := r.a.roles.reportStep(t.Context(), b, byReviewer, "", &pr.PRState, &ownerStep{Step: "Write the news.", MainWorks: true}); err != nil {
+					t.Fatal(err)
+				}
 			},
 		} {
 			t.Run(fmt.Sprintf("%s, state %q", name, state), func(t *testing.T) {

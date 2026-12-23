@@ -296,19 +296,29 @@ func (g *Governor) enforceSteps(ctx context.Context, b *Bead, pr int) bool {
 	err := g.store.syncTriageSteps(b)
 	if err != nil {
 		log.Printf("%s: owner steps from triage: %v", b.ID, err)
-	} else if b.openSteps(declaredStep.holds) == "" {
-		return true
 	}
 	if g.cfg.mode() == "advisory" {
 		return err == nil
 	}
-	return g.forge.leaveQueue(ctx, b, pr) && err == nil
+	if err == nil && b.openSteps(declaredStep.holds) == "" {
+		if err = g.forge.liftDraft(ctx, b, pr); err != nil {
+			log.Printf("%s: %v", b.ID, err)
+		}
+		return err == nil
+	}
+	out, qerr := g.forge.leaveQueue(ctx, b, pr)
+	if qerr != nil {
+		log.Printf("%s: %v", b.ID, qerr)
+	}
+	return out && err == nil
 }
 
 // leaveQueue takes PR pr out of GitHub's merge queue, whoever put it there, and
-// reports whether it is open and outside the queue now. When GitHub does not
-// say so, the caller must not go on as if it were.
-func (f *Forge) leaveQueue(ctx context.Context, b *Bead, pr int) bool {
+// reports whether it is open, ready and outside the queue now. When GitHub does
+// not say so, the PR becomes a draft, which GitHub does not merge, until a later
+// call finds it outside the queue. An error means that not even that worked:
+// GitHub may still merge the PR.
+func (f *Forge) leaveQueue(ctx context.Context, b *Bead, pr int) (bool, error) {
 	in, open, _, err := f.QueueState(ctx, b.Repo, pr)
 	if err == nil && in {
 		if err = f.Dequeue(ctx, b.Repo, pr); err == nil {
@@ -317,25 +327,103 @@ func (f *Forge) leaveQueue(ctx context.Context, b *Bead, pr int) bool {
 	}
 	if err != nil {
 		log.Printf("%s: taking PR #%d out of the merge queue: %v", b.ID, pr, err)
-		return false
+		if derr := f.holdAsDraft(ctx, b, pr); derr != nil {
+			return false, fmt.Errorf("%w: PR #%d waits for a step of the owner, but may still merge from the queue: %w", errForgeDown, pr, errors.Join(err, derr))
+		}
+		return false, nil
 	}
-	if open && strings.HasPrefix(b.LastError, queuedPrefix) {
+	if !open {
+		return false, nil
+	}
+	if strings.HasPrefix(b.LastError, queuedPrefix) {
 		b.LastError = ""
 	}
-	return open
+	if err := f.liftDraft(ctx, b, pr); err != nil {
+		log.Printf("%s: %v", b.ID, err) // out of the queue, but the owner is not asked for a draft
+		return false, nil
+	}
+	return true, nil
+}
+
+// draftMark records, with the PR's number, that hive-lite made it a draft.
+const draftMark = "owner-step-draft"
+
+// holdAsDraft makes PR pr a draft. One that a person made a draft stays theirs.
+func (f *Forge) holdAsDraft(ctx context.Context, b *Bead, pr int) error {
+	p, err := f.GetPR(ctx, b.Repo, pr)
+	if err != nil || p.Draft || p.State != "open" {
+		return err
+	}
+	// Before, as GitHub's answer may get lost, and after, as a tick beside this
+	// run may have found no draft yet and cleared the mark.
+	mark := func() { f.store.SetCommentMark(b.Repo, b.Issue, draftMark, CommentMark{ID: int64(pr)}) }
+	mark()
+	if err := f.setDraft(ctx, b.Repo, p, true); err != nil {
+		return err
+	}
+	mark()
+	log.Printf("%s: PR #%d is a draft until it is out of the merge queue", b.ID, pr)
+	return nil
+}
+
+// liftDraft makes PR pr ready again if holdAsDraft made it a draft.
+func (f *Forge) liftDraft(ctx context.Context, b *Bead, pr int) error {
+	if f.store.CommentMark(b.Repo, b.Issue, draftMark).ID != int64(pr) {
+		return nil
+	}
+	p, err := f.GetPR(ctx, b.Repo, pr)
+	if err == nil && p.Draft && p.State == "open" {
+		err = f.setDraft(ctx, b.Repo, p, false)
+	}
+	if err != nil {
+		return fmt.Errorf("making PR #%d ready again: %w", pr, err)
+	}
+	f.store.SetCommentMark(b.Repo, b.Issue, draftMark, CommentMark{})
+	return nil
+}
+
+func (f *Forge) setDraft(ctx context.Context, repo string, p *PRState, draft bool) error {
+	if p.NodeID == "" {
+		return errors.New("draft: PR has no node id")
+	}
+	q := `mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { clientMutationId } }`
+	if draft {
+		q = `mutation($id: ID!) { convertPullRequestToDraft(input: {pullRequestId: $id}) { clientMutationId } }`
+	}
+	var out struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := f.write(ctx, "", "POST", "/graphql", repo, map[string]any{"query": q, "variables": map[string]string{"id": p.NodeID}}, &out); err != nil {
+		return fmt.Errorf("draft: %w", err)
+	}
+	if len(out.Errors) > 0 {
+		return fmt.Errorf("draft: %s", out.Errors[0].Message)
+	}
+	return nil
 }
 
 // reportStep records what an agent reported for pr, and takes the PR out of the
 // merge queue at once when the step holds it: the run may go on for long, and
-// GitHub would merge the PR meanwhile. The owner is asked when it is ready. A
-// failure is tried again by the merge gate.
-func (r *Roles) reportStep(ctx context.Context, b *Bead, by, voice string, pr *PRState, s *ownerStep) {
+// GitHub would merge the PR meanwhile. The owner is asked when it is ready. The
+// step is stored at once too, so that each tick beside the run enforces it. On
+// an error the hold is not secured, and the run must end.
+func (r *Roles) reportStep(ctx context.Context, b *Bead, by, voice string, pr *PRState, s *ownerStep) error {
+	if s == nil {
+		return nil
+	}
 	b.declareStep(by, voice, pr.Head.SHA, s)
+	if err := r.store.saveOwnerSteps(b); err != nil {
+		return fmt.Errorf("save the owner steps: %w", err)
+	}
 	// Not in advisory mode: hive-lite writes only comments there, so a person
 	// who enqueues a PR must check for owner steps.
-	if s != nil && b.openSteps(declaredStep.holds) != "" && r.cfg.mode() != "advisory" {
-		r.forge.leaveQueue(ctx, b, pr.Number)
+	if b.openSteps(declaredStep.holds) == "" || r.cfg.mode() == "advisory" {
+		return nil
 	}
+	_, err := r.forge.leaveQueue(ctx, b, pr.Number)
+	return err
 }
 
 // dequeueForSteps takes the repo's PRs that a step holds out of the merge

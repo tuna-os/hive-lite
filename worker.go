@@ -175,7 +175,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
 			if errors.Is(res.Err, errNoChange) && fb != nil {
-				r.reportStep(ctx, b, byWorker, "", pr, ans.OwnerStep)
+				if err := r.reportStep(ctx, b, byWorker, "", pr, ans.OwnerStep); err != nil {
+					return err
+				}
 			}
 			var wrong []int
 			if pr != nil {
@@ -343,6 +345,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
+		b.declareStep(byWorker, "", wt.Head(ctx), ans.OwnerStep)
 		for _, n := range open {
 			if err := r.forge.KeepIssueOpen(ctx, runID, b.Repo, pr.Number, n); err != nil {
 				return err
@@ -364,7 +367,6 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			b.HumanReviewID = f.Human.ID
 		}
 		b.HeadSHA, b.Stage, b.LastError = wt.Head(ctx), StPROpen, ""
-		b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
 		return nil
 	}
 	if err := wt.Push(ctx, b.Repo, branchFor(b.Issue), true); err != nil {

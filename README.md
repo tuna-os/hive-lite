@@ -37,6 +37,7 @@ Triage, the worker and the reviewers report a step only you can do as `owner_ste
 
 - `main` breaks without it: the PR is finished, reviewed and held. Only a comment by `governor.maintainer`
   answers; removing the label does not. A held PR is taken out of the merge queue, except in `advisory` mode.
+  If GitHub refuses that, the PR is a draft until it is out.
 - `main` works without it: the PR merges, and the step gets its own issue.
 - An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
 
