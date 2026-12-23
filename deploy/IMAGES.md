@@ -44,8 +44,15 @@ The Deployment template is not in this repository. It is maintained in the
 separate dotfiles repository, hanthor/dotfiles, under `home-k3s/hive-lite`, and
 must be updated there.
 
-**Status: outstanding.** The template is not pinned yet, so
-tuna-os/hive-lite#180 stays open. Update this line once it is.
+Pinning the template is a separate operator step in hanthor/dotfiles, which
+hive-lite's agents cannot edit. It is tracked in its own follow-up issue, not in
+tuna-os/hive-lite#180. This repository cannot confirm whether the template is
+pinned yet; check it there.
+
+According to `HANDOFF.md`, the reef deploy timer builds the reef image itself
+and rolls the Deployment to it, so the template pin does not select the running
+image after a timer rollout. Edit the template only. Do not re-apply it just for
+this pin, because that could replace the image the timer rolled out.
 
 Set the image of the `hive-lite` container in the `hive-lite-reef` Deployment
 to the daemon digest:
