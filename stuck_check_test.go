@@ -8,7 +8,7 @@ import (
 
 // stuckRig has an open PR whose head shows a check of Actions run 42 that has
 // been in the given status for age, and the other checks. Run 42 itself is in
-// runStatus.
+// runStatus. The check run (1) and its workflow job (stuckJob) have their own ids.
 func stuckRig(t *testing.T, runStatus, status string, age time.Duration, others ...CheckRun) (*rig, string) {
 	t.Helper()
 	r := newRig(t, "auto-merge")
@@ -21,7 +21,7 @@ func stuckRig(t *testing.T, runStatus, status string, age time.Duration, others 
 	r.fk.runs = []WorkflowRun{{ID: 42, Status: runStatus, Event: "pull_request", RunAttempt: 1}}
 	r.fk.checkRuns = map[string][]CheckRun{sha: append([]CheckRun{{ID: 1, Name: "test (rest 2/4)", Status: status,
 		StartedAt:  time.Now().Add(-age).UTC().Format(time.RFC3339),
-		DetailsURL: "https://github.com/o/r/actions/runs/42/job/1"}}, others...)}
+		DetailsURL: "https://github.com/o/r/actions/runs/42/job/901"}}, others...)}
 	return r, sha
 }
 
@@ -30,6 +30,9 @@ func (r *rig) count(s string) int {
 	defer r.fk.mu.Unlock()
 	return strings.Count(strings.Join(r.fk.writes, "\n"), s)
 }
+
+// stuckJob is the job in the details URL of stuckRig's check.
+const stuckJob = 901
 
 const cancel42, rerun42 = "POST /actions/runs/42/cancel", "POST /actions/runs/42/rerun-failed-jobs"
 
@@ -91,7 +94,7 @@ func TestStuckQueuedCheckAloneIsRerunThenEscalated(t *testing.T) {
 func TestStuckCheckWithoutStartTime(t *testing.T) {
 	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339) }
 	job := func(d time.Duration) func(*fakeGH, *CheckRun) {
-		return func(f *fakeGH, c *CheckRun) { f.jobMade = map[int64]string{c.ID: ago(d)} }
+		return func(f *fakeGH, c *CheckRun) { f.jobMade = map[int64]string{stuckJob: ago(d)} }
 	}
 	suite := func(created, updated time.Duration) func(*fakeGH, *CheckRun) {
 		return func(f *fakeGH, c *CheckRun) {
@@ -102,11 +105,25 @@ func TestStuckCheckWithoutStartTime(t *testing.T) {
 			f.suites = map[int64]map[string]any{77: {"id": 77, "created_at": ago(created), "updated_at": ago(updated)}}
 		}
 	}
-	both := func(code int) func(*fakeGH, *CheckRun) {
+	both := func(code int, updated time.Duration) func(*fakeGH, *CheckRun) {
 		return func(f *fakeGH, c *CheckRun) {
 			url := c.DetailsURL
-			suite(2*time.Hour, 2*time.Hour)(f, c)
+			suite(3*time.Hour, updated)(f, c)
 			c.DetailsURL, f.jobCode = url, code
+		}
+	}
+	// another job has the check run's id as its own: its age says nothing
+	other := func(own, others time.Duration) func(*fakeGH, *CheckRun) {
+		return func(f *fakeGH, c *CheckRun) {
+			f.jobMade = map[int64]string{stuckJob: ago(own), c.ID: ago(others)}
+		}
+	}
+	// the details URL names the run but not the job
+	noJob := func(updated time.Duration) func(*fakeGH, *CheckRun) {
+		return func(f *fakeGH, c *CheckRun) {
+			suite(3*time.Hour, updated)(f, c)
+			c.DetailsURL = "https://github.com/o/r/actions/runs/42"
+			f.jobMade = map[int64]string{c.ID: ago(5 * time.Hour)}
 		}
 	}
 	for name, tc := range map[string]struct {
@@ -121,9 +138,22 @@ func TestStuckCheckWithoutStartTime(t *testing.T) {
 		"running job, over its own grace":     {"in_progress", job(7 * time.Hour), 1, true},
 		"old suite of another app":            {"queued", suite(3*time.Hour, 2*time.Hour), 0, true},
 		"new run in an old suite":             {"queued", suite(3*time.Hour, 10*time.Minute), 0, false},
-		"job is gone, old suite":              {"queued", both(404), 1, true},
-		"job cannot be read now":              {"queued", both(502), 0, false},
-		"no age at all":                       {"queued", func(*fakeGH, *CheckRun) {}, 0, false},
+		"job is gone, old suite":              {"queued", both(404, 2*time.Hour), 1, true},
+		"job is gone, retry in an old suite":  {"queued", both(404, 10*time.Minute), 0, false},
+		"old job, new job with the check id":  {"queued", other(2*time.Hour, 10*time.Minute), 1, true},
+		"new job, old job with the check id":  {"queued", other(10*time.Minute, 2*time.Hour), 0, false},
+		"job of a later attempt": {"queued", func(f *fakeGH, c *CheckRun) {
+			job(2*time.Hour)(f, c)
+			c.DetailsURL = "https://github.com/o/r/actions/runs/42/attempts/2/job/901"
+		}, 1, true},
+		"no job in the URL, old suite":          {"queued", noJob(2 * time.Hour), 1, true},
+		"no job in the URL, retry in old suite": {"queued", noJob(10 * time.Minute), 0, false},
+		"suite does not say when it changed": {"queued", func(f *fakeGH, c *CheckRun) {
+			suite(3*time.Hour, 0)(f, c)
+			delete(f.suites[77], "updated_at")
+		}, 0, false},
+		"job cannot be read now": {"queued", both(502, 2*time.Hour), 0, false},
+		"no age at all":          {"queued", func(*fakeGH, *CheckRun) {}, 0, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, sha := stuckRig(t, "queued", tc.status, 0, lintRed)
@@ -156,7 +186,7 @@ func TestStuckCheckWithoutStartTimeIsEscalatedWithItsAge(t *testing.T) {
 	made := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
 	r.fk.mu.Lock()
 	r.fk.checkRuns[sha][0].StartedAt = ""
-	r.fk.jobMade = map[int64]string{1: made}
+	r.fk.jobMade = map[int64]string{stuckJob: made}
 	r.fk.mu.Unlock()
 	r.tick(t)
 	r.clearBackoff(t)
@@ -188,7 +218,7 @@ func TestCancelledStuckRunIsRerun(t *testing.T) {
 	r.fk.mu.Lock()
 	c := &r.fk.checkRuns[sha][0]
 	c.Status, c.Conclusion = "completed", "cancelled"
-	r.fk.jobs = map[int64][]map[string]any{42: {{"id": 1, "name": c.Name, "conclusion": "cancelled"}}}
+	r.fk.jobs = map[int64][]map[string]any{42: {{"id": stuckJob, "name": c.Name, "conclusion": "cancelled"}}}
 	r.fk.mu.Unlock()
 	r.clearBackoff(t)
 	r.tick(t)

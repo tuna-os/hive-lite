@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1129,32 +1128,38 @@ func (f *Forge) stuckChecks(ctx context.Context, repo string, runs []CheckRun, s
 	return stuck
 }
 
+// jobURLRE finds the workflow job in the details URL of an Actions check run.
+var jobURLRE = regexp.MustCompile(`/actions/runs/\d+(?:/attempts/\d+)?/job/(\d+)`)
+
 // checkCreated is when a check with no start time was created, "" when that
 // cannot be read. GitHub leaves started_at null until a check starts, and a
-// check run has no created_at. An Actions check run is a job (same id), which
-// has one. Any other check has only its suite's times: the last change counts,
-// as a new run in an old suite is not old.
+// check run has no created_at. The job of an Actions check has one; its id is
+// the one in the details URL, not the check run's. Any other check has only its
+// suite's times, and only the last change counts: a new run in an old suite is
+// not old.
 func (f *Forge) checkCreated(ctx context.Context, repo string, c CheckRun) string {
 	if c.ID == 0 {
 		return "" // not a check on GitHub: see CheckRuns
 	}
-	var at struct {
-		CreatedAt string `json:"created_at"`
-		UpdatedAt string `json:"updated_at"`
-	}
-	if runURLRE.MatchString(c.DetailsURL) {
-		err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/jobs/%d", repo, c.ID), nil, &at)
+	if m := jobURLRE.FindStringSubmatch(c.DetailsURL); m != nil {
+		var job struct {
+			CreatedAt string `json:"created_at"`
+		}
+		err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/jobs/%s", repo, m[1]), nil, &job)
 		if err == nil {
-			return at.CreatedAt
+			return job.CreatedAt
 		}
 		if !isNotFound(err) && !forgeRefused(err) {
 			return "" // an outage: look again next tick
 		}
 	}
-	if c.CheckSuite == nil || f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/check-suites/%d", repo, c.CheckSuite.ID), nil, &at) != nil {
+	var suite struct {
+		UpdatedAt string `json:"updated_at"`
+	}
+	if c.CheckSuite == nil || f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/check-suites/%d", repo, c.CheckSuite.ID), nil, &suite) != nil {
 		return ""
 	}
-	return cmp.Or(at.UpdatedAt, at.CreatedAt)
+	return suite.UpdatedAt
 }
 
 // gateOnRequired is the CI state as GitHub gates the merge: only required
