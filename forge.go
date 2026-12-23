@@ -1079,6 +1079,8 @@ func (f *Forge) Dequeue(ctx context.Context, repo string, pr int) error {
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
+	// GitHub names the PR "id" here, but "pullRequestId" in enqueuePullRequest
+	// (DequeuePullRequestInput in its public GraphQL schema).
 	q := `mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { position } } }`
 	if err := f.write(ctx, "", "POST", "/graphql", repo, map[string]any{"query": q, "variables": map[string]string{"id": p.NodeID}}, &out); err != nil {
 		return fmt.Errorf("merge queue: %w", err)

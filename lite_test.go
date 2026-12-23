@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -726,6 +727,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 				"state": state, "isInMergeQueue": f.inQueue[n], "headRefOid": f.prs[n].Head.SHA}}}})
 			return
 		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" {
+			if msg := badQueueInput(in["query"].(string)); msg != "" { // GitHub answers 200 with the error in the body
+				out(map[string]any{"errors": []map[string]any{{"message": msg}}})
+				return
+			}
+		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "dequeuePullRequest") {
 			if f.dequeueErr {
 				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Something went wrong"}}})
@@ -752,6 +759,47 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		http.Error(w, "fake: unhandled "+r.Method+" "+p, 404)
 	}
+}
+
+// queueInputs are the input fields GitHub accepts for the merge queue mutations
+// and the one that names the PR, which differs between the two. From
+// https://docs.github.com/public/fpt/schema.docs.graphql (EnqueuePullRequestInput
+// and DequeuePullRequestInput, read 2026-12-23).
+var queueInputs = map[string]struct {
+	pr     string
+	fields []string
+}{
+	"enqueuePullRequest": {"pullRequestId", []string{"clientMutationId", "expectedHeadOid", "jump", "pullRequestId"}},
+	"dequeuePullRequest": {"id", []string{"clientMutationId", "id"}},
+}
+
+var (
+	mutationInput = regexp.MustCompile(`(\w+)\(input: \{([^}]*)\}\)`)
+	inputField    = regexp.MustCompile(`(\w+):`)
+)
+
+// badQueueInput is GitHub's complaint about the input of a merge queue
+// mutation, or "" when the schema accepts it.
+func badQueueInput(query string) string {
+	m := mutationInput.FindStringSubmatch(query)
+	if m == nil {
+		return ""
+	}
+	want, ok := queueInputs[m[1]]
+	if !ok {
+		return ""
+	}
+	named := false
+	for _, f := range inputField.FindAllStringSubmatch(m[2], -1) {
+		if !slices.Contains(want.fields, f[1]) {
+			return fmt.Sprintf("InputObject for '%s' doesn't accept argument '%s'", m[1], f[1])
+		}
+		named = named || f[1] == want.pr
+	}
+	if !named {
+		return fmt.Sprintf("Argument '%s' on InputObject for '%s' is required", want.pr, m[1])
+	}
+	return ""
 }
 
 // setSHAChecks marks CI for every open PR's current remote head.
