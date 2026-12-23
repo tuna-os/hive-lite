@@ -164,6 +164,11 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	if err := os.MkdirAll(filepath.Join(dir, ".crux", "steps"), 0o755); err != nil {
 		return StepResult{Err: err}
 	}
+	if m.private { // crux makes the files in it group-readable
+		if err := os.Chmod(filepath.Join(dir, ".crux"), 0o700); err != nil {
+			return StepResult{Err: err}
+		}
+	}
 	_ = s.own(filepath.Join(dir, ".crux"))
 	defer func() { _ = removeTree(filepath.Join(dir, ".crux")) }()
 	if walled { // before the run's token and the prompt exist

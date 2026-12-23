@@ -24,6 +24,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/hivecommons/hive/crux/agentstep"
 )
 
 // AdvisoryConfig is [advisories].
@@ -190,20 +192,29 @@ type advisoryVerdict struct {
 		Package   string `json:"package"`
 		Range     string `json:"vulnerable_version_range"`
 		Patched   string `json:"patched_versions"`
-	} `json:"vulnerabilities"`
+	} `json:"vulnerabilities,omitempty"`
 	score float64 // of Vector
 }
 
 // parseAdvisoryVerdict checks an answer. Its errors quote nothing.
 func parseAdvisoryVerdict(b json.RawMessage) (*advisoryVerdict, error) {
+	schema, err := agentstep.ParseSchema(advisorySchema)
+	if err != nil {
+		return nil, err
+	}
+	bad := errors.New("the answer is not a triage result")
 	var v advisoryVerdict
-	if json.Unmarshal(b, &v) != nil {
-		return nil, errors.New("the answer is not a triage result")
+	if len(schema.Validate(b)) > 0 || json.Unmarshal(b, &v) != nil {
+		return nil, bad
+	}
+	// what was decoded is checked too: Go takes "Result" for "result", so a
+	// second key can replace the one that the schema saw
+	if got, err := json.Marshal(v); err != nil || len(schema.Validate(got)) > 0 {
+		return nil, bad
 	}
 	if v.Result != "reproduced" {
 		return &v, nil
 	}
-	var err error
 	if v.score, err = cvss31(v.Vector); err != nil || v.score == 0 {
 		return nil, errors.New("reproduced, but without a CVSS v3.1 vector that scores above 0")
 	}
@@ -365,6 +376,11 @@ func (t *AdvisoryTriage) triage(ctx context.Context, repo, ghsa string, st Advis
 	}
 	defer wt.Remove()
 	if err := makeReadOnly(wt.Dir); err != nil {
+		return err
+	}
+	// The report will be in its .crux. An agent can open what it writes there
+	// to other users of the host, but not this directory above it.
+	if err := os.Chmod(wt.Dir, 0o500); err != nil {
 		return err
 	}
 	before, err := wt.state(ctx)

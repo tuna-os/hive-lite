@@ -581,14 +581,15 @@ func makeReadOnly(dir string) error {
 }
 
 // removeTree deletes dir even when a tool left read-only directories in it
-// (Go's module cache is 0555): os.RemoveAll alone fails on those.
+// (Go's module cache is 0555): os.RemoveAll alone fails on those. It opens
+// nothing to other users: what it deletes may hold an undisclosed report.
 func removeTree(dir string) error {
 	if err := os.RemoveAll(dir); err == nil {
 		return nil
 	}
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
-			_ = os.Chmod(p, 0o755)
+			_ = os.Chmod(p, 0o700)
 		}
 		return nil
 	})

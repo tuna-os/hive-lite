@@ -90,9 +90,10 @@ func (s *Sandbox) fetch(ctx context.Context, runID, dir, home string, env map[st
 	return ctx.Err()
 }
 
-// emptyDir deletes all in dir, but not dir: its parent may be read-only.
+// emptyDir deletes all in dir and closes dir to other users. It does not
+// delete dir: its parent may be read-only.
 func emptyDir(dir string) error {
-	if err := os.Chmod(dir, 0o755); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}

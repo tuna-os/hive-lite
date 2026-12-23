@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -52,6 +53,7 @@ type privateRig struct {
 	log      string // what the fakes wrote
 	mu       sync.Mutex
 	upstream []string
+	during   func() // called while the agent runs
 }
 
 func (r *privateRig) read(t *testing.T, name string) string {
@@ -71,6 +73,9 @@ func newPrivateRig(t *testing.T) *privateRig {
 		r.mu.Lock()
 		r.upstream = append(r.upstream, q.Method+" "+q.URL.Path+" "+q.Header.Get("X-Api-Key")+" "+string(b))
 		r.mu.Unlock()
+		if r.during != nil {
+			r.during()
+		}
 	}))
 	t.Cleanup(up.Close)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -92,6 +97,7 @@ func newPrivateRig(t *testing.T) *privateRig {
 		"claude": `#!/bin/bash
 tok=$(sed 's/.*echo \(hl-run-[0-9a-f]*\).*/\1/' "$CLAUDE_CONFIG_DIR/settings.json")
 echo "$ANTHROPIC_BASE_URL" > "$FAKE_LOG/base"
+[ -z "$AGENT_OPENS" ] || chmod -R a+rwX .crux "$HIVE_LITE_HOME"
 call() { curl -s -o /dev/null -w '%{http_code}\n' -H "X-Api-Key: $tok" "$@" >> "$FAKE_LOG/codes"; }
 call "$ANTHROPIC_BASE_URL/v1/messages" -d '{"model":"m","tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"Bash","input_schema":{}}]}'
 call "$ANTHROPIC_BASE_URL/v1/files" -d 'canary-agent'
@@ -112,7 +118,7 @@ cat "$FAKE_LOG/result"
 	t.Setenv("FAKE_LOG", r.log)
 	// podman gets few of the daemon's variables; the fakes need these
 	old := podmanHostEnv
-	podmanHostEnv = append([]string{"FAKE_LOG", "FETCH_EXIT", "NO_UNSHARE"}, old...)
+	podmanHostEnv = append([]string{"FAKE_LOG", "FETCH_EXIT", "NO_UNSHARE", "AGENT_OPENS"}, old...)
 	t.Cleanup(func() { podmanHostEnv = old })
 	return r
 }
@@ -164,6 +170,61 @@ func TestPrivateRunHasNoWayOutButTheModel(t *testing.T) {
 		t.Errorf("the vendor got %q", r.upstream)
 	}
 	r.contained(t) // the audit log too: no path the agent chose
+}
+
+// While an agent works on a report, no other user of the host can read it, even
+// with a data_dir that was made open before and an agent that opens its files.
+func TestPrivateRunIsClosedToOtherUsers(t *testing.T) {
+	for name, opens := range map[string]string{"as written": "", "the agent opens it": "1"} {
+		t.Run(name, func(t *testing.T) {
+			r := newPrivateRig(t)
+			t.Setenv("AGENT_OPENS", opens)
+			old := syscall.Umask(0)
+			t.Cleanup(func() { syscall.Umask(old) })
+			data := r.a.cfg.DataDir
+			for _, d := range []string{data, filepath.Join(data, "work"), filepath.Join(data, advisoryRunsDir)} {
+				if err := os.MkdirAll(d, 0o777); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(d, 0o777); err != nil {
+					t.Fatal(err)
+				}
+			}
+			found := 0
+			r.during = func() {
+				var walk func(dir string, open bool)
+				walk = func(dir string, open bool) {
+					es, err := os.ReadDir(dir)
+					if err != nil {
+						t.Errorf("%v", err)
+					}
+					for _, e := range es {
+						p := filepath.Join(dir, e.Name())
+						fi, err := e.Info()
+						if err != nil {
+							continue // a temporary file of the database
+						}
+						if opens == "" && e.Name() == ".crux" && fi.Mode().Perm()&0o077 != 0 {
+							t.Errorf("%s has mode %v", p, fi.Mode())
+						}
+						if e.IsDir() {
+							walk(p, open && fi.Mode().Perm()&0o011 != 0)
+						} else if b, _ := os.ReadFile(p); fi.Mode().IsRegular() && strings.Contains(string(b), canaryReport) {
+							found++
+							if open && fi.Mode().Perm()&0o044 != 0 {
+								t.Errorf("other users can read %s", p)
+							}
+						}
+					}
+				}
+				walk(data, true)
+			}
+			r.t.Tick(context.Background())
+			if found == 0 || len(r.patches) != 1 {
+				t.Errorf("%d copies of the report seen, patches %v\n%s", found, r.patches, r.logs)
+			}
+		})
+	}
 }
 
 // Without the endpoint, or with a fetch container that may still run, nothing
@@ -361,6 +422,9 @@ func TestPrivateRunsShareNoFiles(t *testing.T) {
 	}
 	if es, err := os.ReadDir(crux); err != nil || len(es) != 0 {
 		t.Errorf("%v %v", es, err)
+	}
+	if fi, err := os.Stat(crux); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("%v %v: open to others", fi.Mode(), err)
 	}
 	if err := emptyDir(filepath.Join(dir, "none")); err != nil {
 		t.Error(err)

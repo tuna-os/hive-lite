@@ -396,9 +396,11 @@ no_training = true   # your word: a paid account with training on inputs off
   written while it was open is published with it.
 - **Where the text goes:** into the advisory, and to the listed agents' vendors. The prompt, transcript
   and HOME of a run are deleted when it ends (or at the next start, if it was killed), and it does not
-  get the shared build cache. `hive.db` keeps the GHSA id, the state and the number of tries, until the
+  get the shared build cache. While it runs, only hive-lite's own user can read them on the host, also
+  when `data_dir` itself is open to others. `hive.db` keeps the GHSA id, the state and the number of tries, until the
   advisory is published or closed. The log and the status page give neither text nor id, and the
-  plumber's digest skips those log lines.
+  plumber's digest skips those log lines. Keep `data_dir` at mode 0700, as hive-lite creates it: that is
+  what keeps `hive.db`, and so the ids, from other users.
 - **What waits for you:** `hive-lite status`, on the host, lists the open advisories and their state.
   hive-lite sends no reminder yet.
 - **No way out of the sandbox** (`private_run.go`): the agent's container runs with `--network=none`.

@@ -208,6 +208,53 @@ echo canary-agent >&2
 	}
 }
 
+// The parser holds an answer to the rules by itself, whatever checked it before.
+func TestParseAdvisoryVerdict(t *testing.T) {
+	const vector = `"cvss_vector":"` + vecHigh + `"`
+	vuln := func(ecosystem, pkg, rng string) string {
+		return `{"result":"reproduced","evidence":"canary-agent",` + vector + `,"vulnerabilities":[{"ecosystem":"` + ecosystem +
+			`","package":"` + pkg + `","vulnerable_version_range":"` + rng + `","patched_versions":""}]}`
+	}
+	for name, in := range map[string]string{
+		"reproduced":     advReproduced,
+		"refuted":        `{"result":"refuted","evidence":"main.go:1"}`,
+		"inconclusive":   `{"result":"inconclusive","evidence":"no compiler","cvss_vector":"","vulnerabilities":[]}`,
+		"one ecosystem":  vuln("rust", "p", "< 2"),
+		"an unknown key": `{"result":"refuted","evidence":"x","note":"y"}`,
+	} {
+		if v, err := parseAdvisoryVerdict(json.RawMessage(in)); err != nil || v == nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, in := range map[string]string{
+		"nothing":              ``,
+		"null":                 `null`,
+		"not an object":        `["canary-agent"]`,
+		"no result":            `{"evidence":"canary-agent"}`,
+		"an empty result":      `{"result":"","evidence":"canary-agent"}`,
+		"an unknown result":    `{"result":"canary-agent","evidence":"canary-agent"}`,
+		"another case":         `{"result":"Refuted","evidence":"canary-agent"}`,
+		"a result of any type": `{"result":true,"evidence":"canary-agent"}`,
+		"a second result":      `{"result":"refuted","evidence":"canary-agent","RESULT":"canary-agent"}`,
+		"no evidence":          `{"result":"refuted"}`,
+		"blank evidence":       `{"result":"inconclusive","evidence":" \n\t"}`,
+		"reproduced, no proof": strings.Replace(advReproduced, `"evidence"`, `"canary-agent"`, 1),
+		"no vector":            strings.Replace(advReproduced, vecHigh, "", 1),
+		"a vector of no harm":  strings.Replace(advReproduced, vecHigh, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", 1),
+		"no versions":          `{"result":"reproduced","evidence":"canary-agent",` + vector + `}`,
+		"unknown ecosystem":    vuln("canary-agent", "p", "< 2"),
+		"no package":           vuln("go", " ", "< 2"),
+		"no range":             vuln("go", "p", ""),
+		"patched left out":     strings.Replace(advReproduced, `"patched_versions"`, `"canary-agent"`, 1),
+	} {
+		if v, err := parseAdvisoryVerdict(json.RawMessage(in)); err == nil {
+			t.Errorf("%s: accepted %+v", name, v)
+		} else if strings.Contains(err.Error(), "canary") {
+			t.Errorf("%s: the error quotes the answer: %v", name, err)
+		}
+	}
+}
+
 func TestAdvisoryTriageRefutedKeepsSeverity(t *testing.T) {
 	r := newAdvisoryRig(t, answerAdvisory, `{"result":"refuted","evidence":"canary-agent: main.go:1","cvss_vector":"`+vecHigh+`"}`)
 	r.t.Tick(context.Background())
@@ -253,9 +300,12 @@ func TestAdvisoryTriageFailuresLeakNothing(t *testing.T) {
 		script, answer string
 		patch          int
 	}{
-		"crash":            {"echo failed: canary-agent; echo failed: canary-agent >&2; exit 3\n", "", 0},
-		"not JSON":         {answerAdvisory, "canary-agent", 0},
-		"no vector":        {answerAdvisory, `{"result":"reproduced","evidence":"canary-agent","cvss_vector":"canary-agent"}`, 0},
+		"crash":     {"echo failed: canary-agent; echo failed: canary-agent >&2; exit 3\n", "", 0},
+		"not JSON":  {answerAdvisory, "canary-agent", 0},
+		"no vector": {answerAdvisory, `{"result":"reproduced","evidence":"canary-agent","cvss_vector":"canary-agent"}`, 0},
+		// passes the schema, but the decoder reads the second key too
+		"another result":   {answerAdvisory, `{"result":"refuted","evidence":"x","Result":"canary-agent"}`, 0},
+		"evidence emptied": {answerAdvisory, `{"result":"refuted","evidence":"canary-agent","Evidence":" "}`, 0},
 		"write refused":    {answerAdvisory, advReproduced, 422},
 		"changes the tree": {"chmod u+w . README.md; echo canary-agent > README.md\n" + answerAdvisory, advReproduced, 0},
 	} {
