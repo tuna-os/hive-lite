@@ -22,7 +22,11 @@ func (s *itemStep) fixRefusedChecks(ctx context.Context) *outcome {
 		if s.inQueue() || g.awaitProof(ctx, b, pr, s.proof) {
 			return rest()
 		}
-		return s.ciFix(ctx, g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names))
+		failed := g.matchingFailedChecks(ctx, b.Repo, pr.Head.SHA, names)
+		if o := s.rerunEndedByCluster(ctx, failed); o != nil {
+			return o
+		}
+		return s.ciFix(ctx, failed)
 	}
 	return nil
 }
@@ -126,16 +130,8 @@ func (s *itemStep) actOnCI(ctx context.Context) *outcome {
 					return rest()
 				}
 			}
-			if names := pacInfraOnly(s.ci.Failed, g.cfg.PaC().Prefix); len(names) > 0 {
-				if rerunTried(b, pr.Head.SHA) {
-					neverRan := s.neverStarted(ctx)
-					if neverRan != "" || g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
-						b.CIHandledSHA = pr.Head.SHA
-						return decided(g.park(ctx, b, is, pr, "CI failed again through the cluster (cancelled or timed out) after hive-lite re-ran "+strings.Join(names, ", ")+" on this head"+neverRan))
-					}
-				} else if g.retestPaC(ctx, b, pr, names, "ended by the cluster") {
-					return rest()
-				}
+			if o := s.rerunEndedByCluster(ctx, s.ci.Failed); o != nil {
+				return o
 			}
 			return s.ciFix(ctx, s.ci.Failed)
 		}
@@ -144,8 +140,32 @@ func (s *itemStep) actOnCI(ctx context.Context) *outcome {
 	return nil
 }
 
-func (s *itemStep) neverStarted(ctx context.Context) string {
-	for _, c := range s.ci.Failed {
+func (s *itemStep) rerunEndedByCluster(ctx context.Context, failed []CheckRun) *outcome {
+	g, b, pr := s.g, s.b, s.pr
+	names := pacInfraOnly(failed, g.cfg.PaC().Prefix)
+	if len(names) == 0 {
+		return nil
+	}
+	checks, why := strings.Join(names, ", "), ""
+	switch {
+	case rerunTried(b, pr.Head.SHA):
+		why = "CI failed again through the cluster (cancelled or timed out) after hive-lite re-ran " + checks + " on this head"
+	case g.retestPaC(ctx, b, pr, names, "ended by the cluster"):
+		b.LastError = ""
+		return rest()
+	default:
+		why = "the cluster ended " + checks + " (cancelled or timed out) and hive-lite could not post /retest"
+	}
+	neverRan := s.neverStarted(ctx, failed)
+	if neverRan == "" && (!rerunTried(b, pr.Head.SHA) || !g.deciderOn() || b.Decisions >= g.cfg.Governor.MaxDecisions) {
+		return nil
+	}
+	b.CIHandledSHA = pr.Head.SHA
+	return decided(g.park(ctx, b, s.issue, pr, why+neverRan))
+}
+
+func (s *itemStep) neverStarted(ctx context.Context, failed []CheckRun) string {
+	for _, c := range failed {
 		if !s.g.forge.pacNeverStarted(ctx, s.b.Repo, c) {
 			return ""
 		}

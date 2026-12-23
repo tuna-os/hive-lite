@@ -1041,6 +1041,37 @@ func TestPaCRunThatNeverStartedIsNotATestFailure(t *testing.T) {
 			}
 		})
 	}
+	stuck := func(t *testing.T) (*rig, *fakePR) {
+		r := newRig(t, "auto-merge")
+		r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		path := os.Getenv("PATH")
+		tekton(t, noPod)
+		t.Setenv("PATH", path)
+		r.fk.syncHeads(t, r.remote, "pac-never-started")
+		return r, r.fk.onlyPR()
+	}
+	t.Run("a merge refused over it is re-run, not sent to a worker", func(t *testing.T) {
+		r, pr := stuck(t)
+		b := r.bead(t, 8)
+		b.LastError = refusedCIMark(pr.Head.SHA, []string{"Pipelines as Code CI / tunaos-lint"})
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.tick(t)
+		b = r.bead(t, 8)
+		if n := strings.Count(comments(r, pr.Number), "/retest tunaos-lint"); n != 1 || b.CIHandledSHA != rerunMark(pr.Head.SHA) || b.LastError != "" {
+			t.Fatalf("%d re-runs: %+v", n, b)
+		}
+	})
+	t.Run("a /retest that cannot be posted goes to a person", func(t *testing.T) {
+		r, _ := stuck(t)
+		r.fk.refuseRetest = true
+		r.tick(t)
+		if b := r.bead(t, 8); !b.Escalated || !strings.Contains(b.LastError, "could not post /retest") {
+			t.Fatalf("not escalated: %+v", b)
+		}
+	})
 	t.Run("without rulings left it goes to a person, not to a worker", func(t *testing.T) {
 		r := newRig(t, "auto-merge")
 		r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
