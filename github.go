@@ -24,8 +24,6 @@ import (
 	"time"
 )
 
-// GH is a deliberately small GitHub REST client: App or PAT auth, and an
-// ETag cache so unchanged polls come back 304 (free against the rate limit).
 type GH struct {
 	api  string
 	hc   *http.Client
@@ -33,23 +31,19 @@ type GH struct {
 	mu   sync.Mutex
 	tok  string
 	exp  time.Time
-	perm map[string]string // what tok grants; nil when GitHub did not say
+	perm map[string]string
 	key  *rsa.PrivateKey
 	tags map[string]etagEntry
 
-	// API accounting, and a shared-quota guard: an App installation's rate
-	// limit is shared with whatever else uses it (the full hive), so once it
-	// is exhausted hive-lite stops calling until the reset instead of adding
-	// 403s to the pile.
 	Stats       APIStats
 	pausedUntil time.Time
 }
 
 type APIStats struct {
-	Requests    int64     `json:"requests"`     // sent to GitHub
-	NotModified int64     `json:"not_modified"` // 304s: free against the quota
-	Limited     int64     `json:"rate_limited"` // 403/429 rate-limit responses
-	Skipped     int64     `json:"skipped"`      // not sent: quota exhausted
+	Requests    int64     `json:"requests"`
+	NotModified int64     `json:"not_modified"`
+	Limited     int64     `json:"rate_limited"`
+	Skipped     int64     `json:"skipped"`
 	Remaining   int       `json:"quota_remaining"`
 	Limit       int       `json:"quota_limit"`
 	Reset       time.Time `json:"quota_reset"`
@@ -64,7 +58,6 @@ func (g *GH) APIStats() APIStats {
 	return g.Stats
 }
 
-// account records one response's rate-limit headers.
 func (g *GH) account(resp *http.Response) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -164,7 +157,6 @@ func appJWT(appID int64, key *rsa.PrivateKey, now time.Time) (string, error) {
 	return signing + "." + enc.EncodeToString(sig), nil
 }
 
-// Token returns a token valid for at least five more minutes.
 func (g *GH) Token(ctx context.Context) (string, error) {
 	if g.key == nil {
 		return os.Getenv(g.cfg.Forge.TokenEnv), nil
@@ -202,9 +194,6 @@ func (g *GH) Token(ctx context.Context) (string, error) {
 	return g.tok, nil
 }
 
-// permission is the access ("read", "write") that the App's current token has
-// to name, or "" for none. known is false when that cannot be told: a plain
-// token, or an answer without its permissions.
 func (g *GH) permission(name string) (access string, known bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -214,7 +203,6 @@ func (g *GH) permission(name string) (access string, known bool) {
 	return g.perm[name], true
 }
 
-// Do performs one request. GETs go through the ETag cache. out may be nil.
 func (g *GH) Do(ctx context.Context, method, path string, in, out any) error {
 	if g.paused() {
 		return errQuota
@@ -275,7 +263,6 @@ func (g *GH) Do(ctx context.Context, method, path string, in, out any) error {
 	return nil
 }
 
-// Raw fetches a non-JSON body (job logs), following redirects.
 func (g *GH) Raw(ctx context.Context, path string, max int64) (string, error) {
 	tok, err := g.Token(ctx)
 	if err != nil {
@@ -301,8 +288,6 @@ func (g *GH) Raw(ctx context.Context, path string, max int64) (string, error) {
 	return string(b), nil
 }
 
-// ---- the handful of resources hive-lite reads and writes ----
-
 type Label struct {
 	Name string `json:"name"`
 }
@@ -312,25 +297,19 @@ type User struct {
 }
 
 type Issue struct {
-	Number      int       `json:"number"`
-	Title       string    `json:"title"`
-	Body        string    `json:"body"`
-	Labels      []Label   `json:"labels"`
-	User        User      `json:"user"`
-	HTMLURL     string    `json:"html_url"`
-	PullRequest *struct{} `json:"pull_request"`
-	UpdatedAt   string    `json:"updated_at"`
-	State       string    `json:"state"`
-	Assignees   []User    `json:"assignees"`
-	// AuthorAssociation: the author's relation to the repo (OWNER, MEMBER...).
-	AuthorAssociation string `json:"author_association"`
+	Number            int       `json:"number"`
+	Title             string    `json:"title"`
+	Body              string    `json:"body"`
+	Labels            []Label   `json:"labels"`
+	User              User      `json:"user"`
+	HTMLURL           string    `json:"html_url"`
+	PullRequest       *struct{} `json:"pull_request"`
+	UpdatedAt         string    `json:"updated_at"`
+	State             string    `json:"state"`
+	Assignees         []User    `json:"assignees"`
+	AuthorAssociation string    `json:"author_association"`
 }
 
-// maintainerFiled is the note for an issue a person with write access
-// filed: their direction, however short, to research rather than send back
-// (the maintainer, 2026-12-19, on compass#564, a one-line title: "If a
-// maintainer opens an issue hive needs to research and see if there is a
-// plausible good idea in there").
 func maintainerFiled(is *Issue) string {
 	if is == nil || !writer(is.AuthorAssociation) || strings.HasSuffix(is.User.Login, "[bot]") {
 		return ""
@@ -344,16 +323,14 @@ func maintainerFiled(is *Issue) string {
 }
 
 type PR struct {
-	NodeID  string  `json:"node_id"`
-	Number  int     `json:"number"`
-	Title   string  `json:"title"`
-	Body    string  `json:"body"`
-	HTMLURL string  `json:"html_url"`
-	Labels  []Label `json:"labels"`
-	User    User    `json:"user"`
-	// UpdatedAt: zero when the forge does not say (never "left").
+	NodeID    string    `json:"node_id"`
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	HTMLURL   string    `json:"html_url"`
+	Labels    []Label   `json:"labels"`
+	User      User      `json:"user"`
 	UpdatedAt time.Time `json:"updated_at"`
-	// CreatedAt is zero when the forge does not say (treated as "just now").
 	CreatedAt time.Time `json:"created_at"`
 	Head      struct {
 		Ref  string `json:"ref"`
@@ -389,24 +366,18 @@ type Review struct {
 }
 
 type CheckRun struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion"`
-	DetailsURL string `json:"details_url"`
-	// StartedAt may be "" until the check starts (GitHub sends null).
-	StartedAt string `json:"started_at"`
-	// Since is set on a stuck check (CI.Stuck) only: when it was queued or
-	// started. GitHub does not send it.
-	Since string `json:"-"`
-	// CompletedAt is "" while the check runs.
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Status      string `json:"status"`
+	Conclusion  string `json:"conclusion"`
+	DetailsURL  string `json:"details_url"`
+	StartedAt   string `json:"started_at"`
+	Since       string `json:"-"`
 	CompletedAt string `json:"completed_at"`
 	Output      struct {
 		Title   string `json:"title"`
 		Summary string `json:"summary"`
-		// Text is where a check app other than Actions puts detail;
-		// Pipelines-as-Code writes the failing step's log tail here.
-		Text string `json:"text"`
+		Text    string `json:"text"`
 	} `json:"output"`
 	App *struct {
 		ID   int64  `json:"id"`
@@ -452,67 +423,43 @@ func urlPathEscape(s string) string { return url.PathEscape(s) }
 
 var failureMarkRE = regexp.MustCompile(`FAILURE|error:|Error:|FAILED:|fatal:|Command failed|exit code|^FAILED |--- FAIL|error\[|ERR!`)
 
-// testCauseRE matches the lines test runners say with why a test failed, which
-// failureMarkRE misses (#254).
 var testCauseRE = regexp.MustCompile(strings.Join([]string{
-	// GLib: a failed g_assert, a fatal g_error
 	`ERROR:\S+:\d+:`, `Bail out!`, `ERROR \*\*:`,
-	// Rust
 	`\bpanicked at `,
 }, "|"))
 
-// testFailRE matches the lines that only say that, or how many, tests failed.
-// A pattern must not match a runner's lines on skipped, passed and expected
-// failures, nor a count of zero.
 var testFailRE = regexp.MustCompile(strings.Join([]string{
-	// meson: "13/300 suite / x  FAIL  0.31s  killed by signal 6", and its summary
 	`^\s*\d+/\d+ .*\s(?:FAIL|TIMEOUT|ERROR|INTERRUPT|UNEXPECTEDPASS)\s+\d[\d.]*s\b`,
 	`^\s*(?:Fail|Timeout|Unexpected Pass):\s+[1-9]`,
-	// TAP
 	`^\s*not ok\b`,
-	// Rust: libtest, then nextest's "FAIL [   0.103s] x" or "SIGABRT [ …"
 	`^test .* \.\.\. FAILED`, `^test result: FAILED`,
 	`^\s*(?:TRY \d+ )?(?:FAIL|TIMEOUT|ABORT|SIG[A-Z]+)\s+\[\s*\d`,
 }, "|"))
 
-// tapExpectedRE matches the directive of a TAP "not ok" that is no failure.
 var tapExpectedRE = regexp.MustCompile(`(?i)^\s*not ok\b.*# *(?:TODO|SKIP)\b`)
 
 var ansiColorRE = regexp.MustCompile(`\x1b\[[\d;]*m`)
 
-// plainLine is a log line without its prefix (stripTS) and its colors.
 func plainLine(l string) string { return ansiColorRE.ReplaceAllString(stripTS(l), "") }
 
-// marksFailure reports whether a log line says that something failed.
 func marksFailure(l string) bool {
 	l = plainLine(l)
 	return marksCause(l) || testFailRE.MatchString(l) && !tapExpectedRE.MatchString(l)
 }
 
-// marksCause reports whether a plain log line says what failed, not only that
-// a test did.
 func marksCause(l string) bool { return failureMarkRE.MatchString(l) || testCauseRE.MatchString(l) }
 
 var (
-	// skipLineRE matches a line that reports one skipped test: "SKIP: x: …",
-	// meson's "13/300 suite / x  SKIP  0.01s", TAP's "ok 3 # SKIP …", or exit
-	// code 77, with which a test tells automake and meson that it was skipped.
 	skipLineRE = regexp.MustCompile(strings.Join([]string{
 		`^[\s\[(*-]*(?:SKIP(?:PED)?|[Ss]kip(?:ped)?)(?:[\s:\])]|$)`,
 		`^\s*\d+/\d+ .*\sSKIP\s+\d[\d.]*s\b`,
 		`(?i)^\s*(?:not )?ok\b.*# *SKIP\b`,
 		`(?i)\bexit (?:code|status) 77\b`,
 	}, "|"))
-	// skipReportRE matches the line that heads or closes a list of skipped
-	// tests: "10 skipped test(s), all explained".
 	skipReportRE = regexp.MustCompile(`(?i)\bskipped tests?\b|\btests? skipped\b`)
-	// listItemRE matches a line of such a list: indented or bulleted.
-	listItemRE = regexp.MustCompile(`^(?:\s+|[*-] )\S`)
+	listItemRE   = regexp.MustCompile(`^(?:\s+|[*-] )\S`)
 )
 
-// showsFailure reports whether a check's text says what failed. The reasons in
-// a list of skipped tests often name an error ("exit code 77", "Error: no
-// display"): they do not count (#267).
 func showsFailure(text string) bool {
 	lines := strings.Split(text, "\n")
 	for i, l := range lines {
@@ -520,7 +467,6 @@ func showsFailure(text string) bool {
 	}
 	skip := make([]bool, len(lines))
 	for i, l := range lines {
-		// "error: 2 skipped tests without a reason" is a failure itself
 		if !skipReportRE.MatchString(l) || marksCause(l) {
 			continue
 		}
@@ -539,16 +485,10 @@ func showsFailure(text string) bool {
 	return false
 }
 
-// logPrefixRE matches what stripTS drops.
 var logPrefixRE = regexp.MustCompile(`^(?:\[pod/[^\]\s]+\] )?(?:\d{4}-\d\d-\d\dT[\d:.]+Z ?)?`)
 
-// stripTS drops what is put before every line of a log: the timestamp of an
-// Actions job log, the "[pod/<pod>/<container>] " of kubectl logs --prefix.
 func stripTS(l string) string { return l[len(logPrefixRE.FindString(l)):] }
 
-// failureBlocks marks in blk the error blocks build tools print in full:
-// Gradle's "* What went wrong:" through the next "* Try:", and pytest's
-// "short test summary info" through its closing rule. At most 40 lines each.
 func failureBlocks(lines []string, blk []bool) {
 	for i := 0; i < len(lines); i++ {
 		t := strings.TrimSpace(stripTS(lines[i]))
@@ -572,12 +512,6 @@ func failureBlocks(lines []string, blk []bool) {
 	}
 }
 
-// failureExcerpt picks what to show of a job log within budget bytes: the
-// tools' error blocks (Gradle "What went wrong", pytest short summary), the
-// lines matching failure markers with two lines of context each (merged,
-// deduplicated), then a shorter tail. Build tools print long cleanups after
-// the failure, so the tail alone often misses the cause. Without any of these
-// lines the tail gets the whole budget.
 func failureExcerpt(log string, budget int) string {
 	if len(log) <= budget {
 		return log
@@ -596,7 +530,6 @@ func failureExcerpt(log string, budget int) string {
 		}
 	}
 	room := budget - len(tl) - 8
-	// error blocks first: up to two thirds of the room; markers get the rest
 	blkRoom, used := room*2/3, 0
 	cut := false
 	for i, l := range lines {
@@ -605,10 +538,10 @@ func failureExcerpt(log string, budget int) string {
 		}
 		n := len(trunc(l, 300)) + 1
 		if i == 0 || !blk[i-1] {
-			n += 4 // gap marker "…\n"
+			n += 4
 		}
 		if cut || used+n > blkRoom {
-			cut = true // stop at the first line that does not fit: no holes
+			cut = true
 			blk[i] = false
 			continue
 		}

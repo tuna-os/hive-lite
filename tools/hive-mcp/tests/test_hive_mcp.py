@@ -55,7 +55,6 @@ class TestHiveMcp(unittest.TestCase):
         out = json.loads(self.call("hive_claim", {"spoke": "reef"})["content"][0]["text"])
         self.assertEqual(out["task_id"], "hl_1")
         self.assertIn("prompt", out)
-        # second claim returns held task, no double-claim
         out2 = json.loads(self.call("hive_claim")["content"][0]["text"])
         self.assertIn("already_holding", out2)
         self.assertFalse(self.call("hive_progress").get("isError"))
@@ -63,7 +62,7 @@ class TestHiveMcp(unittest.TestCase):
             "pr_url": "https://github.com/tuna-os/hive-lite/pull/1",
             "summary": "done"})["content"][0]["text"])
         self.assertIsNone(out3["hub_refusal"])
-        self.assertTrue(self.call("hive_progress").get("isError"))  # no task
+        self.assertTrue(self.call("hive_progress").get("isError"))
 
     def test_release_and_validation(self):
         self.call("hive_claim", {"spoke": "school"})
@@ -171,7 +170,7 @@ class Enroll(unittest.TestCase):
 
     def test_bearer(self):
         with self.assertRaises(ValueError):
-            self.m.enroll("fake", "alice")  # no invite, no token
+            self.m.enroll("fake", "alice")
         os.environ["GITHUB_TOKEN"] = "ghp_x"
         out = self.m.enroll("fake", "alice")
         self.assertEqual(out["tier"], "newcomer")

@@ -9,8 +9,6 @@ import (
 
 const metadataVerdict = `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"metadata"}`
 
-// answerWith makes the worker run sh, then answer with this JSON. The reviewer
-// approves; both log their prompts.
 func answerWith(r *rig, plog, sh, answer string) {
 	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat); printf '%s\n=====\n' "$p" >> '` + plog + `'
 case "$p" in *"You are the independent reviewer"*) echo '{"verdict":"APPROVE","summary":"ok"}'; exit;; esac
@@ -20,9 +18,6 @@ cat <<'JSON'
 JSON`}
 }
 
-// A review that only asks for another title or description of hive-lite's own
-// PR: the worker writes them, the control plane edits the PR, and the same
-// head is reviewed again (hive-lite#332).
 func TestMetadataReviewEditsOwnPR(t *testing.T) {
 	plog := filepath.Join(t.TempDir(), "prompts")
 	r, sha := blockedRig(t, metadataVerdict, redJob, plog)
@@ -51,8 +46,6 @@ func TestMetadataReviewEditsOwnPR(t *testing.T) {
 	}
 }
 
-// A partial PR stays partial: neither a new "partial" nor an answer that
-// forgets it lets the rewritten description close the issue.
 func TestMetadataEditKeepsTheIssueOpen(t *testing.T) {
 	for name, c := range map[string]struct{ body, answer string }{
 		"now partial":     {"", `{"summary":"Half of it. Closes #7.","title":"feat: half","partial":true}`},
@@ -80,8 +73,6 @@ func TestMetadataEditKeepsTheIssueOpen(t *testing.T) {
 	}
 }
 
-// The other rounds edit the PR only when the answer says so, with or without a
-// change to files: a summary is otherwise a commit message or a reason.
 func TestFixRoundEditsPROnlyWhenAsked(t *testing.T) {
 	for _, why := range []string{"review", "decision"} {
 		for _, change := range []string{"", "echo more >> README.md"} {
@@ -119,8 +110,6 @@ func TestFixRoundEditsPROnlyWhenAsked(t *testing.T) {
 	}
 }
 
-// What the worker cannot write goes to the decider with its reason, once, and
-// used-up fix rounds do too. The PR keeps its text.
 func TestMetadataAskThatIsNotMetGoesToTheDecider(t *testing.T) {
 	for _, spent := range []bool{false, true} {
 		plog := filepath.Join(t.TempDir(), "prompts")
@@ -150,7 +139,6 @@ func TestMetadataAskThatIsNotMetGoesToTheDecider(t *testing.T) {
 	}
 }
 
-// A PR that carries on someone's work keeps its credit.
 func TestRewrittenBodyKeepsCredit(t *testing.T) {
 	old := "Continues #5 by @boss: it is old, so hive-lite carries it on from the same commits.\n\nCloses #7\n\nCo-authored-by: boss <1+boss@users.noreply.github.com>"
 	want := "Continues #5 by @boss: it is old, so hive-lite carries it on from the same commits.\n\nCo-authored-by: boss <1+boss@users.noreply.github.com>\n\n"

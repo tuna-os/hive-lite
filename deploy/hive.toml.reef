@@ -1,14 +1,10 @@
-# hive-lite@reef on karnataka, beside the reef hive. It works issues that carry
-# hive-lite/actionable (a maintainer's label), and runs in auto-merge mode (see [governor]).
 # [intake] actionable_label is pinned to the same label, so the namespace stays isolated from
-# the full hive's stage/010-actionable. Per-repo PR/queue caps and feed-skip.txt still apply.
 
 data_dir = "/var/home/james/.local/share/hive-lite/reef"
 listen   = "127.0.0.1:3109"
 
 [forge]
 type = "github"
-# reef also lists mariner (missing) and protota, icefish (archived): left out
 repos = [
   "tuna-os/Tavern",
   "tuna-os/corral",
@@ -31,24 +27,22 @@ repos = [
   "tuna-os/ohio",
 ]
 peer_configs = ["/var/home/james/.config/hive-lite/school/hive.toml"]
-poll_interval_sec = 120          # opt-in labels: polls are ETag 304s, free
-# Reuses the reef hive's GitHub App: work shows as its [bot].
+poll_interval_sec = 120
 app_id = 5546574
 installation_id = 177007234
 key_file = "/var/home/james/.config/hive-lite/reef/gh-app-key.pem"
 
 [intake]
-actionable_label = "hive-lite/actionable"   # same as [labels] actionable: no second label to poll
+actionable_label = "hive-lite/actionable"
 
 [labels]
 actionable  = "hive-lite/actionable"
 hold        = "hive-lite/hold"
 needs_human = "hive-lite/needs-human"
-# the full reef hive shares this App: its pause label keeps it off our PRs
 pr          = ["hive-pause/reef"]
 
 [governor]
-autonomy_mode    = "auto-merge"     # prod A/B against the full hive (2026-12-16)
+autonomy_mode    = "auto-merge"
 max_open_prs     = 3
 max_parallel     = 2
 run_timeout_sec  = 1800
@@ -61,18 +55,14 @@ post_reviews     = "final"
 [roles]
 worker   = ["claude", "copilot-luna"]
 reviewer = ["claude", "copilot-luna"]
-# Rules on the maintainer's behalf wherever work would park for a human
-# (same model as the hive-decider session). A person gets it only after
-# max_decisions rulings, or when the decider itself escalates.
 decider  = ["opus"]
-# To opt into the jcode pilot below, replace worker with:
 # worker = ["claude", "copilot-luna", "jcode-claude", "jcode-gemini"]
 
 [agents.claude]
 backend  = "claude"
 model    = "claude-sonnet-5-5"
 provider = "anthropic"
-price_in_mtok  = 3.0                # subscription token: an estimate, for the budget only
+price_in_mtok  = 3.0
 price_out_mtok = 15.0
 
 [agents.opus]
@@ -91,20 +81,13 @@ home_files = ["~/.config/hive-lite/copilot-token:.copilot-token",
               "~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh"]
 fallback   = true
 
-# Optional jcode pilot lane, only for Claude and Gemini accounts. Leave
-# commented out to keep the production pi lane unchanged. To enable, replace
-# worker in [roles] with the example above. Sign in on the host with
-# `jcode login --provider claude` / `jcode login --provider gemini`, then set
-# each home_files source to that account's file in ~/.jcode. The runner's
-# jcode-run adapter passes the process prompt to headless `jcode run`.
-#
 # [agents.jcode-claude]
 # backend = "process"
 # cmd = ["jcode-run", "--provider", "claude"]
 # family = "claude"
 # max_parallel = 1
 # home_files = ["/path/to/claude/.jcode/auth.json:.jcode/auth.json"]
-#
+
 # [agents.jcode-gemini]
 # backend = "process"
 # cmd = ["jcode-run", "--provider", "gemini"]
@@ -112,11 +95,6 @@ fallback   = true
 # max_parallel = 1
 # home_files = ["/path/to/gemini/.jcode/gemini_oauth.json:.jcode/gemini_oauth.json"]
 
-# Optional Kiro lanes, one per paid Kiro seat, through Kiro's own CLI
-# (docs/kiro-seats.md). Leave commented out until each seat's API key is in
-# its file; then uncomment, and add kiro-seat-1 and kiro-seat-2 to worker and
-# reviewer in [roles].
-#
 # [agents.kiro-seat-1]
 # backend = "process"
 # family = "claude"
@@ -124,7 +102,7 @@ fallback   = true
 # env = { KIRO_MODEL = "claude-sonnet-5.5" }
 # max_parallel = 1
 # home_files = ["~/.config/hive-lite/kiro-seat-1:.kiro-seat", "~/.local/share/hive-lite/kiro-agent.sh:kiro-agent.sh"]
-#
+
 # [agents.kiro-seat-2]
 # backend = "process"
 # family = "claude"
@@ -135,21 +113,20 @@ fallback   = true
 
 [providers.anthropic]
 upstream = "https://api.anthropic.com"
-key_env  = "CLAUDE_CODE_OAUTH_TOKEN"   # the hives' existing token; daemon memory only
+key_env  = "CLAUDE_CODE_OAUTH_TOKEN"
 auth     = "anthropic-oauth"
 
 [sandbox]
 engine  = "podman"
-image   = "ghcr.io/tuna-os/hive-lite-runner@sha256:2d027d07a85b9172dd152924355ed2c3626656c4e4a4615ebcad2776d96502c8"   # deploy/IMAGES.md
+image   = "ghcr.io/tuna-os/hive-lite-runner@sha256:2d027d07a85b9172dd152924355ed2c3626656c4e4a4615ebcad2776d96502c8"
 network = "pasta:--map-host-loopback,169.254.1.2"
 memory_mb = 4096
-cpus      = 2   # tuna-os/hive#378: a session never takes more than 2 cores
+cpus      = 2
 
 [proxy]
 listen = "127.0.0.1:3110"
 
-# The full hive's contributor relays (README "Contributors (opt-in)"). Off by default.
 [contribute]
 enabled   = false
-listen    = "100.64.0.10:3112"   # karnataka's tailnet address; Spindle's proxy forwards reef.tunaos.org/contribute here
+listen    = "100.64.0.10:3112"
 hive_name = "reef"

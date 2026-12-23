@@ -7,9 +7,6 @@ import (
 	"time"
 )
 
-// stuckRig has an open PR whose head shows a check of Actions run 42 that has
-// been in the given status for age, and the other checks. Run 42 itself is in
-// runStatus. The check run (1) and its workflow job (stuckJob) have their own ids.
 func stuckRig(t *testing.T, runStatus, status string, age time.Duration, others ...CheckRun) (*rig, string) {
 	t.Helper()
 	r := newRig(t, "auto-merge")
@@ -32,17 +29,12 @@ func (r *rig) count(s string) int {
 	return strings.Count(strings.Join(r.fk.writes, "\n"), s)
 }
 
-// stuckJob is the job in the details URL of stuckRig's check.
 const stuckJob = 901
 
 const cancel42, rerun42 = "POST /actions/runs/42/cancel", "POST /actions/runs/42/rerun-failed-jobs"
 
 var lintRed = CheckRun{ID: 2, Name: "Lint", Status: "completed", Conclusion: "failure"}
 
-// tuna-os/hive#428: four matrix legs stayed queued for more than a day, CI read
-// "pending", and nothing acted on the checks that had failed beside them. The
-// stale run is cancelled once and re-run once, and the failures then get their
-// fix round, also when neither clears anything.
 func TestStuckQueuedCheckDoesNotHideFailures(t *testing.T) {
 	for _, required := range [][]string{nil, {"test (rest 2/4)"}, {"test (rest 2/4)", "Lint"}} {
 		t.Run("required="+strings.Join(required, ","), func(t *testing.T) {
@@ -56,12 +48,12 @@ func TestStuckQueuedCheckDoesNotHideFailures(t *testing.T) {
 				t.Fatalf("want a wait for the cancel to land: %+v", b)
 			}
 			r.clearBackoff(t)
-			r.tick(t) // the run is over, the check still reads queued: the re-run
+			r.tick(t)
 			if b := r.bead(t, 8); r.count(rerun42) != 1 || b.Retries != 0 || b.Escalated {
 				t.Fatalf("want one re-run after the cancel: %+v", b)
 			}
 			r.clearBackoff(t)
-			r.tick(t) // and still
+			r.tick(t)
 			if b := r.bead(t, 8); b.Retries != 1 || b.Escalated {
 				t.Fatalf("the failed check got no fix round: %+v", b)
 			}
@@ -72,8 +64,6 @@ func TestStuckQueuedCheckDoesNotHideFailures(t *testing.T) {
 	}
 }
 
-// With nothing red, a stuck check whose run is over gets one re-run; when it is
-// still stuck after that, an operator is told which check it is.
 func TestStuckQueuedCheckAloneIsRerunThenEscalated(t *testing.T) {
 	r, _ := stuckRig(t, "completed", "queued", 2*time.Hour)
 	r.tick(t)
@@ -94,9 +84,6 @@ func TestStuckQueuedCheckAloneIsRerunThenEscalated(t *testing.T) {
 	}
 }
 
-// GitHub sends started_at null until a check starts, and a check run has no
-// created_at: the age of a queued check then comes from its Actions job, or
-// from its check suite for another app's check.
 func TestStuckCheckWithoutStartTime(t *testing.T) {
 	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339) }
 	job := func(d time.Duration) func(*fakeGH, *CheckRun) {
@@ -118,13 +105,11 @@ func TestStuckCheckWithoutStartTime(t *testing.T) {
 			c.DetailsURL, f.jobCode = url, code
 		}
 	}
-	// another job has the check run's id as its own: its age says nothing
 	other := func(own, others time.Duration) func(*fakeGH, *CheckRun) {
 		return func(f *fakeGH, c *CheckRun) {
 			f.jobMade = map[int64]string{stuckJob: ago(own), c.ID: ago(others)}
 		}
 	}
-	// the details URL names the run but not the job
 	noJob := func(updated time.Duration) func(*fakeGH, *CheckRun) {
 		return func(f *fakeGH, c *CheckRun) {
 			suite(3*time.Hour, updated)(f, c)
@@ -172,7 +157,7 @@ func TestStuckCheckWithoutStartTime(t *testing.T) {
 			if n := r.count("/actions/runs/"); n != tc.cancels || r.count(cancel42) != n {
 				t.Fatalf("%d writes to the run, want %d cancels: %v", n, tc.cancels, r.fk.writes)
 			}
-			for range 1 + tc.cancels { // after a cancel comes the re-run
+			for range 1 + tc.cancels {
 				r.clearBackoff(t)
 				r.tick(t)
 			}
@@ -187,8 +172,6 @@ func TestStuckCheckWithoutStartTime(t *testing.T) {
 	}
 }
 
-// With nothing red, the escalation says since when a check that never started
-// has waited.
 func TestStuckCheckWithoutStartTimeIsEscalatedWithItsAge(t *testing.T) {
 	r, sha := stuckRig(t, "completed", "queued", 0)
 	made := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
@@ -204,8 +187,6 @@ func TestStuckCheckWithoutStartTimeIsEscalatedWithItsAge(t *testing.T) {
 	}
 }
 
-// A commit status an app leaves pending for good does not hide a stuck check;
-// one that changed lately may still be a running build.
 func TestPendingStatusBesideStuckCheck(t *testing.T) {
 	for age, want := range map[time.Duration]int{7 * time.Hour: 1, 2 * time.Hour: 0} {
 		r, sha := stuckRig(t, "queued", "queued", 8*time.Hour, lintRed)
@@ -219,7 +200,6 @@ func TestPendingStatusBesideStuckCheck(t *testing.T) {
 	}
 }
 
-// A cancel that lands leaves only cancelled jobs: the existing re-run follows.
 func TestCancelledStuckRunIsRerun(t *testing.T) {
 	r, sha := stuckRig(t, "queued", "queued", 2*time.Hour)
 	r.tick(t)
@@ -235,7 +215,6 @@ func TestCancelledStuckRunIsRerun(t *testing.T) {
 	}
 }
 
-// CI that may still move is waited on: no cancel, no fix round, no escalation.
 func TestCheckThatMayStillRunIsWaitedOn(t *testing.T) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	for name, tc := range map[string]struct {
@@ -251,7 +230,6 @@ func TestCheckThatMayStillRunIsWaitedOn(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := stuckRig(t, "in_progress", tc.status, tc.age, tc.others...)
-			// long in the stage: a push restarts CI but not the stage's clock
 			if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-3*time.Hour).Unix()); err != nil {
 				t.Fatal(err)
 			}
@@ -263,8 +241,6 @@ func TestCheckThatMayStillRunIsWaitedOn(t *testing.T) {
 	}
 }
 
-// A run a person or a RUN dispatched may publish: it is neither cancelled nor
-// re-run, and the check still does not hold the PR in silence.
 func TestStuckDispatchedRunIsLeftAlone(t *testing.T) {
 	r, _ := stuckRig(t, "queued", "queued", 2*time.Hour)
 	r.fk.runs[0].Event = "workflow_dispatch"
@@ -274,8 +250,6 @@ func TestStuckDispatchedRunIsLeftAlone(t *testing.T) {
 	}
 }
 
-// addStuck puts more checks on the head beside run 42's, each queued for two
-// hours, and more workflow runs.
 func (r *rig) addStuck(sha string, runs []WorkflowRun, checks ...CheckRun) {
 	r.fk.mu.Lock()
 	defer r.fk.mu.Unlock()
@@ -296,9 +270,6 @@ var (
 	stuckGone = CheckRun{ID: 14, Name: "gone", DetailsURL: "https://github.com/o/r/actions/runs/99/job/903"}
 )
 
-// A head can have stuck checks of an open run, of a finished run and of
-// Pipelines-as-Code at once: every one gets its try before an operator is
-// asked, with the jobs the cancel ended, and nothing is tried twice.
 func TestMixedStuckChecksAllGetTheirTry(t *testing.T) {
 	for _, landed := range []bool{true, false} {
 		r, sha := stuckRig(t, "queued", "queued", 2*time.Hour)
@@ -308,7 +279,7 @@ func TestMixedStuckChecksAllGetTheirTry(t *testing.T) {
 		if r.count(cancel42) != 1 || r.count("/actions/runs/") != 1 || r.bead(t, 8).Escalated {
 			t.Fatalf("want the cancel first: %+v %v", r.bead(t, 8), r.fk.writes)
 		}
-		if landed { // over an hour ago
+		if landed {
 			r.fk.mu.Lock()
 			c := &r.fk.checkRuns[sha][0]
 			c.Status, c.Conclusion = "completed", "cancelled"
@@ -321,7 +292,7 @@ func TestMixedStuckChecksAllGetTheirTry(t *testing.T) {
 		if b := r.bead(t, 8); r.count(rerun42) != 1 || r.count(rerun43) != 1 || strings.Count(comments(r, pr), "/retest lint") != 1 || b.Escalated || b.Retries != 0 {
 			t.Fatalf("landed=%v: want a re-run of 42 and 43 and a /retest: %+v %v", landed, b, r.fk.writes)
 		}
-		if landed { // the re-run job is queued again, and stays so
+		if landed {
 			r.fk.mu.Lock()
 			c := &r.fk.checkRuns[sha][0]
 			c.Status, c.Conclusion, c.CompletedAt = "queued", "", ""
@@ -335,8 +306,6 @@ func TestMixedStuckChecksAllGetTheirTry(t *testing.T) {
 	}
 }
 
-// A stuck check hive-lite cannot clear (another app's, or one whose run is
-// gone) does not keep the others from their try, whichever comes first.
 func TestUnclearableStuckCheckDoesNotBlockTheOthers(t *testing.T) {
 	for _, c := range []CheckRun{stuckApp, stuckGone} {
 		r, sha := stuckRig(t, "completed", "queued", 2*time.Hour)
@@ -352,8 +321,6 @@ func TestUnclearableStuckCheckDoesNotBlockTheOthers(t *testing.T) {
 	}
 }
 
-// When GitHub refuses one write, the others still get their try, and hive-lite
-// waits for them instead of asking an operator.
 func TestRefusedClearDoesNotBlockTheOthers(t *testing.T) {
 	for _, runStatus := range []string{"queued", "completed"} {
 		r, sha := stuckRig(t, runStatus, "queued", 2*time.Hour)
@@ -372,8 +339,6 @@ func TestRefusedClearDoesNotBlockTheOthers(t *testing.T) {
 	}
 }
 
-// handled records that the head's CI was already acted on: a ruling, or a fix
-// round that a contributor was asked for.
 func (r *rig) handled(t *testing.T, n int, sha string) {
 	t.Helper()
 	b := r.bead(t, n)
@@ -383,10 +348,6 @@ func (r *rig) handled(t *testing.T, n int, sha string) {
 	}
 }
 
-// A check can stick after the head's CI was ruled on (someone re-ran it, or an
-// app reported late). It gets the same one cancel and one re-run, what failed
-// is acted on, and once that is spent an operator is told, however often the
-// head is marked as handled.
 func TestStuckCheckOnAHandledHead(t *testing.T) {
 	for name, others := range map[string][]CheckRun{"alone": nil, "beside a failure": {lintRed}} {
 		t.Run(name, func(t *testing.T) {
@@ -401,7 +362,7 @@ func TestStuckCheckOnAHandledHead(t *testing.T) {
 			if b := r.bead(t, 8); r.count(rerun42) != 1 || b.Escalated || b.Retries != 0 {
 				t.Fatalf("want a re-run: %+v %v", b, r.fk.writes)
 			}
-			r.handled(t, 8, sha) // ruled on again; the check is still queued
+			r.handled(t, 8, sha)
 			r.tick(t)
 			b := r.bead(t, 8)
 			if !b.Escalated || !strings.Contains(b.LastError, `"test (rest 2/4)"`) || !gateParked(b.LastError) || b.Retries != 0 {
@@ -417,7 +378,6 @@ func TestStuckCheckOnAHandledHead(t *testing.T) {
 	}
 }
 
-// A new check on a handled head that may still run is waited on.
 func TestYoungCheckOnAHandledHeadIsWaitedOn(t *testing.T) {
 	r, sha := stuckRig(t, "queued", "queued", 10*time.Minute, lintRed)
 	r.handled(t, 8, sha)
@@ -427,8 +387,6 @@ func TestYoungCheckOnAHandledHeadIsWaitedOn(t *testing.T) {
 	}
 }
 
-// A refused cancel on a handled head brings no new result: the operator is
-// told at once, with no second round for the failures.
 func TestRefusedCancelOnAHandledHead(t *testing.T) {
 	r, sha := stuckRig(t, "queued", "queued", 2*time.Hour, lintRed)
 	r.fk.cancel409 = true
@@ -439,8 +397,6 @@ func TestRefusedCancelOnAHandledHead(t *testing.T) {
 	}
 }
 
-// The cancel lands beside a failure the base has too, which was ruled on. The
-// jobs hive-lite cancelled get their re-run; no worker is asked to fix them.
 func TestLandedCancelBesideAFailureOnTheBase(t *testing.T) {
 	r, sha := stuckRig(t, "queued", "queued", 2*time.Hour, lintRed)
 	r.fk.required = []string{"Lint", "test (rest 2/4)"}
@@ -462,8 +418,6 @@ func TestLandedCancelBesideAFailureOnTheBase(t *testing.T) {
 	}
 }
 
-// approvedStuck has an approved PR for issue 7 with its required check green
-// and the optional check of run 42 queued for age.
 func approvedStuck(t *testing.T, age time.Duration, others ...CheckRun) (*rig, string) {
 	t.Helper()
 	r := newRig(t, "auto-merge")
@@ -482,8 +436,6 @@ func approvedStuck(t *testing.T, age time.Duration, others ...CheckRun) (*rig, s
 	return r, pr.Head.SHA
 }
 
-// The merge gate waits for every check on the head, so a stuck one that is not
-// required holds an approved PR as well, while CI reads "success".
 func TestStuckOptionalCheckOnAnApprovedHead(t *testing.T) {
 	r, sha := approvedStuck(t, 2*time.Hour)
 	r.tick(t)
@@ -495,7 +447,7 @@ func TestStuckOptionalCheckOnAnApprovedHead(t *testing.T) {
 	if b := r.bead(t, 7); r.count(rerun42) != 1 || b.Escalated {
 		t.Fatalf("want a re-run: %+v %v", b, r.fk.writes)
 	}
-	for range 3 { // the required checks are green, which must not unpark it
+	for range 3 {
 		r.clearBackoff(t)
 		r.tick(t)
 		if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || !strings.Contains(b.LastError, `"lane"`) {
@@ -521,8 +473,6 @@ func TestStuckOptionalCheckOnAnApprovedHead(t *testing.T) {
 	}
 }
 
-// Beside that stuck check, a failure the merge gate would send to a fix round
-// gets one; a commit status left pending is no failure.
 func TestStuckOptionalCheckDoesNotHideAFailure(t *testing.T) {
 	for _, red := range []bool{true, false} {
 		var others []CheckRun
@@ -543,8 +493,6 @@ func TestStuckOptionalCheckDoesNotHideAFailure(t *testing.T) {
 	}
 }
 
-// Where only required checks gate, or the check may still run, nothing is
-// cancelled.
 func TestOptionalCheckThatHoldsNothingOrMayRun(t *testing.T) {
 	r, _ := approvedStuck(t, 10*time.Minute)
 	r.tick(t)
@@ -559,8 +507,6 @@ func TestOptionalCheckThatHoldsNothingOrMayRun(t *testing.T) {
 	}
 }
 
-// A review can wait for the re-run of a check (review_needs.go), which can
-// stick like any other, itself or through a job of the same run.
 func TestStuckCheckThatAReviewWaitsFor(t *testing.T) {
 	for _, stuck := range []string{redJob, "sibling"} {
 		r, sha := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))

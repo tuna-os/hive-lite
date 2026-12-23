@@ -21,8 +21,6 @@ import (
 	"github.com/hivecommons/hive/crux/sandbox"
 )
 
-// The sampler must be invisible to the agent: same PID, argv, stdin, stdout
-// and exit code, whether or not it can write its file.
 func TestFootprintWrapperIsTransparent(t *testing.T) {
 	dir := t.TempDir()
 	for name, file := range map[string]string{"writable": filepath.Join(dir, "fp"), "unwritable": filepath.Join(dir, "missing", "fp")} {
@@ -86,7 +84,6 @@ func TestFootprintParser(t *testing.T) {
 	if f.Samples != 3 || f.PeakRSSMiB != 4 || f.MedianRSSMiB != 2 || f.CPUSec != 7.5 || f.PeakCPUPct != 100 || f.WallSec != 10 {
 		t.Fatalf("one launch: %+v", f)
 	}
-	// a corrective retry is a new container: its counters start over
 	f.add([]footSample{{200, 8192, 10}, {204, 3072, 8000010}})
 	if f.Samples != 5 || f.PeakRSSMiB != 8 || f.MedianRSSMiB != 3 || f.CPUSec != 15.5 || f.PeakCPUPct != 200 || f.WallSec != 14 {
 		t.Fatalf("two launches: %+v", f)
@@ -97,7 +94,6 @@ func TestFootprintParser(t *testing.T) {
 	}
 }
 
-// The agent can put anything where the sampler writes.
 func TestFootprintFileIsUntrusted(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "good")
@@ -128,8 +124,6 @@ func TestFootprintFileIsUntrusted(t *testing.T) {
 	}
 }
 
-// fakePodman logs its arguments, one per line, and plays the sampler: launch
-// N appends the Nth of samples to the file in the run's HOME.
 func fakePodman(t *testing.T, stdout string, samples ...string) (args string) {
 	t.Helper()
 	bin := t.TempDir()
@@ -163,7 +157,7 @@ func TestFootprintLaunchesAreCombined(t *testing.T) {
 	c.Sandbox.Engine = "podman"
 	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: t.TempDir()}
 	spec := sandbox.LaunchSpec{Name: "s", Image: "runner:x", Workspace: t.TempDir(), Command: []string{"agent", "a b"}}
-	for range 3 { // the third writes no samples: the second's must not count again
+	for range 3 {
 		if _, err := l.Run(context.Background(), spec); err != nil {
 			t.Fatal(err)
 		}
@@ -177,7 +171,6 @@ func TestFootprintLaunchesAreCombined(t *testing.T) {
 	}
 }
 
-// A run that is killed (its deadline, the idle watchdog) still has a footprint.
 func TestFootprintOfAKilledRun(t *testing.T) {
 	fakePodman(t, "", "100 1024 0\n105 3072 5000000\n")
 	var c Config
@@ -207,7 +200,6 @@ func TestFootprintOffLeavesTheCommandAlone(t *testing.T) {
 	if _, err := (&watchLauncher{s: &Sandbox{cfg: &c}, home: t.TempDir()}).Run(context.Background(), spec); err != nil {
 		t.Fatal(err)
 	}
-	// the verify command has no per-run HOME to write to
 	c.Sandbox.NoFootprint = false
 	if _, err := (&watchLauncher{s: &Sandbox{cfg: &c}}).Run(context.Background(), spec); err != nil {
 		t.Fatal(err)
@@ -217,7 +209,6 @@ func TestFootprintOffLeavesTheCommandAlone(t *testing.T) {
 		t.Fatalf("command changed:\n%s", got)
 	}
 
-	// engine local: /proc shows the whole host, so nothing is recorded
 	c.Sandbox.Engine = "local"
 	home := t.TempDir()
 	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: home}
@@ -230,7 +221,6 @@ func TestFootprintOffLeavesTheCommandAlone(t *testing.T) {
 	}
 }
 
-// A run's footprint reaches its row; a run without samples gets none.
 func TestRunStepStoresTheFootprint(t *testing.T) {
 	fakePodman(t, `{"ok":true}`, "100 1024 0\n105 3072 5000000\n110 2048 6000000\n")
 	r := newRig(t, "advisory")
@@ -282,9 +272,8 @@ func TestFootprintReport(t *testing.T) {
 	}
 	add(yesterday, "codex", Footprint{PeakRSSMiB: 50, MedianRSSMiB: 40, CPUSec: 30, WallSec: 60, Samples: 13})
 	add(today, "pi", Footprint{PeakRSSMiB: 300, MedianRSSMiB: 90, CPUSec: 20, WallSec: 10, Samples: 3})
-	// no CPU figure: its memory counts, its CPU is not taken for 0
 	add(today, "pi", Footprint{PeakRSSMiB: 100, MedianRSSMiB: 70, WallSec: 10, Samples: 3})
-	add(today.AddDate(0, 0, -21), "pi", Footprint{PeakRSSMiB: 1, MedianRSSMiB: 1, Samples: 1}) // too old
+	add(today.AddDate(0, 0, -21), "pi", Footprint{PeakRSSMiB: 1, MedianRSSMiB: 1, Samples: 1})
 
 	want := []FootprintDay{
 		{Day: yesterday.Format("2006-01-02"), Agent: "codex", Runs: 1, PeakRSSMedian: 50, PeakRSSP90: 50, MedianRSS: 40, CPUSecMedian: 30, MeanCores: 0.5},
@@ -296,7 +285,6 @@ func TestFootprintReport(t *testing.T) {
 		t.Fatalf("aggregate (%v):\n got %+v\nwant %+v", err, got, want)
 	}
 
-	// the status listener and the public contributor listener serve the same
 	public := http.NewServeMux()
 	r.a.publicPages(public)
 	for name, h := range map[string]http.Handler{"status": r.a.routes(), "contribute": public} {

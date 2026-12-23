@@ -9,11 +9,8 @@ import (
 	"testing"
 )
 
-// fakeToken has the exact shape of a GitHub token. It is joined at run time,
-// so that no secret-shaped text is in the tree.
 func fakeToken(c string) string { return "gh" + "p_" + strings.Repeat(c, 36) }
 
-// push commits what edit does to a clone of o/r to main.
 func (s *scanRig) push(t *testing.T, edit func(dir string)) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "clone")
@@ -35,7 +32,6 @@ func put(t *testing.T, dir, name, text string) {
 	}
 }
 
-// secretSection is the part of a scan's prompt that code found, which is last.
 func secretSection(t *testing.T, prompt string) string {
 	t.Helper()
 	_, sec, ok := strings.Cut(prompt, "\n## Possible secrets found by code\n")
@@ -50,7 +46,7 @@ func TestSecurityScanShowsPossibleSecrets(t *testing.T) {
 	tok, pem := fakeToken("a"), "-----BEGIN "+"PRIVATE KEY-----\nMIIkeytext\n-----END "+"PRIVATE KEY-----\n"
 	s.push(t, func(dir string) {
 		put(t, dir, "conf/app.env", "A=1\n\nTOKEN="+tok+" # rotate me\nTWICE="+tok+" "+tok+"\n"+pem)
-		put(t, dir, tok+".txt", tok) // the name holds it too
+		put(t, dir, tok+".txt", tok)
 	})
 	p := s.scan(t)
 	sec := secretSection(t, p)
@@ -85,7 +81,6 @@ func TestSecurityScanOfChangesSearchesChangedFiles(t *testing.T) {
 		strings.Contains(sec, "old.env") || strings.Contains(sec, "gone.env") || strings.Contains(sec, fakeToken("c")) {
 		t.Errorf("the section:\n%s", sec)
 	}
-	// a scan of changes that falls back to the whole tree searches all of it
 	s.a.store.db.Exec(`UPDATE security_scans SET sha = ?`, strings.Repeat("1", 40))
 	if sec := secretSection(t, s.scan(t)); !strings.Contains(sec, "old.env") || !strings.Contains(sec, "new.env") {
 		t.Errorf("the section of a full scan:\n%s", sec)
@@ -139,7 +134,6 @@ func TestSecurityScanWithoutPossibleSecrets(t *testing.T) {
 	}
 }
 
-// What the agent makes of a possible secret is private, however low it scores.
 func TestSecurityScanFilesAConfirmedSecretPrivately(t *testing.T) {
 	f := scanFinding("leak", "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N")
 	f["cwe"], f["location"] = "CWE-798", "leak.env:1"
@@ -153,7 +147,7 @@ func TestSecurityScanFilesAConfirmedSecretPrivately(t *testing.T) {
 }
 
 func TestFindSecretsErrors(t *testing.T) {
-	wt, _ := bigChange(t, map[string]string{"a": fakeToken("a")}) // bare: no file is there
+	wt, _ := bigChange(t, map[string]string{"a": fakeToken("a")})
 	if found, err := findSecrets(context.Background(), wt, ""); err != nil || found.unread != 1 || len(found.shown) != 0 {
 		t.Errorf("a file that cannot be read: %+v %v", found, err)
 	}
@@ -167,7 +161,6 @@ func TestFindSecretsErrors(t *testing.T) {
 	}
 }
 
-// Long paths must not make the prompt so long that no agent can take it.
 func TestSecretSearchPromptIsBounded(t *testing.T) {
 	var found secretSearch
 	for i := range secretsShown {

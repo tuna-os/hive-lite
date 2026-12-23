@@ -12,50 +12,30 @@ import (
 	"time"
 )
 
-// The second tuner ([tune].open_prs) keeps the queue for GitHub's hosted
-// runners short. Those runners are one pool for the whole organization. Once
-// it is full, another open PR adds waiting time and conflicts, not merges. So
-// while jobs wait too long, the repo that puts the most jobs on the pool gets
-// fewer PR slots; they come back, a fifth of the cap at a time, when the wait
-// is under half the limit. A cap
-// never goes above what max_open_prs and max_open_prs_repo say, and open PRs
-// go on as before: only new ones wait.
-
 const (
 	ciSampleEvery = 10 * time.Minute
-	ciChangeEvery = 30 * time.Minute // a new cap needs time to show in the queue
-	ciRunsPerRepo = 6                // runs per repo whose jobs are read
-	ciRunsCounted = 50               // runs per repo read to count its jobs, when a cut is due
-	ciRunsListed  = 60               // they are spread over this many: GitHub lists the newest first
-	ciMinJobs     = 8                // fewer jobs than this say nothing about the pool
-	ciMinShare    = 0.1              // a repo with less of the jobs than this is not the cause: never cut it
-	ciFloor       = 2                // PR slots a repo always keeps (or its cap, if lower)
+	ciChangeEvery = 30 * time.Minute
+	ciRunsPerRepo = 6
+	ciRunsCounted = 50
+	ciRunsListed  = 60
+	ciMinJobs     = 8
+	ciMinShare    = 0.1
+	ciFloor       = 2
 )
 
-// ciLeast is the number of PR slots a repo keeps however long the queue is: a
-// third of its configured cap, at least ciFloor. On 2026-12-22 tuna-desktop
-// went from 25 to 2 while 52 items waited, and the queue stayed as long: most
-// of its jobs came from PRs that hive-lite had not opened.
 func ciLeast(most int) int { return min(most, max(ciFloor, most/3)) }
 
-// ciLoad is what one repo asks of the hosted pool now.
 type ciLoad struct {
 	Repo  string
-	Jobs  int // hosted jobs queued or running; filled in only when a cut is due
+	Jobs  int
 	Waits []ciWait
 }
 
-// ciWait is one job's wait for a runner. Still: it is waiting yet, so the wait
-// is at least this long.
 type ciWait struct {
 	Min   float64
 	Still bool
 }
 
-// medianWait is the median wait, counting jobs that still wait as "at least so
-// long" (the Kaplan-Meier estimate). Taking their wait so far as final would
-// call a long queue short whenever many jobs have just joined it. When over
-// half outlast every wait seen, the longest wait seen is the answer.
 func medianWait(waits []ciWait) float64 {
 	w := slices.Clone(waits)
 	slices.SortFunc(w, func(a, b ciWait) int {
@@ -86,13 +66,13 @@ func medianWait(waits []ciWait) float64 {
 }
 
 type ciTuner struct {
-	high  float64 // minutes
+	high  float64
 	cfg   *Config
 	store *Store
 
 	mu         sync.Mutex
-	caps       map[string]int // only repos below their configured cap
-	inUse      map[string]int // PR slots taken, from the last reconcile
+	caps       map[string]int
+	inUse      map[string]int
 	busy       bool
 	lastSample time.Time
 	lastChange time.Time
@@ -105,7 +85,6 @@ func newCITuner(cfg *Config, store *Store) *ciTuner {
 	return &ciTuner{high: cfg.Tune.CIWaitHigh, cfg: cfg, store: store, caps: store.tuneCaps(), inUse: map[string]int{}}
 }
 
-// openPRCap is repo's PR cap now: the configured one, or less while CI is full.
 func (g *Governor) openPRCap(repo string) int {
 	n := g.cfg.openPRCap(repo)
 	if g.tuneCI == nil {
@@ -128,7 +107,6 @@ func (t *ciTuner) used(repo string, n int) {
 	t.mu.Unlock()
 }
 
-// run samples in the background when a sample is due, so a tick never waits.
 func (t *ciTuner) run(ctx context.Context, f *Forge, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -147,8 +125,6 @@ func (t *ciTuner) run(ctx context.Context, f *Forge, now time.Time) {
 		if err != nil {
 			log.Printf("tune: reading the CI queue: %v", err)
 		} else if t.cutDue(now, loads) {
-			// Which repo loads the pool most decides who is cut. A few runs
-			// are too rough for that (they differ tenfold), so count.
 			for i := range loads {
 				if loads[i].Jobs, err = f.hostedJobs(ctx, loads[i].Repo); err != nil {
 					log.Printf("tune: counting CI jobs, no cut: %v", err)
@@ -167,14 +143,13 @@ func (t *ciTuner) run(ctx context.Context, f *Forge, now time.Time) {
 	}()
 }
 
-// poolWait is the median wait over all the jobs read.
 func poolWait(loads []ciLoad) float64 {
 	var waits []ciWait
 	for _, l := range loads {
 		waits = append(waits, l.Waits...)
 	}
 	if len(waits) < ciMinJobs {
-		return 0 // next to nothing runs: the pool cannot be full of our jobs
+		return 0
 	}
 	return medianWait(waits)
 }
@@ -185,7 +160,6 @@ func (t *ciTuner) cutDue(now time.Time, loads []ciLoad) bool {
 	return now.Sub(t.lastChange) >= ciChangeEvery && poolWait(loads) > t.high
 }
 
-// apply moves the caps by one sample.
 func (t *ciTuner) apply(now time.Time, loads []ciLoad) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -202,7 +176,7 @@ func (t *ciTuner) apply(now time.Time, loads []ciLoad) {
 		}
 		for _, l := range loads {
 			if float64(l.Jobs) < ciMinShare*float64(all) {
-				break // sorted: the rest have even less
+				break
 			}
 			k := strings.ToLower(l.Repo)
 			most := t.cfg.openPRCap(l.Repo)
@@ -210,7 +184,6 @@ func (t *ciTuner) apply(now time.Time, loads []ciLoad) {
 			if c, ok := t.caps[k]; ok {
 				cur = min(cur, max(c, ciLeast(most)))
 			}
-			// Slots nobody uses are no load: cut from what is in use.
 			next := max(ciLeast(most), min(cur, t.inUse[k])*4/5)
 			if l.Jobs == 0 || next >= cur {
 				continue
@@ -229,7 +202,6 @@ func (t *ciTuner) apply(now time.Time, loads []ciLoad) {
 	}
 }
 
-// move sets repo's cap; at the configured one it is dropped. The caller holds mu.
 func (t *ciTuner) move(now time.Time, repo string, from, to int, why string) {
 	log.Printf("tune: %s: %d open PRs at most (was %d): %s", repo, to, from, why)
 	t.lastChange = now
@@ -243,8 +215,6 @@ func (t *ciTuner) move(now time.Time, repo string, from, to int, why string) {
 	t.store.setTuneCap(k, to)
 }
 
-// hostedLoad reads the load of each repo. One that cannot be read is left out;
-// with the quota gone, or none readable, there is no sample.
 func (f *Forge) hostedLoad(ctx context.Context, repos []string, now time.Time) (out []ciLoad, err error) {
 	var last error
 	for _, repo := range repos {
@@ -265,7 +235,6 @@ func (f *Forge) hostedLoad(ctx context.Context, repos []string, now time.Time) (
 	return out, nil
 }
 
-// repoLoad reads the waits in a few of repo's unfinished runs.
 func (f *Forge) repoLoad(ctx context.Context, repo string, now time.Time) (ciLoad, error) {
 	l := ciLoad{Repo: repo}
 	for _, status := range []string{"in_progress", "queued"} {
@@ -289,7 +258,6 @@ func (f *Forge) repoLoad(ctx context.Context, repo string, now time.Time) (ciLoa
 	return l, nil
 }
 
-// hostedJobs counts repo's hosted jobs that are queued or running.
 func (f *Forge) hostedJobs(ctx context.Context, repo string) (int, error) {
 	count, read := 0, 0
 	for _, status := range []string{"in_progress", "queued"} {
@@ -349,7 +317,6 @@ type hostedJob struct {
 	Labels  []string  `json:"labels"`
 }
 
-// hosted: the job asks for one of GitHub's own runners.
 func (j hostedJob) hosted() bool {
 	return slices.ContainsFunc(j.Labels, func(l string) bool {
 		l = strings.ToLower(l)
@@ -357,9 +324,6 @@ func (j hostedJob) hosted() bool {
 	}) && !slices.Contains(j.Labels, "self-hosted")
 }
 
-// waited is how many minutes the job waited for a runner. A job that got its
-// runner long ago says nothing about the queue now, and a re-run job can
-// carry a start from before it was created.
 func (j hostedJob) waited(now time.Time) (ciWait, bool) {
 	if j.Created.IsZero() {
 		return ciWait{}, false
@@ -372,8 +336,6 @@ func (j hostedJob) waited(now time.Time) (ciWait, bool) {
 	}
 	return ciWait{j.Started.Sub(j.Created).Minutes(), false}, true
 }
-
-// ---- store ----
 
 func (s *Store) tuneCaps() map[string]int {
 	out := map[string]int{}
@@ -393,7 +355,6 @@ func (s *Store) tuneCaps() map[string]int {
 	return out
 }
 
-// setTuneCap keeps repo's cap over a restart; 0 forgets it.
 func (s *Store) setTuneCap(repo string, n int) {
 	q, args := `INSERT OR REPLACE INTO tune_caps (repo, cap) VALUES (?, ?)`, []any{repo, n}
 	if n == 0 {
