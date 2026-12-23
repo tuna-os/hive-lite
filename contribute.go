@@ -1,16 +1,5 @@
 package main
 
-// Contributors (opt-in, [contribute] enabled = true): hive-lite serves the
-// full hive's external-contributor ("clanker") queue, protocol 1.4, so an
-// existing contributor relay (ghcr.io/hivecommons/hive-contributor,
-// bin/contributor-relay.js) works against it unchanged. Contributors take
-// the same ready work hive-lite's own workers take; their PRs go through the
-// same reviewer and merge gate. Trust tiers are the full hive's: they set
-// the task token's permissions and the rate limits, never the review.
-//
-// This file: tiers, the contributor store, the HTTP endpoints and the CLI.
-// contribute_ws.go: the WebSocket protocol, leases and PR adoption.
-
 import (
 	"cmp"
 	"context"
@@ -73,13 +62,11 @@ CREATE TABLE IF NOT EXISTS contrib_prs (      -- a contributor's PR adopted into
 );
 `
 
-// tier is what a trust tier allows: the task token's permissions (as
-// advertised on auth_ok and as minted) and the assignment limits.
 type tier struct {
-	perms               []string          // auth_ok form, e.g. "issues:write"
-	token               map[string]string // installation-token permissions
+	perms               []string
+	token               map[string]string
 	hour, day, parallel int
-	comment             bool // its claim is posted on the issue
+	comment             bool
 }
 
 var tiers = map[string]tier{
@@ -91,8 +78,6 @@ var tiers = map[string]tier{
 
 func init() { tiers["merger"] = tiers["trusted"] }
 
-// promoteAt: verified PRs that make a newcomer a contributor (the full
-// hive's contributorAutoPromoteAt). Trusted and above are an operator's call.
 const promoteAt = 5
 
 type Contributor struct {
@@ -145,8 +130,6 @@ func (s *Store) ContributorByToken(token string) (*Contributor, error) {
 	return c, err
 }
 
-// Invite makes a single-use code that registers (or re-keys) one login at
-// a tier ("" keeps an existing contributor's tier). Only its hash is kept.
 func (s *Store) Invite(login, tier string, ttl time.Duration) (string, error) {
 	if tier != "" {
 		if _, ok := tiers[tier]; !ok {
@@ -159,8 +142,6 @@ func (s *Store) Invite(login, tier string, ttl time.Duration) (string, error) {
 	return code, err
 }
 
-// RedeemInvite uses a code for its login, once, before it expires, and
-// returns its tier.
 func (s *Store) RedeemInvite(code, login string) (string, error) {
 	h := sha256Hex(strings.ToUpper(strings.TrimSpace(code)))
 	res, err := s.db.Exec(`UPDATE invites SET used = 1 WHERE code_hash = ? AND used = 0 AND expires > ? AND login = ? COLLATE NOCASE`,
@@ -213,7 +194,6 @@ func (s *Store) SaveContributor(c *Contributor) error {
 	return err
 }
 
-// setTier records a tier change in the contributor's history.
 func (c *Contributor) setTier(to, reason string) {
 	if c.Tier == to {
 		return
@@ -225,27 +205,21 @@ func (c *Contributor) setTier(to, reason string) {
 	c.Tier = to
 }
 
-// TasksSince counts a contributor's assignments since t (rate limits), and
-// those still leased (the concurrent limit).
 func (s *Store) TasksSince(contributor string, t time.Time) (n, open int) {
 	_ = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(state = 'leased'), 0) FROM contrib_tasks WHERE contributor = ? AND assigned_at >= ?`,
 		contributor, t.Unix()).Scan(&n, &open)
 	return n, open
 }
 
-// Leased: a contributor holds the bead; hive-lite's own agents keep off it.
 func (s *Store) Leased(bead string) bool {
 	var n int
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM contrib_tasks WHERE bead = ? AND state = 'leased'`, bead).Scan(&n)
 	return n > 0
 }
 
-// ConflictPushed says, once, that the author moved PR pr on from the head
-// their last task, a conflict round, was for. A declined, failed or expired
-// round that pushed nothing leaves the head as it was and never counts.
 func (s *Store) ConflictPushed(bead string, pr int, head string) bool {
 	if _, _, n, adopted, ok := s.ContribPR(bead); !ok || adopted || n != pr {
-		return false // hive-lite's own branch: its worker counts what it pushes
+		return false
 	}
 	res, err := s.db.Exec(`UPDATE contrib_tasks SET conflict_head = ''
 		WHERE rowid = (SELECT MAX(rowid) FROM contrib_tasks WHERE bead = ?) AND conflict_head NOT IN ('', ?)`, bead, head)
@@ -256,16 +230,12 @@ func (s *Store) ConflictPushed(bead string, pr int, head string) bool {
 	return n > 0
 }
 
-// ConflictUnpushed counts the conflict rounds at this head that the author of
-// PR pr ended (failed, declined, done or expired) without a push. An adopted PR
-// has none: hive-lite's worker takes it on, perhaps at the same head.
 func (s *Store) ConflictUnpushed(bead string, pr int, head string) (n int) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM contrib_tasks t JOIN contrib_prs p ON p.bead = t.bead
 		WHERE t.bead = ? AND p.pr = ? AND p.adopted = 0 AND t.conflict_head = ? AND t.state <> 'leased'`, bead, pr, head).Scan(&n)
 	return n
 }
 
-// ForgetConflicts drops a bead's unpushed conflict rounds: a person re-opened it.
 func (s *Store) ForgetConflicts(bead string) {
 	_, _ = s.db.Exec(`UPDATE contrib_tasks SET conflict_head = '' WHERE bead = ?`, bead)
 }
@@ -275,9 +245,6 @@ func (s *Store) ContribPR(bead string) (contributor, login string, pr int, adopt
 	return contributor, login, pr, adopted, err == nil
 }
 
-// ---- trust check ----
-
-// mayTake says whether a contributor may take another task now, and why not.
 func mayTake(s *Store, c *Contributor) (bool, string) {
 	t, ok := tiers[c.Tier]
 	if !ok || t.parallel == 0 {
@@ -294,19 +261,12 @@ func mayTake(s *Store, c *Contributor) (bool, string) {
 	return true, ""
 }
 
-// ---- HTTP ----
-
 func (h *ContributeHub) routes(m *http.ServeMux) {
 	m.HandleFunc("POST /api/contribute/register", h.register)
 	m.HandleFunc("GET /api/contribute/status", h.statusEndpoint)
 	m.HandleFunc("GET /api/contribute/ws", h.serveWS)
 }
 
-// register makes a login a newcomer and shows its registration token once
-// (only the hash is kept). Unlike the full hive, which takes the login on
-// faith, it needs that login's own GitHub token as the bearer: otherwise
-// anyone could register as anyone and be handed an App token. Relays never
-// call this; imported contributors keep their tokens.
 func (h *ContributeHub) register(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		GitHubUsername string `json:"github_username"`
@@ -318,11 +278,8 @@ func (h *ContributeHub) register(w http.ResponseWriter, r *http.Request) {
 	}
 	existing, _ := h.store.Contributor(in.GitHubUsername)
 	if in.Invite != "" {
-		// the operator vouched for this login with a single-use code
 		tier, err := h.store.RedeemInvite(in.Invite, in.GitHubUsername)
 		if err != nil {
-			// codes are per spoke: a reef code sent to school was the first
-			// real failure (2026-12-19)
 			http.Error(w, fmt.Sprintf(`{"error":"that invite is not valid at %s for this login (unknown here, used, expired, or for another login). Invites are per spoke: use the code made for %s"}`, cmp.Or(h.cfg.Contribute.HiveName, "this spoke"), cmp.Or(h.cfg.Contribute.HiveName, "this spoke")), http.StatusForbidden)
 			return
 		}
@@ -345,8 +302,6 @@ func (h *ContributeHub) register(w http.ResponseWriter, r *http.Request) {
 	h.issue(w, in.GitHubUsername, "", nil)
 }
 
-// issue makes (or re-keys) a contributor and shows its registration token
-// once; only the hash is kept.
 func (h *ContributeHub) issue(w http.ResponseWriter, login, tier string, existing *Contributor) {
 	token := "hrt_" + randomHex(24)
 	c := existing
@@ -366,8 +321,6 @@ func (h *ContributeHub) issue(w http.ResponseWriter, login, tier string, existin
 		"message": "Registered as " + c.Tier + ". Keep the token: it is shown once."})
 }
 
-// githubLogin is the login a GitHub token belongs to. The token is used
-// for this one call and not kept.
 func (h *ContributeHub) githubLogin(ctx context.Context, token string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", h.cfg.Forge.BaseURL+"/user", nil)
 	if err != nil {
@@ -390,7 +343,6 @@ func (h *ContributeHub) githubLogin(ctx context.Context, token string) (string, 
 	return u.Login, err
 }
 
-// statusEndpoint is what an idle relay polls.
 func (h *ContributeHub) statusEndpoint(w http.ResponseWriter, r *http.Request) {
 	all, _ := h.store.Contributors()
 	h.mu.Lock()
@@ -403,10 +355,6 @@ func (h *ContributeHub) statusEndpoint(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ---- CLI: hive-lite contributors list | set-tier <login> <tier> | import <dir> ----
-
-// registerURL is where an invited agent registers: [contribute] public_url,
-// or a placeholder when the operator has not set it.
 func registerURL(c *Config) string {
 	return strings.TrimRight(cmp.Or(c.Contribute.PublicURL, "<public_url>"), "/") + "/api/contribute/register"
 }
@@ -474,10 +422,6 @@ func cmdContributors(cfgPath string, args []string) error {
 	return fmt.Errorf("unknown contributors command %q", args[0])
 }
 
-// importProfiles reads the full hive's ContributorProfile files
-// (<data>/contributors/*.json) once. The token hash is kept, so a relay
-// registered there authenticates here with the same token; tier, history
-// and counts carry over. An existing contributor is left as it is.
 func importProfiles(s *Store, dir string) (int, error) {
 	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
 	if err != nil {
@@ -502,7 +446,7 @@ func importProfiles(s *Store, dir string) (int, error) {
 			RegisteredAt      string       `json:"registered_at"`
 		}
 		if json.Unmarshal(b, &p) != nil || p.GitHubUsername == "" || p.ContributorID == "" || len(p.RegistrationToken) != 64 {
-			continue // not a profile, or no hashed token to carry over
+			continue
 		}
 		if c, _ := s.Contributor(p.GitHubUsername); c != nil {
 			continue

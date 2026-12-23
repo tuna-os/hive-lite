@@ -1,17 +1,5 @@
 package main
 
-// Secrets in the text of a security finding (tuna-os/hive-lite#310). The agent
-// is told never to quote one, but it reads untrusted text and may be wrong or
-// manipulated. So code looks: a finding that seems to hold a secret is kept
-// private whatever its severity, and the secret is masked in all that is sent
-// to the forge, the draft advisory included, as a person may publish it later.
-// When in doubt it is a secret: a false alarm costs a draft advisory.
-//
-// A secret may be escaped, or split over lines or fields. So the search runs on
-// views of the text, decoded and joined, that know where each byte came from:
-// what is found in any view is masked in the text itself. Detection is that
-// same search, so nothing can be seen as a secret and yet be sent.
-
 import (
 	"html"
 	"math"
@@ -26,11 +14,6 @@ import (
 
 const secretMask = "[REDACTED]"
 
-// secretCWEs are the weaknesses whose findings are private at any severity: any
-// about credentials, or about secrets that are stored, logged or left in an
-// exposed file. Such a finding may quote a secret that has no recognisable
-// shape, or say where one is. Broad ids such as CWE-200 are here on purpose: a
-// false alarm costs only a draft advisory.
 var secretCWEs = []string{
 	"CWE-200", "CWE-214", "CWE-255", "CWE-256", "CWE-257", "CWE-258", "CWE-259", "CWE-260", "CWE-261", "CWE-312",
 	"CWE-313", "CWE-314", "CWE-315", "CWE-316", "CWE-317", "CWE-318", "CWE-321", "CWE-522", "CWE-523", "CWE-526",
@@ -39,40 +22,25 @@ var secretCWEs = []string{
 }
 
 var (
-	// A private key, also one that is cut before its END line.
-	pemRE = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)`)
-	// Prefixes of well-known services that logscrub does not have.
+	pemRE        = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)`)
 	serviceKeyRE = regexp.MustCompile(`(?:glpat-|npm_|[srp]k_(?:live|test)_|whsec_|AIza|hf_|dop_v1_|pypi-|xox[a-z]-)[A-Za-z0-9_-]{10,}`)
-	// The password may hold an "@": the last one ends it.
-	urlSecretRE = regexp.MustCompile(`://[^\s/:@"'<>]*:([^\s/"']+)@`)
-	// name = value, in code, settings, JSON, YAML, a shell or a query string. A
-	// quote may be escaped in the value, and the closing one may be cut off.
-	assignRE = regexp.MustCompile("(?i)((?:passw(?:or)?d|passphrase|pwd|secret|token|credentials?|(?:api|access|private|signing|encryption|account)[_-]?key)[a-z0-9_-]*[\"'`]?[ \\t]*(?:=>|:=|={1,3}|:)[ \\t]*)" +
+	urlSecretRE  = regexp.MustCompile(`://[^\s/:@"'<>]*:([^\s/"']+)@`)
+	assignRE     = regexp.MustCompile("(?i)((?:passw(?:or)?d|passphrase|pwd|secret|token|credentials?|(?:api|access|private|signing|encryption|account)[_-]?key)[a-z0-9_-]*[\"'`]?[ \\t]*(?:=>|:=|={1,3}|:)[ \\t]*)" +
 		"(\\$\\{\\{[^}\\n]*\\}\\}|<[A-Za-z _-]+>|\"(?:\\\\.|[^\"\\\\\\n])*\"?|'(?:\\\\.|[^'\\\\\\n])*'?|`[^`\\n]*`?|(?:&#\\w+;|&quot;|[^\\s\"'`,;&])+)")
-	// What is no secret as a value: a reference, a placeholder, a setting...
 	plainValueRE = regexp.MustCompile(`(?i)^(?:|\$\{\{\s*[\w.-]+\s*\}\}|\$\{\w+\}|\$\w+|\{\{\s*[\w.-]+\s*\}\}|<[a-z _-]+>|%[a-z]|\*+|\.{3}|…|\[REDACTED\]|true|false|null|nil|none|read|write|inherit|required|string)[).\]}]*$`)
-	// ... or code: a call, or a field of something.
-	codeValueRE = regexp.MustCompile(`^(?:[A-Za-z_][\w.:]*\(.*|[A-Za-z_]+(?:\.[A-Za-z_]+)+[).\]}]*)$`)
-	wordRE      = regexp.MustCompile(`^[A-Za-z]+$`)
-	// Long runs that may be a random key.
-	randomRE = regexp.MustCompile(`[A-Za-z0-9+/_-]{24,}={0,2}`)
+	codeValueRE  = regexp.MustCompile(`^(?:[A-Za-z_][\w.:]*\(.*|[A-Za-z_]+(?:\.[A-Za-z_]+)+[).\]}]*)$`)
+	wordRE       = regexp.MustCompile(`^[A-Za-z]+$`)
+	randomRE     = regexp.MustCompile(`[A-Za-z0-9+/_-]{24,}={0,2}`)
 
-	// One escape: a character reference, \u005f, \x5f, %5f, \n, or the
-	// backslash that Markdown and most languages allow before punctuation.
 	escapeRE = regexp.MustCompile(`&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[A-Za-z][A-Za-z0-9]*;)|\\u\{?[0-9a-fA-F]{4}\}?|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]|\\[nrt]|\\`)
-	// Shapes that need no boundary, for joined text, where words run together.
 	joinedRE = regexp.MustCompile(serviceKeyRE.String() + `|sk-(?:ant|proj|svcacct|or)-[A-Za-z0-9_-]{10,}` +
 		`|-----BEGIN[A-Z0-9]*PRIVATEKEY(?:BLOCK)?-----(?:.*?-----END[A-Z0-9]*PRIVATEKEY(?:BLOCK)?-----|[A-Za-z0-9/=]*)`)
 	awsKeyRE = regexp.MustCompile(`(?:AKIA|ASIA)[0-9A-Z]{16}`)
-	// Tokens of a fixed length: one that is whole does not go on after a break.
-	wholeRE = regexp.MustCompile(`\b(?:gh[pour]_[A-Za-z0-9]{36}|(?:AKIA|ASIA)[0-9A-Z]{16})\b`)
+	wholeRE  = regexp.MustCompile(`\b(?:gh[pour]_[A-Za-z0-9]{36}|(?:AKIA|ASIA)[0-9A-Z]{16})\b`)
 )
 
-// maxEscapes is how often a text may be escaped over: one that takes more
-// rounds to resolve is hiding something.
 const maxEscapes = 8
 
-// visible drops the control and invisible characters that could split a secret.
 func visible(s string) string {
 	return strings.Map(func(r rune) rune {
 		if invisible(r) {
@@ -87,10 +55,8 @@ func invisible(r rune) bool {
 		unicode.In(r, unicode.Cf, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point))
 }
 
-// span is a range of bytes, from <= i < to.
 type span struct{ from, to int }
 
-// view is a changed copy of a text: its byte i stands for src[i] of the text.
 type view struct {
 	s   string
 	src []span
@@ -104,10 +70,8 @@ func plainView(s string) view {
 	return v
 }
 
-// back is the range of the text that sp of the view, which is not empty, stands for.
 func (v view) back(sp span) span { return span{v.src[sp.from].from, v.src[sp.to-1].to} }
 
-// unescape is one round of decoding.
 func (v view) unescape() view {
 	var b strings.Builder
 	out := view{src: make([]span, 0, len(v.src))}
@@ -140,7 +104,6 @@ func (v view) unescape() view {
 	return out
 }
 
-// resolve is what the escape m, a match of escapeRE, stands for.
 func resolve(m string) string {
 	switch {
 	case m[0] == '&':
@@ -152,12 +115,10 @@ func resolve(m string) string {
 	case m == `\n` || m == `\r`:
 		return "\n"
 	}
-	n, _ := strconv.ParseUint(strings.Trim(m, `\ux%{}`), 16, 32) // the regexp lets only hex through
+	n, _ := strconv.ParseUint(strings.Trim(m, `\ux%{}`), 16, 32)
 	return string(rune(n))
 }
 
-// decode resolves every escape in s, also one inside another; ok is false when
-// there is no end to them.
 func decode(s string) (v view, ok bool) {
 	v = plainView(s)
 	for range maxEscapes {
@@ -170,8 +131,6 @@ func decode(s string) (v view, ok bool) {
 	return v, false
 }
 
-// squeezed drops what can stand between the parts of a split secret: spaces,
-// and the quotes, operators and marks of joined strings, quotes and emphasis.
 func (v view) squeezed() view {
 	var b strings.Builder
 	out := view{src: make([]span, 0, len(v.src))}
@@ -187,8 +146,6 @@ func (v view) squeezed() view {
 	return out
 }
 
-// names: text names what, also when either is escaped or split. An empty what
-// is in every text, and what cannot be decoded may name anything.
 func names(text, what string) bool {
 	plain := func(s string) (string, bool) {
 		v, ok := decode(visible(s))
@@ -199,21 +156,15 @@ func names(text, what string) bool {
 	return !tok || !wok || strings.Contains(strings.ToLower(text), strings.ToLower(what)) || strings.Contains(t, w)
 }
 
-// maskSecrets is s with what looks like a secret masked; found tells if
-// anything did.
 func maskSecrets(s string) (masked string, found bool) {
 	out, found := maskTexts([]string{s})
 	return out[0], found
 }
 
-// maskTexts is maskSecrets for texts that are read one after the other: it also
-// finds a secret that is split over them. If one of them cannot be decoded, it
-// may hold any part of a secret whose rest is in the others, so all are masked
-// whole.
 func maskTexts(texts []string) (masked []string, found bool) {
 	masks := make([][]span, len(texts))
 	var joined strings.Builder
-	var origin []struct{ text, at int } // of each byte of joined, in the decoded text
+	var origin []struct{ text, at int }
 	decoded := make([]view, len(texts))
 	masked = make([]string, len(texts))
 	for i, s := range texts {
@@ -235,7 +186,7 @@ func maskTexts(texts []string) (masked []string, found bool) {
 		for j, src := range sq.src {
 			if len(whole) > 0 && src.from >= whole[0][1] {
 				whole = whole[1:]
-				joined.WriteByte('\n') // no shape goes over it
+				joined.WriteByte('\n')
 				origin = append(origin, struct{ text, at int }{-1, 0})
 			}
 			joined.WriteByte(sq.s[j])
@@ -247,7 +198,6 @@ func maskTexts(texts []string) (masked []string, found bool) {
 		}
 	}
 	for _, sp := range joinedSpans(joined.String()) {
-		// The parts of the match that are in one piece in the decoded texts.
 		for from := sp.from; from < sp.to; {
 			to := from + 1
 			for to < sp.to && origin[to].text == origin[from].text && origin[to].at == origin[to-1].at+1 {
@@ -267,7 +217,6 @@ func maskTexts(texts []string) (masked []string, found bool) {
 	return masked, found
 }
 
-// maskWhole masks every text that is not empty.
 func maskWhole(texts []string) []string {
 	masked := make([]string, len(texts))
 	for i, s := range texts {
@@ -278,8 +227,6 @@ func maskWhole(texts []string) []string {
 	return masked
 }
 
-// cover puts the mask over spans of s. Spans that overlap, or with only spaces
-// between them, share one.
 func cover(s string, spans []span) string {
 	slices.SortFunc(spans, func(a, b span) int { return a.from - b.from })
 	var b strings.Builder
@@ -295,8 +242,6 @@ func cover(s string, spans []span) string {
 	return b.String() + s[last:]
 }
 
-// joinedSpans are the secrets of an exact shape in a joined text. The looser
-// shapes are no use there: without its spaces any text looks random.
 func joinedSpans(s string) []span {
 	var out []span
 	for _, sp := range logscrub.SecretSpans(s, true) {
@@ -306,14 +251,13 @@ func joinedSpans(s string) []span {
 		out = append(out, span{m[0], m[1]})
 	}
 	for _, m := range awsKeyRE.FindAllStringIndex(s, -1) {
-		if strings.ContainsAny(s[m[0]:m[1]], "0123456789") { // else words in capitals
+		if strings.ContainsAny(s[m[0]:m[1]], "0123456789") {
 			out = append(out, span{m[0], m[1]})
 		}
 	}
 	return out
 }
 
-// secretSpans is where s holds what looks like a secret.
 func secretSpans(s string) []span {
 	var out []span
 	add := func(from, to int) {
@@ -327,7 +271,7 @@ func secretSpans(s string) []span {
 	for _, m := range pemRE.FindAllStringSubmatchIndex(s, -1) {
 		switch strings.TrimSpace(s[m[2]:m[3]]) {
 		case secretMask:
-		case "": // the first line alone, whose key may follow elsewhere
+		case "":
 			add(m[0], m[1])
 		default:
 			add(m[2], m[3])
@@ -363,19 +307,15 @@ func secretSpans(s string) []span {
 	return out
 }
 
-// plainValue: value, given to a name that says it is a secret, is none.
 func plainValue(value string) bool {
 	return plainValueRE.MatchString(strings.Trim(html.UnescapeString(value), `"'`))
 }
 
-// prose: "no check of the token: anyone can read it" is a sentence.
 func prose(name, value, rest string) bool {
 	rest = strings.TrimLeft(rest, " \t")
 	return strings.HasSuffix(name, ": ") && wordRE.MatchString(value) && rest != "" && unicode.IsLetter([]rune(rest)[0])
 }
 
-// looksRandom: m mixes capitals, small letters and digits as a random key
-// does. A commit SHA or a digest does not, and a path repeats its letters more.
 func looksRandom(m string) bool {
 	var upper, lower, digit bool
 	count := map[rune]int{}
@@ -395,20 +335,15 @@ func looksRandom(m string) bool {
 	return upper && lower && digit && bits >= least
 }
 
-// texts are the parts of the finding that an agent wrote.
 func (fd *SecurityFinding) texts() []*string {
 	return []*string{&fd.Title, &fd.EnforcementPoint, &fd.Location, &fd.TargetMilestone, &fd.Description, &fd.Evidence, &fd.Verify}
 }
 
-// holdsSecret: a text of the finding holds what looks like a secret, also one
-// that is escaped, or split over lines or fields.
 func (fd SecurityFinding) holdsSecret() bool {
 	_, found := fd.withoutSecrets()
 	return found
 }
 
-// withoutSecrets is the finding with the secrets in its texts masked; found
-// tells if there were any.
 func (fd SecurityFinding) withoutSecrets() (masked SecurityFinding, found bool) {
 	var texts []string
 	for _, p := range fd.texts() {
@@ -421,8 +356,6 @@ func (fd SecurityFinding) withoutSecrets() (masked SecurityFinding, found bool) 
 	return fd, found
 }
 
-// secretCWE says if cwe is one of secretCWEs. The answer schema lets an id have
-// leading zeros (CWE-0522), so they are dropped.
 func secretCWE(cwe string) bool {
 	num, ok := strings.CutPrefix(strings.ToUpper(strings.TrimSpace(cwe)), "CWE-")
 	return ok && slices.Contains(secretCWEs, "CWE-"+strings.TrimLeft(num, "0"))

@@ -1,7 +1,3 @@
-// hive-lite: a small, deterministic AI software factory ("code decides,
-// agents work"). One binary: forge adapter, governor loop, merge gate,
-// SQLite ledger, sandbox launcher (crux agentstep + podman) and a local
-// policy proxy for model credentials.
 package main
 
 import (
@@ -145,7 +141,6 @@ func open(cfgPath string, withForge bool) (*app, error) {
 	return a, nil
 }
 
-// wireRoles sets up what an agent run needs, and none of the loops.
 func (a *app) wireRoles() {
 	a.proxy = newProxy(a.cfg, a.store)
 	sb := &Sandbox{cfg: a.cfg, proxy: a.proxy}
@@ -171,7 +166,7 @@ func cmdRun(cfgPath string) error {
 	}
 	defer a.store.Close()
 	a.wire()
-	if err := a.store.ClearLeases(); err != nil { // nothing can be running at start
+	if err := a.store.ClearLeases(); err != nil {
 		return err
 	}
 	pruneRuns(a.cfg.DataDir)
@@ -215,49 +210,43 @@ func cmdRun(cfgPath string) error {
 	return nil
 }
 
-// ---- status ----
-
 type statusView struct {
-	Mode       string            `json:"mode"`
-	Engine     string            `json:"engine"`
-	Started    time.Time         `json:"started"`
-	LastTick   time.Time         `json:"last_tick"`
-	TickMS     int64             `json:"tick_ms"`
-	TickErr    string            `json:"tick_error,omitempty"`
-	Load       map[string]string `json:"load"`
-	SpendToday float64           `json:"spend_today_usd"`
-	Budget     float64           `json:"budget_usd_daily"`
-	Cooling    []string          `json:"cooling"`
-	Pauses     []string          `json:"pauses"`
-	Intake     map[string]int    `json:"intake,omitempty"`
-	// IntakeRepos: every verdict kept, per repo (the backlog's progress).
+	Mode        string                    `json:"mode"`
+	Engine      string                    `json:"engine"`
+	Started     time.Time                 `json:"started"`
+	LastTick    time.Time                 `json:"last_tick"`
+	TickMS      int64                     `json:"tick_ms"`
+	TickErr     string                    `json:"tick_error,omitempty"`
+	Load        map[string]string         `json:"load"`
+	SpendToday  float64                   `json:"spend_today_usd"`
+	Budget      float64                   `json:"budget_usd_daily"`
+	Cooling     []string                  `json:"cooling"`
+	Pauses      []string                  `json:"pauses"`
+	Intake      map[string]int            `json:"intake,omitempty"`
 	IntakeRepos map[string]map[string]int `json:"intake_repos,omitempty"`
-	// Covered: the open issues parked as covered by a PR (the daemon's only).
-	Covered   *coveredCounts `json:"covered,omitempty"`
-	Jobs      []Job          `json:"jobs"`
-	Beads     []*Bead        `json:"beads"`
-	Runs      []Run          `json:"runs"`
-	API       APIStats       `json:"github_api"`
-	Pipeline  []StageCount   `json:"pipeline"`
-	DoneToday map[string]int `json:"done_24h"` // beads that reached merged / closed in the last 24 h
-	Held      map[string]int `json:"held"`     // open beads of repos not worked now (held or out of the config)
-	Agents    []AgentState   `json:"agents"`
-	Parallel  int            `json:"parallel"` // agents allowed at once now
+	Covered     *coveredCounts            `json:"covered,omitempty"`
+	Jobs        []Job                     `json:"jobs"`
+	Beads       []*Bead                   `json:"beads"`
+	Runs        []Run                     `json:"runs"`
+	API         APIStats                  `json:"github_api"`
+	Pipeline    []StageCount              `json:"pipeline"`
+	DoneToday   map[string]int            `json:"done_24h"`
+	Held        map[string]int            `json:"held"`
+	Agents      []AgentState              `json:"agents"`
+	Parallel    int                       `json:"parallel"`
 }
 
-// stageLabels name the pipeline stages for people.
 var stageLabels = map[string]string{
 	StActionable: "queued", StClaimed: "worker running", StPROpen: "PR open, in review",
 	StFixing: "fixing", StMergeReady: "merge queue", StNeedsHuman: "needs a person",
 }
 
-// pipeRow is one row of the pipeline chart, ready to draw.
 type pipeRow struct {
 	Label         string
 	Moving, Stuck int
-	MovPct        float64 // bar width: 75% of the cell for the widest bar
+	MovPct        float64
 	StuckPct      float64
-	Oldest        string // how long the longest-waiting bead has been in the stage
+	Oldest        string
 	Tip           string
 }
 
@@ -269,7 +258,7 @@ func pipeRows(p []StageCount) []pipeRow {
 	rows := make([]pipeRow, 0, len(p))
 	for _, c := range p {
 		r := pipeRow{Label: stageLabels[c.Stage], Moving: c.Moving, Stuck: c.Stuck,
-			MovPct: 75 * float64(c.Moving) / float64(most), StuckPct: 75 * float64(c.Stuck) / float64(most)} // 75: room for the count and the wait
+			MovPct: 75 * float64(c.Moving) / float64(most), StuckPct: 75 * float64(c.Stuck) / float64(most)}
 		if c.Oldest != 0 {
 			r.Oldest = waited(time.Since(time.Unix(c.Oldest, 0)))
 		}
@@ -288,8 +277,6 @@ func pipeRows(p []StageCount) []pipeRow {
 	return rows
 }
 
-// printPipeline draws the pipeline as a text pyramid: moving to the left of
-// the stage name, stuck to the right, so a clog shows as a long right bar.
 func printPipeline(p []StageCount, done map[string]int) {
 	if len(p) == 0 {
 		return
@@ -349,7 +336,6 @@ func cmdStatus(cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	// Ask the running daemon first (it knows jobs and load); else read the DB.
 	if resp, err := http.Get("http://" + strings.Replace(cfg.Listen, "0.0.0.0", "127.0.0.1", 1) + "/api/status"); err == nil {
 		defer resp.Body.Close()
 		var v statusView
@@ -488,8 +474,6 @@ func cmdHold(cfgPath string, hold bool, args []string) error {
 	return a.forge.write(ctx, "", "DELETE", path+"/"+urlPathEscape(a.cfg.Labels.Hold), repo, nil, nil)
 }
 
-// cmdPause writes to the store the daemon reads, so it takes effect on the
-// next tick with no restart, and a restart does not lift it.
 func cmdPause(cfgPath string, pause bool, args []string) error {
 	if len(args) < 1 || !slices.Contains([]string{"merge", "close", "all"}, args[0]) {
 		return errors.New("want merge, close or all")
@@ -509,9 +493,6 @@ func cmdPause(cfgPath string, pause bool, args []string) error {
 	return a.store.Pause(args[0], why)
 }
 
-// cmdReview does one review-only run in this process (commit_review.go) and
-// prints its report. It may run beside the daemon, which holds the proxy's
-// port, so it serves its own run's model traffic on a free one.
 func cmdReview(cfgPath string, q CommitReviewRequest, out io.Writer) error {
 	a, err := open(cfgPath, true)
 	if err != nil {
@@ -537,7 +518,6 @@ func cmdReview(cfgPath string, q CommitReviewRequest, out io.Writer) error {
 	if rep == nil {
 		return err
 	}
-	// a report that could not be saved is still printed: it was a whole run
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	return errors.Join(err, enc.Encode(rep))
@@ -560,8 +540,6 @@ func cmdAudit(cfgPath string, n int) error {
 	}
 	return w.Flush()
 }
-
-// ---- HTTP ----
 
 func (a *app) routes() http.Handler {
 	m := http.NewServeMux()
@@ -591,17 +569,11 @@ func (a *app) routes() http.Handler {
 	return m
 }
 
-// publicPages are the read-only pages on both the status listener and the
-// public contribute listener.
 func (a *app) publicPages(m *http.ServeMux) {
 	m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
 	m.HandleFunc("GET /footprint", a.footprintJSON)
 }
 
-// itemPage shows one item's history from the store: every run, and the full
-// text of each ruling. GitHub's status comment shows only the latest, in
-// short. Read-only, and only for public repos: the page may be served on
-// the public contribute listener.
 func (a *app) itemPage(w http.ResponseWriter, r *http.Request) {
 	n, err := strconv.Atoi(r.PathValue("n"))
 	if err != nil {
@@ -631,7 +603,6 @@ var itemTmpl = template.Must(template.New("i").Funcs(template.FuncMap{"when": fu
 {{range .Runs}}<h3>{{when .Started}} · {{.Role}} · {{.Agent}} · {{.Status}}</h3>{{if .Posted}}<pre>{{.Posted}}</pre>{{end}}
 {{else}}<p>No runs yet.</p>{{end}}</body></html>`))
 
-// webhook only triggers a tick: the payload is not trusted or parsed.
 func (a *app) webhook(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 25<<20))
 	if env := a.cfg.Forge.WebhookSecret; env != "" {
@@ -676,8 +647,6 @@ td,th{text-align:left;padding:.3rem .5rem;border-bottom:1px solid #8884;vertical
 <h2>Recent runs</h2>{{if .Runs}}<table><tr><th>run</th><th>bead</th><th>role</th><th>agent</th><th>status</th><th>cost</th></tr>
 {{range .Runs}}<tr><td class="m">{{.ID}}</td><td>{{.Bead}}</td><td>{{.Role}}</td><td>{{.Agent}}</td><td>{{.Status}} <span class="m">{{.Detail}}</span></td><td>${{printf "%.3f" .Cost}}</td></tr>{{end}}</table>{{end}}
 </body></html>`))
-
-// ---- init ----
 
 const tomlTemplate = `# hive-lite configuration. Internal tracking lives in data_dir/hive.db;
 # the forge only sees labels people set, PRs, one review, and escalations.
@@ -756,7 +725,6 @@ func cmdInit(dir string) error {
 	return nil
 }
 
-// waited is a wait as people say it: 45m, 22h, 2d 3h.
 func waited(d time.Duration) string {
 	switch {
 	case d < time.Hour:
@@ -769,7 +737,6 @@ func waited(d time.Duration) string {
 	}
 }
 
-// verdictLine shows one repo's triage verdicts, a CLOSE split by category.
 func verdictLine(m map[string]int) string {
 	var parts []string
 	for _, k := range []string{"ACTIONABLE", "NEEDS_DECISION", "CLOSE", "SKIP", "COVERED", "FAILED"} {

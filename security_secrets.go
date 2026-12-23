@@ -1,10 +1,5 @@
 package main
 
-// The search for secrets of the scheduled security scan (security_scan.go):
-// code looks for text of an exact secret shape in the files the scan covers,
-// and the agent judges the places. Only a path, a line number and a kind leave
-// this file: never the text found, nor any other part of its line.
-
 import (
 	"cmp"
 	"context"
@@ -19,9 +14,9 @@ import (
 )
 
 const (
-	secretFileBytes = 8 << 20  // a longer file is not searched
-	secretListBytes = 32 << 20 // of the list of files; those after it are not searched
-	secretsShown    = 100      // in the prompt
+	secretFileBytes = 8 << 20
+	secretListBytes = 32 << 20
+	secretsShown    = 100
 )
 
 type possibleSecret struct {
@@ -30,18 +25,14 @@ type possibleSecret struct {
 	kind string
 }
 
-// secretSearch is what findSecrets found and what it could not search.
 type secretSearch struct {
-	shown  []possibleSecret // the first secretsShown, by path, line and kind
-	more   int              // found, but not in shown
-	large  int              // files over secretFileBytes
-	unread int              // files that could not be read
-	cut    bool             // the list of files was over secretListBytes
+	shown  []possibleSecret
+	more   int
+	large  int
+	unread int
+	cut    bool
 }
 
-// findSecrets searches the files of the checkout: those added or changed since
-// the commit since, or all of them when it is "". Links, submodules and binary
-// files are no text to search.
 func findSecrets(ctx context.Context, wt *Worktree, since string) (*secretSearch, error) {
 	args := []string{"ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD"}
 	if since != "" {
@@ -52,7 +43,7 @@ func findSecrets(ctx context.Context, wt *Worktree, since string) (*secretSearch
 		return nil, err
 	}
 	files := strings.Split(list, "\x00")
-	files = files[:len(files)-1] // what follows the last NUL is empty, or a cut name
+	files = files[:len(files)-1]
 	slices.Sort(files)
 
 	root, err := os.OpenRoot(wt.Dir)
@@ -82,7 +73,6 @@ func findSecrets(ctx context.Context, wt *Worktree, since string) (*secretSearch
 
 var errLargeFile = errors.New("the file is too large")
 
-// readText is the text of a regular file, "" for anything else.
 func readText(root *os.Root, file string) (string, error) {
 	fi, err := root.Lstat(file)
 	if err != nil || !fi.Mode().IsRegular() {
@@ -102,7 +92,7 @@ func readText(root *os.Root, file string) (string, error) {
 		return "", err
 	}
 	if strings.Contains(b.String(), "\x00") {
-		return "", nil // binary, by git's own rule
+		return "", nil
 	}
 	if _, err := io.Copy(&b, io.LimitReader(f, secretFileBytes)); err != nil {
 		return "", err
@@ -110,13 +100,11 @@ func readText(root *os.Root, file string) (string, error) {
 	return b.String(), nil
 }
 
-// possibleSecrets are the places in a file's text with the exact shape of a
-// secret, in order and each once.
 func possibleSecrets(file, text string) []possibleSecret {
 	spans := logscrub.SecretSpans(text, true)
 	slices.SortFunc(spans, func(a, b [2]int) int { return cmp.Compare(a[0], b[0]) })
 	if _, found := logscrub.FindSecret(file); found {
-		file = logscrub.ScrubString(file) // a name can hold a secret too
+		file = logscrub.ScrubString(file)
 	}
 	var out []possibleSecret
 	line, at := 1, 0
@@ -133,12 +121,10 @@ func possibleSecrets(file, text string) []possibleSecret {
 	return slices.Compact(out)
 }
 
-// prompt is the section of the scan's prompt that hands the places to the agent.
 func (s *secretSearch) prompt() string {
 	var list, b strings.Builder
 	more := s.more
 	for i, p := range s.shown {
-		// quoted, so that a newline in a file's name cannot forge a line
 		ln := inUntrusted(fmt.Sprintf("%q line %d: %s\n", p.path, p.line, p.kind))
 		if list.Len()+len(ln) > securityDiffBytes {
 			more += len(s.shown) - i

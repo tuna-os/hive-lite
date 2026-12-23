@@ -177,9 +177,9 @@ class WS:
             data = self._read(ln) if ln else b""
             if mask:
                 data = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
-            if op == 0x9:      # ping -> pong
+            if op == 0x9:
                 self.send_frame(0xA, data); continue
-            if op == 0xA:      # pong
+            if op == 0xA:
                 continue
             if op == 0x8:
                 raise ConnectionError("server closed")
@@ -256,7 +256,6 @@ class Session:
     def accept(self):
         assert self.task, "no task to accept"
         self.ws.send({"type": "task_accepted", "task_id": self.task["task_id"]})
-        # credential arrives as token_refresh (handled in _await); give it a moment
         try:
             self._await({"__never__"}, timeout=3)
         except TimeoutError:
@@ -270,7 +269,6 @@ class Session:
         assert self.task
         msg = {"type": kind, "task_id": self.task["task_id"], **kw}
         self.ws.send(msg)
-        # surface a refusal verdict if the hub sends one promptly
         verdict = None
         try:
             verdict = self._await({"task_revoke"}, timeout=5)
@@ -342,7 +340,6 @@ def cmd_run(args):
                 except Exception as e:
                     print(json.dumps({"event": "progress_error", "error": str(e)}), flush=True)
     threading.Thread(target=heartbeat, daemon=True).start()
-    # reader thread: server frames (ping/token_refresh/revoke/fix assign)
     def reader():
         while not stop.is_set():
             try:
@@ -373,15 +370,15 @@ def cmd_run(args):
         c = cmd.pop("cmd")
         try:
             if c == "ready":
-                s.ws.send({"type": "ready"})  # assign/unavailable via reader
+                s.ws.send({"type": "ready"})
             elif c == "accept":
                 s.ws.send({"type": "task_accepted", "task_id": s.task["task_id"]})
             elif c == "progress":
                 s.progress()
-            elif c == "complete":   # {pr_url, summary} or {verdict:"no_work_needed", verdict_reason}
+            elif c == "complete":
                 s.ws.send({"type": "task_complete", "task_id": s.task["task_id"], **cmd})
                 s.task = None
-            elif c in ("failed", "declined"):  # failed: {failure_reason}; declined: {reason}
+            elif c in ("failed", "declined"):
                 s.ws.send({"type": "task_" + c, "task_id": s.task["task_id"], **cmd})
                 s.task = None
             elif c == "status":

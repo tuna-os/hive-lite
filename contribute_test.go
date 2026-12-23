@@ -20,11 +20,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// contribRig is a rig with the contribute module on and served.
 type contribRig struct {
 	*rig
 	h   *ContributeHub
-	url string // ws://.../api/contribute/ws
+	url string
 }
 
 func newContribRig(t *testing.T) *contribRig {
@@ -49,7 +48,6 @@ func (cr *contribRig) contributor(t *testing.T, login, tier, token string) *Cont
 	return c
 }
 
-// busy: a connected relay still has a task.
 func (cr *contribRig) busy() bool {
 	cr.h.mu.Lock()
 	defer cr.h.mu.Unlock()
@@ -71,7 +69,6 @@ func (cr *contribRig) ready(t *testing.T, n int) *Bead {
 	return b
 }
 
-// dial connects and authenticates; it returns the connection and auth reply.
 func dial(t *testing.T, url, token string) (*websocket.Conn, wsMsg) {
 	t.Helper()
 	c, _, err := websocket.DefaultDialer.Dial(url, nil)
@@ -86,9 +83,6 @@ func dial(t *testing.T, url, token string) (*websocket.Conn, wsMsg) {
 	return c, next(t, c)
 }
 
-// next returns the next message that is not a ping, within 30 seconds. The
-// deadline is set once: the server pings every contribHeartbeat, also 30
-// seconds, so a deadline set again after each ping would let the wait run on.
 func next(t *testing.T, c *websocket.Conn) wsMsg {
 	t.Helper()
 	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
@@ -103,7 +97,6 @@ func next(t *testing.T, c *websocket.Conn) wsMsg {
 	}
 }
 
-// deadlineConn records each read deadline set on a client connection.
 type deadlineConn struct {
 	net.Conn
 	waits []time.Duration
@@ -114,7 +107,6 @@ func (d *deadlineConn) SetReadDeadline(at time.Time) error {
 	return d.Conn.SetReadDeadline(at)
 }
 
-// next allows 30 seconds in all: a ping on the way does not start it again.
 func TestContributeNextDeadline(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
@@ -124,7 +116,7 @@ func TestContributeNextDeadline(t *testing.T) {
 		defer c.Close()
 		_ = c.WriteJSON(wsMsg{Type: "ping"})
 		_ = c.WriteJSON(wsMsg{Type: "auth_ok"})
-		_, _, _ = c.ReadMessage() // hold the connection until the client goes
+		_, _, _ = c.ReadMessage()
 	}))
 	t.Cleanup(srv.Close)
 	var rec *deadlineConn
@@ -138,7 +130,7 @@ func TestContributeNextDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	rec.waits = nil // drop what the handshake set
+	rec.waits = nil
 	if m := next(t, c); m.Type != "auth_ok" {
 		t.Fatalf("want auth_ok, got %+v", m)
 	}
@@ -164,8 +156,6 @@ func TestContributeHandshake(t *testing.T) {
 	}
 }
 
-// ready gets the longest-waiting ready item, which hive-lite's own worker
-// then keeps off; with nothing left, task_unavailable says why.
 func TestContributeReadyAssignsAndLeases(t *testing.T) {
 	cr := newContribRig(t)
 	cr.contributor(t, "alice", "contributor", "tok-a")
@@ -195,8 +185,6 @@ func TestContributeReadyAssignsAndLeases(t *testing.T) {
 	}
 }
 
-// After task_accepted the relay gets its credential: an installation token
-// scoped to the task's one repository and the tier's permissions.
 func TestContributeTokenIsScoped(t *testing.T) {
 	cr := newContribRig(t)
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
@@ -212,7 +200,7 @@ func TestContributeTokenIsScoped(t *testing.T) {
 	}
 	cr.fk.mu.Lock()
 	defer cr.fk.mu.Unlock()
-	var scoped []map[string]any // hive-lite's own token is minted here too, unscoped
+	var scoped []map[string]any
 	for _, m := range cr.fk.minted {
 		if m["repositories"] != nil {
 			scoped = append(scoped, m)
@@ -244,9 +232,6 @@ func TestContributeLeaseExpires(t *testing.T) {
 	}
 }
 
-// A completed task's PR is verified (exists, right base, the contributor
-// wrote it), then joins the bead with the attribution trailer and label; a
-// PR by someone else is refused and earns no credit.
 func TestContributeCompletionAdoptsVerifiedPR(t *testing.T) {
 	cr := newContribRig(t)
 	cr.contributor(t, "alice", "newcomer", "tok-a")
@@ -259,15 +244,12 @@ func TestContributeCompletionAdoptsVerifiedPR(t *testing.T) {
 	_ = a.WriteJSON(wsMsg{Type: "ready"})
 	task := next(t, a)
 	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: task.TaskID, TaskGen: 1, PRURL: "https://github.com/o/r/pull/55", Verdict: "shipped"})
-	// hivecommons/hive#25301's pilot (2026-12-19): the refusal was only
-	// logged, so the client's Submit reported success. It is told now.
 	if m := next(t, a); m.Type != "task_revoke" || m.TaskID != task.TaskID || !strings.Contains(m.Reason, "PR refused") || !strings.Contains(m.Reason, "bob") {
 		t.Fatalf("the contributor was not told its PR was refused: %+v", m)
 	}
 	if b := cr.bead(t, 7); b.PR != 0 {
 		t.Fatalf("a PR by someone else was adopted: %+v", b)
 	}
-	// alice's own PR
 	cr.fk.mu.Lock()
 	cr.fk.prAuthor[55] = "alice"
 	cr.fk.mu.Unlock()
@@ -275,8 +257,6 @@ func TestContributeCompletionAdoptsVerifiedPR(t *testing.T) {
 	_ = a.WriteJSON(wsMsg{Type: "ready"})
 	task = next(t, a)
 	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: task.TaskID, TaskGen: 1, PRURL: "https://github.com/o/r/pull/55", Verdict: "shipped"})
-	// adoption is asynchronous, and the PR number is saved before the body is
-	// stamped and the label added: wait for all three, under a deadline.
 	var body string
 	var labels []Label
 	adopted := func() bool {
@@ -308,7 +288,7 @@ func TestContributeRateLimitsAndPromotion(t *testing.T) {
 	c := cr.contributor(t, "nina", "newcomer", "tok-n")
 	cr.ready(t, 7)
 	now := time.Now().Unix()
-	for i := 0; i < 3; i++ { // a newcomer may take 3 an hour
+	for i := 0; i < 3; i++ {
 		_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at, state) VALUES (?,1,?,?,'issue',?,?,'done')`,
 			randomHex(4), c.ID, "o/r#99", now, now)
 	}
@@ -337,8 +317,6 @@ func TestContributeRateLimitsAndPromotion(t *testing.T) {
 	}
 }
 
-// The full hive's profiles import once, token hash included, so a relay
-// registered there authenticates here unchanged.
 func TestContributeImportFromFullHive(t *testing.T) {
 	cr := newContribRig(t)
 	dir := t.TempDir()
@@ -374,8 +352,6 @@ func TestContributeRegister(t *testing.T) {
 		}
 		return resp
 	}
-	// the full hive takes the login on faith: anyone could register as anyone
-	// and get an App token. hive-lite needs the GitHub token of that login.
 	if resp := post("newbie", ""); resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("registered without proof of identity: %d", resp.StatusCode)
 	}
@@ -395,9 +371,6 @@ func TestContributeRegister(t *testing.T) {
 	}
 }
 
-// A fix round on a contributor's PR goes back to its author as a fix-pr
-// task (hive-lite may not push to their fork); with the author gone 15
-// minutes, hive-lite adopts the PR into its own branch, crediting them.
 func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	cr := newContribRig(t)
 	cr.contributor(t, "alice", "contributor", "tok-a")
@@ -415,7 +388,6 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	if m.Type != "task_assign" || m.Kind != "fix-pr" || len(m.FixPRs) != 1 || m.FixPRs[0].Number != 55 || !strings.Contains(m.FixPRs[0].ReviewAsks[0], "add a test") {
 		t.Fatalf("fix-pr task: %+v", m)
 	}
-	// the author goes away for good
 	a.Close()
 	time.Sleep(100 * time.Millisecond)
 	_, _ = cr.a.store.db.Exec(`UPDATE contrib_tasks SET state = 'expired'`)
@@ -438,10 +410,6 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	}
 }
 
-// The real thing: the full hive's contributor relay (bin/contributor-relay.js,
-// as shipped in ghcr.io/hivecommons/hive-contributor) against hive-lite. Set
-// HIVE_LITE_RELAY_JS to the relay and NODE_PATH to its node_modules (it needs
-// "ws"); skipped otherwise. A stub agent CLI stands in for the model.
 func TestContributeRealRelay(t *testing.T) {
 	js := os.Getenv("HIVE_LITE_RELAY_JS")
 	node, err := exec.LookPath("node")
@@ -483,7 +451,6 @@ func TestContributeRealRelay(t *testing.T) {
 	t.Logf("real relay: task ended %q", state)
 }
 
-// lockedBuf collects a child's output while the test reads it.
 type lockedBuf struct {
 	mu sync.Mutex
 	b  strings.Builder
@@ -501,20 +468,16 @@ func (l *lockedBuf) String() string {
 	return l.b.String()
 }
 
-// 2026-12-18, the night the contributors moved over: a contributor's PR
-// comes from their fork. hive-lite listed only its own hive-lite/* branches
-// and checked out the PR's branch by name from its mirror, where a fork's
-// branch is not, so an adopted contributor PR was never reviewed or merged.
 func TestContributorForkPRIsReviewedAndMerged(t *testing.T) {
 	cr := newContribRig(t)
 	b := cr.ready(t, 7)
 	head := strings.TrimSpace(sh(t, cr.remote, "git", "rev-parse", "main"))
-	sh(t, cr.remote, "git", "update-ref", "refs/pull/55/head", head) // GitHub's ref for a fork PR
+	sh(t, cr.remote, "git", "update-ref", "refs/pull/55/head", head)
 	pr := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "fix: the thing", Body: "Closes #7"}, State: "open"}}
 	pr.Head.SHA, pr.Head.Ref, pr.Base.Ref = head, "fix-7", "main"
 	pr.Head.Repo = &struct {
 		FullName string `json:"full_name"`
-	}{"alice/r"} // the fork
+	}{"alice/r"}
 	cr.fk.prs[55] = pr
 	cr.fk.checks[head] = "success"
 	b.Stage, b.PR, b.HeadSHA, b.AuthorAgent = StPROpen, 55, head, "contributor:alice"
@@ -530,11 +493,6 @@ func TestContributorForkPRIsReviewedAndMerged(t *testing.T) {
 	}
 }
 
-// James, 2026-12-19: "give me instructions I can give to an agent to get
-// connected; ideally I can give a code." The full hive's register already
-// takes {github_username, invite}: an operator's invite stands in for the
-// GitHub-token proof. Single use, 24h, for one login; it re-keys a login
-// that is already registered (a lost token).
 func TestContributeInvite(t *testing.T) {
 	cr := newContribRig(t)
 	code, err := cr.a.store.Invite("agentsmith", "contributor", 24*time.Hour)
@@ -569,25 +527,17 @@ func TestContributeInvite(t *testing.T) {
 	if _, ok := dial(t, cr.url, tok); ok.Type != "auth_ok" {
 		t.Fatal("the invited agent cannot connect")
 	}
-	// a fresh invite re-keys a login that lost its token
 	code2, _ := cr.a.store.Invite("agentsmith", "", 24*time.Hour)
 	st, tok2 := reg("agentsmith", code2)
 	if c, _ := cr.a.store.Contributor("agentsmith"); st != 200 || c.TokenHash != sha256Hex(tok2) || c.Tier != "contributor" {
 		t.Fatalf("re-key: %d %+v", st, c)
 	}
-	// an expired invite is refused
 	code3, _ := cr.a.store.Invite("late", "", -time.Minute)
 	if st, _ := reg("late", code3); st != http.StatusForbidden {
 		t.Fatalf("an expired invite worked: %d", st)
 	}
 }
 
-// 2026-12-19 03:46: James's claude contributor connected fine, but its own
-// Claude login was out of quota; each task failed in a second, the relay
-// asked again, and hive-lite re-offered the same item at once: 6 leases in
-// 30s. After a failure the contributor is held back (a quota failure until
-// its reset, or an hour; anything else 10 minutes), and a quota failure is
-// not counted against it.
 func TestContributorHeldAfterAFailure(t *testing.T) {
 	cr := newContribRig(t)
 	cr.contributor(t, "alice", "contributor", "tok-a")
@@ -614,8 +564,6 @@ func TestContributorHeldAfterAFailure(t *testing.T) {
 	}
 }
 
-// The invite's register URL comes from [contribute] public_url; hive-lite
-// does not assume any operator's domain.
 func TestRegisterURLFromConfig(t *testing.T) {
 	var c Config
 	if got := registerURL(&c); got != "<public_url>/api/contribute/register" {
@@ -627,10 +575,6 @@ func TestRegisterURLFromConfig(t *testing.T) {
 	}
 }
 
-// A conflict round on a contributor's PR counts toward the conflict-round cap
-// only once the author pushed for it: a task that failed, was declined, expired
-// or never reached the relay left the head as it was, and counting it parked
-// the PR as not converging with no round behind it (hive-lite#87).
 func TestContributorConflictRoundCountsOnlyWhenPushed(t *testing.T) {
 	cr := newContribRig(t)
 	cr.contributor(t, "alice", "trusted", "tok-a")
@@ -650,7 +594,6 @@ func TestContributorConflictRoundCountsOnlyWhenPushed(t *testing.T) {
 	}
 	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',55)`)
 	a, _ := dial(t, cr.url, "tok-a")
-	// conflict is the merge gate finding that the current head conflicts
 	conflict := func() {
 		t.Helper()
 		b := cr.bead(t, 7)
@@ -691,7 +634,6 @@ func TestContributorConflictRoundCountsOnlyWhenPushed(t *testing.T) {
 		_ = a.WriteJSON(wsMsg{Type: end, TaskID: m.TaskID, TaskGen: 1, Reason: "no"})
 		ended(strings.TrimPrefix(end, "task_"))
 	}
-	// the last round is pushed: it counts, once
 	conflict()
 	m := assigned()
 	work := filepath.Join(t.TempDir(), "w")
@@ -718,12 +660,9 @@ func TestContributorConflictRoundCountsOnlyWhenPushed(t *testing.T) {
 	}
 }
 
-// An author whose conflict rounds all end without a push leaves the head
-// approved and green, so the merge gate zeroes Retries and hands out the same
-// round again. Those rounds must run out too (hive-lite#87).
 func TestContributorConflictRoundsWithoutAPushAreBounded(t *testing.T) {
 	cr := newContribRig(t)
-	max := 4 // one round for each way a task ends
+	max := 4
 	cr.a.cfg.Governor.MaxRetries = max
 	pr := approvedPR(t, cr.rig)
 	cr.fk.conflict = true
@@ -735,7 +674,7 @@ func TestContributorConflictRoundsWithoutAPushAreBounded(t *testing.T) {
 		t.Helper()
 		for i := 0; i < 6 && !cr.a.store.Leased("o/r#7"); i++ {
 			cr.clearBackoff(t)
-			cr.tick(t) // the merge gate finds the conflict, then the round goes out
+			cr.tick(t)
 		}
 		if !cr.a.store.Leased("o/r#7") {
 			t.Fatalf("no conflict round went out: %+v", cr.bead(t, 7))
@@ -777,20 +716,17 @@ func TestContributorConflictRoundsWithoutAPushAreBounded(t *testing.T) {
 			t.Fatalf("park reason lacks %q: %s", want, b.LastError)
 		}
 	}
-	// once adopted, hive-lite's worker owes none of the author's rounds
 	_, _ = cr.a.store.db.Exec(`UPDATE contrib_prs SET adopted = 1`)
 	if n := cr.a.store.ConflictUnpushed("o/r#7", pr.Number, head); n != 0 {
 		t.Fatalf("%d of the author's rounds count against the adopted PR", n)
 	}
 	_, _ = cr.a.store.db.Exec(`UPDATE contrib_prs SET adopted = 0`)
-	// a person re-opens it: the author gets a fresh budget
 	cr.fk.mu.Lock()
 	cr.fk.issues[7].Labels = []Label{{"hive/actionable"}}
 	cr.fk.mu.Unlock()
 	assigned()
 }
 
-// A store from before conflict_head gains the column when it opens.
 func TestContribTasksGainsConflictHead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.db")
 	s, err := openStore(path)
@@ -810,9 +746,6 @@ func TestContribTasksGainsConflictHead(t *testing.T) {
 	}
 }
 
-// A contributor can edit their own PR's title and description, so a review
-// that asks only for that goes to them. Without an edit it ends with the
-// decider, and no PR is closed over its title.
 func TestContributorIsAskedToEditTheirPR(t *testing.T) {
 	for _, state := range []string{"edits", "never edits", "just left", "gone"} {
 		t.Run(state, func(t *testing.T) {
@@ -836,7 +769,7 @@ func TestContributorIsAskedToEditTheirPR(t *testing.T) {
 			default:
 				a, _ = dial(t, cr.url, "tok-a")
 			}
-			r.tick(t) // review
+			r.tick(t)
 			r.tick(t)
 			switch state {
 			case "just left":

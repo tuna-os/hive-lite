@@ -1,21 +1,3 @@
-# hive-lite sandbox runner: the agent CLIs plus the toolchains the tuna-os
-# repos build with, so a worker can build, test and lint its change instead of
-# stopping at "this environment has no cargo".
-#
-# Fedora, not Debian: gtk-office-suite needs GTK 4.20+ and libadwaita 1.8+,
-# which Debian 12 does not have. No ENTRYPOINT: crux's PodmanLauncher runs the
-# step command directly, with a read-only rootfs, keep-id userns and the
-# worktree plus a per-run HOME as the only writable mounts.
-#
-# Rust: the image carries rustup and its proxies (cargo, rustc, ...) in
-# /usr/local/bin. Toolchains, crates and build output live in the shared cache
-# ([sandbox] cache_dir): hive-lite points RUSTUP_HOME, CARGO_HOME and a
-# per-repo CARGO_TARGET_DIR there, so a repo's rust-toolchain.toml pin
-# installs once and later runs build incrementally. Without a cache_dir they
-# fall back to the per-run HOME (correct, but every build starts cold).
-#
-# Not here, on purpose: podman (no nested containers in the sandbox), KVM.
-# Work that needs them is left to CI.
 ARG FEDORA=44
 FROM registry.fedoraproject.org/fedora:${FEDORA}
 
@@ -41,7 +23,6 @@ RUN dnf -y install --setopt=install_weak_deps=False \
     && for b in rustup cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver rust-analyzer; do \
          [ -e /usr/local/bin/$b ] || ln -s "$r" /usr/local/bin/$b; done
 
-# Agent CLIs, at the versions the hives' contributor image runs.
 RUN npm install -g --no-fund --no-audit \
         @anthropic-ai/claude-code@2.1.354 \
         @openai/codex@0.169.0 \
@@ -49,8 +30,6 @@ RUN npm install -g --no-fund --no-audit \
         @github/copilot@1.0.129 \
     && npm cache clean --force
 
-# Antigravity (agy), opencode and jcode, at pinned, checksummed versions.
-# hive-lite runs them through crux's process backend (see README, Inference).
 ARG AGY_URL=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/linux-x64/cli_linux_x64.tar.gz
 ARG AGY_SHA256=fa87f972d284c69cc2dad2ed3f080c7a3ef2293ab49798ac6f338acd7db8b4c6
 ARG OPENCODE_URL=https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz
@@ -68,15 +47,9 @@ RUN set -e; t=$(mktemp -d); \
     install -m 0755 $t/package/bin/jcode-linux-x86_64.bin /usr/local/bin/jcode-linux-x86_64.bin; \
     rm -rf $t; agy --version; opencode --version; jcode --version
 
-# jcode's `run` takes a positional message; process backends provide the
-# prompt on stdin, so this adapter turns that stream into the required argument.
 COPY deploy/jcode-run /usr/local/bin/jcode-run
 RUN chmod 0755 /usr/local/bin/jcode-run
 
-# Kiro (Amazon Ergo and Kiro's Claude models) runs as pi + pi-kiro-api, the
-# path the full hive uses: `pi -e /usr/local/lib/node_modules/pi-kiro-api`.
-# The provider hard-codes https://q.<region>.amazonaws.com/; the patch lets
-# KIRO_BASE_URL point it at hive-lite's proxy, so the key stays in the daemon.
 ARG PI_KIRO_API_VERSION=0.3.1
 RUN set -e; npm install -g --no-fund --no-audit "pi-kiro-api@${PI_KIRO_API_VERSION}"; npm cache clean --force; \
     f=/usr/local/lib/node_modules/pi-kiro-api/extension.ts; \
@@ -84,8 +57,6 @@ RUN set -e; npm install -g --no-fund --no-audit "pi-kiro-api@${PI_KIRO_API_VERSI
     sed -i 's|const baseUrl = `https://q.${region}.amazonaws.com/`;|const baseUrl = globalThis.process?.env?.KIRO_BASE_URL \|\| `https://q.${region}.amazonaws.com/`;|' $f; \
     grep -q KIRO_BASE_URL $f
 
-# Kiro's own CLI, for lanes on paid Kiro seats (docs/kiro-seats.md), pinned to
-# a version and its published sha256.
 ARG KIRO_CLI_URL=https://prod.download.cli.kiro.dev/stable/3.13.0/kirocli-x86_64-linux.tar.gz
 ARG KIRO_CLI_SHA256=d7a4507e621ed295be888c23b51107d1d2f1ec8e5e1b221a59fad7c3e987ac15
 RUN set -e; t=$(mktemp -d); \
@@ -94,8 +65,6 @@ RUN set -e; t=$(mktemp -d); \
     find $t -type f -name 'kiro-cli*' -path '*/bin/*' -exec install -m 0755 -t /usr/local/bin {} +; \
     rm -rf $t; HOME=/tmp kiro-cli --version; HOME=/tmp kiro-cli chat --help >/dev/null
 
-# muse (Meta's muse-code, for muse-spark/muse-ember), pinned to the host's
-# version and its published sha256. hive-lite runs it through the proxy.
 ARG MUSE_URL="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.0-R11039.1&file=muse-x86-linux"
 ARG MUSE_SHA256=7dba01d1065a465f30db9a2042cc257cfd754975f34313e26f4ae8ab5240428d
 RUN set -e; curl -fsSL "$MUSE_URL" -o /usr/local/bin/muse; \
