@@ -165,7 +165,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if ci.State != "success" || headState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
 			}
-			// A mark on an unproven PR is left from a queue that it is no longer in: the check for a conflict below takes it.
+			// A mark on an unproven PR is left from a queue that it is no longer in: the checks below take it, and never queue it again.
 			if g.unproven(repo, ci) && !queued(b, p.Head.SHA) {
 				if g.store.InStageFor(b.ID) > requiredGrace {
 					g.parkUnproven(ctx, b, p, ci)
@@ -188,7 +188,17 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					log.Printf("%s: PR #%d left the merge queue with a conflict: conflict round", b.ID, b.PR)
 					g.gateConflict(ctx, b, p.Head.SHA)
 					_ = g.store.Save(b)
+					continue
 				}
+				parked, again := g.leftQueue(ctx, b, p)
+				if parked {
+					_ = g.store.Save(b)
+				}
+				if !again || g.unproven(repo, ci) {
+					continue
+				}
+			} else if parked, _ := g.leftQueue(ctx, b, p); parked {
+				_ = g.store.Save(b)
 				continue
 			}
 			if extra {

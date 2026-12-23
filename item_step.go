@@ -541,6 +541,8 @@ func (g *Governor) conflictCap(b *Bead, sha string) string {
 	switch {
 	case g.conflictsSpent(b):
 		why = fmt.Sprintf("%d %s: that is the limit for one PR, counting only rounds that failed or whose head GitHub never reported mergeable (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
+	case g.conflictRunsSpent(b):
+		why = fmt.Sprintf("%d %s: the base keeps moving, and the PR conflicts again each time before it can merge, also after rounds that resolved the conflict (last head %s). Another round will not help: merge it sooner after a round, use a merge queue, or hold the other changes to the same files", b.ConflictRuns, parkConflictCap, short(sha))
 	case b.ConflictRounds >= g.cfg.Governor.MaxRetries:
 		why = fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(sha))
 	default:
@@ -554,6 +556,10 @@ func (g *Governor) conflictCap(b *Bead, sha string) string {
 
 func (g *Governor) conflictsSpent(b *Bead) bool {
 	return b.ConflictTotal >= conflictTotalFactor*g.cfg.Governor.MaxRetries
+}
+
+func (g *Governor) conflictRunsSpent(b *Bead) bool {
+	return b.ConflictRuns >= conflictRunsFactor*g.cfg.Governor.MaxRetries
 }
 
 func (g *Governor) conflictCapped(ctx context.Context, b *Bead, sha string) bool {
@@ -574,6 +580,9 @@ func conflictNoChange(b *Bead, sha string) bool {
 const parkConflictCap = "conflict rounds did not converge"
 
 const conflictTotalFactor = 3
+
+// conflictRunsFactor bounds all conflict rounds of a PR, also those a mergeable head proved.
+const conflictRunsFactor = 10
 
 const stallAfter = 6 * time.Hour
 

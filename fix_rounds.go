@@ -50,6 +50,14 @@ func (s *itemStep) fix(ctx context.Context, fb *Feedback) *outcome {
 	if g.contrib != nil && g.contrib.fix(ctx, b, pr, fb) {
 		return rest()
 	}
+	if mergesBase(fb.Why) {
+		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
+			if g.conflictCapped(ctx, b, pr.Head.SHA) {
+				return rest()
+			}
+			fb.Dirty = true
+		}
+	}
 	b.Stage = StFixing
 	return s.send("worker", fb)
 }

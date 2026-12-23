@@ -56,6 +56,7 @@ type fakeGH struct {
 	queued                                     []string
 	inQueue                                    map[int]bool
 	dequeued                                   int
+	queueEvents                                []map[string]any
 	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
 	timeline                                   map[int]string
@@ -743,6 +744,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 				"userContentEdits": map[string]any{"totalCount": len(all), "nodes": nodes}}}}})
 			return
 		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "REMOVED_FROM_MERGE_QUEUE_EVENT") {
+			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+				"timelineItems": map[string]any{"nodes": append([]map[string]any{}, f.queueEvents...)}}}}})
+			return
+		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "isInMergeQueue") {
 			if f.queueErr {
 				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Something went wrong"}}})
@@ -1099,12 +1105,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.MovedHead, b.EditWait = "x", "y", "z", "w", "v", "u"
+	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.MovedHead, b.ConflictRuns, b.EditWait = "x", "y", "z", "w", "v", 4, "u"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.MovedHead != "v" || b.EditWait != "u" {
-		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling, moved_head or edit_wait not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.MovedHead != "v" || b.ConflictRuns != 4 || b.EditWait != "u" {
+		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling, moved_head, conflict_runs or edit_wait not kept: %+v %v", b, err)
 	}
 }
 

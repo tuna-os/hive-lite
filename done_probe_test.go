@@ -99,8 +99,8 @@ func TestDoneProbePassTakesTheItemOffTheQueue(t *testing.T) {
 			if b := r.bead(t, 7); !b.Escalated || b.DoneProbe != "" {
 				t.Fatalf("want it parked without the spent probe: %+v", b)
 			}
-			if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictUnproven != 0 || b.ConflictTotal != 2 {
-				t.Fatalf("conflict rounds %d, unproven %d, total %d; want 0, 0, 2", b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal)
+			if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictUnproven != 0 || b.ConflictTotal != 2 || b.ConflictRuns != 2 {
+				t.Fatalf("conflict rounds %d, unproven %d, total %d, runs %d; want 0, 0, 2, 2", b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal, b.ConflictRuns)
 			}
 			r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-3*probeEvery).Unix())
 			r.tick(t)

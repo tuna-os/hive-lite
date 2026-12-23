@@ -569,6 +569,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			} else {
 				b.Retries++
 				tries = b.Retries
+				if c.role == "worker" && c.fb != nil && len(c.fb.Conflicts) > 0 && !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
+					b.countConflict(false)
+				}
 			}
 			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(tries-1, 6)) * time.Minute).Unix()
 			if b.Stage == StClaimed {

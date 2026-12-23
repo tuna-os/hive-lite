@@ -1453,3 +1453,23 @@ func TestE2EProofParkOverALabelsGateEndsWhenItPasses(t *testing.T) {
 		t.Fatalf("not merged once the gate passed: %+v", r.bead(t, 8))
 	}
 }
+
+// The queue rejects a PR over failed checks, which alone queues it again at once, after its gate stopped passing.
+func TestE2EProofPRTheQueueRejectedIsNotQueuedAgainWithoutAPass(t *testing.T) {
+	for name, gate := range unprovenGates {
+		t.Run(name, func(t *testing.T) {
+			r, pr := queuedProofRig(t, gateRules["not required"])
+			was := len(r.fk.queued)
+			r.fk.inQueue[pr.Number] = false
+			r.fk.queueEvents = append(r.fk.queueEvents, map[string]any{"__typename": "RemovedFromMergeQueueEvent", "reason": "failed_checks",
+				"createdAt": time.Now().Add(time.Second).UTC().Format(time.RFC3339), "beforeCommit": map[string]any{"oid": strings.Repeat("c", 40)}})
+			replaceGate(r, pr, gate)
+			for range 2 {
+				r.tick(t)
+			}
+			if len(r.fk.queued) != was || r.fk.inQueue[pr.Number] || pr.Merged {
+				t.Fatalf("queued again without a passing gate: %v, %+v", r.fk.queued, r.bead(t, 8))
+			}
+		})
+	}
+}

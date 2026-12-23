@@ -718,6 +718,48 @@ func TestOvertakenConflictRoundsDoNotReachTheCap(t *testing.T) {
 	}
 }
 
+func TestProvenConflictRoundsOnAMovingBaseAreBounded(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	pr := approvedPR(t, r)
+	limit := conflictRunsFactor * r.a.cfg.Governor.MaxRetries
+	for i := 1; i <= limit; i++ {
+		if !overtaken(t, r, pr, i, "clean") {
+			t.Fatalf("conflict round %d of %d was not dispatched: %+v", i, limit, r.bead(t, 7))
+		}
+		if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictTotal != 0 || b.ConflictRuns != i || b.Escalated {
+			t.Fatalf("after proven conflict round %d: %+v", i, b)
+		}
+	}
+	if overtaken(t, r, pr, limit+1, "clean") {
+		t.Fatalf("a conflict round ran past the limit of %d: %+v", limit, r.bead(t, 7))
+	}
+	parked := func() {
+		t.Helper()
+		b := r.bead(t, 7)
+		if b.Stage != StNeedsHuman || !b.Escalated || roleRuns(t, r, "decider") != 0 ||
+			!strings.Contains(b.LastError, fmt.Sprintf("%d %s", limit, parkConflictCap)) || !strings.Contains(b.LastError, "the base keeps moving") {
+			t.Fatalf("not with a person because the base keeps moving: %+v", b)
+		}
+	}
+	parked()
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-operatorRetryMax-time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	parked()
+
+	r.fk.mu.Lock()
+	r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+	r.fk.mu.Unlock()
+	if !overtaken(t, r, pr, limit+2, "clean") {
+		t.Fatalf("removing the label did not start the PR again: %+v", r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); b.ConflictRuns != 1 {
+		t.Fatalf("no fresh budget after the label came off: %+v", b)
+	}
+}
+
 func TestOvertakenConflictRoundsHaveAHardLimit(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	pr := approvedPR(t, r)
@@ -831,6 +873,9 @@ func TestConflictRoundsAreBoundedAcrossOperatorRetries(t *testing.T) {
 		}
 	}
 	parked()
+	if b := r.bead(t, 7); b.ConflictRuns != pushed {
+		t.Fatalf("%d conflict rounds on record after %d pushed and %d operator retries", b.ConflictRuns, pushed, retries)
+	}
 	rulings, said := roleRuns(t, r, "decider"), comments(r, 7)
 	for range 3 {
 		unanswered()
@@ -932,5 +977,152 @@ func TestConflictThatDropsAPRFromTheQueueIsFixedAtOnce(t *testing.T) {
 	}
 	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
 		t.Fatalf("want the base merged in, got parents %v; bead %+v", ps, r.bead(t, 7))
+	}
+}
+
+const keepBothSides = `sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md`
+
+func staleFixRound(t *testing.T, why, file, script string) (r *rig, pr *fakePR, oldHead, mainTip string, out *syncBuf) {
+	t.Helper()
+	r = newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr = r.fk.onlyPR()
+	oldHead = pr.Head.SHA
+	b := r.bead(t, 7)
+	switch why {
+	case "review":
+		b.ReviewSHA, b.Verdict, b.VerdictBody = oldHead, "REQUEST_CHANGES", "add a test"
+	case "decision":
+		b.Direction, b.DirectionPending = "Add a test.", true
+	case "human":
+		pr.reviews = append(pr.reviews, Review{ID: 5, State: "CHANGES_REQUESTED", Body: "add a test", User: User{"boss"}, AuthorAssociation: "OWNER"})
+	}
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	conflictWorker(t, r, script, "Fixed.")
+	mainTip = r.pushToMain(t, file, "a line someone else landed")
+	r.fk.conflict = true
+	out = &syncBuf{}
+	log.SetOutput(out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	r.tick(t)
+	return r, pr, oldHead, mainTip, out
+}
+
+func TestFixRoundOnAConflictedPRMergesTheBaseIn(t *testing.T) {
+	for _, why := range []string{"review", "decision", "human"} {
+		for _, c := range []struct{ name, file, script string }{
+			{"clean merge", "OTHER.md", "echo fixed > FIX.md"},
+			{"textual conflict", "README.md", "grep -q '^<<<<<<< ' README.md || exit 1\n" + keepBothSides + "\necho fixed > FIX.md"},
+		} {
+			t.Run(why+" "+c.name, func(t *testing.T) {
+				r, pr, oldHead, mainTip, out := staleFixRound(t, why, c.file, c.script)
+				if !strings.Contains(out.String(), "dispatch fix "+why) {
+					t.Fatalf("no %s round:\n%s", why, out)
+				}
+				inHead := func() bool {
+					return strings.Contains(sh(t, r.remote, "git", "rev-list", pr.Head.Ref), mainTip)
+				}
+				if !inHead() {
+					t.Errorf("the %s round pushed a head without the base", why)
+				}
+				if b := r.bead(t, 7); b.Retries != 1 || b.ConflictRounds != 1 || b.ConflictTotal != 1 || b.ConflictUnproven != 1 {
+					t.Errorf("want one fix round and one conflict resolution counted: %+v", b)
+				}
+				r.fk.conflict = !inHead()
+				pr.MergeableState = "clean"
+				r.fk.syncHeads(t, r.remote, "")
+				r.clearBackoff(t)
+				r.tick(t)
+				if s := out.String(); strings.Contains(s, "dispatch fix conflict") || strings.Contains(s, ": conflict round") {
+					t.Fatalf("a separate conflict round followed:\n%s", s)
+				}
+				if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictTotal != 0 {
+					t.Errorf("a resolved conflict still counts: %+v", b)
+				}
+				files := sh(t, r.remote, "git", "ls-tree", "--name-only", pr.Head.Ref)
+				readme := sh(t, r.remote, "git", "show", pr.Head.Ref+":"+c.file)
+				if !strings.Contains(files, "FIX.md") || !strings.Contains(readme, "a line someone else landed") || strings.Contains(readme, "<<<<<<<") {
+					t.Fatalf("files %s\n%s:\n%s", files, c.file, readme)
+				}
+				if first := sh(t, r.remote, "git", "rev-list", "--first-parent", pr.Head.Ref); !strings.Contains(first, oldHead) {
+					t.Fatalf("the old head %s is not on the first-parent line:\n%s", oldHead, first)
+				}
+			})
+		}
+	}
+}
+
+func TestFixRoundOnAConflictedPRKeepsTheGuards(t *testing.T) {
+	for _, c := range []struct{ name, file, script, want string }{
+		{"no change after a clean merge", "OTHER.md", "true", errNoChange.Error()},
+		{"markers left", "README.md", "echo fixed > FIX.md", "conflict markers left in: README.md"},
+		{"denied path", "OTHER.md", "mkdir -p .github/workflows; echo x > .github/workflows/x.yml", "denied path"},
+		{"denied path from the base taken out, clean merge", ".github/workflows/ci.yml", "rm .github/workflows/ci.yml; echo fixed > FIX.md", "denied path"},
+		{"merge aborted", "README.md", "git merge --abort; echo fixed > FIX.md", "merge was not resolved"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, pr, oldHead, _, out := staleFixRound(t, "review", c.file, c.script)
+			if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != oldHead {
+				t.Fatalf("pushed %s:\n%s", now, out)
+			}
+			b := r.bead(t, 7)
+			if !strings.Contains(b.LastError, c.want) || b.Retries != 1 {
+				t.Fatalf("want %q: %+v", c.want, b)
+			}
+			if want := map[bool]int{true: 1}[c.file == "README.md"]; b.ConflictRounds != want {
+				t.Fatalf("%d failed conflict rounds counted, want %d", b.ConflictRounds, want)
+			}
+		})
+	}
+}
+
+func TestFixRoundOnAConflictedPRChecksTheConflictCap(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	b := r.bead(t, 7)
+	b.ReviewSHA, b.Verdict, b.VerdictBody = r.fk.onlyPR().Head.SHA, "REQUEST_CHANGES", "add a test"
+	b.ConflictTotal = conflictTotalFactor * r.a.cfg.Governor.MaxRetries
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.conflict = true
+	runs := roleRuns(t, r, "worker")
+	r.tick(t)
+	if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, parkConflictCap) || roleRuns(t, r, "worker") != runs {
+		t.Fatalf("a fix round ran past the conflict cap: %+v", b)
+	}
+}
+
+// The merge tree equals the PR's own for a base file the agent took out, so a
+// comparison with the PR's head alone does not see it.
+func TestAcceptSeesADeniedBaseFileTakenOutOfAMerge(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	ctx := t.Context()
+	pr := approvedPR(t, r)
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	r.pushToMain(t, ".github/workflows/ci.yml", "on: push")
+	wt, err := r.a.roles.git.Checkout(ctx, "o/r", pr.Head.Ref, "denied")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wt.Remove()
+	if conflicts, err := wt.MergeIn(ctx, "main"); err != nil || len(conflicts) != 1 {
+		t.Fatalf("conflicts %v, %v", conflicts, err)
+	}
+	sh(t, wt.Dir, "sh", "-c", keepBothSides)
+	if _, err := wt.Accept(ctx, r.a.cfg.DenyPaths); err != nil {
+		t.Fatalf("the base's own change to a denied path was refused: %v", err)
+	}
+	if err := os.Remove(filepath.Join(wt.Dir, ".github/workflows/ci.yml")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.Accept(ctx, r.a.cfg.DenyPaths); err == nil || !strings.Contains(err.Error(), "denied path") {
+		t.Fatalf("Accept = %v, want a denied path", err)
 	}
 }

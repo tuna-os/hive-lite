@@ -31,6 +31,8 @@ jobs:
       - name: vet (crux module)
         run: cd crux && go vet ./...
       - name: test (race)
+        env:
+          LITE_REQUIRE_PODMAN: "1"
         run: go test -race -count=1 -timeout 25m ./...
       - name: hive-mcp tests (Python, stdlib only)
         run: python3 -m unittest discover -s tools/hive-mcp/tests
