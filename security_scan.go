@@ -16,10 +16,11 @@ import (
 )
 
 type SecurityScan struct {
-	cfg   *Config
-	store *Store
-	forge *Forge
-	roles *Roles
+	cfg    *Config
+	store  *Store
+	forge  *Forge
+	roles  *Roles
+	osvURL string
 }
 
 const securitySchema = `
@@ -252,7 +253,17 @@ func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState)
 	}
 	log.Printf("%s: security scan: code found %d possible secrets; %d files too large and %d unreadable were not searched",
 		repo, len(secrets.shown)+secrets.more, secrets.large, secrets.unread)
-	prompt := fmt.Sprintf(securityScanRules, repo, wt.Base, sc.cfg.Intake.SecurityMaxFindings) + sc.roles.envNote() + scope + secrets.prompt()
+	prompt := fmt.Sprintf(securityScanRules, repo, wt.Base, sc.cfg.Intake.SecurityMaxFindings) + sc.roles.envNote() + scope
+	if sc.cfg.Intake.SecurityOSV {
+		deps, err := findSecurityDependencies(ctx, wt, sc.osvURL)
+		if err != nil {
+			return err
+		}
+		log.Printf("%s: security scan: dependency lookup found %d file matches; %d files not read, %d entries skipped, %d packages over the limit; failed=%v",
+			repo, len(deps.matches), deps.notRead, deps.skipped, deps.notLookedUp, deps.failed)
+		prompt += deps.prompt()
+	}
+	prompt += secrets.prompt()
 	rep, fps, err := sc.ask(ctx, repo, wt, order, prompt)
 	if err != nil {
 		return err

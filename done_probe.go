@@ -355,7 +355,7 @@ func (g *Governor) fixProbeComment(ctx context.Context, b *Bead, is *Issue) {
 	b.MergeWait = upkeep
 }
 
-func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue) string {
+func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue, pr *PRState) string {
 	if b.DoneProbe == "" || !g.deciderOn() {
 		return ""
 	}
@@ -379,6 +379,11 @@ func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue) string
 	if !done {
 		return ""
 	}
+	note, err := g.mergedNote(ctx, b, pr)
+	if err != nil {
+		log.Printf("%s: done_probe %s passed, but the item stays parked: %v", b.ID, p.Kind, err)
+		return ""
+	}
 	if err := g.unlabel(ctx, "", b, is); err != nil {
 		log.Printf("%s: done_probe %s passed, but the item stays parked: remove its label: %v", b.ID, p.Kind, err)
 		return ""
@@ -388,5 +393,5 @@ func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue) string
 		CommentMark{At: time.Now().Unix(), Key: strings.Join(append(g.spentProbes(b), p.key()), " ")})
 	log.Printf("%s: done_probe %s passed: out of the queue", b.ID, p.Kind)
 	return fmt.Sprintf("%s: %s (%s). Rule on what is left. The check covers that one step only, so verify the issue's done-when before CLOSE_ISSUE. This probe is spent: hive-lite does not run it again on this item. The escalation was:\n%s",
-		doneProbeWhy, p.DoneProbe, detail, trunc(b.LastError, 3000))
+		doneProbeWhy, p.DoneProbe, detail, trunc(b.LastError, 3000)) + b.dropMergedPR(note)
 }

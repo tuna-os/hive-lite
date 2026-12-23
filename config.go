@@ -95,6 +95,7 @@ type Config struct {
 		SecurityPrivateFrom string   `toml:"security_private_from"`
 		SecurityFullDays    int      `toml:"security_full_days"`
 		SecurityMaxFindings int      `toml:"security_max_findings"`
+		SecurityOSV         bool     `toml:"security_osv"`
 	} `toml:"intake"`
 
 	E2EProof map[string]*E2EProof `toml:"e2e_proof"`

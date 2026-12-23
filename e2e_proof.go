@@ -91,10 +91,23 @@ func forgeRefused(err error) bool {
 		!strings.Contains(strings.ToLower(he.Body), "rate limit")
 }
 
+func (p *E2EProof) lineRE() *regexp.Regexp {
+	return regexp.MustCompile(`(?im)^[ \t]*` + regexp.QuoteMeta(strings.TrimSpace(p.Prefix)) + `[^\r\n]*`)
+}
+
+func (p *E2EProof) carry(old, body string) string {
+	re := p.lineRE()
+	body = strings.TrimSpace(re.ReplaceAllString(body, ""))
+	for _, l := range re.FindAllString(old, -1) {
+		body += "\n\n" + anyClosingRE.ReplaceAllString(strings.TrimSpace(l), "Refs $1")
+	}
+	return body
+}
+
 func (p *E2EProof) body(old string, green []string) string {
 	prefix := strings.TrimSpace(p.Prefix)
 	want := prefix + " " + green[0]
-	re := regexp.MustCompile(`(?im)^[ \t]*` + regexp.QuoteMeta(prefix) + `[^\r\n]*`)
+	re := p.lineRE()
 	lines := re.FindAllString(old, -1)
 	switch {
 	case len(lines) == 0 && strings.TrimSpace(old) == "":
