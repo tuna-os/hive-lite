@@ -321,8 +321,9 @@ hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
   advisory whatever its severity, with the secret masked as `[REDACTED]`. When in doubt it counts as
   a secret. Escapes (HTML entities, backslashes, `\u005f`, `%5F`) are resolved first, and a known
   token format is also found, and every part of it masked, when it is split over lines or fields; the
-  mask may then take some words after it too. This is pattern matching: a secret that looks like an
-  ordinary word, or that is encoded in another way, can pass. The saved report keeps the original text.
+  mask may then take some words after it too. If a text is escaped over more than a few times, every
+  text of the finding is masked whole. This is pattern matching: a secret that looks like an ordinary
+  word, or that is encoded in another way, can pass. The saved report keeps the original text.
 - **At or above the bar,** it becomes a draft security advisory, plus a public issue that gives only
   the GHSA id and `Refs #<gate>`. hive-lite never publishes the advisory.
 - **App permission:** blocking findings need `repository_advisories: write` ("Repository security
@@ -571,7 +572,8 @@ security_max_findings = 5        # new findings one scan may file
   `review-file`, there is no public reference to it. If the advisory cannot be created, nothing is
   published and hive-lite tries again every 6 hours.
 - **Below the bar,** it becomes an issue, `security-scan: <title>`, without a label. One that names
-  the file or title of a blocking finding from the same scan goes to a draft advisory too.
+  the file or title of a blocking finding from the same scan goes to a draft advisory too, as do all
+  findings of the scan when that file or title is escaped too deeply to compare.
 - **Secrets are private at any severity:** a finding classified as a credential weakness, or as a
   stored, logged or exposed secret (by its CWE, such as CWE-798, CWE-522 or CWE-200), or whose text
   seems to hold a secret, goes to a draft advisory only. A secret filed under an unrelated CWE is

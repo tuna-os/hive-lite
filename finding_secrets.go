@@ -188,13 +188,15 @@ func (v view) squeezed() view {
 }
 
 // names: text names what, also when either is escaped or split. An empty what
-// is in every text.
+// is in every text, and what cannot be decoded may name anything.
 func names(text, what string) bool {
-	plain := func(s string) string {
-		v, _ := decode(visible(s))
-		return strings.ToLower(v.squeezed().s)
+	plain := func(s string) (string, bool) {
+		v, ok := decode(visible(s))
+		return strings.ToLower(v.squeezed().s), ok
 	}
-	return strings.Contains(strings.ToLower(text), strings.ToLower(what)) || strings.Contains(plain(text), plain(what))
+	t, tok := plain(text)
+	w, wok := plain(what)
+	return !tok || !wok || strings.Contains(strings.ToLower(text), strings.ToLower(what)) || strings.Contains(t, w)
 }
 
 // maskSecrets is s with what looks like a secret masked; found tells if
@@ -205,7 +207,9 @@ func maskSecrets(s string) (masked string, found bool) {
 }
 
 // maskTexts is maskSecrets for texts that are read one after the other: it also
-// finds a secret that is split over them.
+// finds a secret that is split over them. If one of them cannot be decoded, it
+// may hold any part of a secret whose rest is in the others, so all are masked
+// whole.
 func maskTexts(texts []string) (masked []string, found bool) {
 	masks := make([][]span, len(texts))
 	var joined strings.Builder
@@ -217,8 +221,7 @@ func maskTexts(texts []string) (masked []string, found bool) {
 		masked[i] = s
 		v, ok := decode(s)
 		if !ok {
-			masks[i] = []span{{0, len(s)}}
-			continue
+			return maskWhole(texts), true
 		}
 		decoded[i] = v
 		masks[i] = secretSpans(s)
@@ -262,6 +265,17 @@ func maskTexts(texts []string) (masked []string, found bool) {
 		}
 	}
 	return masked, found
+}
+
+// maskWhole masks every text that is not empty.
+func maskWhole(texts []string) []string {
+	masked := make([]string, len(texts))
+	for i, s := range texts {
+		if s != "" {
+			masked[i] = secretMask
+		}
+	}
+	return masked
 }
 
 // cover puts the mask over spans of s. Spans that overlap, or with only spaces

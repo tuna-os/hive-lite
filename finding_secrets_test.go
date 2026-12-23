@@ -106,6 +106,10 @@ func TestSecurityScanSecretCWE(t *testing.T) {
 	}
 }
 
+// tooDeep is the character reference ref, escaped over more often than
+// maxEscapes.
+func tooDeep(ref string) string { return "&" + strings.Repeat("#38;", 40) + ref }
+
 // hiddenSecrets: ways to escape or split a secret in a finding's texts, and
 // what must not get out, whatever escapes are resolved.
 func hiddenSecrets() map[string]struct {
@@ -125,7 +129,7 @@ func hiddenSecrets() map[string]struct {
 	for _, r := range tok {
 		fmt.Fprintf(&entities, "&#%d;", r)
 	}
-	deep := "&" + strings.Repeat("#38;", 40) + "#95;"
+	deep := tooDeep("#95;")
 	return map[string]struct {
 		texts map[string]string
 		parts []string
@@ -136,6 +140,10 @@ func hiddenSecrets() map[string]struct {
 		"named entity":         one("t "+enc("&lowbar;")+" end", encParts...),
 		"entity twice":         one("t "+enc("&amp;#95;")+" end", encParts...),
 		"entity many times":    one("t "+enc(deep)+" end", encParts...),
+		"too deep, then tail":  {map[string]string{"evidence": tok[:3] + deep + tok[4:22], "verify": tail + " end"}, []string{tok[4:22], tail}},
+		"head, then too deep":  {map[string]string{"evidence": head, "verify": tok[22:30] + deep + tok[30:]}, []string{head, tok[22:30], tok[30:]}},
+		"too deep in between":  {map[string]string{"description": tok[:12], "evidence": tok[12:22] + deep, "verify": tail}, []string{tok[:12], tok[12:22], tail}},
+		"too deep in title":    {map[string]string{"title": tok[:3] + deep + tok[4:22], "location": tail}, []string{tok[4:22], tail}},
 		"all entities":         one("t "+entities.String()+" end", tok, entities.String()[10:40]),
 		"backslash and entity": one("t "+enc(`&\#95;`)+" end", encParts...),
 		"unicode escape":       one("t "+enc(`\u005f`)+" end", encParts...),
@@ -176,7 +184,7 @@ func TestSecurityScanMasksAHiddenSecret(t *testing.T) {
 			for _, part := range c.parts {
 				s.noSecret(t, part, s.log)
 			}
-			if d := fmt.Sprint(s.fk.advisories[0]); !strings.Contains(d, secretMask) || !strings.Contains(d, "-description") && c.texts["description"] == "" {
+			if d := fmt.Sprint(s.fk.advisories[0]); !strings.Contains(d, secretMask) || !strings.Contains(d, "-description") && c.texts["description"] == "" && !strings.Contains(fmt.Sprint(c.texts), tooDeep("")) {
 				t.Errorf("advisory: %s", d)
 			}
 		})
@@ -195,6 +203,48 @@ func TestReviewFileMasksAHiddenSecret(t *testing.T) {
 	}
 	for _, part := range []string{head[4:], tail, fakeAWSKey[:8], fakeAWSKey[8:]} {
 		r.noSecret(t, part, got)
+	}
+}
+
+// What cannot be decoded may hold any part of a secret, so none of the
+// finding's texts is sent, wherever in it that is.
+func TestMaskingFailsClosedOnEndlessEscapes(t *testing.T) {
+	n := len(new(SecurityFinding).texts())
+	for i := range n {
+		var fd SecurityFinding
+		for j, p := range fd.texts() {
+			*p = fmt.Sprintf("text %d", j)
+		}
+		*fd.texts()[i] = "x " + tooDeep("#95;")
+		*fd.texts()[(i+1)%n] = ""
+		got, found := fd.withoutSecrets()
+		if !found {
+			t.Errorf("text %d: nothing is found", i)
+		}
+		for j, p := range got.texts() {
+			want := secretMask
+			if *fd.texts()[j] == "" {
+				want = ""
+			}
+			if *p != want {
+				t.Errorf("text %d undecodable: text %d is %q, want %q", i, j, *p, want)
+			}
+		}
+	}
+}
+
+// Nor can code tell if another finding names a blocking one whose title or
+// file has no end of escapes: it is kept private too.
+func TestSecurityScanKeepsPrivateWhatMayNameABlockingFinding(t *testing.T) {
+	for _, field := range []string{"title", "location"} {
+		t.Run(field, func(t *testing.T) {
+			f, other := scanFinding("high", vecHigh), scanFinding("other", vecMedium)
+			f[field] = "the" + tooDeep("#95;") + "hole"
+			other["description"] = "see the_hole"
+			s := newScanRig(t, f, other)
+			s.scan(t)
+			s.counts(t, 0, 2)
+		})
 	}
 }
 
