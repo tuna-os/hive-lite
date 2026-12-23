@@ -14,7 +14,10 @@ import (
 
 func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
 	gc := g.cfg.Governor
-	proof := g.e2eProof(ctx, b, pr)
+	proof := proofNone
+	if b.Stage != StPROpen || pr == nil || b.editedAt(pr.Head.SHA) == nil {
+		proof = g.e2eProof(ctx, b, pr)
+	}
 	if proof == proofAdded {
 		return candidate{}, false
 	}
@@ -283,6 +286,16 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	inQueue := sync.OnceValue(func() bool { return g.inMergeQueue(ctx, b, pr) })
 	if b.Stage == StMergeReady && queued(b, pr.Head.SHA) && inQueue() {
+		return candidate{}, false
+	}
+	if w := b.editedAt(pr.Head.SHA); w != nil {
+		if inQueue() {
+			return candidate{}, false
+		}
+		b.Stage = StPROpen
+		if lost := g.awaitEdited(ctx, b, pr, w); lost != "" {
+			return g.park(ctx, b, is, pr, lost)
+		}
 		return candidate{}, false
 	}
 	fix := func(fb *Feedback) (candidate, bool) {

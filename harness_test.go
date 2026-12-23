@@ -90,6 +90,7 @@ type fakeGH struct {
 	tokenPerms                                 map[string]string
 	dirs                                       map[string]bool
 	issueListCode                              int
+	onEdit                                     func()
 }
 
 func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
@@ -437,6 +438,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			f.prs[num(1)].State = st
 		}
 		if b, ok := in["body"].(string); ok {
+			if f.onEdit != nil {
+				f.onEdit()
+			}
 			f.prs[num(1)].Body = b
 		}
 		if b, ok := in["title"].(string); ok {
@@ -960,12 +964,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling = "x", "y", "z", "w"
+	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.EditWait = "x", "y", "z", "w", "v"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" {
-		t.Fatalf("review_needs, stuck_mark, done_probe or extra_ruling not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.EditWait != "v" {
+		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling or edit_wait not kept: %+v %v", b, err)
 	}
 }
 

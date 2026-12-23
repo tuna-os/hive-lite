@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strconv"
@@ -64,22 +66,57 @@ func describePR(old, text, footer string, nums, open []int) string {
 	return strings.Join(links, "\n") + "\n\n" + text + "\n\n" + footer
 }
 
-func (r *Roles) updateDescription(ctx context.Context, runID string, b *Bead, pr int, agent, text string, nums, open []int) (bool, error) {
-	if strings.TrimSpace(text) == "" {
-		return false, nil
+func (r *Roles) correctedBody(why, agent, text string, nums, open []int) func(string) string {
+	return func(old string) string {
+		body := old
+		for _, n := range open {
+			body = closingRE(n).ReplaceAllString(body, "Refs #"+strconv.Itoa(n))
+		}
+		if !metadataFixable(why) || strings.TrimSpace(text) == "" {
+			return body
+		}
+		described := describePR(body, text, r.cfg.prFooter(agent), nums, open)
+		if described == strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n")) {
+			return body
+		}
+		return described
 	}
+}
+
+func (r *Roles) editBody(ctx context.Context, runID string, b *Bead, pr int, change func(string) string) (undo func(), err error) {
 	p, err := r.forge.GetPR(ctx, b.Repo, pr)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	body := describePR(p.Body, text, r.cfg.prFooter(agent), nums, open)
-	if body == strings.TrimSpace(strings.ReplaceAll(p.Body, "\r\n", "\n")) || body == p.Body {
-		return false, nil
+	old, body := p.Body, change(p.Body)
+	if body == old {
+		return nil, nil
 	}
+	w := editWait{Head: p.Head.SHA}
+	if w.Runs, err = r.expectEdited(ctx, b.Repo, p); err != nil {
+		return nil, fmt.Errorf("which checks an edit of the description starts: %w", err)
+	}
+	w.At = time.Now().Unix()
 	if err := r.forge.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", b.Repo, pr), b.Repo, map[string]string{"body": body}, nil); err != nil {
-		return false, err
+		return nil, err
+	}
+	b.EditWait = ""
+	if len(w.Runs) > 0 {
+		raw, _ := json.Marshal(w)
+		b.EditWait = string(raw)
 	}
 	b.CIHandledSHA = ""
 	b.BackoffUntil = max(b.BackoffUntil, time.Now().Add(proofSettle).Unix())
-	return true, nil
+	return func() {
+		ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer stop()
+		if _, err := r.editBody(ctx, runID, b, pr, func(now string) string {
+			if now != body {
+				return now
+			}
+			return old
+		}); err != nil {
+			log.Printf("%s: PR #%d: putting the old description back: %v", b.ID, pr, err)
+		}
+	}, nil
 }
