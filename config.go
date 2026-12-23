@@ -177,6 +177,7 @@ type Config struct {
 		SecurityPrivateFrom string   `toml:"security_private_from"` // the blocking bar, no default: low | medium | high | critical
 		SecurityFullDays    int      `toml:"security_full_days"`    // between two scans of the whole tree (default 30)
 		SecurityMaxFindings int      `toml:"security_max_findings"` // new findings one scan may file (default 5)
+		SecurityOSV         bool     `toml:"security_osv"`          // query api.osv.dev with locked package names and versions
 	} `toml:"intake"`
 
 	// E2EProof: "owner/name" -> the required check that wants the URL of a

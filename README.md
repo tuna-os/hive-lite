@@ -559,6 +559,7 @@ security_repos        = ["owner/name"]  # only these are scanned; each must be i
 security_private_from = "high"   # the blocking bar: low | medium | high | critical; no default
 security_full_days    = 30       # between two scans of the whole tree
 security_max_findings = 5        # new findings one scan may file
+security_osv          = false    # query api.osv.dev with dependency names and versions; opt in
 ```
 
 - **Scope:** the first scan reads the whole tree. Later ones read the diff since the last scanned
@@ -568,7 +569,12 @@ security_max_findings = 5        # new findings one scan may file
   and is told to read the rest in the checkout.
 - **What it looks for:** injection and path handling, authentication and authorization, secrets in the
   tree, CI workflow risks, and dependencies with known vulnerabilities. The agent does this by
-  reading, with help from code for secrets only; there is no deterministic dependency scanner yet.
+  reading, with deterministic help from code for secrets and, when `security_osv` is enabled, dependencies.
+- **Dependency lookup:** code parses `go.mod`, Cargo.lock and npm `package-lock.json` v2/v3 and submits
+  only ecosystem, package name and locked version to api.osv.dev. This can disclose dependency details
+  from a private repo, so it is off by default. A failed lookup does not stop the scan; the agent is told
+  to check dependencies itself. Every scan checks all these lock files, even in a changes-only scan;
+  an unchanged repo is looked up again only at its next full scan.
 - **Secret search:** code searches the files in scope for secrets of known exact shapes (such as GitHub
   and Slack tokens, AWS access keys and private keys) and gives the agent up to 100 places as path, line
   and kind, never the value. The agent triages them: only what it reports is filed. The search reads the

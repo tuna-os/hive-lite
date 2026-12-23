@@ -4,8 +4,9 @@ package main
 // review of each repo in intake.security_repos, on its own schedule, however
 // long the repo's backlog is. It is off by default. A scan reads what changed
 // since the last scanned commit, or the whole tree every security_full_days.
-// Code first searches the files in scope for secrets (security_secrets.go). The
-// agent gets a read-only checkout and the places found, and answers with
+// Code searches for secrets (security_secrets.go), and optionally looks up
+// locked dependencies at api.osv.dev (security_deps.go). The agent gets a
+// read-only checkout and the results for triage, and answers with
 // findings; code scores them, drops the ones found before, and files the rest
 // through the path of `hive-lite review-file` (commit_review_file.go): a finding
 // at or above the blocking bar, or with a secret in it, only as a draft security
@@ -31,10 +32,11 @@ import (
 
 // SecurityScan runs the scans, one at a time.
 type SecurityScan struct {
-	cfg   *Config
-	store *Store
-	forge *Forge
-	roles *Roles
+	cfg    *Config
+	store  *Store
+	forge  *Forge
+	roles  *Roles
+	osvURL string
 }
 
 const securitySchema = `
@@ -282,7 +284,17 @@ func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState)
 	// the counts alone: where a secret may be is not for the log
 	log.Printf("%s: security scan: code found %d possible secrets; %d files too large and %d unreadable were not searched",
 		repo, len(secrets.shown)+secrets.more, secrets.large, secrets.unread)
-	prompt := fmt.Sprintf(securityScanRules, repo, wt.Base, sc.cfg.Intake.SecurityMaxFindings) + sc.roles.envNote() + scope + secrets.prompt()
+	prompt := fmt.Sprintf(securityScanRules, repo, wt.Base, sc.cfg.Intake.SecurityMaxFindings) + sc.roles.envNote() + scope
+	if sc.cfg.Intake.SecurityOSV {
+		deps, err := findSecurityDependencies(ctx, wt, sc.osvURL)
+		if err != nil {
+			return err
+		}
+		log.Printf("%s: security scan: dependency lookup found %d file matches; %d files not read, %d packages not looked up; failed=%v",
+			repo, len(deps.matches), deps.notRead, deps.notLookedUp, deps.failed)
+		prompt += deps.prompt()
+	}
+	prompt += secrets.prompt()
 	rep, fps, err := sc.ask(ctx, repo, wt, order, prompt)
 	if err != nil {
 		return err
