@@ -104,9 +104,9 @@ func TestTuneCutsUnderPressureAndRecovers(t *testing.T) {
 		t.Fatalf("raised to %d without a calm host", tu.limit)
 	}
 	disk = 10
-	step(17 * time.Minute)
+	step(7 * time.Minute)
 	if tu.limit != 6 {
-		t.Fatalf("limit %d after 15 calm minutes, want one step up to 6", tu.limit)
+		t.Fatalf("limit %d after 5 calm minutes, want one step up to 6", tu.limit)
 	}
 	step(2 * time.Hour)
 	if tu.limit != 12 {
