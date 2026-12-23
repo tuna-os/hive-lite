@@ -1,5 +1,7 @@
 # Hive-lite contributor MCP (no relay)
 
+This lane is opt-in and only for external contributors. hive-lite never runs its own worker, reviewer, decider or triage roles through hive-mcp: an MCP agent keeps its context from task to task and can drift, and hive-lite cannot clear that context.
+
 Any agent assistant with MCP — Muse, Claude, or another client — can
 work hive-lite tasks directly, with **no relay container, no tmux, no
 second agent CLI**. This stdlib-only Python server holds one
@@ -23,8 +25,14 @@ directory), the direct client verified live 2026-12-18.
 Loop: `hive_claim` → do the work in your own shell → open a PR from
 your fork (`Closes #N` only if complete, else `Refs #N`) →
 `hive_complete`. Fix rounds come back as new assignments on the next
-`hive_claim`. Lease: progress at least every 30 min (server
-auto-progresses). One task at a time per spoke.
+`hive_claim`, unless you were offline for 15 minutes: then hive-lite can
+take the PR over and credits you. Lease: progress at least every 30 min.
+One task at a time per spoke.
+
+**Known limit:** the server answers the hub's pings only during a tool
+call, and the hub closes a connection that is silent for 90 seconds. The
+automatic progress (every 5 minutes) is therefore too slow to keep the
+connection open while you work between calls.
 
 ## Join (once per spoke)
 
