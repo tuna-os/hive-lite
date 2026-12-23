@@ -76,6 +76,9 @@ type fakeGH struct {
 	minted                                     []map[string]any         // scoped installation tokens asked for
 	repos                                      map[string]*fakeGH
 	jobs                                       map[int64][]map[string]any // a run's jobs, when a test sets them
+	jobMade                                    map[int64]string           // job id -> created_at; a check run has no such field
+	jobCode                                    int                        // reading one job answers this error status
+	suites                                     map[int64]map[string]any   // check suite id -> check suite
 	mergeRefuse                                string                     // if set, merges are refused over this required check
 	commentID                                  int64                      // the last comment id handed out
 	edits                                      int                        // comment edits (PATCH /issues/comments/{id})
@@ -205,6 +208,21 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		fw.Write([]byte("idle wakeups/s: 41\n"))
 		zw.Close()
 		_, _ = w.Write(buf.Bytes())
+	case len(seg) == 3 && seg[0] == "actions" && seg[1] == "jobs":
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		if f.jobCode != 0 || f.jobMade[id] == "" {
+			w.Header().Set("X-RateLimit-Remaining", "4000")
+			http.Error(w, `{"message":"no"}`, cmp.Or(f.jobCode, 404))
+			return
+		}
+		out(map[string]any{"id": id, "created_at": f.jobMade[id]})
+	case len(seg) == 2 && seg[0] == "check-suites":
+		id, _ := strconv.ParseInt(seg[1], 10, 64)
+		if f.suites[id] == nil {
+			http.Error(w, `{"message":"Not Found"}`, 404)
+			return
+		}
+		out(f.suites[id])
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "jobs" && seg[3] == "logs":
 		_, _ = w.Write([]byte("step 3: assertion failed: wanted green"))
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "rerun-failed-jobs":

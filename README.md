@@ -570,7 +570,7 @@ The merge gate re-runs the deterministic gate before merging, and a decider MERG
 
 **The stall sweep** sends any item that has sat over 6 hours in a PR stage, with nothing running, to the decider (or to a person once its rulings are spent). No item stays in a stage forever.
 
-**A stuck check** does not hold a PR in "pending". GitHub can leave a check queued for good. When every unfinished check on the head has been queued for over an hour (or running for over 6) and nothing else there ran or finished within the hour, hive-lite cancels or re-runs its workflow run, once per head. If that does not clear it, the checks that failed get their usual fix round or ruling; with none, an operator is told which check is stuck. It never counts as green.
+**A stuck check** does not hold a PR in "pending". GitHub can leave a check queued for good. When every unfinished check on the head has been queued for over an hour (or running for over 6; a check that never started counts from its creation) and nothing else there ran or finished within the hour, hive-lite cancels or re-runs its workflow run, once per head. If that does not clear it, the checks that failed get their usual fix round or ruling; with none, an operator is told which check is stuck. It never counts as green.
 
 **The plumber** is hive-lite's self-improvement loop (`plumber.go`), run hourly by one spoke (`[plumber] repo = "tuna-os/hive-lite"`). It diagnoses; the pipeline fixes:
 1. It reads the clogs of the last 6 hours: recurring failures from every spoke's log (counted once per kind), and items stuck or parked, from every spoke's database.

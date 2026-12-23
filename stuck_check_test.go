@@ -85,6 +85,102 @@ func TestStuckQueuedCheckAloneIsRerunThenEscalated(t *testing.T) {
 	}
 }
 
+// GitHub sends started_at null until a check starts, and a check run has no
+// created_at: the age of a queued check then comes from its Actions job, or
+// from its check suite for another app's check.
+func TestStuckCheckWithoutStartTime(t *testing.T) {
+	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339) }
+	job := func(d time.Duration) func(*fakeGH, *CheckRun) {
+		return func(f *fakeGH, c *CheckRun) { f.jobMade = map[int64]string{c.ID: ago(d)} }
+	}
+	suite := func(created, updated time.Duration) func(*fakeGH, *CheckRun) {
+		return func(f *fakeGH, c *CheckRun) {
+			c.DetailsURL = "https://ci.example/1"
+			c.CheckSuite = &struct {
+				ID int64 `json:"id"`
+			}{77}
+			f.suites = map[int64]map[string]any{77: {"id": 77, "created_at": ago(created), "updated_at": ago(updated)}}
+		}
+	}
+	both := func(code int) func(*fakeGH, *CheckRun) {
+		return func(f *fakeGH, c *CheckRun) {
+			url := c.DetailsURL
+			suite(2*time.Hour, 2*time.Hour)(f, c)
+			c.DetailsURL, f.jobCode = url, code
+		}
+	}
+	for name, tc := range map[string]struct {
+		status  string
+		set     func(*fakeGH, *CheckRun)
+		cancels int
+		stuck   bool
+	}{
+		"old job":                             {"queued", job(2 * time.Hour), 1, true},
+		"new job":                             {"queued", job(10 * time.Minute), 0, false},
+		"running job, over the queue's grace": {"in_progress", job(2 * time.Hour), 0, false},
+		"running job, over its own grace":     {"in_progress", job(7 * time.Hour), 1, true},
+		"old suite of another app":            {"queued", suite(3*time.Hour, 2*time.Hour), 0, true},
+		"new run in an old suite":             {"queued", suite(3*time.Hour, 10*time.Minute), 0, false},
+		"job is gone, old suite":              {"queued", both(404), 1, true},
+		"job cannot be read now":              {"queued", both(502), 0, false},
+		"no age at all":                       {"queued", func(*fakeGH, *CheckRun) {}, 0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, sha := stuckRig(t, "queued", tc.status, 0, lintRed)
+			r.fk.mu.Lock()
+			c := &r.fk.checkRuns[sha][0]
+			c.StartedAt = ""
+			tc.set(r.fk, c)
+			r.fk.mu.Unlock()
+			r.tick(t)
+			if n := r.count("/actions/runs/"); n != tc.cancels || r.count(cancel42) != n {
+				t.Fatalf("%d writes to the run, want %d cancels: %v", n, tc.cancels, r.fk.writes)
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			want := 0
+			if tc.stuck {
+				want = 1
+			}
+			if b := r.bead(t, 8); b.Retries != want || b.Escalated {
+				t.Fatalf("%d fix rounds, want %d: %+v", b.Retries, want, b)
+			}
+		})
+	}
+}
+
+// With nothing red, the escalation says since when a check that never started
+// has waited.
+func TestStuckCheckWithoutStartTimeIsEscalatedWithItsAge(t *testing.T) {
+	r, sha := stuckRig(t, "completed", "queued", 0)
+	made := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	r.fk.mu.Lock()
+	r.fk.checkRuns[sha][0].StartedAt = ""
+	r.fk.jobMade = map[int64]string{1: made}
+	r.fk.mu.Unlock()
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 8); !b.Escalated || !strings.Contains(b.LastError, "queued since "+made) {
+		t.Fatalf("want an escalation with the check's age: %+v", b)
+	}
+}
+
+// A commit status an app leaves pending for good does not hide a stuck check;
+// one that changed lately may still be a running build.
+func TestPendingStatusBesideStuckCheck(t *testing.T) {
+	for age, want := range map[time.Duration]int{7 * time.Hour: 1, 2 * time.Hour: 0} {
+		r, sha := stuckRig(t, "queued", "queued", 8*time.Hour, lintRed)
+		r.fk.mu.Lock()
+		r.fk.statuses = map[string][]commitStatus{sha: {{Context: "tide", State: "pending", UpdatedAt: time.Now().Add(-age).UTC().Format(time.RFC3339)}}}
+		r.fk.mu.Unlock()
+		r.tick(t)
+		if n := r.count(cancel42); n != want {
+			t.Fatalf("status pending for %v: %d cancels, want %d", age, n, want)
+		}
+	}
+}
+
 // A cancel that lands leaves only cancelled jobs: the existing re-run follows.
 func TestCancelledStuckRunIsRerun(t *testing.T) {
 	r, sha := stuckRig(t, "queued", "queued", 2*time.Hour)
@@ -113,7 +209,7 @@ func TestCheckThatMayStillRunIsWaitedOn(t *testing.T) {
 		"a long build":                      {"in_progress", 2 * time.Hour, []CheckRun{lintRed}},
 		"queued behind a running job":       {"queued", 2 * time.Hour, []CheckRun{lintRed, {ID: 3, Name: "build", Status: "in_progress", StartedAt: now}}},
 		"queued behind one that just ended": {"queued", 2 * time.Hour, []CheckRun{{ID: 2, Name: "Lint", Status: "completed", Conclusion: "failure", CompletedAt: now}}},
-		"another check has no start time":   {"queued", 2 * time.Hour, []CheckRun{lintRed, {ID: 3, Name: "build", Status: "queued"}}},
+		"another check has no known age":    {"queued", 2 * time.Hour, []CheckRun{lintRed, {ID: 3, Name: "build", Status: "queued"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := stuckRig(t, "in_progress", tc.status, tc.age, tc.others...)

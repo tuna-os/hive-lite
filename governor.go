@@ -802,7 +802,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if len(ci.Failed) == 0 {
 			b.Stage = StPROpen
 			c := ci.Stuck[0]
-			g.escalate(ctx, b, fmt.Sprintf("%s %q has been %s since %s on %s and hive-lite could not clear it, while nothing else runs or failed there: re-run or cancel its workflow run, or check that its runners exist", parkStuck, c.Name, c.Status, c.StartedAt, short(pr.Head.SHA)))
+			g.escalate(ctx, b, fmt.Sprintf("%s %q has been %s since %s on %s and hive-lite could not clear it, while nothing else runs or failed there: re-run or cancel its workflow run, or check that its runners exist", parkStuck, c.Name, c.Status, c.Since, short(pr.Head.SHA)))
 			return candidate{}, false
 		}
 		ci.State = "failure" // for the paths below only: the merge gate reads CI itself
