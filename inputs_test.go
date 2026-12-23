@@ -173,15 +173,94 @@ func TestRulingInputsReachTheWorker(t *testing.T) {
 }
 
 func TestInputFileIsNotCommitted(t *testing.T) {
-	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+	for name, copies := range map[string]string{
+		"a file":        `printf PNG-new > 'a copy.png'`,
+		"an empty file": `: > copy.txt`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+			serveInputs(t, r)
+			r.fk.blobs["/releases/assets/9"] = []byte{}
+			dir := inputWorker(t, r, copies+"; echo x >> README.md")
+			r.tick(t)
+			r.clearBackoff(t)
+			r.tick(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.PR != 0 || !strings.Contains(b.LastError, "input file") {
+				t.Fatalf("a copied input file was published: %+v\n%s", b, read(t, dir, "seen"))
+			}
+		})
+	}
+}
+
+func TestInputFileIsNotCommittedInAConflictRound(t *testing.T) {
+	for name, tc := range map[string]struct {
+		copies  string
+		refused bool
+	}{
+		"no copy":                       {":", false},
+		"a new file":                    {"printf PNG-new > copy.png", true},
+		"a new empty file":              {": > copy.txt", true},
+		"over a file of the base":       {"printf PNG-new > base.png", true},
+		"in the file with the conflict": {"printf PNG-new > README.md", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+			serveInputs(t, r)
+			r.fk.blobs["/releases/assets/8"] = []byte("PNG-old\n")
+			r.fk.blobs["/releases/assets/9"] = []byte{}
+			inputWorker(t, r, `if grep -q '<<<<<<<' README.md; then echo resolved > README.md; `+tc.copies+`; else echo compared >> README.md; fi`)
+			r.tick(t)
+			r.clearBackoff(t)
+			r.tick(t)
+			r.tick(t)
+			pr := r.fk.onlyPR()
+			if pr == nil {
+				t.Fatalf("no PR: %+v", r.bead(t, 7))
+			}
+			r.fk.syncHeads(t, r.remote, "success")
+			oldHead := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+			r.pushToMain(t, "base.png", "PNG-old")
+			mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+			r.fk.conflict = true
+			runs := roleRuns(t, r, "worker")
+			for i := 0; i < 4 && roleRuns(t, r, "worker") == runs; i++ {
+				r.tick(t)
+			}
+			if roleRuns(t, r, "worker") == runs {
+				t.Fatalf("no conflict round: %+v", r.bead(t, 7))
+			}
+			b, head := r.bead(t, 7), strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+			if tc.refused {
+				if head != oldHead || !strings.Contains(b.LastError, "input file") {
+					t.Fatalf("a copied input file was published: %+v", b)
+				}
+				return
+			}
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+				t.Fatalf("a file that the base brought in was refused: %+v", b)
+			}
+		})
+	}
+}
+
+func TestArtifactsOnLaterPagesAreFound(t *testing.T) {
+	r := newRig(t, "auto-merge")
 	serveInputs(t, r)
-	dir := inputWorker(t, r, `printf PNG-new > 'a copy.png'; echo x >> README.md`)
-	r.tick(t)
-	r.clearBackoff(t)
-	r.tick(t)
-	r.tick(t)
-	if b := r.bead(t, 7); b.PR != 0 || !strings.Contains(b.LastError, "input file") {
-		t.Fatalf("a copied input file was published: %+v\n%s", b, read(t, dir, "seen"))
+	var all []map[string]any
+	for i := range 200 {
+		all = append(all, map[string]any{"id": 1000 + i, "name": fmt.Sprintf("job-%d", i), "size_in_bytes": 1, "expired": false})
+	}
+	r.fk.artifacts[42] = append(all, r.fk.artifacts[42]...)
+	resolve := func(names ...string) ([]inputSource, error) {
+		return r.a.forge.resolveInputs(context.Background(), &InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 42, Names: names}}}, defaultInputLimits)
+	}
+	srcs, err := resolve("job-0", "gtk-shell")
+	if err != nil || len(srcs) != 2 || srcs[0].zip != "/repos/o/r/actions/artifacts/1000/zip" || srcs[1].zip != "/repos/o/r/actions/artifacts/5/zip" {
+		t.Fatalf("resolved %+v: %v", srcs, err)
+	}
+	if _, err := resolve("old-shots"); !errors.Is(err, errInputs) || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("err = %v, want an expired artifact", err)
 	}
 }
 

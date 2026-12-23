@@ -221,7 +221,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			http.Error(w, `{"message":"Not Found"}`, 404)
 			return
 		}
-		out(map[string]any{"artifacts": f.artifacts[id]})
+		out(map[string]any{"artifacts": paged(r.URL.Query(), f.artifacts[id])})
 	case len(seg) == 3 && seg[0] == "releases" && seg[1] == "tags" && f.releases[seg[2]] != nil:
 		out(map[string]any{"id": 77, "tag_name": seg[2]})
 	case len(seg) == 3 && seg[0] == "releases" && seg[1] == "77" && seg[2] == "assets":

@@ -186,7 +186,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
-			if res.Err == nil && !spec.empty() && wt.mergeParent == "" {
+			if res.Err == nil && !spec.empty() {
 				res.Err = wt.copiedInput(ctx, inputs)
 			}
 			var wrong []int
