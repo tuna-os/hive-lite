@@ -93,6 +93,9 @@ func (s *itemStep) leaveToRunOrLease(ctx context.Context) *outcome {
 func (s *itemStep) readHumanLabels(ctx context.Context) *outcome {
 	g, b, is := s.g, s.b, s.issue
 	s.needsHuman = g.cfg.parkedFor(is.Labels)
+	if b.Stage == StMerged && b.Escalated {
+		s.needsHuman = g.mergedWhileParked(ctx, b, is, s.needsHuman)
+	}
 	if !(b.Stage == StNeedsHuman && b.Escalated && s.needsHuman) {
 		b.MergeWait = ""
 	}
@@ -133,7 +136,7 @@ func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
 				return rest()
 			}
 			b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
-			return s.send("decider", nil)
+			return decided(g.askDecider(ctx, b, s.issue, s.pr))
 		}
 	}
 	return nil
@@ -159,6 +162,12 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 		}
 		g.fixProbeComment(ctx, b, is)
 		if c := g.maintainerAnswer(ctx, b, is); c != nil {
+			note, err := g.mergedNote(ctx, b, pr)
+			if err != nil {
+				log.Printf("%s: %s answered, but the item stays parked: %v", b.ID, c.User.Login, err)
+				g.forge.queue.unsee(b.ID)
+				return rest()
+			}
 			_ = g.unlabel(ctx, "", b, is)
 			g.queue(ctx, b, "", false)
 			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
@@ -167,7 +176,7 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			b.resetConflicts()
 			b.DirectedNoChangeSHA = ""
 			g.store.ForgetConflicts(b.ID)
-			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000))
+			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); rule on that answer:\n%s", c.User.Login, c.ID, trunc(c.Body, 3000)) + b.dropMergedPR(note)
 			b.LastError = b.DecideWhy
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			if g.deciderOn() {
@@ -178,8 +187,8 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			if time.Now().Unix() < b.BackoffUntil {
 				return rest()
 			}
-			return s.send("decider", nil)
-		} else if why := g.probeReleased(ctx, b, is); why != "" {
+			return decided(g.askDecider(ctx, b, s.issue, s.pr))
+		} else if why := g.probeReleased(ctx, b, is, pr); why != "" {
 			g.queue(ctx, b, "", false)
 			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
@@ -194,7 +203,7 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0
 			b.ConflictRounds, b.ConflictUnproven = 0, 0
 			g.store.ForgetConflicts(b.ID)
-			return s.send("decider", nil)
+			return decided(g.askDecider(ctx, b, s.issue, s.pr))
 		} else if pr != nil && quorumParked(b.parkedWhy()) && g.unparkForQuorum(ctx, b, is, pr) {
 			s.needsHuman = false
 		} else if pr != nil && (b.MergeWait != "" || mergeOnly(b.LastError)) {
@@ -254,7 +263,7 @@ func (s *itemStep) askDecider(ctx context.Context) *outcome {
 		if time.Now().Unix() < b.BackoffUntil {
 			return rest()
 		}
-		return s.send("decider", nil)
+		return decided(g.askDecider(ctx, b, s.issue, s.pr))
 	}
 	return nil
 }
@@ -354,7 +363,12 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	if pr == nil {
 		if b.PR != 0 {
-			if p, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil && p.Merged {
+			p, err := g.forge.GetPR(ctx, b.Repo, b.PR)
+			if err != nil && !isNotFound(err) {
+				log.Printf("%s: has PR #%d merged? %v", b.ID, b.PR, err)
+				return rest()
+			}
+			if err == nil && p.Merged {
 				b.Stage = StMerged
 
 				b.resetConflicts()
@@ -472,7 +486,7 @@ func (g *Governor) conflictCap(b *Bead, sha string) string {
 	why := ""
 	switch {
 	case g.conflictsSpent(b):
-		why = fmt.Sprintf("%d %s: that is the limit for one PR across all retries (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
+		why = fmt.Sprintf("%d %s: that is the limit for one PR, counting only rounds that failed or whose head GitHub never reported mergeable (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
 	case b.ConflictRounds >= g.cfg.Governor.MaxRetries:
 		why = fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(sha))
 	default:

@@ -29,6 +29,7 @@ Items labelled `needs_human` wait for you:
 
 - Comment to answer. The decider acts on it.
 - Remove the label to try again.
+- Merge the PR, if the item waits only for that. The decider then rules on what is left.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
 
 ## Security scan

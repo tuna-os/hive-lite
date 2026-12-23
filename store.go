@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS beads (
     wait_then TEXT NOT NULL DEFAULT '',             -- what to check when wait_until arrives
     conflict_rounds INTEGER NOT NULL DEFAULT 0,     -- conflict rounds that count toward max_retries (Bead.ConflictRounds)
     conflict_unproven INTEGER NOT NULL DEFAULT 0,   -- those of them that pushed, with no head reported mergeable since
-    conflict_total INTEGER NOT NULL DEFAULT 0,      -- every conflict round; only a merge or a person resets it
+    conflict_total INTEGER NOT NULL DEFAULT 0,      -- conflict rounds without those a mergeable head proved; only a merge or a person resets it
     merged_open_rounds INTEGER NOT NULL DEFAULT 0,  -- merged-and-still-open questions given a fresh ruling budget
     malformed_no_change INTEGER NOT NULL DEFAULT 0, -- a PR-description-shaped no-change report: 1 = corrective retry owed, 2 = retry used
     review_needs TEXT NOT NULL DEFAULT '',          -- what a REQUEST_CHANGES verdict waits for that no push supplies (reviewNeeds), as JSON
@@ -453,7 +453,11 @@ func (s *Store) InStageFor(id string) time.Duration {
 }
 
 func (s *Store) RestartStage(id string) error {
-	_, err := s.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Unix(), id)
+	return s.setStageSince(id, time.Now())
+}
+
+func (s *Store) setStageSince(id string, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, at.Unix(), id)
 	return err
 }
 
