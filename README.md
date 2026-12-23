@@ -45,6 +45,16 @@ The worker gets their paths, read-only and outside the checkout. It gets no toke
 - A change that adds an exact copy of an input file is refused, also when the file is empty. In a conflict round, files that the base branch brought in are allowed. A modified copy is not detected.
 - `claude` agents can open the PNG files as images. For other agents it depends on their file tool.
 
+## Owner steps
+
+Triage, the worker and the reviewers report a step only you can do as `owner_step`.
+
+- `main` breaks without it: the PR is finished, reviewed and held. Only a comment by `governor.maintainer`
+  answers; removing the label does not. A held PR is taken out of the merge queue, except in `advisory` mode.
+  If GitHub refuses that, the PR is a draft until it is out.
+- `main` works without it: the PR merges, and the step gets its own issue.
+- An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
+
 ## Security scan
 
 Off by default. **Before you turn it on for a real repo, a person must review the disclosure path, and
@@ -76,6 +86,7 @@ security_osv          = false
 | Rulings and escalation | `rulings.go`, `escalation.go` |
 | Merge gate | `merge_gate.go`, `quorum.go` |
 | Input files | `inputs.go` |
+| Owner steps | `owner_step.go` |
 | GitHub | `forge.go`, `checks.go`, `github.go` |
 | Security scan | `security_scan.go`, `security_secrets.go`, `security_deps.go` |
 | Sandbox and proxy | `sandbox.go`, `proxy.go` |

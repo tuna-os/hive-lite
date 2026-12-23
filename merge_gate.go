@@ -11,8 +11,10 @@ import (
 	"time"
 )
 
+const queuedPrefix = "in merge queue @"
+
 func queuedMark(sha string) string {
-	return fmt.Sprintf("in merge queue @%s since %d", sha, time.Now().Unix())
+	return fmt.Sprintf(queuedPrefix+"%s since %d", sha, time.Now().Unix())
 }
 
 func (g *Governor) inMergeQueue(ctx context.Context, b *Bead, pr *PRState) bool {
@@ -36,7 +38,7 @@ func (g *Governor) inMergeQueue(ctx context.Context, b *Bead, pr *PRState) bool 
 func queued(b *Bead, sha string) bool {
 	var at string
 	var ts int64
-	if n, _ := fmt.Sscanf(b.LastError, "in merge queue @%s since %d", &at, &ts); n != 2 || at != sha {
+	if n, _ := fmt.Sscanf(b.LastError, queuedPrefix+"%s since %d", &at, &ts); n != 2 || at != sha {
 		return false
 	}
 	return time.Since(time.Unix(ts, 0)) < 45*time.Minute
@@ -66,6 +68,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 		return
 	}
 	for _, repo := range g.cfg.Forge.Repos {
+		g.dequeueForSteps(ctx, repo)
 		ready, err := g.store.Beads("repo = ? AND stage = ?", repo, StMergeReady)
 		if err != nil || len(ready) == 0 {
 			continue
@@ -149,6 +152,10 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				if !passed {
 					continue
 				}
+			}
+			if g.holdForOwner(ctx, b) {
+				_ = g.store.Save(b)
+				continue
 			}
 			if queued(b, p.Head.SHA) {
 				if g.inMergeQueue(ctx, b, p) {

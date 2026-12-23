@@ -24,6 +24,7 @@ type Intake struct {
 	covered map[string][]coveredIssue
 	rr      int
 	self    string
+	kick    func()
 }
 
 type prList struct {

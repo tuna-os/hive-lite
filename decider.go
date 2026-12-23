@@ -18,6 +18,8 @@ type FollowUp struct {
 	Body        string `json:"body"`
 	Actionable  bool   `json:"actionable"`
 	Fingerprint string `json:"fingerprint,omitempty"`
+
+	labels []string
 }
 
 type Decision struct {

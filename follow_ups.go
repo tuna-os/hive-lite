@@ -87,11 +87,15 @@ func (g *Governor) fileFollowUps(ctx context.Context, b *Bead, d *Decision) ([]f
 			continue
 		}
 
-		body := fmt.Sprintf("%s\n\n---\n🐝 Follow-up from %s#%d (filed by hive-lite decider `%s`).\n"+followUpMarker,
-			strings.TrimSpace(f.Body), b.Repo, b.Issue, d.Agent, fp)
-		var labels []string
+		by := "hive-lite"
+		if d.Agent != "" {
+			by += " decider `" + d.Agent + "`"
+		}
+		body := fmt.Sprintf("%s\n\n---\n🐝 Follow-up from %s#%d (filed by %s).\n"+followUpMarker,
+			strings.TrimSpace(f.Body), b.Repo, b.Issue, by, fp)
+		labels := slices.Clone(f.labels)
 		if f.Actionable && g.cfg.Intake.Actionable != "" {
-			labels = []string{g.cfg.Intake.Actionable}
+			labels = append(labels, g.cfg.Intake.Actionable)
 		}
 		n, err := g.forge.CreateIssue(ctx, d.RunID, targetRepo, title, body, labels)
 		var he *HTTPError

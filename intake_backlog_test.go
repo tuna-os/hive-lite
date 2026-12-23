@@ -221,3 +221,20 @@ func TestTriageNeverClosesGuardedLabels(t *testing.T) {
 		t.Fatalf("closed a pinned issue (verdict %s)", v.Verdict)
 	}
 }
+
+// With closes paused, triage neither closes nor announces a close.
+func TestTriageSaysNothingWhenClosesArePaused(t *testing.T) {
+	r := backlogRig(t, `{"verdict":"SKIP"}`)
+	if err := r.a.store.Pause("close", "not approved"); err != nil {
+		t.Fatal(err)
+	}
+	is := &Issue{Number: 5, Title: "x", UpdatedAt: "a"}
+	r.fk.issues[5] = is
+	v := &triageVerdict{Verdict: "CLOSE", Category: "done", CloseReason: "completed", Rationale: "r"}
+	if err := r.a.intake.apply(t.Context(), "", "o/r", is, v, "fake"); err != nil {
+		t.Fatal(err)
+	}
+	if _, gone := r.fk.closed[5]; gone || v.Verdict != "SKIP" || len(r.fk.comments[5]) != 0 {
+		t.Fatalf("closed=%v verdict=%s comments=%d", gone, v.Verdict, len(r.fk.comments[5]))
+	}
+}
