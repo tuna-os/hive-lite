@@ -37,12 +37,14 @@ type mergeWait struct {
 	Why     string `json:"why"`               // the escalation's reason
 	Head    string `json:"head"`              // the PR head last seen
 	Since   int64  `json:"since"`             // when Head was first seen
-	Ready   string `json:"ready,omitempty"`   // the head last found reviewed and ready
+	Pending int64  `json:"pending,omitempty"` // when the CI that now runs on Head was first seen, else 0
 	Updated int64  `json:"updated,omitempty"` // when the branch last changed or was updated
+	Asked   string `json:"asked,omitempty"`   // the head GitHub last agreed to update
 	Until   int64  `json:"until,omitempty"`   // no look before then
 	Tries   int    `json:"tries,omitempty"`   // failed runs since the PR was last ready
 	Err     string `json:"err,omitempty"`     // the last run's error
 	Note    string `json:"note,omitempty"`    // what the escalation says of the PR's state
+	Noted   string `json:"noted,omitempty"`   // the head that the escalation speaks of
 }
 
 // mergeOnly: the escalation asks for nothing but the merge. These are
@@ -75,11 +77,27 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if b.MergeWait == "" || json.Unmarshal([]byte(b.MergeWait), mw) != nil {
 		mw = &mergeWait{Why: b.LastError, Head: sha, Since: now.Unix()}
 		if b.ReviewSHA == sha && b.Verdict == "APPROVE" {
-			mw.Ready = sha
+			mw.Noted = sha // the escalation itself says that it is approved
 		}
 	}
 	defer func() { b.setMergeWait(mw) }()
-	if now.Unix() < mw.Until || g.roles.headLags(b.ID, sha) {
+	if g.roles.headLags(b.ID, sha) {
+		return candidate{}, false
+	}
+	if mw.Head != sha {
+		mw.Head, mw.Since, mw.Updated = sha, now.Unix(), now.Unix()
+		mw.Pending, mw.Until = 0, 0
+		if reviewFails(mw.Err) > 0 {
+			mw.Tries, mw.Err = 0, "" // the reviews of another head
+		}
+	}
+	unproven := fmt.Sprintf("PR #%d is **not ready to merge yet**: its head %s needs CI and a review.", pr.Number, short(sha))
+	if mw.Noted != sha {
+		// Before anything below can return: what the escalation says is about
+		// a head the PR no longer has.
+		g.noteMergeWait(ctx, b, mw, unproven)
+	}
+	if now.Unix() < mw.Until {
 		return candidate{}, false
 	}
 	wait := func(d time.Duration) (candidate, bool) {
@@ -94,9 +112,6 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 		return wait(time.Minute) // the owner is merging it, or GitHub does not say
 	}
 	b.PR, b.HeadSHA = pr.Number, sha
-	if mw.Head != sha {
-		mw.Head, mw.Since, mw.Updated = sha, now.Unix(), now.Unix()
-	}
 	refreshing := fmt.Sprintf("PR #%d is **not ready to merge yet**: hive-lite is merging `%s` into it, and the new head then needs CI and a review.", pr.Number, pr.Base.Ref)
 	stuck := func(why string) (candidate, bool) {
 		g.noteMergeWait(ctx, b, mw, fmt.Sprintf("hive-lite **could not keep PR #%d mergeable** (head %s): %s", pr.Number, short(sha), why))
@@ -129,52 +144,91 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 	case "unknown":
 		return wait(time.Minute) // GitHub is still working it out
 	}
+	// A PR that is behind a strict branch rule cannot merge. One that is merely
+	// stale still can, so there a failed update is told beside its state.
+	const onFork = "it is behind its base, and its branch is on a fork that hive-lite does not push to"
+	behind := p.MergeableState == "behind"
 	every := mergeWaitUpdate
-	if p.MergeableState == "behind" {
+	if behind {
 		every = mergeWaitUpdateStrict
 	}
-	if ours && g.store.InStageFor(b.ID) >= every && now.Sub(time.Unix(mw.Updated, 0)) >= every {
-		if n, err := g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, sha); err == nil && n > 0 {
-			err := g.forge.UpdateBranch(ctx, b.Repo, pr.Number, sha)
-			if errors.Is(err, errConflict) {
-				return conflict()
-			}
-			mw.Updated = now.Unix()
-			if err == nil {
-				log.Printf("%s: PR #%d waits for the owner's merge, %d commits behind %s: updated the branch", b.ID, pr.Number, n, pr.Base.Ref)
-				g.noteMergeWait(ctx, b, mw, refreshing)
-				return wait(2 * time.Minute) // GitHub makes the new head
-			}
-			log.Printf("%s: PR #%d is %d behind %s; update-branch: %v", b.ID, pr.Number, n, pr.Base.Ref, err)
+	due := g.store.InStageFor(b.ID) >= every && now.Sub(time.Unix(mw.Updated, 0)) >= every
+	notUpdated := ""
+	switch n, err := 0, error(nil); {
+	case behind && !ours:
+		notUpdated = onFork
+	case due:
+		if n, err = g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, sha); err != nil {
+			notUpdated = "hive-lite could not see how far it is behind its base: " + trunc(err.Error(), 300)
+			break
+		} else if n == 0 {
+			break
+		} else if !ours {
+			notUpdated = onFork
+			break
 		}
+		err = g.forge.UpdateBranch(ctx, b.Repo, pr.Number, sha)
+		if errors.Is(err, errConflict) {
+			return conflict()
+		}
+		if err == nil {
+			mw.Updated, mw.Asked = now.Unix(), sha
+			log.Printf("%s: PR #%d waits for the owner's merge, %d commits behind %s: updated the branch", b.ID, pr.Number, n, pr.Base.Ref)
+			g.noteMergeWait(ctx, b, mw, refreshing)
+			return wait(2 * time.Minute) // GitHub makes the new head
+		}
+		// mw.Updated stays: the next look tries again
+		log.Printf("%s: PR #%d is %d behind %s; update-branch: %v", b.ID, pr.Number, n, pr.Base.Ref, err)
+		notUpdated = "it is behind its base, and the update of its branch failed: " + trunc(err.Error(), 300)
+	case mw.Asked == sha:
+		notUpdated = "it was behind its base, and GitHub accepted the update of its branch but made no new head"
 	}
-	if mw.Ready != sha {
-		// A new head: the escalation calls it ready only after CI and a review.
-		if mw.Ready != "" && mw.Note == "" {
-			g.noteMergeWait(ctx, b, mw, fmt.Sprintf("PR #%d is **not ready to merge yet**: it has a new head, %s, which needs CI and a review.", pr.Number, short(sha)))
-		}
-		ci, err := g.forge.CIState(ctx, b.Repo, sha)
-		switch {
-		case err != nil:
-			return wait(time.Minute)
-		case ci.State == "failure":
-			return stuck("CI fails there: " + strings.Join(failedCheckNames(ci.Failed), ", "))
-		case ci.State == "pending" && now.Sub(time.Unix(mw.Since, 0)) > stallAfter:
-			return stuck(fmt.Sprintf("CI has not finished there in %s", stallAfter))
-		case ci.State == "pending":
-			return wait(time.Minute)
-		case b.ReviewSHA != sha && reviewFails(mw.Err) >= maxTries:
-			return stuck("the review did not complete: " + mw.Err)
-		case b.ReviewSHA != sha:
-			return run("reviewer", nil)
-		case b.Verdict != "APPROVE":
-			return stuck("its review does not approve it:\n\n" + trunc(b.VerdictBody, 3000))
-		}
-		mw.Ready = sha
+	if behind && notUpdated != "" {
+		return stuck(notUpdated)
+	}
+
+	// The escalation calls a head ready only while its CI passes and its review
+	// approves it. A head that was ready is looked at again: its checks may run
+	// again and fail.
+	ci, err := g.forge.CIState(ctx, b.Repo, sha)
+	if err != nil {
+		return wait(time.Minute)
+	}
+	if ci.State == "none" && b.ReviewSHA != sha && now.Sub(time.Unix(mw.Since, 0)) < noCIGrace {
+		ci.State = "pending" // the checks of a new head register a little after the push
+	}
+	if ci.State != "pending" {
+		mw.Pending = 0
+	} else if mw.Pending == 0 {
+		mw.Pending = now.Unix()
+	}
+	switch {
+	case ci.State == "failure":
+		return stuck("CI fails there: " + strings.Join(failedCheckNames(ci.Failed), ", "))
+	case ci.State == "pending" && now.Sub(time.Unix(mw.Pending, 0)) > stallAfter:
+		return stuck(fmt.Sprintf("CI has not finished there in %s", stallAfter))
+	case ci.State == "pending":
+		g.noteMergeWait(ctx, b, mw, unproven)
+		return wait(time.Minute)
+	case b.ReviewSHA != sha && reviewFails(mw.Err) >= maxTries:
+		return stuck("the review did not complete: " + mw.Err)
+	case b.ReviewSHA != sha:
+		g.noteMergeWait(ctx, b, mw, unproven)
+		return run("reviewer", nil)
+	case b.Verdict != "APPROVE":
+		return stuck("its review does not approve it:\n\n" + trunc(b.VerdictBody, 3000))
 	}
 	mw.Tries, mw.Err = 0, ""
-	if mw.Note != "" {
-		g.noteMergeWait(ctx, b, mw, fmt.Sprintf("PR #%d is **ready to merge** at %s: hive-lite brought it up to date, and that head is reviewed and approved.", pr.Number, short(sha)))
+	if behind {
+		g.noteMergeWait(ctx, b, mw, fmt.Sprintf("PR #%d is **not ready to merge yet**: its head %s is reviewed and approved, but it is behind `%s` again and the branch rule wants it up to date. hive-lite updates it at most once an hour; you can also update it yourself.", pr.Number, short(sha), pr.Base.Ref))
+		return wait(gateRecheck)
+	}
+	ready := fmt.Sprintf("PR #%d is **ready to merge** at %s: that head is reviewed and approved.", pr.Number, short(sha))
+	if notUpdated != "" {
+		ready += " hive-lite could not bring it up to date, so it may conflict later: " + notUpdated
+	}
+	if mw.Note != "" || notUpdated != "" { // else the escalation itself says it
+		g.noteMergeWait(ctx, b, mw, ready)
 	}
 	return wait(gateRecheck)
 }
@@ -183,11 +237,12 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 // comment, which notifies nobody, and only when the state changed.
 func (g *Governor) noteMergeWait(ctx context.Context, b *Bead, mw *mergeWait, note string) {
 	if note == mw.Note {
+		mw.Noted = mw.Head
 		return
 	}
 	b.LastError = mw.Why + "\n\n" + note
 	if g.writeMergeWait(ctx, b, mw.Why, note) {
-		mw.Note = note // else said again at the next look
+		mw.Note, mw.Noted = note, mw.Head // else said again at the next look
 	}
 }
 

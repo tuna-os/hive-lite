@@ -293,3 +293,234 @@ func TestOwnerMergeWaitKeepsItsDoneProbe(t *testing.T) {
 	wantComment(t, r, "**ready to merge**")
 	wantComment(t, r, "`o/r#42` is merged")
 }
+
+// parkedFor sets how long the item has waited for the owner.
+func parkedFor(t *testing.T, r *rig, d time.Duration) {
+	t.Helper()
+	if _, err := r.a.store.db.Exec(`UPDATE beads SET stage_since = ?`, time.Now().Add(-d).Unix()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setPR changes what GitHub says of the PR.
+func (r *rig) setPR(change func()) {
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	change()
+}
+
+func dontWantComment(t *testing.T, r *rig, not string) {
+	t.Helper()
+	if c := comments(r, 7); strings.Contains(c, not) {
+		t.Fatalf("the escalation says %q:\n%s", not, c)
+	}
+}
+
+// steady: another look at the same state edits nothing.
+func steady(t *testing.T, r *rig) {
+	t.Helper()
+	stillParked(t, r)
+	edits := r.fk.edits
+	r.look(t)
+	if r.fk.edits != edits {
+		t.Fatalf("an unchanged state was written again:\n%s", comments(r, 7))
+	}
+}
+
+// A branch that hive-lite cannot update goes stale without a conflict. The
+// escalation says so, whatever the reason.
+func TestOwnerMergeWaitSaysWhenItCannotUpdate(t *testing.T) {
+	const cannot = "could not keep PR"
+	fork := func(pr *fakePR) {
+		pr.Head.Repo = &struct {
+			FullName string `json:"full_name"`
+		}{"someone/r"}
+	}
+	t.Run("a fork behind a strict branch rule", func(t *testing.T) {
+		r, pr := ownerMergeRig(t)
+		r.setPR(func() { fork(pr); pr.MergeableState = "behind"; r.fk.behind = 5 })
+		r.look(t)
+		wantComment(t, r, cannot)
+		wantComment(t, r, "on a fork")
+		if branchUpdates(r) != 0 {
+			t.Fatal("pushed to a fork")
+		}
+		steady(t, r)
+		r.setPR(func() { pr.MergeableState = "clean"; r.fk.behind = 0 }) // its author updated it
+		r.look(t)
+		wantComment(t, r, "**ready to merge**")
+	})
+	t.Run("a stale fork that still merges", func(t *testing.T) {
+		r, pr := ownerMergeRig(t)
+		r.setPR(func() { fork(pr); r.fk.behind = 5 })
+		r.look(t)
+		dontWantComment(t, r, "on a fork") // parked just now
+		parkedFor(t, r, 25*time.Hour)
+		r.look(t)
+		wantComment(t, r, "**ready to merge**")
+		wantComment(t, r, "on a fork")
+		r.setPR(func() { r.fk.behind++ })
+		steady(t, r)
+	})
+	t.Run("GitHub refuses the update", func(t *testing.T) {
+		for _, state := range []string{"behind", "clean"} {
+			r, pr := ownerMergeRig(t)
+			parkedFor(t, r, 25*time.Hour)
+			r.setPR(func() {
+				pr.MergeableState, r.fk.behind = state, 5
+				r.fk.updateFail = &HTTPError{Status: 422, Body: "a rule forbids the update"}
+			})
+			r.look(t)
+			wantComment(t, r, "a rule forbids the update")
+			if state == "behind" {
+				wantComment(t, r, cannot)
+				dontWantComment(t, r, "**ready to merge**")
+			}
+			steady(t, r)
+			tried := branchUpdates(r)
+			r.setPR(func() { r.fk.updateFail = nil })
+			r.look(t)
+			if branchUpdates(r) != tried+1 {
+				t.Fatalf("%s: a failed update was not tried again", state)
+			}
+			wantComment(t, r, "not ready to merge yet")
+		}
+	})
+	t.Run("GitHub accepts the update and makes no new head", func(t *testing.T) {
+		r, pr := ownerMergeRig(t)
+		parkedFor(t, r, 25*time.Hour)
+		r.setPR(func() { pr.MergeableState, r.fk.behind = "behind", 5 })
+		r.look(t)
+		wantComment(t, r, "not ready to merge yet")
+		r.look(t)
+		wantComment(t, r, cannot)
+		wantComment(t, r, "no new head")
+		steady(t, r)
+	})
+	t.Run("behind again within the hour", func(t *testing.T) {
+		r, pr := ownerMergeRig(t)
+		r.setPR(func() { pr.MergeableState, r.fk.behind = "behind", 5 })
+		r.look(t)
+		wantComment(t, r, "not ready to merge yet")
+		wantComment(t, r, "at most once an hour")
+		steady(t, r)
+	})
+}
+
+// What the escalation says holds for the head the PR has now, and for its
+// checks as they are now.
+func TestOwnerMergeWaitTakesBackReady(t *testing.T) {
+	// ready is a rig whose escalation says that the PR is ready.
+	ready := func(t *testing.T) (*rig, *fakePR) {
+		r, pr := ownerMergeRig(t)
+		r.pushToMain(t, "README.md", "a line from main")
+		r.setConflict(true)
+		r.look(t)
+		r.setConflict(false)
+		r.fk.syncHeads(t, r.remote, "success")
+		r.look(t)
+		r.look(t)
+		wantComment(t, r, "**ready to merge** at "+short(pr.Head.SHA))
+		return r, pr
+	}
+	push := func(t *testing.T, r *rig, pr *fakePR, ci string) string {
+		old := pr.Head.SHA
+		tree := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", old+"^{tree}"))
+		sha := strings.TrimSpace(sh(t, r.remote, "git", "-c", "user.name=p", "-c", "user.email=p@x", "commit-tree", tree, "-p", old, "-m", "a push"))
+		sh(t, r.remote, "git", "update-ref", "refs/heads/"+pr.Head.Ref, sha)
+		r.fk.syncHeads(t, r.remote, ci)
+		// headLags: hive-lite's own push is no longer recent
+		r.a.roles.coolMu.Lock()
+		r.a.roles.pushed = nil
+		r.a.roles.coolMu.Unlock()
+		return sha
+	}
+	t.Run("a new head while its CI is pending", func(t *testing.T) {
+		r, pr := ready(t)
+		sha := push(t, r, pr, "pending")
+		r.tick(t) // at once: not only when the next look at the old head is due
+		dontWantComment(t, r, "**ready to merge**")
+		wantComment(t, r, "not ready to merge yet")
+		wantComment(t, r, short(sha))
+		steady(t, r)
+	})
+	t.Run("a new head while GitHub works out whether it merges", func(t *testing.T) {
+		r, pr := ready(t)
+		r.setPR(func() { pr.MergeableState = "unknown" })
+		sha := push(t, r, pr, "pending")
+		r.tick(t)
+		dontWantComment(t, r, "**ready to merge**")
+		wantComment(t, r, short(sha))
+	})
+	t.Run("a new head whose checks are not there yet", func(t *testing.T) {
+		r, pr := ready(t)
+		reviews := roleRuns(t, r, "reviewer")
+		push(t, r, pr, "none")
+		r.look(t)
+		r.look(t)
+		dontWantComment(t, r, "**ready to merge**")
+		if n := roleRuns(t, r, "reviewer"); n != reviews {
+			t.Fatalf("%d reviews before the checks registered", n-reviews)
+		}
+	})
+	t.Run("a new head after the last one failed", func(t *testing.T) {
+		r, pr := ready(t)
+		r.fk.syncHeads(t, r.remote, "failure")
+		r.look(t)
+		wantComment(t, r, "CI fails there: test")
+		push(t, r, pr, "pending")
+		r.tick(t)
+		dontWantComment(t, r, "CI fails there")
+		wantComment(t, r, "not ready to merge yet")
+	})
+	t.Run("the first head after parking", func(t *testing.T) {
+		r, pr := ownerMergeRig(t)
+		sha := push(t, r, pr, "pending")
+		r.look(t)
+		wantComment(t, r, "not ready to merge yet")
+		wantComment(t, r, short(sha))
+	})
+	t.Run("the checks of a ready head run again", func(t *testing.T) {
+		for name, rig := range map[string]func(*testing.T) (*rig, *fakePR){
+			"said ready":  ready,
+			"just parked": func(t *testing.T) (*rig, *fakePR) { return ownerMergeRig(t) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				r, _ := rig(t)
+				reviews := roleRuns(t, r, "reviewer")
+				r.look(t)
+				// The head is older than stallAfter; the re-run is not.
+				_, _ = r.a.store.db.Exec(`UPDATE beads SET merge_wait = json_set(merge_wait, '$.since', ?)`, time.Now().Add(-2*stallAfter).Unix())
+				r.fk.syncHeads(t, r.remote, "pending")
+				r.look(t)
+				dontWantComment(t, r, "**ready to merge**")
+				dontWantComment(t, r, "has not finished")
+				wantComment(t, r, "not ready to merge yet")
+				r.fk.syncHeads(t, r.remote, "failure")
+				r.look(t)
+				wantComment(t, r, "could not keep PR")
+				wantComment(t, r, "CI fails there: test")
+				steady(t, r)
+				r.fk.syncHeads(t, r.remote, "success")
+				r.look(t)
+				wantComment(t, r, "**ready to merge**")
+				if n := roleRuns(t, r, "reviewer"); n != reviews {
+					t.Fatalf("the same head was reviewed again %d times", n-reviews)
+				}
+				steady(t, r)
+			})
+		}
+	})
+	t.Run("a review that failed on the last head", func(t *testing.T) {
+		r, pr := ready(t)
+		push(t, r, pr, "success")
+		b := r.bead(t, 7)
+		b.MergeWait = strings.Replace(b.MergeWait, `{`, `{"err":"review failed (9): timeout","tries":9,`, 1)
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.look(t)
+		r.look(t)
+		wantComment(t, r, "**ready to merge** at "+short(pr.Head.SHA))
+	})
+}
