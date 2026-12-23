@@ -145,7 +145,7 @@ type Config struct {
 		ScanBelow   int    `toml:"scan_below"`       // scan only a repo with fewer open actionable issues (default 5)
 		MaxFindings int    `toml:"max_findings"`     // issues one scan may open (default 3)
 		Parallel    int    `toml:"parallel"`         // intake runs at once (default 2)
-		Actionable  string `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable)
+		Actionable  string `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable; labels.actionable when both are off)
 		Decision    string `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
 		Covered     string `toml:"covered_label"`    // re-triaged once no live PR covers it (default stage/040-covered-by-pr)
 		// CoveredStaleDays: how many days a PR covers an issue after its last
@@ -465,7 +465,12 @@ func (c *Config) defaults() {
 		in.CoveredStaleDays = 3
 	}
 	if in.Actionable == "" {
-		in.Actionable = "stage/010-actionable"
+		// With intake off nothing here sets the stage label: one on the forge
+		// is another hive's, and must not admit work (#297).
+		in.Actionable = c.Labels.Actionable
+		if in.Triage || in.ScanHours > 0 {
+			in.Actionable = "stage/010-actionable"
+		}
 	}
 	if in.Decision == "" {
 		in.Decision = "stage/045-needs-decision"

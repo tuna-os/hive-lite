@@ -776,6 +776,7 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 		"WORKER_TIMEOUT_MARKER": os.Getenv("WORKER_TIMEOUT_MARKER"), "WORKER_TIMEOUT_SECONDS": os.Getenv("WORKER_TIMEOUT_SECONDS")}}}
 	cfg.Sandbox.Engine = "local"
 	cfg.Proxy.Listen = "127.0.0.1:0"
+	cfg.Intake.Actionable = "stage/010-actionable" // its default with intake on; tests turn intake on after defaults()
 	cfg.defaults()
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
@@ -9066,6 +9067,64 @@ func TestActionableIssuesAcceptsIntakeLabel(t *testing.T) {
 	}
 	if len(n) != 3 || n[1] != 1 || n[2] != 1 || n[3] != 1 {
 		t.Fatalf("got %v, want 1,2,3 once each", n)
+	}
+}
+
+// With intake off, the default stage/010-actionable (another hive's label)
+// admits nothing (#297). An explicit label, or intake on, still admits it. What
+// the plumber files is admitted in every case.
+func TestAdmissionLabelsFollowIntake(t *testing.T) {
+	const own, stage = "hive-lite/actionable", "stage/010-actionable"
+	base := "[labels]\nactionable = \"" + own + "\"\n"
+	for _, tc := range []struct {
+		name, toml string
+		stageToo   bool
+	}{
+		{"no intake section", base, false},
+		{"intake section, nothing on", base + "[intake]\nparallel = 1\n", false},
+		{"explicit label", base + "[intake]\nactionable_label = \"" + stage + "\"\n", true},
+		{"triage", base + "[intake]\ntriage = true\n", true},
+		{"scans", base + "[intake]\nscan_hours = 24\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c Config
+			if _, err := toml.Decode(tc.toml, &c); err != nil {
+				t.Fatal(err)
+			}
+			c.defaults()
+			plumb := `{"issue":true,"fingerprint":"x-1","title":"filed by the plumber","body":"b"}`
+			r := withDecider(newRig(t, "pr-hold", "PLUMBER_JSON="+plumb))
+			r.a.cfg.Labels, r.a.cfg.Intake = c.Labels, c.Intake
+			r.fk.issues[1] = &Issue{Number: 1, Title: "own", Labels: []Label{{Name: own}}}
+			r.fk.issues[2] = &Issue{Number: 2, Title: "stage only", Labels: []Label{{Name: stage}}}
+			admitted := func() map[string]bool {
+				t.Helper()
+				got, err := r.a.forge.ActionableIssues(context.Background(), "o/r")
+				if err != nil {
+					t.Fatal(err)
+				}
+				m := map[string]bool{}
+				for _, i := range got {
+					m[i.Title] = true
+				}
+				return m
+			}
+			if m := admitted(); !m["own"] || m["stage only"] != tc.stageToo {
+				t.Fatalf("admitted %v, want own, and stage only = %v", m, tc.stageToo)
+			}
+
+			lg := filepath.Join(t.TempDir(), "spoke.log")
+			stamp := time.Now().UTC().Add(-time.Hour).Format("2006/01/02 15:04:05")
+			os.WriteFile(lg, []byte(stamp+" o/r#1: worker failed: github: HTTP 422\n"+stamp+" o/r#2: worker failed: github: HTTP 422\n"), 0o644)
+			r.a.cfg.Plumber.Repo, r.a.cfg.Plumber.Logs = "o/r", []string{lg}
+			p := &Plumber{cfg: r.a.cfg, store: r.a.store, forge: r.a.forge, roles: r.a.roles}
+			if err := p.Run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if m := admitted(); !m["filed by the plumber"] {
+				t.Fatalf("the plumber's issue is not admitted: %v", m)
+			}
+		})
 	}
 }
 
