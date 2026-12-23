@@ -1,13 +1,6 @@
 name: CI
-# PR and push checks run here, on GitHub-hosted runners (hybrid CI, James
-# 2026-12-21: fast gates on GitHub, heavy builds on the cluster). From
-# 2026-12-19 to 2026-12-21 they ran on the tuna-os cluster through
-# Pipelines-as-Code as "Pipelines as Code CI / hive-lite-test", where the
-# race suite queued behind image builds and reached its 25-minute timeout.
 on:
   pull_request:
-  # The merge queue tests a PR on top of main and the PRs ahead of it: #261 and
-  # #263 each passed alone and broke the build together (2026-12-22).
   merge_group:
   push:
     branches: [main]
@@ -19,7 +12,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
-    # main's required check.
     name: hive-lite-test
     runs-on: ubuntu-latest
     timeout-minutes: 30

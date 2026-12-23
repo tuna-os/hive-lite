@@ -1,11 +1,5 @@
 package main
 
-// RUN: the CI-run stage. Many items stall only because the next step is a
-// CI run nobody starts (a workflow_dispatch with publish=false) or one
-// nobody waits for (a nightly render on main), and no agent can do either.
-// The decider names the run; hive-lite checks it, starts it or waits for
-// it, and hands the result back to the decider, which rules again.
-
 import (
 	"archive/zip"
 	"bytes"
@@ -26,31 +20,26 @@ import (
 	"unicode/utf8"
 )
 
-// RunSpec is the run a RUN ruling asks for.
 type RunSpec struct {
-	Workflow string            `json:"workflow"` // a file in .github/workflows, or a Pipelines-as-Code file (.tekton/*.yaml)
-	Ref      string            `json:"ref"`      // the default branch or the PR's head branch
+	Workflow string            `json:"workflow"`
+	Ref      string            `json:"ref"`
 	Inputs   map[string]string `json:"inputs,omitempty"`
-	Dispatch bool              `json:"dispatch"`        // false: wait for the next run GitHub starts itself
-	Rerun    bool              `json:"rerun,omitempty"` // re-run the failed jobs of the newest run on ref
-	Check    string            `json:"check,omitempty"` // a PaC target's pipelinerun name, set by checkRun; empty: /retest re-runs them all
+	Dispatch bool              `json:"dispatch"`
+	Rerun    bool              `json:"rerun,omitempty"`
+	Check    string            `json:"check,omitempty"`
 }
 
-// plumbing is a bead's RUN in flight.
 type plumbing struct {
 	RunSpec
-	Since   int64 `json:"since"`
-	RunID   int64 `json:"run_id,omitempty"`
-	Attempt int   `json:"attempt,omitempty"` // a rerun: the attempt to wait for
-	// Reused says which run stands in for a dispatch ("" when one was started)
-	Reused string `json:"reused,omitempty"`
-	// a Pipelines-as-Code re-run: the check runs on SHA newer than MinID
-	PaC   bool   `json:"pac,omitempty"`
-	SHA   string `json:"sha,omitempty"`
-	MinID int64  `json:"min_id,omitempty"`
+	Since   int64  `json:"since"`
+	RunID   int64  `json:"run_id,omitempty"`
+	Attempt int    `json:"attempt,omitempty"`
+	Reused  string `json:"reused,omitempty"`
+	PaC     bool   `json:"pac,omitempty"`
+	SHA     string `json:"sha,omitempty"`
+	MinID   int64  `json:"min_id,omitempty"`
 }
 
-// WorkflowRun is one Actions run.
 type WorkflowRun struct {
 	ID         int64  `json:"id"`
 	Status     string `json:"status"`
@@ -59,32 +48,30 @@ type WorkflowRun struct {
 	Event      string `json:"event"`
 	HeadSHA    string `json:"head_sha"`
 	CreatedAt  string `json:"created_at"`
-	StartedAt  string `json:"run_started_at"` // of the latest attempt; CreatedAt stays that of the first
+	StartedAt  string `json:"run_started_at"`
 	RunAttempt int    `json:"run_attempt"`
 }
 
 var (
 	workflowFileRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+\.ya?ml$`)
 	publishRE      = regexp.MustCompile(`(?i)publish|push|release|deploy|upload`)
-	// steps that publish whatever the inputs say
-	publishStepRE = regexp.MustCompile(`(?i)\b(docker|podman|buildah|oras|skopeo)\s+(push|copy)\b|\bpush:\s*true\b|\bgh\s+release\b|action-gh-release|cosign\s+sign|push-to-registry`)
-	dispatchRE    = regexp.MustCompile(`(?m)^\s*workflow_dispatch\b`)
-	pacNameRE     = regexp.MustCompile(`(?m)^metadata:\s*\n(?:[ \t]+\S.*\n)*?[ \t]+name:\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]*)["']?\s*$`)
-	localUsesRE   = regexp.MustCompile(`uses:\s*\./\.github/workflows/([A-Za-z0-9_.-]+\.ya?ml)`)
+	publishStepRE  = regexp.MustCompile(`(?i)\b(docker|podman|buildah|oras|skopeo)\s+(push|copy)\b|\bpush:\s*true\b|\bgh\s+release\b|action-gh-release|cosign\s+sign|push-to-registry`)
+	dispatchRE     = regexp.MustCompile(`(?m)^\s*workflow_dispatch\b`)
+	pacNameRE      = regexp.MustCompile(`(?m)^metadata:\s*\n(?:[ \t]+\S.*\n)*?[ \t]+name:\s*["']?([A-Za-z0-9][A-Za-z0-9_.-]*)["']?\s*$`)
+	localUsesRE    = regexp.MustCompile(`uses:\s*\./\.github/workflows/([A-Za-z0-9_.-]+\.ya?ml)`)
 )
 
 const (
 	defaultPaCPrefix = "Pipelines as Code CI / "
-	maxRuns          = 2 // RUNs whose result fails before a fresh budget is needed
-	maxRunAttempts   = 6 // per-item loop guard, including green and infrastructure-ended runs
+	maxRuns          = 2
+	maxRunAttempts   = 6
 	plumbPoll        = 5 * time.Minute
-	plumbStart       = 30 * time.Minute // a dispatch, or a wait on a PR's head, must have a run by then
-	plumbReuse       = 3 * time.Hour    // a dispatched run on the default branch answers later RUNs for this long
-	plumbWait        = 26 * time.Hour   // the longest a run, or the wait for the next nightly, may take
+	plumbStart       = 30 * time.Minute
+	plumbReuse       = 3 * time.Hour
+	plumbWait        = 26 * time.Hour
 )
 
 func runConclusionFailed(conclusion string) bool {
-	// Unknown conclusions, timeouts and startup failures must not refresh it.
 	return conclusion != "success" && conclusion != "cancelled"
 }
 
@@ -93,9 +80,6 @@ func runSpecKey(spec RunSpec) string {
 	return string(b)
 }
 
-// checkRun refuses a RUN that is not safe and sound: the workflow exists, the
-// ref is the default branch or the PR's head, and a dispatch publishes
-// nothing (publishing needs a person). It fills in a missing ref.
 func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, pac pacConf) string {
 	if spec == nil {
 		return `RUN needs "run"`
@@ -131,9 +115,6 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, p
 	}, allowPublish)
 }
 
-// checkDispatch refuses a workflow_dispatch of src that the file does not take
-// or, without allowPublish, one that would publish. local reads a workflow in
-// the same directory that src may call ("": there is none).
 func checkDispatch(spec RunSpec, src []byte, local func(name string) string, allowPublish bool) string {
 	if !dispatchRE.Match(src) {
 		return fmt.Sprintf("%s has no workflow_dispatch trigger", spec.Workflow)
@@ -145,7 +126,7 @@ func checkDispatch(spec RunSpec, src []byte, local func(name string) string, all
 		}
 	}
 	if allowPublish {
-		return "" // the maintainer allows runs that publish
+		return ""
 	}
 	gated := false
 	for k := range declared {
@@ -165,8 +146,6 @@ func checkDispatch(spec RunSpec, src []byte, local func(name string) string, all
 		}
 	}
 	if !gated {
-		// no publish input: refuse a workflow (or a local one it calls)
-		// whose steps publish anyway
 		all := string(src)
 		for _, m := range localUsesRE.FindAllStringSubmatch(all, -1) {
 			all += "\n" + local(m[1])
@@ -178,16 +157,8 @@ func checkDispatch(spec RunSpec, src []byte, local func(name string) string, all
 	return ""
 }
 
-// noRunToWait is the refusal of a wait on a PR's head with no run in progress
-// there. Like directRefused, it uses no ruling (evidenceRejected).
 const noRunToWait = "there is nothing to wait for on the PR's head: "
 
-// runToWait is the run a plain wait (no dispatch, no rerun) waits for: the one
-// in progress on its ref, or 0 for the next one. Its id is kept from here on,
-// since a run that ends before followRun first looks is no longer told from
-// one that ended before the ruling. On a PR's head only a push starts the next
-// run, and nothing pushes while the item waits, so why refuses a wait there
-// with no run in progress (hive-lite#256).
 func (f *Forge) runToWait(ctx context.Context, repo string, spec RunSpec, base string, pac pacConf) (id int64, why string, err error) {
 	if spec.Dispatch || spec.Rerun || isPaC(spec.Workflow, pac.Prefix) {
 		return 0, "", nil
@@ -217,13 +188,10 @@ func runRefRefusal(ref, base string, pr *PRState) string {
 	return ""
 }
 
-// isPaC: the target is a Pipelines-as-Code pipeline, re-run by a "/retest" comment.
 func isPaC(w, prefix string) bool {
 	return strings.HasPrefix(w, ".tekton/") || strings.HasPrefix(w, prefix)
 }
 
-// pacCheck is the check name a PaC target stands for ("" when the pipeline's
-// name cannot be read: /retest then re-runs them all).
 func pacCheck(w, dir, prefix string) string {
 	if n, ok := strings.CutPrefix(w, prefix); ok {
 		return n
@@ -257,8 +225,6 @@ func checkPaC(spec *RunSpec, dir string, pr *PRState, prefix string) string {
 	return ""
 }
 
-// pacConf says which checks are Pipelines-as-Code's: the app that posts them
-// (0: none, match by name prefix only) and the prefix of their names.
 type pacConf struct {
 	AppID  int64
 	Prefix string
@@ -290,7 +256,6 @@ func falsy(v string) bool {
 	return false
 }
 
-// dispatchInputs lists the input names under on.workflow_dispatch.inputs.
 func dispatchInputs(src []byte) map[string]bool {
 	out := map[string]bool{}
 	wd, in, key := -1, -1, -1
@@ -329,9 +294,6 @@ func dispatchInputs(src []byte) map[string]bool {
 	return out
 }
 
-// ---- forge ----
-
-// Dispatch starts a workflow_dispatch run.
 func (f *Forge) Dispatch(ctx context.Context, runID, repo string, s RunSpec) error {
 	in := map[string]any{"ref": s.Ref}
 	if len(s.Inputs) > 0 {
@@ -340,9 +302,6 @@ func (f *Forge) Dispatch(ctx context.Context, runID, repo string, s RunSpec) err
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/actions/workflows/%s/dispatches", repo, url.PathEscape(s.Workflow)), repo, in, nil)
 }
 
-// FindRun returns the first run of the workflow on ref created at or after
-// since (a dispatched one when dispatched), or nil. A 404 is nil too: GitHub
-// has never run this workflow.
 func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*WorkflowRun, error) {
 	q := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=30&branch=%s", repo, url.PathEscape(p.Workflow), url.QueryEscape(p.Ref))
 	if p.Dispatch {
@@ -359,8 +318,6 @@ func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*Workflow
 		return nil, err
 	}
 	if !p.Dispatch {
-		// a wait takes the run still going (the decider saw it running),
-		// else the first one created after the ruling
 		for i := range r.Runs {
 			if r.Runs[i].Status != "completed" {
 				return &r.Runs[i], nil
@@ -368,7 +325,7 @@ func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*Workflow
 		}
 	}
 	var first *WorkflowRun
-	for i := range r.Runs { // newest first
+	for i := range r.Runs {
 		t, err := time.Parse(time.RFC3339, r.Runs[i].CreatedAt)
 		if err == nil && t.Unix() >= p.Since-60 {
 			first = &r.Runs[i]
@@ -377,16 +334,6 @@ func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*Workflow
 	return first, nil
 }
 
-// ReusableRun is a dispatched run that can stand in for one more dispatch of s,
-// and the commit s.Ref points at now. On 2026-12-22 the deciders of separate
-// items started tuna-desktop's full battery (600 machine-minutes) on main 13
-// times in 8 hours, up to four at once, and each failed in the same jobs.
-//
-// Only a dispatched run counts: a push run may leave jobs out (tuna-desktop
-// runs its full battery once in 3 hours of pushes). A dispatch with inputs is
-// never replaced, since GitHub does not say which inputs a run had, and a
-// cancelled run measured nothing. On the default branch the run may be of an
-// older commit, for plumbReuse; on a PR's head it must be of the same one.
 func (f *Forge) ReusableRun(ctx context.Context, repo string, s RunSpec) (run *WorkflowRun, head string, err error) {
 	if len(s.Inputs) > 0 {
 		return nil, "", nil
@@ -408,7 +355,7 @@ func (f *Forge) ReusableRun(ctx context.Context, repo string, s RunSpec) (run *W
 	if err := f.gh.Do(ctx, "GET", q, nil, &r); err != nil {
 		return nil, "", err
 	}
-	for i := range r.Runs { // newest first
+	for i := range r.Runs {
 		w := &r.Runs[i]
 		t, err := time.Parse(time.RFC3339, w.CreatedAt)
 		if err != nil || time.Since(t) > plumbReuse || w.Event != "workflow_dispatch" || (s.Ref != base && w.HeadSHA != c.SHA) {
@@ -421,7 +368,6 @@ func (f *Forge) ReusableRun(ctx context.Context, repo string, s RunSpec) (run *W
 	return nil, c.SHA, nil
 }
 
-// reusedNote tells the decider that the result is of a run it did not start.
 func reusedNote(run *WorkflowRun, ref, head string) string {
 	at := "the commit " + ref + " was at when you ruled"
 	if run.HeadSHA != head {
@@ -430,7 +376,6 @@ func reusedNote(run *WorkflowRun, ref, head string) string {
 	return fmt.Sprintf("No new run was started: this one, dispatched at %s for another ruling, is of %s. If it cannot answer your question (it lacks a change that merged later, or you need a second measurement), give the same RUN again and a new one starts.", run.CreatedAt, at)
 }
 
-// LatestRun is the newest run of the workflow on ref, or nil.
 func (f *Forge) LatestRun(ctx context.Context, repo, workflow, ref string) (*WorkflowRun, error) {
 	var r struct {
 		Runs []WorkflowRun `json:"workflow_runs"`
@@ -439,7 +384,7 @@ func (f *Forge) LatestRun(ctx context.Context, repo, workflow, ref string) (*Wor
 	if err := f.gh.Do(ctx, "GET", q, nil, &r); err != nil {
 		return nil, err
 	}
-	for i := range r.Runs { // newest first; a dispatched run never gates a PR
+	for i := range r.Runs {
 		if r.Runs[i].Event != "workflow_dispatch" {
 			return &r.Runs[i], nil
 		}
@@ -447,12 +392,10 @@ func (f *Forge) LatestRun(ctx context.Context, repo, workflow, ref string) (*Wor
 	return nil, nil
 }
 
-// Rerun re-runs a run's failed (and cancelled) jobs.
 func (f *Forge) Rerun(ctx context.Context, runID, repo string, id int64) error {
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/actions/runs/%d/rerun-failed-jobs", repo, id), repo, map[string]any{}, nil)
 }
 
-// CancelRun cancels a run that has not finished.
 func (f *Forge) CancelRun(ctx context.Context, repo string, id int64) error {
 	return f.write(ctx, "", "POST", fmt.Sprintf("/repos/%s/actions/runs/%d/cancel", repo, id), repo, map[string]any{}, nil)
 }
@@ -463,9 +406,6 @@ func (f *Forge) Run(ctx context.Context, repo string, id int64) (*WorkflowRun, e
 	return &r, err
 }
 
-// RunReport is what the decider needs from a finished run: the conclusion,
-// each job's result, the tail of up to three failed jobs' logs, and the
-// artifacts' names.
 func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "run %d (%s) finished: %s.", run.ID, run.HTMLURL, firstNonEmpty(run.Conclusion, run.Status))
@@ -485,8 +425,6 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 			}
 			fmt.Fprintf(&s, "\n- %s: %s", j.Name, j.Conclusion)
 		}
-		// log tails of up to three jobs, failed ones first: a successful
-		// run's numbers are often only in its log (tuna-desktop#1542)
 		var order []int
 		for i, j := range jobs.Jobs {
 			if j.Conclusion == "failure" || j.Conclusion == "timed_out" {
@@ -520,8 +458,6 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 		for _, a := range arts.Artifacts {
 			s.WriteString(" " + a.Name)
 		}
-		// the text in small artifacts (a report, a table): what a run
-		// measured is often there and nowhere else
 		left := 6000
 		for _, a := range arts.Artifacts {
 			if a.Size == 0 || a.Size > 256<<10 || left <= 0 {
@@ -544,12 +480,8 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 	return s.String()
 }
 
-// ---- governor ----
-
-// errRerunRefused: GitHub answered that the run cannot be re-run.
 var errRerunRefused = errors.New("GitHub refused the re-run")
 
-// startRun carries out a RUN ruling.
 func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix(), RunID: d.waitRun}
 	if isPaC(p.Workflow, g.cfg.PaC().Prefix) {
@@ -566,15 +498,13 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 		if err := g.forge.Rerun(ctx, d.RunID, b.Repo, run.ID); err != nil {
 			var he *HTTPError
 			if errors.As(err, &he) && he.Status == 403 && strings.Contains(he.Body, "cannot be retried") {
-				// GitHub will not re-run this run (too old, archived): a fact
-				// for the next ruling, not a failed ruling.
 				return fmt.Errorf("%w: re-run of %s was refused by GitHub: %s", errRerunRefused, p.Workflow, he.Body)
 			}
 			return fmt.Errorf("rerun %s: %w", p.Workflow, err)
 		}
 		p.RunID, p.Attempt = run.ID, run.RunAttempt+1
 	}
-	if p.Dispatch && runSpecKey(p.RunSpec) != b.RunsLastSpec { // the same RUN twice in a row asks for a new run
+	if p.Dispatch && runSpecKey(p.RunSpec) != b.RunsLastSpec {
 		run, head, err := g.forge.ReusableRun(ctx, b.Repo, p.RunSpec)
 		if err != nil {
 			log.Printf("%s: RUN %s: no look for a run to reuse: %v", b.ID, p.Workflow, err)
@@ -595,7 +525,6 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	return nil
 }
 
-// startPaC re-runs a Pipelines-as-Code check with a /retest comment on the PR.
 func (g *Governor) startPaC(ctx context.Context, b *Bead, d *Decision, p plumbing) error {
 	pr, err := g.forge.GetPR(ctx, b.Repo, b.PR)
 	if err != nil {
@@ -625,8 +554,6 @@ func (g *Governor) startPaC(ctx context.Context, b *Bead, d *Decision, p plumbin
 	return nil
 }
 
-// followPaC is the result of the re-run once its checks finish ("" while it
-// is still going).
 func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) (string, bool) {
 	runs, err := g.forge.CheckRuns(ctx, b.Repo, p.SHA)
 	if err != nil {
@@ -669,8 +596,6 @@ func (g *Governor) followPaC(ctx context.Context, b *Bead, p plumbing) (string, 
 	return "the re-run of " + p.Workflow + " finished:" + s.String(), failed
 }
 
-// followRun watches a bead's RUN; once the run is over (or never came), the
-// result goes back to the decider.
 func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRState) (candidate, bool) {
 	if time.Now().Unix() < b.BackoffUntil {
 		return candidate{}, false
@@ -748,9 +673,6 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 	return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 }
 
-// onPRHead: a RUN's ref is the default branch or the PR's head (checkRun), so
-// it is the head when it is not the default branch. When that lookup fails the
-// PR's own refs tell; with no PR either, followRun's next poll asks again.
 func (g *Governor) onPRHead(ctx context.Context, repo, ref string, pr *PRState) bool {
 	if base, err := g.forge.DefaultBranch(ctx, repo); err == nil && base != "" {
 		return ref != base
@@ -758,7 +680,6 @@ func (g *Governor) onPRHead(ctx context.Context, repo, ref string, pr *PRState) 
 	return pr != nil && ref == pr.Head.Ref && ref != pr.Base.Ref
 }
 
-// zipTexts is the text files in a zip, by name (binary files skipped).
 func zipTexts(b []byte) map[string]string {
 	out := map[string]string{}
 	zr, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
@@ -789,12 +710,6 @@ func firstLine(s string) string {
 
 var runURLRE = regexp.MustCompile(`/actions/runs/(\d+)`)
 
-// CancelledOnly returns the runs behind failed checks when every one of them
-// failed only through cancelled jobs: the run has a cancelled job, and either
-// no job concluded failure/timed_out or a single aggregate job concluded
-// failure because its matrix leg ("<name> (...)") was cancelled. Any other
-// failure, or a check with no run, returns nil: that is a real failure and
-// goes to a fix round.
 func (f *Forge) CancelledOnly(ctx context.Context, repo string, failed []CheckRun) []int64 {
 	var ids []int64
 	seen := map[int64]bool{}
@@ -837,7 +752,6 @@ func (f *Forge) runJobs(ctx context.Context, repo string, id int64) ([]runJob, b
 			return all, true
 		}
 	}
-	// cannot see all jobs: never assume cancelled-only
 	return nil, false
 }
 
@@ -858,10 +772,6 @@ func runCancelledOnly(jobs []runJob) bool {
 	if len(red) == 0 {
 		return true
 	}
-	// An aggregate job failing only for a cancelled leg has a single failure
-	// job whose name prefixes the cancelled matrix leg ("<name> (<leg>)").
-	// A non-aggregate fail-fast workflow (e.g. "test (gnome)" failed and
-	// "test (niri)" was cancelled) or a timed_out job never matches.
 	if len(red) > 1 || red[0].Conclusion != "failure" || red[0].Name == "" {
 		return false
 	}

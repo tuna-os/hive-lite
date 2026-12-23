@@ -15,15 +15,12 @@ import (
 	"time"
 )
 
-// triageRig is a rig with triage on, whose agent finds everything actionable.
 func triageRig(t *testing.T) *rig {
 	r := newRig(t, "auto-merge", "FAKE_TOKEN=gh-hive-lite[bot]", `TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"d","rationale":"r"}`)
 	r.a.cfg.Intake.Triage = true
 	return r
 }
 
-// Triage must not hand a security finding to the agents: a person decides
-// whether it is worked in public, by labelling it.
 func TestTriageLeavesSecurityFindingsToAPerson(t *testing.T) {
 	r := triageRig(t)
 	self := User{"hive-lite[bot]"}
@@ -31,7 +28,6 @@ func TestTriageLeavesSecurityFindingsToAPerson(t *testing.T) {
 	r.fk.issues[5] = &Issue{Number: 5, Title: "security-scan: x", Body: body, User: self, UpdatedAt: "t1"}
 	r.fk.issues[6] = &Issue{Number: 6, Title: "security-review: y", Body: body, User: self, UpdatedAt: "t1", Labels: []Label{{"stage/040-covered-by-pr"}}}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "security-review: z", Body: body, User: self, UpdatedAt: "t1", Labels: []Label{{"stage/020-other"}}}
-	// filed by this host, and the marker was edited out since
 	r.fk.issues[8] = &Issue{Number: 8, Title: "security-scan: w", Body: "text", User: self, UpdatedAt: "t1"}
 	r.a.store.SetFollowUp("O/R", reviewFP(fileRunID, 2, kindIssue), 8, "o/r", 0)
 	for range 4 {
@@ -44,8 +40,6 @@ func TestTriageLeavesSecurityFindingsToAPerson(t *testing.T) {
 	}
 }
 
-// Anyone can write the marker into an issue. Only hive-lite's own issue, that
-// starts with a whole one, is a finding; the others are triaged as any issue.
 func TestTriageIgnoresASpoofedSecurityMarker(t *testing.T) {
 	marker, self := reviewMarker(fileRunID, 1, kindIssue), User{"hive-lite[bot]"}
 	for name, is := range map[string]Issue{
@@ -61,7 +55,6 @@ func TestTriageIgnoresASpoofedSecurityMarker(t *testing.T) {
 				r := triageRig(t)
 				is.Number, is.Title, is.UpdatedAt, is.Labels = 5, "add a parser", "t1", labels
 				r.fk.issues[5] = &is
-				// the row of an advisory holds the gate's number, not an issue filed
 				r.a.store.SetFollowUp("o/r", reviewFP(fileRunID, 1, kindAdvisory), 5, "o/r", 5)
 				r.a.store.SetFollowUp("o/r", reviewFP(fileRunID, 1, kindIntent), 5, "o/r", 5)
 				r.a.store.SetFollowUp("o/other", reviewFP(fileRunID, 1, kindIssue), 5, "o/other", 0)
@@ -76,7 +69,6 @@ func TestTriageIgnoresASpoofedSecurityMarker(t *testing.T) {
 	}
 }
 
-// While hive-lite cannot tell its own login, an issue with a marker waits.
 func TestTriageWaitsWhenItCannotTellItsLogin(t *testing.T) {
 	r := triageRig(t)
 	t.Setenv("FAKE_TOKEN", "t0k")
@@ -87,7 +79,6 @@ func TestTriageWaitsWhenItCannotTellItsLogin(t *testing.T) {
 	}
 }
 
-// The plumber's digest goes to an agent that files public issues.
 func TestPlumberDigestSkipsSecurityScans(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	path := filepath.Join(t.TempDir(), "log")
@@ -97,12 +88,11 @@ func TestPlumberDigestSkipsSecurityScans(t *testing.T) {
 	r.a.cfg.Plumber.Logs = []string{path}
 	d := (&Plumber{cfg: r.a.cfg, store: r.a.store}).Digest(time.Now().Add(-time.Hour))
 	if strings.Contains(d, "not filed") || strings.Contains(d, "every repo") || !strings.Contains(d, "scan failed: other") ||
-		!strings.Contains(d, "the title says") { // a title cannot hide a clog
+		!strings.Contains(d, "the title says") {
 		t.Errorf("digest:\n%s", d)
 	}
 }
 
-// scanFinding is an agent's finding whose every text is recognisable by name.
 func scanFinding(name, vector string) map[string]string {
 	return map[string]string{"title": name + "-title", "cvss_vector": vector, "cwe": "CWE-78", "location": name + "/src.rs:1", "symbol": name + "_fn",
 		"description": name + "-description", "evidence": name + "-evidence", "verify": name + "-verify"}
@@ -114,8 +104,6 @@ type scanRig struct {
 	log     *bytes.Buffer
 }
 
-// newScanRig is a rig that scans o/r for security, private from high, with an
-// agent that answers with fs. The log is captured.
 func newScanRig(t *testing.T, fs ...map[string]string) *scanRig {
 	t.Helper()
 	r, _ := fileRig(t)
@@ -143,8 +131,6 @@ func (s *scanRig) answer(fs ...map[string]string) {
 	s.a.cfg.Agents["sec"].Env["ANSWER"] = string(b)
 }
 
-// scan makes o/r due, and earlier failures too, runs a tick and returns the
-// prompt of the agent; "": none ran.
 func (s *scanRig) scan(t *testing.T) string {
 	t.Helper()
 	os.Remove(s.prompts)
@@ -158,8 +144,6 @@ func (s *scanRig) scan(t *testing.T) string {
 	return string(b)
 }
 
-// noTrace fails if the blocking finding name is anywhere but in an advisory
-// and the saved report: issues, comments, audit, log, ledger, plumber digest.
 func (s *scanRig) noTrace(t *testing.T, name string) {
 	t.Helper()
 	runs, _ := s.a.store.Runs(50)
@@ -222,8 +206,6 @@ func TestSecurityScanFilesByTheBar(t *testing.T) {
 	}
 }
 
-// Whatever GitHub answers, a blocking finding stays private, is tried again,
-// and ends as one advisory; a bar raised meanwhile does not publish it.
 func TestSecurityScanFailsClosed(t *testing.T) {
 	for name, c := range map[string]struct {
 		list, post   int
@@ -241,7 +223,7 @@ func TestSecurityScanFailsClosed(t *testing.T) {
 			}
 			s.noTrace(t, "hole")
 			s.fk.writes = nil
-			s.a.secscan.Tick(context.Background()) // too soon to try again
+			s.a.secscan.Tick(context.Background())
 			if len(s.fk.writes) != 0 {
 				t.Errorf("tried again at once: %v", s.fk.writes)
 			}
@@ -257,8 +239,6 @@ func TestSecurityScanFailsClosed(t *testing.T) {
 	}
 }
 
-// Without a gate issue too, the store alone keeps a finding from getting a
-// second advisory when the list does not show the first.
 func TestSecurityScanMakesNoSecondAdvisory(t *testing.T) {
 	r, rep := fileRig(t, fileFinding("hole", vecHigh))
 	file := func() ([]FiledFinding, error) {
@@ -274,8 +254,6 @@ func TestSecurityScanMakesNoSecondAdvisory(t *testing.T) {
 	r.noLeak(t, "hole")
 }
 
-// A finding below the bar that names a blocking one's file or title would
-// give it away.
 func TestSecurityScanKeepsATellingFindingPrivate(t *testing.T) {
 	byFile, byTitle, bare := scanFinding("one", vecMedium), scanFinding("two", vecMedium), scanFinding("three", vecMedium)
 	escaped := scanFinding("four", vecMedium)
@@ -295,7 +273,6 @@ func TestSecurityScanDeduplicatesAcrossScans(t *testing.T) {
 	s := newScanRig(t, scanFinding("med", vecMedium), scanFinding("hole", vecHigh))
 	s.scan(t)
 	s.counts(t, 1, 1)
-	// the same causes, reworded and moved, and rated the other way round
 	med, hole := scanFinding("med", vecMedium), scanFinding("hole", vecMedium)
 	med["title"], med["location"], med["symbol"] = "Reworded", "./med/src.rs:40-44", " MED_fn"
 	s.pushToMain(t, "a.txt", "x")
@@ -304,7 +281,6 @@ func TestSecurityScanDeduplicatesAcrossScans(t *testing.T) {
 		t.Fatal("no scan")
 	}
 	s.counts(t, 1, 1)
-	// one known as an issue turns out to be blocking: that is new
 	s.pushToMain(t, "a.txt", "y")
 	s.answer(scanFinding("med", vecCritical))
 	s.scan(t)
@@ -327,19 +303,16 @@ func TestSecurityScanScope(t *testing.T) {
 	if p := s.scan(t); !strings.Contains(p, "The diff below is cut") {
 		t.Error("a cut diff is not named")
 	}
-	// the periodic full scan, also of an unchanged repo
 	s.a.store.db.Exec(`UPDATE security_scans SET full_at = 0`)
 	if p := s.scan(t); !strings.Contains(p, "the whole repository") {
 		t.Errorf("no full scan:\n%.300s", p)
 	}
-	// a force push took the last scanned commit off the branch
 	s.a.store.db.Exec(`UPDATE security_scans SET sha = ?`, strings.Repeat("1", 40))
 	if p := s.scan(t); !strings.Contains(p, "the whole repository") {
 		t.Errorf("no full scan after a force push:\n%.300s", p)
 	}
 }
 
-// bigChange is a bare repo with two commits, the second of which adds files.
 func bigChange(t *testing.T, files map[string]string) (wt *Worktree, since string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -355,7 +328,7 @@ func bigChange(t *testing.T, files map[string]string) (wt *Worktree, since strin
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("fast-import: %v: %s", err, out)
 	}
-	if text := files[".gitattributes"]; text != "" { // git reads the checkout's
+	if text := files[".gitattributes"]; text != "" {
 		sh(t, dir, "git", "config", "core.bare", "false")
 		sh(t, dir, "git", "config", "core.worktree", dir)
 		os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte(text), 0o600)
@@ -363,8 +336,6 @@ func bigChange(t *testing.T, files map[string]string) (wt *Worktree, since strin
 	return &Worktree{g: &Git{cfg: &Config{}}, Dir: dir}, strings.TrimSpace(sh(t, dir, "git", "rev-parse", "main~1"))
 }
 
-// However much changed, the daemon must hold only what it shows the agent:
-// the limits apply while git writes, not once all of it is in memory.
 func TestSecurityScanChangeIsReadWithinItsLimits(t *testing.T) {
 	line := "a line of the change\n"
 	many, names := map[string]string{}, map[string]string{}
@@ -374,14 +345,14 @@ func TestSecurityScanChangeIsReadWithinItsLimits(t *testing.T) {
 	for i := range 20000 {
 		names[fmt.Sprintf("%s%05d", strings.Repeat("n", 200), i)] = ""
 	}
-	long := map[string]string{} // fewer files than the limit, with very long paths
+	long := map[string]string{}
 	for i := range securityDiffFiles - 1 {
 		long[fmt.Sprintf("%s%03d", strings.Repeat(strings.Repeat("d", 200)+"/", 2), i)] = ""
 	}
 	for name, c := range map[string]struct {
 		files map[string]string
-		ok    bool   // the changes are scanned, not the whole tree
-		want  string // in the prompt then
+		ok    bool
+		want  string
 	}{
 		"one big file":            {map[string]string{"big.txt": strings.Repeat(line, 300000)}, true, "The diff below is cut"},
 		"many files":              {many, true, "The diff below is cut"},
@@ -420,7 +391,6 @@ func TestGitRunHead(t *testing.T) {
 			t.Errorf("limit %d: %q %v %v", limit, out, cut, err)
 		}
 	}
-	// a failure is no empty change, and says what git said
 	if _, _, err := wt.g.runHead(context.Background(), wt.Dir, 9, "show", "HEAD:gone"); err == nil || !strings.Contains(err.Error(), "gone") {
 		t.Errorf("a failed command: %v", err)
 	}
@@ -435,7 +405,7 @@ func TestSecurityScanCap(t *testing.T) {
 	s := newScanRig(t, scanFinding("a", vecMedium), scanFinding("b", vecMedium), scanFinding("hole", vecHigh))
 	s.a.cfg.Intake.SecurityMaxFindings = 2
 	s.scan(t)
-	s.counts(t, 1, 1) // the blocking one first
+	s.counts(t, 1, 1)
 	if s.scan(t) == "" {
 		t.Fatal("the commit counts as scanned, though findings were left out")
 	}
@@ -469,7 +439,6 @@ func TestSecurityScanWhenNotToRun(t *testing.T) {
 			t.Errorf("%s: counts as an attempt: %+v %v", name, st, err)
 		}
 	}
-	// a full backlog does not hold it, and one scan is enough per interval
 	s := newScanRig(t)
 	for i := range 20 {
 		s.fk.issues[i+1] = &Issue{Number: i + 1, Title: "w", Labels: []Label{{"stage/010-actionable"}}}
@@ -485,8 +454,6 @@ func TestSecurityScanWhenNotToRun(t *testing.T) {
 	}
 }
 
-// A failed scan files nothing, says nothing of what the agent wrote, and does
-// not mark the commit as scanned.
 func TestSecurityScanBadAnswer(t *testing.T) {
 	bad := scanFinding("hole", "hole-vector")
 	for name, set := range map[string]func(s *scanRig){
@@ -495,7 +462,7 @@ func TestSecurityScanBadAnswer(t *testing.T) {
 			long := scanFinding("hole", vecHigh)
 			long["evidence"] = strings.Repeat("x ", securityAnswerBytes/2)
 			b, _ := json.Marshal(map[string]any{"summary": "summary-of-the-scan", "findings": []any{long}})
-			f := filepath.Join(t.TempDir(), "answer") // too long for the environment
+			f := filepath.Join(t.TempDir(), "answer")
 			os.WriteFile(f, b, 0o600)
 			s.a.cfg.Agents["sec"].Cmd = []string{"sh", "-c", `cat >> "$PROMPT_LOG"; cat "$0"`, f}
 		},

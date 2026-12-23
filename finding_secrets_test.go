@@ -7,8 +7,6 @@ import (
 	"testing"
 )
 
-// Every secret here is made up, and put together at run time so that no
-// scanner takes this file for a leak.
 var (
 	fakeGitHubToken = "gh" + "p_" + strings.Repeat("a1B2", 9)
 	fakeAWSKey      = "AK" + "IA" + "IOSFODNN7EXAMPLE"
@@ -17,8 +15,6 @@ var (
 	fakePEM         = "-----BEGIN RSA " + "PRIVATE KEY-----\n" + fakePEMBody
 )
 
-// secretTexts: how an agent may quote a secret, and the part that must not
-// get out.
 func secretTexts() map[string][2]string {
 	return map[string][2]string{
 		"github token":     {"the job prints " + fakeGitHubToken + " to its log", fakeGitHubToken},
@@ -35,8 +31,6 @@ func secretTexts() map[string][2]string {
 	}
 }
 
-// noSecret fails if secret is on any surface but the saved report: advisories
-// too, as a person may publish one later.
 func (r *rig) noSecret(t *testing.T, secret string, msgs ...any) {
 	t.Helper()
 	issues, _ := json.Marshal(r.filedIssues())
@@ -50,8 +44,6 @@ func (r *rig) noSecret(t *testing.T, secret string, msgs ...any) {
 	}
 }
 
-// A finding below the bar whose text holds a secret is not published, whatever
-// field the agent put it in, and the secret is masked in the advisory.
 func TestSecurityScanNeverPublishesASecret(t *testing.T) {
 	check := func(t *testing.T, field, text, secret string) {
 		t.Helper()
@@ -74,7 +66,6 @@ func TestSecurityScanNeverPublishesASecret(t *testing.T) {
 	}
 }
 
-// A secret that no pattern knows: the weakness says that there is one.
 func TestSecurityScanKeepsSecretWeaknessesPrivate(t *testing.T) {
 	for _, cwe := range []string{"CWE-798", "CWE-522", "CWE-532", "CWE-200", "CWE-0522"} {
 		t.Run(cwe, func(t *testing.T) {
@@ -106,12 +97,8 @@ func TestSecurityScanSecretCWE(t *testing.T) {
 	}
 }
 
-// tooDeep is the character reference ref, escaped over more often than
-// maxEscapes.
 func tooDeep(ref string) string { return "&" + strings.Repeat("#38;", 40) + ref }
 
-// hiddenSecrets: ways to escape or split a secret in a finding's texts, and
-// what must not get out, whatever escapes are resolved.
 func hiddenSecrets() map[string]struct {
 	texts map[string]string
 	parts []string
@@ -169,8 +156,6 @@ func hiddenSecrets() map[string]struct {
 	}
 }
 
-// Escaped, or split over lines or fields, a secret is seen, and no part of it
-// is in the advisory: masking looks at the text as detection does.
 func TestSecurityScanMasksAHiddenSecret(t *testing.T) {
 	for name, c := range hiddenSecrets() {
 		t.Run(name, func(t *testing.T) {
@@ -191,7 +176,6 @@ func TestSecurityScanMasksAHiddenSecret(t *testing.T) {
 	}
 }
 
-// The same in review-file, over fields that only it has.
 func TestReviewFileMasksAHiddenSecret(t *testing.T) {
 	head, tail := fakeGitHubToken[:22], fakeGitHubToken[22:]
 	f := fileFinding("med", vecMedium)
@@ -206,8 +190,6 @@ func TestReviewFileMasksAHiddenSecret(t *testing.T) {
 	}
 }
 
-// What cannot be decoded may hold any part of a secret, so none of the
-// finding's texts is sent, wherever in it that is.
 func TestMaskingFailsClosedOnEndlessEscapes(t *testing.T) {
 	n := len(new(SecurityFinding).texts())
 	for i := range n {
@@ -233,8 +215,6 @@ func TestMaskingFailsClosedOnEndlessEscapes(t *testing.T) {
 	}
 }
 
-// Nor can code tell if another finding names a blocking one whose title or
-// file has no end of escapes: it is kept private too.
 func TestSecurityScanKeepsPrivateWhatMayNameABlockingFinding(t *testing.T) {
 	for _, field := range []string{"title", "location"} {
 		t.Run(field, func(t *testing.T) {
@@ -248,7 +228,6 @@ func TestSecurityScanKeepsPrivateWhatMayNameABlockingFinding(t *testing.T) {
 	}
 }
 
-// A token that is whole does not take the words after it with it.
 func TestMaskingKeepsTheText(t *testing.T) {
 	fd := SecurityFinding{Title: "a \\d+ title", Evidence: "it prints " + fakeGitHubToken + " to the log", Verify: `run "make\tlog" &amp; look`}
 	got, found := fd.withoutSecrets()
@@ -257,7 +236,6 @@ func TestMaskingKeepsTheText(t *testing.T) {
 	}
 }
 
-// review-file publishes the same kind of text.
 func TestReviewFileNeverPublishesASecret(t *testing.T) {
 	for name, set := range map[string]func(*SecurityFinding, string){
 		"title":       func(f *SecurityFinding, s string) { f.Title = s },
@@ -275,7 +253,6 @@ func TestReviewFileNeverPublishesASecret(t *testing.T) {
 				t.Fatalf("%+v %v", got, err)
 			}
 			r.noSecret(t, fakeGitHubToken, got)
-			// without the advisory nothing is published
 			r, rep = fileRig(t, f)
 			r.fk.advisoryPostCode = 403
 			if got, err = fileReview(r, rep, "high"); err == nil || len(r.filedIssues()) != 0 {
@@ -286,7 +263,6 @@ func TestReviewFileNeverPublishesASecret(t *testing.T) {
 	}
 }
 
-// What findings often quote and is no secret stays public, and unchanged.
 func TestMaskSecretsLeavesCodeAlone(t *testing.T) {
 	for _, s := range []string{
 		"permissions:\n  id-token: write\n  contents: read", "persist-credentials: false", "secrets: inherit",
