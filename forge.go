@@ -141,6 +141,16 @@ type PRState struct {
 	MergeableState string `json:"mergeable_state"`
 }
 
+// mergesCleanly: GitHub computed that the PR does not conflict with its base.
+// "unknown" is not computed yet, and "draft" can hide a conflict.
+func (p *PRState) mergesCleanly() bool {
+	switch p.MergeableState {
+	case "clean", "unstable", "has_hooks", "behind", "blocked":
+		return true
+	}
+	return false
+}
+
 func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in, out any) error {
 	if f.cfg.mode() == "advisory" && !strings.HasSuffix(path, "/comments") && !(method == "PATCH" && strings.Contains(path, "/issues/comments/")) {
 		f.store.Audit(runID, method, path, repo, "DENY", "advisory mode: comments only")
