@@ -94,7 +94,7 @@ var netDownRE = regexp.MustCompile(`unable to access .*(Connection timed out|Cou
 
 var pushQueuedRE = regexp.MustCompile(`(?i)added to a merge queue|queued for merging cannot be updated`)
 
-var pushStaleRE = regexp.MustCompile(`(?i)! \[rejected\].*\((non-fast-forward|fetch first)\)`)
+var pushMovedRE = regexp.MustCompile(`(?m)^\s*! \[rejected\].*\((non-fast-forward|fetch first)\)`)
 
 var errHeadMoved = errors.New("the branch moved during the run")
 
@@ -105,7 +105,7 @@ func pushErr(err error, out string) error {
 	if err != nil && pushQueuedRE.MatchString(out) {
 		return fmt.Errorf("%w: %w", errQueued, err)
 	}
-	if err != nil && pushStaleRE.MatchString(out) {
+	if err != nil && pushMovedRE.MatchString(out) {
 		return fmt.Errorf("%w: %w", errHeadMoved, err)
 	}
 	return err
