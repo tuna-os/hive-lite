@@ -99,6 +99,7 @@ type Worktree struct {
 	// commit instead of squashing onto Base.
 	mergeParent string
 	Conflicts   []string // files left conflicted by MergeIn
+	conflictSum string   // their content as MergeIn left it
 }
 
 // Checkout makes a fresh worktree of ref (a branch in the mirror).
@@ -214,7 +215,19 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	if mergeErr != nil && len(w.Conflicts) == 0 && resolved == 0 {
 		return nil, fmt.Errorf("merge %s: %w", branch, mergeErr)
 	}
+	w.conflictSum = w.sumConflicts()
 	return w.Conflicts, nil
+}
+
+// sumConflicts hashes the content of the conflicted files.
+func (w *Worktree) sumConflicts() string {
+	h := sha256.New()
+	for _, f := range w.Conflicts {
+		b, err := os.ReadFile(filepath.Join(w.Dir, f))
+		fmt.Fprintf(h, "%q %v %d\n", f, err == nil, len(b))
+		h.Write(b)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 // mergeWords retries each conflicted Markdown file word by word and stages the
@@ -343,7 +356,11 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 			}
 		}
 		if left := w.conflictMarkers(ctx, w.Conflicts); len(left) > 0 {
-			return files, fmt.Errorf("conflict markers left in: %s", strings.Join(left, ", "))
+			err := fmt.Errorf("conflict markers left in: %s", strings.Join(left, ", "))
+			if w.sumConflicts() == w.conflictSum {
+				err = fmt.Errorf("%w: %w", err, errNoChange) // no conflict was touched
+			}
+			return files, err
 		}
 	}
 	for _, f := range check {
