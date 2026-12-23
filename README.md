@@ -420,7 +420,8 @@ no_training = true   # your word: a paid account with training on inputs off
   to the host's journal.
 - **Engine `podman` only:** hive-lite refuses to start with `[advisories] agents` on engine `kube`,
   where the cluster keeps the pod's log and decides on its network, or `local`, which has no sandbox.
-  The host needs `nsenter` (util-linux), and the runner image needs `bash`.
+  The host needs `nsenter` (util-linux), and the runner image needs `bash`. CI runs a staged triage
+  under real rootless podman with a stub agent, and it does not exercise a real vendor account.
 - **Needs:** the App permission `repository_advisories: write`, and an `autonomy_mode` other than
   `advisory`. `budget_usd_daily` and `hive-lite pause all` hold it too.
 

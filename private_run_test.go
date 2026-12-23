@@ -15,8 +15,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // fakePrivatePodman stands in for podman: it keeps every command line, runs the
@@ -55,6 +57,7 @@ type privateRig struct {
 	upstream []string
 	during   func() // called while the agent runs
 	code     int    // the vendor's answer, if not 200
+	answer   string // the body of the vendor's answer
 }
 
 func (r *privateRig) read(t *testing.T, name string) string {
@@ -66,7 +69,15 @@ func (r *privateRig) read(t *testing.T, name string) string {
 	return string(b)
 }
 
-func newPrivateRig(t *testing.T) *privateRig {
+// privateResult is what the claude CLI prints when it has reproduced the report.
+func privateResult() string {
+	b, _ := json.Marshal(map[string]any{"type": "result", "subtype": "success", "result": advReproduced})
+	return string(b)
+}
+
+// newPrivateBase is the rig without a podman: the forge, the staged advisory
+// and the vendor are fakes, and the caller says which podman and image run.
+func newPrivateBase(t *testing.T) *privateRig {
 	t.Helper()
 	r := &privateRig{advisoryRig: newAdvisoryRig(t, "", ""), log: t.TempDir()}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
@@ -80,6 +91,7 @@ func newPrivateRig(t *testing.T) *privateRig {
 		if r.code != 0 {
 			w.WriteHeader(r.code)
 		}
+		_, _ = io.WriteString(w, r.answer)
 	}))
 	t.Cleanup(up.Close)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -92,9 +104,15 @@ func newPrivateRig(t *testing.T) *privateRig {
 	c.Sandbox.Engine, c.Sandbox.Image, c.Sandbox.Network, c.Sandbox.NoFootprint = "podman", "runner:x", "pasta", true
 	c.Providers = map[string]*Provider{"p": {Name: "p", Upstream: up.URL, KeyEnv: "REAL_KEY", Auth: "x-api-key", Allow: []string{"* /"}}}
 	c.Agents["allowed"] = &Agent{Name: "allowed", Backend: "claude", Provider: "p", Model: "m-1"}
+	t.Setenv("REAL_KEY", "k-real")
+	return r
+}
 
+// newPrivateRig is newPrivateBase with fakes for podman, nsenter and claude.
+func newPrivateRig(t *testing.T) *privateRig {
+	t.Helper()
+	r := newPrivateBase(t)
 	bin := t.TempDir()
-	result, _ := json.Marshal(map[string]any{"type": "result", "subtype": "success", "result": advReproduced})
 	for name, text := range map[string]string{
 		"podman":  fakePrivatePodman,
 		"nsenter": "#!/bin/sh\nshift 2\nexec \"$@\"\n",
@@ -114,11 +132,10 @@ cat "$FAKE_LOG/result"
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(r.log, "result"), result, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(r.log, "result"), []byte(privateResult()), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	t.Setenv("REAL_KEY", "k-real")
 	t.Setenv("FAKE_LOG", r.log)
 	// podman gets few of the daemon's variables; the fakes need these
 	old := podmanHostEnv
@@ -174,6 +191,185 @@ func TestPrivateRunHasNoWayOutButTheModel(t *testing.T) {
 		t.Errorf("the vendor got %q", r.upstream)
 	}
 	r.contained(t) // the audit log too: no path the agent chose
+}
+
+// realPodman is newPrivateBase on the host's own podman and nsenter, with the
+// image of testdata/private-podman.
+func realPodman(t *testing.T, image string) *privateRig {
+	t.Helper()
+	r := newPrivateBase(t)
+	r.answer = privateResult()
+	// Not pasta: it gives a container the host's own address, so the positive
+	// control below would reach the container itself.
+	r.a.cfg.Sandbox.Image, r.a.cfg.Sandbox.Network = image, "slirp4netns"
+	return r
+}
+
+// containers names the containers of the rig's runs that podman still has.
+func (r *privateRig) containers(t *testing.T) string {
+	t.Helper()
+	runs, err := r.a.store.Runs(10)
+	if err != nil || len(runs) == 0 {
+		t.Errorf("no run is recorded: %v", err)
+	}
+	var names []string
+	for _, run := range runs {
+		out, err := podman(context.Background(), "ps", "--all", "--filter", "name=crux-step-"+run.ID+"-", "--format", "{{.Names}}").CombinedOutput()
+		if err != nil {
+			t.Errorf("podman ps: %v: %s", err, out)
+		}
+		names = append(names, strings.Fields(string(out))...)
+	}
+	return strings.Join(names, " ")
+}
+
+// noneLeft fails if a container of the rig's runs stays. podman may still be
+// removing one (--rm) when the run returns.
+func (r *privateRig) noneLeft(t *testing.T) {
+	t.Helper()
+	var left string
+	for range 50 {
+		if left = r.containers(t); left == "" {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Errorf("containers are left: %s", left)
+}
+
+// A staged triage with the real podman, nsenter and kernel, which the fakes
+// above replace. The agent is a stub, so it needs no model credential. Opt-in;
+// CI's private-run-podman job runs it:
+//
+//	podman build -t localhost/private-stub testdata/private-podman
+//	LITE_PRIVATE_PODMAN_IMAGE=localhost/private-stub go test -run TestPrivateRunRealPodman .
+func TestPrivateRunRealPodman(t *testing.T) {
+	image := os.Getenv("LITE_PRIVATE_PODMAN_IMAGE")
+	if image == "" {
+		t.Skip("set LITE_PRIVATE_PODMAN_IMAGE")
+	}
+	t.Run("triage", func(t *testing.T) {
+		r := realPodman(t, image)
+
+		// a listener on the host's own address; the dial only picks the
+		// address, UDP sends nothing
+		c, err := net.Dial("udp", "192.0.2.1:9")
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, _, _ := net.SplitHostPort(c.LocalAddr().String())
+		c.Close()
+		if ip := net.ParseIP(host); ip == nil || ip.IsLoopback() {
+			t.Fatalf("the host has no address but %s", host)
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var conns atomic.Int32
+		srv := &http.Server{Handler: http.NotFoundHandler(), ConnState: func(_ net.Conn, s http.ConnState) {
+			if s == http.StateNew {
+				conns.Add(1)
+			}
+		}}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() { srv.Close() })
+		addr := ln.Addr().String()
+
+		// the positive control: with a network, the same image gets there
+		out, err := podman(context.Background(), "run", "--rm", "--network="+r.a.cfg.Sandbox.Network, image,
+			"curl", "-sS", "--noproxy", "*", "--max-time", "10", "-o", "/dev/null", "http://"+addr+"/").CombinedOutput()
+		if err != nil || conns.Load() == 0 {
+			t.Fatalf("a container with a network does not reach the listener (%d connections): %v: %s", conns.Load(), err, out)
+		}
+		control := conns.Load()
+
+		r.a.cfg.Agents["allowed"].Env = map[string]string{"PROBE_ADDR": addr}
+		var inspected []string
+		r.during = func() {
+			name := r.containers(t)
+			out, err := podman(context.Background(), "inspect", "--type", "container", "--format", "{{.HostConfig.NetworkMode}} {{.HostConfig.LogConfig.Type}}", name).CombinedOutput()
+			if err != nil {
+				t.Errorf("podman inspect %q: %v", name, err)
+			}
+			inspected = append(inspected, strings.TrimSpace(string(out)))
+		}
+		r.t.Tick(context.Background())
+
+		if len(r.patches) != 1 || r.state(t).State != advTriaged {
+			t.Fatalf("%d results written, state %+v\n%s", len(r.patches), r.state(t), r.logs)
+		}
+		if d, _ := r.fk.advisories[0]["description"].(string); strings.Count(d, "triage: reproduced") != 1 {
+			t.Errorf("the advisory lacks the one result:\n%s", d)
+		}
+		if len(inspected) != 1 || inspected[0] != "none none" {
+			t.Errorf("network mode and log driver of the agent's container: %q", inspected)
+		}
+		if n := conns.Load(); n != control {
+			t.Errorf("the agent's container reached the host: %d connections", n-control)
+		}
+		// One call: the denied one did not get here. The key is the real one.
+		const call = "POST /v1/messages k-real "
+		if len(r.upstream) != 1 || !strings.HasPrefix(r.upstream[0], call) {
+			t.Fatalf("the vendor got %q", r.upstream)
+		}
+		var probe struct {
+			Prompt, Dev, Route []byte // base64
+			Listener, Denied   string
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(r.upstream[0], call)), &probe); err != nil {
+			t.Fatalf("the stub's report: %v: %s", err, r.upstream[0])
+		}
+		if !strings.Contains(string(probe.Prompt), canaryReport) {
+			t.Error("the agent did not get the report")
+		}
+		var ifaces []string
+		for _, l := range strings.Split(string(probe.Dev), "\n") {
+			if name, _, ok := strings.Cut(l, ":"); ok { // the two heading lines have none
+				ifaces = append(ifaces, strings.TrimSpace(name))
+			}
+		}
+		if len(ifaces) != 1 || ifaces[0] != "lo" {
+			t.Errorf("interfaces %q, want lo only", ifaces)
+		}
+		if route := strings.TrimSpace(string(probe.Route)); !strings.HasPrefix(route, "Iface") || strings.Contains(route, "\n") {
+			t.Errorf("want the heading of /proc/net/route and no route:\n%s", route)
+		}
+		if probe.Listener == "0" || probe.Listener == "" {
+			t.Errorf("curl to the host's listener exited %q", probe.Listener)
+		}
+		if probe.Denied != "403" {
+			t.Errorf("a path that is not allowed returned %q", probe.Denied)
+		}
+		r.noneLeft(t)
+		r.contained(t)
+	})
+	t.Run("no endpoint", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root enters the namespace without podman unshare")
+		}
+		r := realPodman(t, image)
+		real, err := exec.LookPath("podman")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bin := t.TempDir()
+		wrapper := "#!/bin/sh\n[ \"$1\" != unshare ] || { echo 'unshare broken by the test' >&2; exit 1; }\nexec '" + real + "' \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(bin, "podman"), []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+		r.t.Tick(context.Background())
+		// the log shows that the container ran and only the endpoint failed
+		if st := r.state(t); st.State != advRetry || len(r.patches) != 0 || !strings.Contains(r.logs.String(), "unshare broken by the test") {
+			t.Errorf("%+v, %d results written\n%s", st, len(r.patches), r.logs)
+		}
+		if len(r.upstream) != 0 {
+			t.Errorf("the vendor got %q", r.upstream)
+		}
+		r.noneLeft(t)
+		r.contained(t)
+	})
 }
 
 // While an agent works on a report, no other user of the host can read it, even

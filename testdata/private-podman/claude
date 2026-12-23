@@ -1,0 +1,20 @@
+#!/bin/bash
+# Stands in for the claude CLI in TestPrivateRunRealPodman. It probes the
+# network it is in, reports that in the body of its one allowed model call, and
+# prints what the model endpoint answered: the test's result object.
+prompt=$(base64 -w0)
+token=$(sed 's/.*echo \(hl-run-[0-9a-f]*\).*/\1/' "$CLAUDE_CONFIG_DIR/settings.json")
+call() { curl -s --noproxy '*' --max-time 30 -w '%{http_code}' -H "X-Api-Key: $token" "$@"; }
+
+curl -s --noproxy '*' --max-time 10 -o /dev/null "http://$PROBE_ADDR/"
+listener=$?
+denied=$(call -o /dev/null -d '{"stub":"denied"}' "$ANTHROPIC_BASE_URL/v1/files")
+allowed=$(call -o "$HOME/answer" --data-binary @- "$ANTHROPIC_BASE_URL/v1/messages" <<JSON
+{"model":"stub","prompt":"$prompt","dev":"$(base64 -w0 /proc/net/dev)","route":"$(base64 -w0 /proc/net/route)","listener":"$listener","denied":"$denied"}
+JSON
+)
+if [ "$allowed" != 200 ]; then
+  echo "stub: the allowed model call returned $allowed" >&2
+  exit 1
+fi
+cat "$HOME/answer"
