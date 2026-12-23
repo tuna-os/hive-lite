@@ -86,6 +86,9 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if err != nil || p.State != "open" || p.Draft || p.Head.SHA != sha || hasHold(g.cfg, p.Labels) {
 		return wait(time.Minute)
 	}
+	if p.mergesCleanly() {
+		b.proveConflicts()
+	}
 	if in, open, _, err := g.forge.QueueState(ctx, b.Repo, pr.Number); err != nil || in || !open {
 		return wait(time.Minute)
 	}

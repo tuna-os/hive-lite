@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -181,6 +182,35 @@ func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
 			t.Fatalf("a round ran past the hard limit, or the limit is not in the reason: %+v", b)
 		}
 	})
+	for state, rounds := range map[string]int{"clean": conflictTotalFactor*3 + 1, "unknown": 3} {
+		t.Run("pushed rounds, then "+state, func(t *testing.T) {
+			r, pr := ownerMergeRig(t)
+			r.a.cfg.Governor.MaxRetries = 3
+			for i := 1; i <= conflictTotalFactor*3+1; i++ {
+				r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+				r.setConflict(true)
+				r.look(t)
+				if n := mergeCommits(t, r, pr); n != min(i, rounds) {
+					t.Fatalf("%d conflict rounds after %d conflicts, want %d: %+v", n, i, min(i, rounds), r.bead(t, 7))
+				}
+				r.setConflict(false)
+				pr.MergeableState = state
+				r.fk.syncHeads(t, r.remote, "pending")
+				r.look(t)
+				stillParked(t, r)
+				want := 0
+				if state != "clean" {
+					want = min(i, rounds)
+				}
+				if b := r.bead(t, 7); b.ConflictRounds != want || b.ConflictUnproven != want || b.ConflictTotal != want {
+					t.Fatalf("after conflict %d: rounds %d, unproven %d, total %d; want %d of each", i, b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal, want)
+				}
+			}
+			if b := r.bead(t, 7); strings.Contains(b.LastError+b.DecideWhy, parkConflictCap) != (state != "clean") {
+				t.Fatalf("wrong reason: %+v", b)
+			}
+		})
+	}
 	t.Run("round fails", func(t *testing.T) {
 		r, _ := ownerMergeRig(t, "CONFLICT_UNRESOLVED=1")
 		r.pushToMain(t, "README.md", "a line from main")

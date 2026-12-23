@@ -999,6 +999,11 @@ func parents(t *testing.T, remote, ref string) []string {
 	return strings.Fields(sh(t, remote, "git", "log", "-1", "--format=%P", ref))
 }
 
+func mergeCommits(t *testing.T, r *rig, pr *fakePR) int {
+	t.Helper()
+	return len(strings.Fields(sh(t, r.remote, "git", "rev-list", "--merges", pr.Head.Ref)))
+}
+
 func (r *rig) intake(t *testing.T) {
 	t.Helper()
 	r.a.intake.forget("o/r")

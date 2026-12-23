@@ -548,7 +548,7 @@ func (g *Governor) conflictCap(b *Bead, sha string) string {
 	why := ""
 	switch {
 	case g.conflictsSpent(b):
-		why = fmt.Sprintf("%d %s: that is the limit for one PR, also when rounds resolve the conflict and the base then moves on (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
+		why = fmt.Sprintf("%d %s: that is the limit for one PR, counting only rounds that failed or whose head GitHub never reported mergeable (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
 	case b.ConflictRounds >= g.cfg.Governor.MaxRetries:
 		why = fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(sha))
 	default:
