@@ -134,7 +134,7 @@ Rule exactly one way:
   to compare with), name them: "input_files": {"artifacts": [{"repo": "owner/name",
   "run_id": 123456, "names": ["<artifact name>"]}], "releases": [{"repo": "owner/name",
   "tag": "<tag>", "patterns": ["*.png", "manifest.json"]}]}. Give either list or both, from managed
-  repositories only, at most 20 artifacts and releases, 512 MiB and 5000 files in total
+  repositories only, at most 20 artifacts and releases, 512 MiB, 5000 files and 5000 directories in total
   once unpacked, and 576 MiB of compressed artifacts.
   hive-lite downloads them before each worker run and gives the worker their paths, read-only and
   outside the checkout: each artifact unpacked in its own directory, and the assets of a release

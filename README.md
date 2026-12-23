@@ -39,7 +39,8 @@ The worker gets their paths, read-only and outside the checkout. It gets no toke
 
 - An artifact is unpacked. A release asset stays as it is, also when it is an archive.
 - It needs `sandbox.engine` `podman` or `kube`. `local` cannot keep the files read-only, so hive-lite refuses the ruling.
-- The limit for each ruling is 512 MiB and 5000 files, counted unpacked. The artifact downloads have their own limit of 576 MiB compressed.
+- The limit for each ruling is 512 MiB, 5000 files and 5000 directories, counted unpacked. The artifact downloads have their own limit of 576 MiB compressed.
+- The files are deleted after the run. If that fails, the item gets no worker until they are gone.
 - Empty directories in an artifact are left out.
 - A change that adds an exact copy of an input file is refused, also when the file is empty. In a conflict round, files that the base branch brought in are allowed. A modified copy is not detected.
 - `claude` agents can open the PNG files as images. For other agents it depends on their file tool.

@@ -2,7 +2,9 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +40,7 @@ type ReleaseInput struct {
 type inputLimits struct {
 	bytes  int64
 	files  int
+	dirs   int
 	zipped int64
 }
 
@@ -54,7 +57,7 @@ type inputPart struct {
 	size       int64
 }
 
-var defaultInputLimits = inputLimits{bytes: 512 << 20, files: 5000, zipped: (512 + 64) << 20}
+var defaultInputLimits = inputLimits{bytes: 512 << 20, files: 5000, dirs: 5000, zipped: (512 + 64) << 20}
 
 const (
 	maxInputSources = 20
@@ -121,12 +124,18 @@ func (c *Config) inputsDir(workspace string) string {
 	return filepath.Join(c.DataDir, "inputs", filepath.Base(workspace))
 }
 
-func (c *Config) mountedInputs(workspace string) string {
+func (c *Config) mountedInputs(workspace string) (string, error) {
 	dir := c.inputsDir(workspace)
-	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
-		return ""
+	fi, err := os.Lstat(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("the input files: %w", err)
+	case !fi.IsDir():
+		return "", fmt.Errorf("the input files: %s is not a directory", dir)
 	}
-	return dir
+	return dir, nil
 }
 
 func (f *Forge) inputErr(err error, what string) error {
@@ -353,8 +362,12 @@ func (f *Forge) fetchInputs(ctx context.Context, spec *InputSpec, dir string, li
 	return srcs, nil
 }
 
-func (f *Forge) fetchArtifact(ctx context.Context, s *inputSource, tmp string, lim inputLimits, left *inputLimits) error {
-	defer os.Remove(tmp)
+func (f *Forge) fetchArtifact(ctx context.Context, s *inputSource, tmp string, lim inputLimits, left *inputLimits) (err error) {
+	defer func() {
+		if rmErr := os.Remove(tmp); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			err = errors.Join(err, rmErr)
+		}
+	}()
 	zipped, err := f.downloadInput(ctx, s.zip, "", tmp, os.O_TRUNC, left.zipped)
 	if errors.Is(err, errTooLarge) {
 		return overZipped(s.from, lim)
@@ -391,6 +404,10 @@ func overLimit(from string, lim inputLimits) error {
 	return refuseInputs("%s takes the input files over the limit of %d files and %d bytes in total: name fewer", from, lim.files, lim.bytes)
 }
 
+func overEntries(lim inputLimits) error {
+	return refuseInputs("the archive takes the input files over the limit of %d files and %d directories in total: name fewer", lim.files, lim.dirs)
+}
+
 func overZipped(from string, lim inputLimits) error {
 	return refuseInputs("%s would take the downloads over the limit of %d compressed bytes in total: name fewer artifacts", from, lim.zipped)
 }
@@ -404,12 +421,99 @@ func (f *Forge) downloadInput(ctx context.Context, from, accept, to string, flag
 	return n, errors.Join(err, w.Close())
 }
 
-func unzipInput(src, dst string, lim inputLimits, left *inputLimits) (int, error) {
-	zr, err := zip.OpenReader(src)
+const (
+	zipEndSpan    = 65 << 10
+	zipEndLen     = 22
+	zip64LocLen   = 20
+	zip64EndLen   = 56
+	zipDirSpare   = 1 << 20
+	zipEntryBytes = 512
+)
+
+// archive/zip reads the whole entry list on opening, so this caps what it can read until then.
+type cappedReaderAt struct {
+	r    io.ReaderAt
+	left int64
+	open bool
+}
+
+func (c *cappedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if !c.open {
+		if c.left -= int64(len(p)); c.left < 0 {
+			return 0, errTooLarge
+		}
+	}
+	return c.r.ReadAt(p, off)
+}
+
+func openZip(f *os.File, most int) (*zip.Reader, error) {
+	fi, err := f.Stat()
 	if err != nil {
+		return nil, err
+	}
+	// archive/zip allocates room for the count that a zip64 archive declares.
+	if zip64Count(f, fi.Size()) > uint64(most) {
+		return nil, errTooLarge
+	}
+	c := &cappedReaderAt{r: f, left: zipDirSpare + int64(most)*zipEntryBytes}
+	zr, err := zip.NewReader(c, fi.Size())
+	if err != nil {
+		return nil, err
+	}
+	if len(zr.File) > most {
+		return nil, errTooLarge
+	}
+	c.open = true
+	return zr, nil
+}
+
+func zip64Count(r io.ReaderAt, size int64) uint64 {
+	tail := make([]byte, min(size, zipEndSpan))
+	if n, _ := r.ReadAt(tail, size-int64(len(tail))); n != len(tail) || n < zipEndLen {
+		return 0
+	}
+	end := bytes.LastIndex(tail[:len(tail)-zipEndLen+4], []byte("PK\x05\x06"))
+	if end < 0 {
+		return 0
+	}
+	var loc [zip64LocLen]byte
+	if n, _ := r.ReadAt(loc[:], size-int64(len(tail)-end)-zip64LocLen); n != len(loc) || string(loc[:4]) != "PK\x06\x07" {
+		return 0
+	}
+	var rec [zip64EndLen]byte
+	if n, _ := r.ReadAt(rec[:], int64(binary.LittleEndian.Uint64(loc[8:]))); n != len(rec) || string(rec[:4]) != "PK\x06\x06" {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(rec[32:])
+}
+
+func newDirs(seen map[string]bool, dir string, most int) int {
+	n := 0
+	for dir != "." && !seen[dir] && n <= most {
+		seen[dir] = true
+		n++
+		i := strings.LastIndexByte(dir, '/')
+		if i < 0 {
+			break
+		}
+		dir = dir[:i]
+	}
+	return n
+}
+
+func unzipInput(src, dst string, lim inputLimits, left *inputLimits) (int, error) {
+	f, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	zr, err := openZip(f, left.files+left.dirs)
+	if errors.Is(err, errTooLarge) {
+		return 0, overEntries(lim)
+	} else if err != nil {
 		return 0, refuseInputs("the archive cannot be read: %v", err)
 	}
-	defer zr.Close()
+	seen := map[string]bool{}
 	n := 0
 	for _, e := range zr.File {
 		if !filepath.IsLocal(e.Name) || strings.ContainsAny(e.Name, "\\\x00") {
@@ -418,6 +522,13 @@ func unzipInput(src, dst string, lim inputLimits, left *inputLimits) (int, error
 		kind := e.Mode().Type()
 		if kind != 0 && kind != fs.ModeDir {
 			return n, refuseInputs("the archive entry %q is a link or a special file", e.Name)
+		}
+		dir := path.Clean(e.Name)
+		if kind != fs.ModeDir {
+			dir = path.Dir(dir)
+		}
+		if left.dirs -= newDirs(seen, dir, left.dirs); left.dirs < 0 {
+			return n, overEntries(lim)
 		}
 		if kind == fs.ModeDir {
 			continue

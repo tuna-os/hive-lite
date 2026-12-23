@@ -114,6 +114,15 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		return err
 	}
 	defer wt.Remove()
+	inputs := r.cfg.inputsDir(wt.Dir)
+	if err := removeTree(inputs); err != nil {
+		return fmt.Errorf("the worker did not start: clear the input files of an earlier run: %w", err)
+	}
+	defer func() {
+		if err := removeTree(inputs); err != nil {
+			log.Printf("%s: the input files stay, so its next worker will not start: %v", b.ID, err)
+		}
+	}()
 
 	if fb != nil && fb.Why == "conflict" {
 		conflicts, err := wt.MergeIn(ctx, pr.Base.Ref)
@@ -145,8 +154,6 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	if err != nil {
 		return err
 	}
-	inputs := r.cfg.inputsDir(wt.Dir)
-	defer removeTree(inputs)
 	if !spec.empty() {
 		srcs, err := r.forge.fetchInputs(ctx, spec, inputs, defaultInputLimits)
 		if err != nil {

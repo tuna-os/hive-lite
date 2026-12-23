@@ -4,11 +4,13 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -357,17 +359,19 @@ func TestUnzipRefusesUnsafeArchives(t *testing.T) {
 		lim     inputLimits
 		want    string
 	}{
-		"parent path":   {[]zipEntry{ok, {name: "../out.txt", body: "x"}}, inputLimits{bytes: 100, files: 10}, "unsafe path"},
-		"inner parent":  {[]zipEntry{{name: "a/../../out.txt", body: "x"}}, inputLimits{bytes: 100, files: 10}, "unsafe path"},
-		"absolute path": {[]zipEntry{{name: "/tmp/out.txt", body: "x"}}, inputLimits{bytes: 100, files: 10}, "unsafe path"},
-		"backslash":     {[]zipEntry{{name: `..\out.txt`, body: "x"}}, inputLimits{bytes: 100, files: 10}, "unsafe path"},
-		"symlink":       {[]zipEntry{{name: "l", body: "/etc/passwd", mode: fs.ModeSymlink}}, inputLimits{bytes: 100, files: 10}, "link"},
-		"device":        {[]zipEntry{{name: "d", mode: fs.ModeDevice}}, inputLimits{bytes: 100, files: 10}, "link"},
-		"same twice":    {[]zipEntry{ok, ok}, inputLimits{bytes: 100, files: 10}, "ok.txt"},
-		"file as dir":   {[]zipEntry{ok, {name: "ok.txt/x", body: "x"}}, inputLimits{bytes: 100, files: 10}, "ok.txt/x"},
-		"too many":      {[]zipEntry{{name: "a"}, {name: "b"}, {name: "c"}}, inputLimits{bytes: 100, files: 2}, "2 files"},
-		"too large":     {[]zipEntry{{name: "a", body: strings.Repeat("0", 60)}, {name: "b", body: strings.Repeat("0", 60)}}, inputLimits{bytes: 100, files: 10}, "limit"},
-		"no files":      {nil, inputLimits{bytes: 100, files: 10}, "no files"},
+		"parent path":          {[]zipEntry{ok, {name: "../out.txt", body: "x"}}, inputLimits{bytes: 100, files: 10, dirs: 10}, "unsafe path"},
+		"inner parent":         {[]zipEntry{{name: "a/../../out.txt", body: "x"}}, inputLimits{bytes: 100, files: 10, dirs: 10}, "unsafe path"},
+		"absolute path":        {[]zipEntry{{name: "/tmp/out.txt", body: "x"}}, inputLimits{bytes: 100, files: 10, dirs: 10}, "unsafe path"},
+		"backslash":            {[]zipEntry{{name: `..\out.txt`, body: "x"}}, inputLimits{bytes: 100, files: 10, dirs: 10}, "unsafe path"},
+		"symlink":              {[]zipEntry{{name: "l", body: "/etc/passwd", mode: fs.ModeSymlink}}, inputLimits{bytes: 100, files: 10, dirs: 10}, "link"},
+		"device":               {[]zipEntry{{name: "d", mode: fs.ModeDevice}}, inputLimits{bytes: 100, files: 10, dirs: 10}, "link"},
+		"same twice":           {[]zipEntry{ok, ok}, inputLimits{bytes: 100, files: 10, dirs: 10}, "ok.txt"},
+		"file as dir":          {[]zipEntry{ok, {name: "ok.txt/x", body: "x"}}, inputLimits{bytes: 100, files: 10, dirs: 10}, "ok.txt/x"},
+		"too many":             {[]zipEntry{{name: "a"}, {name: "b"}, {name: "c"}}, inputLimits{bytes: 100, files: 2}, "2 files"},
+		"too large":            {[]zipEntry{{name: "a", body: strings.Repeat("0", 60)}, {name: "b", body: strings.Repeat("0", 60)}}, inputLimits{bytes: 100, files: 10, dirs: 10}, "limit"},
+		"too many directories": {[]zipEntry{{name: "a/", mode: fs.ModeDir}, {name: "b/", mode: fs.ModeDir}, {name: "c/", mode: fs.ModeDir}}, inputLimits{bytes: 100, files: 1, dirs: 2}, "2 directories"},
+		"too deep":             {[]zipEntry{{name: "a/b/c/d.txt", body: "x"}}, inputLimits{bytes: 100, files: 10, dirs: 2}, "2 directories"},
+		"no files":             {nil, inputLimits{bytes: 100, files: 10, dirs: 10}, "no files"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -409,12 +413,12 @@ func TestInputLimitsSpanAllSources(t *testing.T) {
 			lim  inputLimits
 			want string
 		}{
-			"fits":              {both, inputLimits{bytes: 14, files: 2, zipped: zipped}, ""},
-			"unpacked bytes":    {both, inputLimits{bytes: 13, files: 2, zipped: zipped}, "13 bytes in total"},
-			"files":             {both, inputLimits{bytes: 14, files: 1, zipped: zipped}, "limit of 1 files"},
-			"one archive":       {art, inputLimits{bytes: 1000, files: 2, zipped: zipped - 1}, "compressed"},
-			"archives together": {twice, inputLimits{bytes: 1000, files: 2, zipped: 2*zipped - 1}, "compressed"},
-			"archives that fit": {twice, inputLimits{bytes: 14, files: 2, zipped: 2 * zipped}, ""},
+			"fits":              {both, inputLimits{bytes: 14, files: 2, dirs: 2, zipped: zipped}, ""},
+			"unpacked bytes":    {both, inputLimits{bytes: 13, files: 2, dirs: 2, zipped: zipped}, "13 bytes in total"},
+			"files":             {both, inputLimits{bytes: 14, files: 1, dirs: 2, zipped: zipped}, "limit of 1 files"},
+			"one archive":       {art, inputLimits{bytes: 1000, files: 2, dirs: 2, zipped: zipped - 1}, "compressed"},
+			"archives together": {twice, inputLimits{bytes: 1000, files: 2, dirs: 2, zipped: 2*zipped - 1}, "compressed"},
+			"archives that fit": {twice, inputLimits{bytes: 14, files: 2, dirs: 2, zipped: 2 * zipped}, ""},
 		} {
 			_, err := r.a.forge.fetchInputs(context.Background(), &tc.spec, filepath.Join(t.TempDir(), "in"), tc.lim)
 			if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, errInputs) || !strings.Contains(err.Error(), tc.want)) {
@@ -430,13 +434,126 @@ func TestDirectoryEntriesAreNotCountedAsFiles(t *testing.T) {
 	if err := os.WriteFile(src, makeZip(t, zipEntry{name: "a/", mode: fs.ModeDir}, zipEntry{name: "a/b/", mode: fs.ModeDir}, zipEntry{name: "a/b/c.txt", body: "x"}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	lim := inputLimits{bytes: 1, files: 1}
+	lim := inputLimits{bytes: 1, files: 1, dirs: 2}
 	left := lim
 	if n, err := unzipInput(src, dst, lim, &left); n != 1 || err != nil {
 		t.Fatalf("unpacked %d files: %v", n, err)
 	}
 	if got := read(t, dst, "a", "b", "c.txt"); got != "x" {
 		t.Fatalf("c.txt holds %q", got)
+	}
+}
+
+func TestUnzipBoundsTheArchiveDirectory(t *testing.T) {
+	entries := make([]zipEntry, 100_000)
+	for i := range entries {
+		entries[i] = zipEntry{name: fmt.Sprintf("%d/", i), mode: fs.ModeDir}
+	}
+	many := makeZip(t, entries...)
+	// A small count at the end makes the archive look harmless; the zip reader still parses every entry.
+	const endLen, end64Len = 22, 56 + 20
+	at := len(many) - endLen - end64Len
+	size, offset := binary.LittleEndian.Uint64(many[at+40:]), binary.LittleEndian.Uint64(many[at+48:])
+	lying := append(bytes.Clone(many[:at]), many[at+end64Len:]...)
+	binary.LittleEndian.PutUint16(lying[at+10:], uint16(len(entries)%65536))
+	binary.LittleEndian.PutUint32(lying[at+12:], uint32(size))
+	binary.LittleEndian.PutUint32(lying[at+16:], uint32(offset))
+	// A large count without the entries: the zip reader allocates room for it at once.
+	declared := append(make([]byte, 30*len(entries)), many[at:]...)
+	at = 30 * len(entries)
+	binary.LittleEndian.PutUint64(declared[at+40:], 0)
+	binary.LittleEndian.PutUint64(declared[at+48:], uint64(at))
+	binary.LittleEndian.PutUint64(declared[at+56+8:], uint64(at))
+	lim := inputLimits{bytes: 100, files: 10, dirs: 10}
+	for name, tc := range map[string]struct {
+		zip []byte
+		max uint64
+	}{"many entries": {many, 1 << 20}, "a wrong count": {lying, 24 << 20}, "a count alone": {declared, 256 << 10}} {
+		t.Run(name, func(t *testing.T) {
+			src := filepath.Join(t.TempDir(), "a.zip")
+			if err := os.WriteFile(src, tc.zip, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			left := lim
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := unzipInput(src, t.TempDir(), lim, &left)
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, errInputs) || !strings.Contains(err.Error(), "10 directories") {
+				t.Errorf("err = %v, want a refusal naming the limit", err)
+			}
+			if got := after.TotalAlloc - before.TotalAlloc; got > tc.max {
+				t.Errorf("allocated %d bytes before the refusal, want at most %d", got, tc.max)
+			}
+		})
+	}
+}
+
+func TestLeftoverInputsDoNotReachALaterWorker(t *testing.T) {
+	for name, stuck := range map[string]bool{"cleared": false, "cannot be cleared": true} {
+		t.Run(name, func(t *testing.T) {
+			if stuck && os.Geteuid() == 0 {
+				t.Skip("root can remove everything")
+			}
+			r := newRig(t, "auto-merge")
+			podmanArgs := podmanRig(t, r)
+			r.fk.issues[7] = &Issue{Number: 7, Title: "Fix", Body: "x", Labels: []Label{{"hive/actionable"}}}
+			root := filepath.Join(r.a.cfg.DataDir, "inputs")
+			old := filepath.Join(root, "o_r-7", "1-old")
+			if err := os.MkdirAll(old, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(old, "a.png"), []byte("stale"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if stuck {
+				if err := os.Chmod(root, 0o555); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+			}
+			r.tick(t)
+			r.tick(t)
+			b := r.bead(t, 7)
+			if stuck {
+				if n := roleRuns(t, r, "worker"); n != 0 || !strings.Contains(b.LastError, "input files of an earlier run") {
+					t.Fatalf("%d workers ran beside a leftover: %+v", n, b)
+				}
+				return
+			}
+			if roleRuns(t, r, "worker") == 0 || strings.Contains(read(t, podmanArgs), root) {
+				t.Fatalf("no worker ran, or it got the leftover: %+v", b)
+			}
+		})
+	}
+}
+
+func TestUnusableInputsDirectoryStopsTheSandbox(t *testing.T) {
+	var c Config
+	c.DataDir = t.TempDir()
+	c.Sandbox.Image, c.Sandbox.Kube.Claim = "runner:x", "data"
+	ws := filepath.Join(c.DataDir, "work", "o_r-7")
+	for _, d := range []string{ws, filepath.Join(c.DataDir, "inputs")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(t.TempDir(), c.inputsDir(ws)); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "podman"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: filepath.Join(c.DataDir, "homes", "r1")}
+	c.Sandbox.Engine = "kube"
+	if _, err := l.kubeLauncher(sandbox.LaunchSpec{Workspace: ws}); err == nil {
+		t.Error("kube starts without the inputs")
+	}
+	c.Sandbox.Engine = "podman"
+	if _, err := l.Run(context.Background(), sandbox.LaunchSpec{Name: "s", Image: "runner:x", Workspace: ws, Command: []string{"true"}}); err == nil {
+		t.Error("podman starts without the inputs")
 	}
 }
 
