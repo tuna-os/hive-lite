@@ -64,6 +64,8 @@ type fakeGH struct {
 	baseMoved                                  int                      // the next merges are refused: "Base branch was modified"
 	headMoved                                  int                      // the next merges are refused: 409 "Head branch was modified"
 	queued                                     []string                 // node ids enqueued
+	inQueue                                    map[int]bool             // PRs in the merge queue now
+	queueErr                                   bool                     // asking whether a PR is in the merge queue fails
 	timeline                                   map[int]string           // issue -> state of a PR that refers to it ("open" | "closed")
 	events                                     map[int][]map[string]any // issue -> its timeline, served in pages; replaces timeline
 	commitAt                                   map[string]time.Time     // sha -> committer date
@@ -108,7 +110,7 @@ func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
 }
 
 func newFake() *fakeGH {
-	return &fakeGH{issues: map[int]*Issue{}, prs: map[int]*fakePR{}, comments: map[int][]Comment{}, checks: map[string]string{}, closed: map[int]string{}, next: 100}
+	return &fakeGH{issues: map[int]*Issue{}, prs: map[int]*fakePR{}, comments: map[int][]Comment{}, checks: map[string]string{}, closed: map[int]string{}, inQueue: map[int]bool{}, next: 100}
 }
 
 func (f *fakeGH) addRepo(repo string) *fakeGH {
@@ -576,6 +578,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		case "matrix": // the required check passed; an image cell that is not required failed
 			runs = append(runs, CheckRun{ID: 1, Name: "Lint", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure"})
+		case "matrix-green":
+			runs = append(runs, CheckRun{ID: 1, Name: "Lint", Status: "completed", Conclusion: "success"},
+				CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
 		case "matrix-lint-red":
 			runs = append(runs, CheckRun{ID: 1, Name: "Lint", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 2, Name: "sailfin:tuna", Status: "completed", Conclusion: "success"})
@@ -628,9 +633,28 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			out(map[string]any{"data": map[string]any{"createProjectV2": map[string]any{"projectV2": map[string]any{"id": id, "url": "https://example/projects/" + id}}}})
 			return
 		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "isInMergeQueue") {
+			if f.queueErr {
+				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Something went wrong"}}})
+				return
+			}
+			n := int(in["variables"].(map[string]any)["number"].(float64))
+			state := strings.ToUpper(f.prs[n].State)
+			if f.prs[n].Merged {
+				state = "MERGED"
+			}
+			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+				"state": state, "isInMergeQueue": f.inQueue[n], "headRefOid": f.prs[n].Head.SHA}}}})
+			return
+		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" {
 			v := in["variables"].(map[string]any)
 			f.queued = append(f.queued, v["id"].(string)+"@"+v["sha"].(string))
+			for n, pr := range f.prs {
+				if pr.NodeID == v["id"] {
+					f.inQueue[n] = true
+				}
+			}
 			out(map[string]any{"data": map[string]any{"enqueuePullRequest": map[string]any{"mergeQueueEntry": map[string]any{"position": 1}}}})
 			return
 		}
@@ -2346,6 +2370,157 @@ func TestMergeQueueEnqueuesOnce(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage != StMerged {
 		t.Fatalf("stage %s", b.Stage)
+	}
+}
+
+// GitHub refuses a push to a PR in the merge queue, so no fix round starts
+// while it is there, whoever enqueued it and however long ago
+// (tuna-desktop#365). Once GitHub drops it, the fix round comes.
+func TestNoFixRoundWhileInMergeQueue(t *testing.T) {
+	enqueue := func(t *testing.T, r *rig) {
+		r.tick(t) // merge gate: 405 -> enqueue
+		if len(r.fk.queued) != 1 {
+			t.Fatalf("not enqueued: %v", r.fk.queued)
+		}
+	}
+	change := func(t *testing.T, r *rig, f func(b *Bead)) {
+		b := r.bead(t, 7)
+		f(b)
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldMark := func(b *Bead) {
+		b.LastError = fmt.Sprintf("in merge queue @%s since %d", b.HeadSHA, time.Now().Add(-time.Hour).Unix())
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, r *rig, pr *fakePR)
+	}{
+		{"a non-required check fails", func(t *testing.T, r *rig, pr *fakePR) {
+			enqueue(t, r)
+			r.fk.checks[pr.Head.SHA] = "matrix"
+		}},
+		{"a required check fails after the mark expired", func(t *testing.T, r *rig, pr *fakePR) {
+			enqueue(t, r)
+			change(t, r, oldMark)
+			r.fk.checks[pr.Head.SHA] = "matrix-lint-red"
+		}},
+		{"a person enqueued it", func(t *testing.T, r *rig, pr *fakePR) {
+			r.fk.inQueue[pr.Number] = true
+			r.fk.checks[pr.Head.SHA] = "matrix"
+		}},
+		{"a person enqueued it over requested changes", func(t *testing.T, r *rig, pr *fakePR) {
+			r.fk.inQueue[pr.Number] = true
+			change(t, r, func(b *Bead) { b.Stage, b.Verdict = StPROpen, "REQUEST_CHANGES" })
+		}},
+		{"a person enqueued it over a ruling", func(t *testing.T, r *rig, pr *fakePR) {
+			r.fk.inQueue[pr.Number] = true
+			change(t, r, func(b *Bead) { b.Stage, b.Direction, b.DirectionPending = StPROpen, "Say it better.", true })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			r.fk.mq = true
+			r.fk.required = []string{"Lint"}
+			r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			r.fk.syncHeads(t, r.remote, "matrix-green")
+			r.tick(t) // review
+			pr := r.fk.onlyPR()
+			head := pr.Head.SHA
+			tip := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+			tc.setup(t, r, pr)
+			for i := 0; i < 4; i++ {
+				r.tick(t)
+				r.clearBackoff(t)
+			}
+			if tip() != head {
+				t.Fatal("a fix round pushed to the queued branch")
+			}
+			if b := r.bead(t, 7); b.Stage != StMergeReady || b.Retries != 0 || b.ConflictRounds != 0 || b.Decisions != 0 || !queued(b, head) {
+				t.Fatalf("bead does not wait on the queue: %+v", b)
+			}
+			r.fk.inQueue[pr.Number] = false // GitHub drops it: its run failed
+			for i := 0; i < 4 && tip() == head; i++ {
+				r.tick(t)
+			}
+			if tip() == head {
+				t.Fatalf("no fix round after GitHub dropped the PR: %+v", r.bead(t, 7))
+			}
+		})
+	}
+}
+
+// A PR that merged since the PR list was read is not fixed, and not counted as
+// merged before GitHub's REST API says so.
+func TestMergeQueueAnswers(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	b, ctx := r.bead(t, 7), context.Background()
+	head := &pr.PRState
+	b.Stage, b.LastError = StPROpen, ""
+	if r.a.gov.inMergeQueue(ctx, b, head) || b.LastError != "" {
+		t.Fatalf("a PR outside the queue: %+v", b)
+	}
+	pr.Merged, pr.State = true, "closed"
+	if !r.a.gov.inMergeQueue(ctx, b, head) || b.Stage == StMerged {
+		t.Fatalf("a merged PR: %+v", b)
+	}
+	// GitHub does not answer: hive-lite's own mark decides
+	r.fk.queueErr = true
+	b.LastError = ""
+	if r.a.gov.inMergeQueue(ctx, b, head) {
+		t.Fatal("no answer and no mark must not hold the PR")
+	}
+	b.LastError = queuedMark(pr.Head.SHA)
+	if !r.a.gov.inMergeQueue(ctx, b, head) {
+		t.Fatal("no answer: a fresh mark must hold the PR")
+	}
+}
+
+// The PR entered the merge queue while the agent ran: the refused push is a
+// wait on the queue, not a failed try.
+func TestPushRefusedByMergeQueueCostsNoTry(t *testing.T) {
+	for _, why := range []string{"ci", "conflict"} {
+		t.Run(why, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			r.fk.mq = true
+			pr := approvedPR(t, r)
+			head := pr.Head.SHA
+			if why == "ci" {
+				r.fk.checks[head] = "failure"
+			} else {
+				r.pushToMain(t, "README.md", "a line someone else landed")
+				b := r.bead(t, 7)
+				b.Stage, b.LastError = StPROpen, conflictMark(head)
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tries := filepath.Join(t.TempDir(), "tries")
+			hook := "#!/bin/sh\necho x >> " + tries + "\n" +
+				"echo 'error: GH006: Protected branch update failed for refs/heads/" + pr.Head.Ref + ".' >&2\n" +
+				"echo '- A pull request for this branch has been added to a merge queue. Branches that are queued for merging cannot be updated. To modify this branch, dequeue the associated pull request.' >&2\nexit 1\n"
+			if err := os.WriteFile(filepath.Join(r.remote, "hooks", "pre-receive"), []byte(hook), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			r.tick(t)
+			if n, _ := os.ReadFile(tries); string(n) != "x\n" {
+				t.Fatalf("want one push, got %q: %+v", n, r.bead(t, 7))
+			}
+			r.fk.inQueue[pr.Number] = true
+			for i := 0; i < 3; i++ {
+				if b := r.bead(t, 7); b.Stage != StMergeReady || b.Retries != 0 || b.ConflictRounds != 0 || !queued(b, head) {
+					t.Fatalf("the refused push is not a wait on the queue: %+v", b)
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if n, _ := os.ReadFile(tries); string(n) != "x\n" {
+				t.Fatalf("pushed again to the queued branch: %q", n)
+			}
+		})
 	}
 }
 
