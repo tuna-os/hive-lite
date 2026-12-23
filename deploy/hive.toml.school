@@ -115,6 +115,8 @@ enabled   = false
 listen    = "100.64.0.10:3111"
 hive_name = "school"
 
+# Without this entry, a PR held by a check named e2e-proof-gate is parked for a person: hive-lite cannot look for the
+# E2E run or write the proof line. Fill in the workflow and uncomment it to let hive-lite do both.
 # [e2e_proof."tuna-os/escape-hatch"]
 # check    = "e2e-proof-gate"
 # workflow = "<E2E workflow file name in escape-hatch>"

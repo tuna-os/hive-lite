@@ -485,6 +485,26 @@ func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method stri
 	return errQueued
 }
 
+func (f *Forge) Dequeue(ctx context.Context, repo string, pr *PRState) error {
+	id := pr.NodeID
+	if id == "" {
+		return errors.New("merge queue: PR has no node id")
+	}
+	var out struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	q := `mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }`
+	if err := f.write(ctx, "", "POST", "/graphql", repo, map[string]any{"query": q, "variables": map[string]string{"id": id}}, &out); err != nil {
+		return fmt.Errorf("merge queue: %w", err)
+	}
+	if len(out.Errors) > 0 {
+		return fmt.Errorf("merge queue: %s", out.Errors[0].Message)
+	}
+	return nil
+}
+
 func hasHold(cfg *Config, ls []Label) bool { return hasLabel(ls, cfg.Labels.Hold) }
 
 var errPaused = fmt.Errorf("%w: paused by a person (hive-lite resume to lift)", errInfra)

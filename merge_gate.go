@@ -26,6 +26,9 @@ func (g *Governor) inMergeQueue(ctx context.Context, b *Bead, pr *PRState) bool 
 		return !open
 	}
 	if head == pr.Head.SHA {
+		if g.leaveQueue(ctx, b, pr) {
+			return false
+		}
 		b.Stage = StMergeReady
 		if !queued(b, head) {
 			b.LastError = queuedMark(head)
@@ -110,6 +113,12 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if err != nil {
 				continue
 			}
+			if !g.mayQueue(repo, p, ci) {
+				if in := g.inMergeQueue(ctx, b, p); in || b.Stage != StMergeReady {
+					_ = g.store.Save(b)
+					continue
+				}
+			}
 			headState := ci.HeadState
 			if ci.State == "success" && g.cfg.requiredChecksOnly(repo) {
 				headState = "success"
@@ -117,12 +126,12 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if headState == "failure" {
 				names := failedCheckNames(g.forge.notOnBase(ctx, repo, ci.HeadFailures))
 				if g.proofRed(repo, ci) {
-					proof := g.cfg.e2eProof(repo).Check
+					proof := g.cfg.proofGate(repo, ci.Checks).Check
 					if !slices.Contains(names, proof) {
 						names = append(names, proof)
 					}
 					if len(names) == 1 && b.CIHandledSHA == p.Head.SHA {
-						g.parkUnproven(ctx, b, p)
+						g.parkUnproven(ctx, b, p, ci)
 						_ = g.store.Save(b)
 						continue
 					}
@@ -150,24 +159,16 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if ci.State != "success" || headState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
 			}
+			// A mark on an unproven PR is left from a queue that it is no longer in: the check for a conflict below takes it.
 			if g.unproven(repo, ci) && !queued(b, p.Head.SHA) {
 				if g.store.InStageFor(b.ID) > requiredGrace {
-					g.parkUnproven(ctx, b, p)
+					g.parkUnproven(ctx, b, p, ci)
 					_ = g.store.Save(b)
 				}
 				continue
 			}
-			if hasLabel(p.Labels, "needs-e2e") || hasLabel(p.Labels, "e2e-proof-required") {
-				passed := false
-				for _, check := range ci.Checks {
-					if check.Name == "e2e-proof-gate" && check.Status == "completed" && check.Conclusion == "success" {
-						passed = true
-						break
-					}
-				}
-				if !passed {
-					continue
-				}
+			if labelUnproven(p.Labels, ci) {
+				continue
 			}
 			if queued(b, p.Head.SHA) {
 				if g.inMergeQueue(ctx, b, p) {

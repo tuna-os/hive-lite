@@ -109,7 +109,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 		if g.unproven(b.Repo, ci) {
-			return fmt.Errorf("%s %q has not passed at %s (CI: %s)", proofRefused, g.cfg.e2eProof(b.Repo).Check, short(pr.Head.SHA), ci.State)
+			return fmt.Errorf("%s %q has not passed at %s (CI: %s)", proofRefused, g.cfg.proofGate(b.Repo, ci.Checks).Check, short(pr.Head.SHA), ci.State)
 		}
 		if ci.State == "failure" {
 			return errors.New("MERGE refused: CI is failing")

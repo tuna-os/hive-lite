@@ -54,6 +54,8 @@ type fakeGH struct {
 	headMoved                                  int
 	queued                                     []string
 	inQueue                                    map[int]bool
+	dequeued                                   int
+	dequeueErr                                 bool
 	queueErr                                   bool
 	timeline                                   map[int]string
 	events                                     map[int][]map[string]any
@@ -726,6 +728,20 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 				}
 			}
 			out(map[string]any{"data": map[string]any{"markPullRequestReadyForReview": map[string]any{"pullRequest": map[string]any{"isDraft": false}}}})
+			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "dequeuePullRequest") {
+			if f.dequeueErr {
+				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Something went wrong"}}})
+				return
+			}
+			for n, pr := range f.prs {
+				if pr.NodeID == in["variables"].(map[string]any)["id"] {
+					f.inQueue[n] = false
+					f.dequeued++
+				}
+			}
+			out(map[string]any{"data": map[string]any{"dequeuePullRequest": map[string]any{"clientMutationId": nil}}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" {

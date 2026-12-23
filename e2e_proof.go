@@ -43,6 +43,9 @@ const (
 	proofMissing
 )
 
+// proofGateName is the gate's usual name, for a repo without an e2e_proof entry.
+const proofGateName = "e2e-proof-gate"
+
 const parkProof = "only the E2E proof gate"
 
 const proofRefused = "MERGE refused: the E2E proof check"
@@ -76,8 +79,24 @@ func (p *E2EProof) passes(ci CI) bool {
 	return found
 }
 
+// proofGate falls back to a check with the gate's usual name when the repo has no e2e_proof entry. Without an
+// entry nothing says that every PR needs the gate, so there an absent, skipped or neutral one asks for nothing.
+func (c *Config) proofGate(repo string, checks []CheckRun) *E2EProof {
+	if p := c.e2eProof(repo); p != nil {
+		return p
+	}
+	for _, r := range checks {
+		if r.Name == proofGateName && r.Conclusion != "skipped" && r.Conclusion != "neutral" {
+			return &E2EProof{Check: proofGateName}
+		}
+	}
+	return nil
+}
+
+func (p *E2EProof) configured() bool { return p.Workflow != "" }
+
 func (g *Governor) unproven(repo string, ci CI) bool {
-	p := g.cfg.e2eProof(repo)
+	p := g.cfg.proofGate(repo, ci.Checks)
 	return p != nil && !g.cfg.requiredChecksOnly(repo) && !p.passes(ci)
 }
 
@@ -86,16 +105,44 @@ func (g *Governor) proofRed(repo string, ci CI) bool {
 	if !g.unproven(repo, ci) {
 		return false
 	}
-	_, red := g.cfg.e2eProof(repo).split(ci.HeadFailures)
+	_, red := g.cfg.proofGate(repo, ci.Checks).split(ci.HeadFailures)
 	return red
 }
 
-func (g *Governor) parkUnproven(ctx context.Context, b *Bead, pr *PRState) {
-	if g.inMergeQueue(ctx, b, pr) {
-		return
+// labelUnproven: a label can ask for the proof too, whatever the config says.
+func labelUnproven(labels []Label, ci CI) bool {
+	return (hasLabel(labels, "needs-e2e") || hasLabel(labels, "e2e-proof-required")) && !(&E2EProof{Check: proofGateName}).passes(ci)
+}
+
+// mayQueue: GitHub's queue enforces only the required checks, so hive-lite keeps an unproven PR out of it.
+func (g *Governor) mayQueue(repo string, pr *PRState, ci CI) bool {
+	return !g.unproven(repo, ci) && !labelUnproven(pr.Labels, ci)
+}
+
+// leaveQueue takes a queued PR out of the merge queue when its proof gate has not passed, and says whether it did.
+func (g *Governor) leaveQueue(ctx context.Context, b *Bead, pr *PRState) bool {
+	if g.cfg.mode() == "advisory" {
+		return false
 	}
+	ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+	if err != nil || ci.State == "pending" && len(ci.Checks) == 0 { // the second: the branch rules could not be read
+		return false
+	}
+	if g.mayQueue(b.Repo, pr, ci) {
+		return false
+	}
+	if err := g.forge.Dequeue(ctx, b.Repo, pr); err != nil {
+		log.Printf("%s: PR #%d is in the merge queue without a passing E2E proof gate; taking it out: %v", b.ID, pr.Number, err)
+		return false
+	}
+	log.Printf("%s: PR #%d taken out of the merge queue: its E2E proof gate has not passed at %s", b.ID, pr.Number, short(pr.Head.SHA))
+	b.Stage, b.LastError = StPROpen, ""
+	return true
+}
+
+func (g *Governor) parkUnproven(ctx context.Context, b *Bead, pr *PRState, ci CI) {
 	b.BackoffUntil = 0
-	g.park(ctx, b, nil, pr, g.proofNeeds(ctx, g.cfg.e2eProof(b.Repo), b.Repo, pr))
+	g.park(ctx, b, nil, pr, g.proofNeeds(ctx, g.cfg.proofGate(b.Repo, ci.Checks), b.Repo, pr))
 }
 
 func proofParked(lastErr string) bool {
@@ -129,7 +176,18 @@ func (g *Governor) proofNeeds(ctx context.Context, p *E2EProof, repo string, pr 
 	sha, prefix := short(pr.Head.SHA), strings.TrimSpace(p.Prefix)
 	ci, err := g.forge.CIState(ctx, repo, pr.Head.SHA)
 	if err == nil && p.passes(ci) {
-		return fmt.Sprintf("an old failed run of the E2E proof gate %q blocks the merge at %s, though its latest run passes: re-run the old one. The gate reads a green run of %s and the %q line in the PR description, so a code change cannot fix it", p.Check, sha, p.Workflow, prefix)
+		reads := "a green E2E run and the proof line"
+		if p.configured() {
+			reads = fmt.Sprintf("a green run of %s and the %q line", p.Workflow, prefix)
+		}
+		return fmt.Sprintf("an old failed run of the E2E proof gate %q blocks the merge at %s, though its latest run passes: re-run the old one. The gate reads %s in the PR description, so a code change cannot fix it", p.Check, sha, reads)
+	}
+	if !p.configured() {
+		how := "is red"
+		if err == nil {
+			how = cmp.Or(p.silence(ci), how)
+		}
+		return fmt.Sprintf("%s %q holds this PR at %s, and a CI fix round cannot change it: the gate %s at this head, and it needs a green E2E run at this head and the proof line in the PR description. hive-lite's config has no [e2e_proof.%q] entry, so it can neither look for that run nor write that line: add the entry, or do both by hand and re-run the gate", parkProof, p.Check, sha, how, repo)
 	}
 	need := fmt.Sprintf("it needs a green run of %s at this head, and hive-lite then adds the %q line to the PR description", p.Workflow, prefix)
 	if err == nil {

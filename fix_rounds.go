@@ -70,7 +70,7 @@ func (s *itemStep) conflictRound(ctx context.Context, cause string) *outcome {
 
 func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
-	p := g.cfg.e2eProof(b.Repo)
+	p := g.cfg.proofGate(b.Repo, failed)
 	failed, proofRed := p.split(failed)
 	own, onBase := g.forge.splitOnBase(ctx, b.Repo, pr.Base.Ref, failed)
 	proofOnly := proofRed && len(own) == 0

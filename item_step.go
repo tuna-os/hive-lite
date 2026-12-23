@@ -40,6 +40,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	s := &itemStep{g: g, b: b, issue: is, pr: pr, load: load}
 	s.inQueue = sync.OnceValue(func() bool { return g.inMergeQueue(ctx, b, pr) })
 	for _, phase := range []func(context.Context) *outcome{
+		s.leaveQueueUnproven,
 		s.leaveToRunOrLease,
 		s.readHumanLabels,
 		s.resumeAfterWait,
@@ -73,6 +74,14 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 	}
 	return candidate{}, false
+}
+
+// leaveQueueUnproven comes first: the step may edit the description or wait while the queue merges the PR.
+func (s *itemStep) leaveQueueUnproven(context.Context) *outcome {
+	if b := s.b; s.pr != nil && b.Stage == StMergeReady && strings.HasPrefix(b.LastError, "in merge queue @"+s.pr.Head.SHA+" ") {
+		s.inQueue()
+	}
+	return nil
 }
 
 func (s *itemStep) leaveToRunOrLease(ctx context.Context) *outcome {

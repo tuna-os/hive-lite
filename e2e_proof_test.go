@@ -948,3 +948,260 @@ func TestE2EProofConfig(t *testing.T) {
 		}
 	}
 }
+
+func queuedProofRig(t *testing.T, required []string) (*rig, *fakePR) {
+	t.Helper()
+	r, pr := proofRig(t, "success")
+	setRules(r, required)
+	r.fk.mq = true
+	for i := 0; i < 6 && len(r.fk.queued) == 0; i++ {
+		r.tick(t)
+	}
+	if len(r.fk.queued) != 1 || !queued(r.bead(t, 8), pr.Head.SHA) {
+		t.Fatalf("not enqueued: %v, %+v", r.fk.queued, r.bead(t, 8))
+	}
+	return r, pr
+}
+
+func TestE2EProofQueuedPRLeavesTheQueueWithoutAPass(t *testing.T) {
+	gates := map[string]*CheckRun{
+		"red":                 {ID: 4, Name: proofCheck, Status: "completed", Conclusion: "failure"},
+		"red on the base too": {ID: 4, Name: proofCheck, Status: "completed", Conclusion: "failure"},
+	}
+	for name, gate := range unprovenGates {
+		gates[name] = gate
+	}
+	for rule, required := range gateRules {
+		for name, gate := range gates {
+			for _, mark := range []string{"fresh", "expired"} {
+				t.Run(fmt.Sprintf("%s, %s, %s mark", rule, name, mark), func(t *testing.T) {
+					r, pr := queuedProofRig(t, required)
+					replaceGate(r, pr, gate)
+					if name == "red on the base too" {
+						r.fk.checkRuns["main"] = []CheckRun{*gate}
+					}
+					if mark == "expired" {
+						b := r.bead(t, 8)
+						b.LastError = fmt.Sprintf("in merge queue @%s since %d", pr.Head.SHA, time.Now().Add(-time.Hour).Unix())
+						if err := r.a.store.Save(b); err != nil {
+							t.Fatal(err)
+						}
+					}
+					r.tick(t)
+					if r.fk.inQueue[pr.Number] || r.fk.dequeued != 1 {
+						t.Fatalf("still in the queue without a pass (%d dequeues): %+v", r.fk.dequeued, r.bead(t, 8))
+					}
+					for range 3 {
+						r.clearBackoff(t)
+						r.tick(t)
+					}
+					if len(r.fk.queued) != 1 || pr.Merged || roleRuns(t, r, "worker") != 1 {
+						t.Fatalf("queued %v, merged %v, %d worker runs", r.fk.queued, pr.Merged, roleRuns(t, r, "worker"))
+					}
+					setGate(r, pr, "success")
+					for i := 0; i < 6 && len(r.fk.queued) == 1; i++ {
+						r.clearBackoff(t)
+						r.tick(t)
+					}
+					if len(r.fk.queued) != 2 || !r.fk.inQueue[pr.Number] {
+						t.Fatalf("not enqueued again once the gate passed: %+v", r.bead(t, 8))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestE2EProofQueuedByAPersonLeavesTheQueueWithoutAPass(t *testing.T) {
+	for name, gate := range unprovenGates {
+		t.Run(name, func(t *testing.T) {
+			r, pr := proofRig(t, "success")
+			setRules(r, []string{"test"})
+			r.fk.mq = true
+			replaceGate(r, pr, gate)
+			r.fk.inQueue[pr.Number] = true
+			for range 4 {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if r.fk.inQueue[pr.Number] || len(r.fk.queued) != 0 {
+				t.Fatalf("still in the queue without a pass: %+v", r.bead(t, 8))
+			}
+		})
+	}
+}
+
+func TestE2EProofQueuedPRLeavesTheQueueBeforeItsLineIsAdded(t *testing.T) {
+	r, pr := queuedProofRig(t, []string{"test"})
+	setGate(r, pr, "failure")
+	r.fk.runs = []WorkflowRun{e2eRun(pr.Head.SHA, "completed", "success")}
+	r.tick(t)
+	if !strings.Contains(pr.Body, greenURL) || r.fk.inQueue[pr.Number] {
+		t.Fatalf("in the queue: %v, body %q", r.fk.inQueue[pr.Number], pr.Body)
+	}
+}
+
+func TestE2EProofQueuedPRStaysInTheQueue(t *testing.T) {
+	for name, change := range map[string]func(r *rig, pr *fakePR){
+		"the gate passes":           func(*rig, *fakePR) {},
+		"the rules cannot be read":  func(r *rig, _ *fakePR) { r.fk.rulesErr, r.a.forge.req = true, nil },
+		"the checks cannot be read": func(r *rig, _ *fakePR) { r.fk.checksErr = true },
+		"only required checks count": func(r *rig, pr *fakePR) {
+			r.a.cfg.Governor.RequiredChecksOnly = []string{"o/r"}
+			replaceGate(r, pr, nil)
+		},
+		"GitHub refuses to dequeue it": func(r *rig, pr *fakePR) { r.fk.dequeueErr = true; replaceGate(r, pr, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := queuedProofRig(t, []string{"test"})
+			change(r, pr)
+			for range 3 {
+				r.elapse(t, time.Hour)
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if b := r.bead(t, 8); r.fk.dequeued != 0 || !r.fk.inQueue[pr.Number] || b.Stage != StMergeReady || roleRuns(t, r, "worker") != 1 {
+				t.Fatalf("%d dequeues: %+v", r.fk.dequeued, b)
+			}
+			if name != "GitHub refuses to dequeue it" {
+				return
+			}
+			r.fk.dequeueErr = false
+			r.tick(t)
+			if r.fk.inQueue[pr.Number] {
+				t.Fatal("not asked again")
+			}
+		})
+	}
+}
+
+func TestE2EProofLabelledPRLeavesTheQueueWithoutAPass(t *testing.T) {
+	r, pr := queuedProofRig(t, []string{"test"})
+	r.a.cfg.E2EProof = nil
+	replaceGate(r, pr, nil)
+	pr.Labels = append(pr.Labels, Label{Name: "needs-e2e"})
+	for range 3 {
+		r.tick(t)
+	}
+	if r.fk.inQueue[pr.Number] || len(r.fk.queued) != 1 {
+		t.Fatalf("still in the queue without the proof its label asks for: %+v", r.bead(t, 8))
+	}
+}
+
+// unconfiguredRig is a repo that has the gate but no e2e_proof entry, as deploy/hive.toml.school has escape-hatch.
+func unconfiguredRig(t *testing.T, required []string, gate *CheckRun) (*rig, *fakePR) {
+	t.Helper()
+	r, pr := proofRig(t, "success")
+	r.a.cfg.E2EProof = nil
+	setRules(r, required)
+	replaceGate(r, pr, gate)
+	return r, pr
+}
+
+func gateRun(status, conclusion string) *CheckRun {
+	return &CheckRun{ID: 2, Name: proofGateName, Status: status, Conclusion: conclusion}
+}
+
+func TestE2EProofGateWithoutAConfigEntryStartsNoFixRound(t *testing.T) {
+	for rule, required := range map[string][]string{"required": {"test", proofGateName}, "not required": {"test"}, "no rules at all": nil} {
+		for _, decider := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, decider: %v", rule, decider), func(t *testing.T) {
+				t.Setenv("DECISION_JSON", `{"decision":"MERGE","rationale":"fine","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`)
+				r, pr := unconfiguredRig(t, required, gateRun("completed", "failure"))
+				if decider {
+					withDecider(r)
+				}
+				for range 12 {
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+				b := r.bead(t, 8)
+				if n := roleRuns(t, r, "worker"); n != 1 || pr.Merged || r.wrote("PUT /pulls/") != 0 || b.Stage != StNeedsHuman {
+					t.Fatalf("%d worker runs, merged %v: %+v", n, pr.Merged, b)
+				}
+				if got := roleRuns(t, r, "decider") > 0; got != decider {
+					t.Fatalf("asked the decider: %v, want %v", got, decider)
+				}
+				if decider {
+					return
+				}
+				for _, want := range []string{proofGateName, `[e2e_proof."o/r"]`, "green E2E run", "PR description"} {
+					if !strings.Contains(b.LastError, want) {
+						t.Fatalf("the reason does not name %q: %q", want, b.LastError)
+					}
+				}
+				replaceGate(r, pr, gateRun("completed", "success"))
+				for i := 0; i < 6 && !pr.Merged; i++ {
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+				if !pr.Merged {
+					t.Fatalf("not merged once the gate passed: %+v", r.bead(t, 8))
+				}
+			})
+		}
+	}
+}
+
+func TestE2EProofGateWithoutAConfigEntryIsLeftOutOfTheCIFeedback(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	t.Setenv("PROMPT_LOG", plog)
+	r, pr := unconfiguredRig(t, nil, gateRun("completed", "failure"))
+	r.fk.checkRuns[pr.Head.SHA][0].Conclusion = "failure"
+	if err := os.WriteFile(plog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	got, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "#### test (failure)") || strings.Contains(string(got), "#### "+proofGateName) {
+		t.Fatalf("want only the other check in the feedback:\n%s", got)
+	}
+}
+
+func TestE2EProofWithoutAConfigEntryNeedsNoGate(t *testing.T) {
+	for name, gate := range map[string]*CheckRun{"absent": nil, "skipped": gateRun("completed", "skipped"), "neutral": gateRun("completed", "neutral")} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := unconfiguredRig(t, []string{"test"}, gate)
+			for i := 0; i < 6 && !pr.Merged; i++ {
+				r.tick(t)
+			}
+			if !pr.Merged {
+				t.Fatalf("not merged: %+v", r.bead(t, 8))
+			}
+		})
+	}
+}
+
+func TestE2EProofQueuedPRWithoutAConfigEntryLeavesTheQueue(t *testing.T) {
+	for name, gate := range map[string]*CheckRun{"red": gateRun("completed", "failure"), "running": gateRun("in_progress", "")} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := queuedProofRig(t, []string{"test"})
+			r.a.cfg.E2EProof = nil
+			replaceGate(r, pr, gate)
+			r.tick(t)
+			if r.fk.inQueue[pr.Number] {
+				t.Fatalf("still in the queue: %+v", r.bead(t, 8))
+			}
+		})
+	}
+}
+
+func TestE2EProofOldGateRunWithoutAConfigEntryStaysParked(t *testing.T) {
+	r, pr := unconfiguredRig(t, []string{"test", proofGateName}, gateRun("completed", "failure"))
+	r.fk.checkRuns[pr.Head.SHA] = append(r.fk.checkRuns[pr.Head.SHA], CheckRun{ID: 3, Name: proofGateName, Status: "completed", Conclusion: "success"})
+	r.fk.mergeRefuse = proofGateName
+	for range 16 {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	b := r.bead(t, 8)
+	if n := r.wrote("PUT /pulls/"); n != 1 || roleRuns(t, r, "worker") != 1 {
+		t.Fatalf("%d merge attempts and %d worker runs, want 1 and 1: %+v", n, roleRuns(t, r, "worker"), b)
+	}
+	if b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "old failed run") || !strings.Contains(b.LastError, proofGateName) {
+		t.Fatalf("not parked over the old run: %+v", b)
+	}
+}
