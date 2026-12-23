@@ -94,12 +94,39 @@ class Notifications(unittest.TestCase):
         r = hive_mcp.handle(self.UNKNOWN)
         self.assertEqual((r["id"], r["error"]["code"]), (7, -32601))
 
+    def test_malformed_message_is_an_invalid_request(self):
+        """Only a well-formed notification is met with silence."""
+        for msg, mid in (
+                ({"jsonrpc": "2.0", "method": 123}, None),
+                ({"jsonrpc": "2.0", "method": True}, None),
+                ({"jsonrpc": "2.0", "method": ["ping"]}, None),
+                ({"jsonrpc": "2.0", "method": {"a": 1}}, None),
+                ({"jsonrpc": "2.0", "method": 0}, None),
+                ({"jsonrpc": "2.0", "method": None}, None),
+                ({"jsonrpc": "2.0"}, None),
+                ({"jsonrpc": "2.0", "method": "ping", "params": "bar"}, None),
+                ({"jsonrpc": "2.0", "id": 7, "method": 123}, 7),
+                ({"jsonrpc": "2.0", "id": "a", "method": "ping", "params": 1}, "a"),
+                ({"jsonrpc": "2.0", "id": {"a": 1}, "method": "ping"}, None),
+                ({"jsonrpc": "2.0", "id": True, "method": "ping"}, None),
+                ([], None), (1, None), ("ping", None), (None, None)):
+            with self.subTest(msg=msg):
+                r = hive_mcp.handle(msg)
+                self.assertIsNotNone(r)
+                self.assertEqual((r["id"], r["error"]["code"]), (mid, -32600))
+
+    def test_empty_method_is_still_a_notification(self):
+        self.assertIsNone(hive_mcp.handle({"jsonrpc": "2.0", "method": ""}))
+
     def test_stdio(self):
         script = os.path.join(os.path.dirname(__file__), "..", "hive_mcp.py")
-        lines = "".join(json.dumps(m) + "\n" for m in (self.CANCELLED, self.UNKNOWN))
+        lines = "".join(json.dumps(m) + "\n" for m in (
+            self.CANCELLED, {"jsonrpc": "2.0", "method": 123}, self.UNKNOWN))
         out = subprocess.run([sys.executable, script], input=lines, text=True,
                              capture_output=True, timeout=30, check=True).stdout
-        self.assertEqual([json.loads(line)["id"] for line in out.splitlines()], [7])
+        replies = [json.loads(line) for line in out.splitlines()]
+        self.assertEqual([(r["id"], r["error"]["code"]) for r in replies],
+                         [(None, -32600), (7, -32601)])
 
     def test_http(self):
         class Handler(hive_mcp.Handler):

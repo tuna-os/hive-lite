@@ -268,9 +268,25 @@ def call_tool(name, a, manager=MANAGER):
     raise ValueError(f"unknown tool {name}")
 
 
+def invalid_request(msg):
+    """The JSON-RPC reply to a message that is neither a well-formed request
+    nor a well-formed notification, or None when it is one of those."""
+    mid = msg.get("id") if isinstance(msg, dict) else None
+    id_ok = mid is None or (isinstance(mid, (str, int, float))
+                            and not isinstance(mid, bool))
+    if (isinstance(msg, dict) and id_ok and isinstance(msg.get("method"), str)
+            and isinstance(msg.get("params"), (dict, list, type(None)))):
+        return None
+    return {"jsonrpc": "2.0", "id": mid if id_ok else None,
+            "error": {"code": -32600, "message": "invalid request"}}
+
+
 def handle(msg, manager=MANAGER):
-    method, mid = msg.get("method"), msg.get("id")
-    if method and "id" not in msg:
+    bad = invalid_request(msg)
+    if bad:
+        return bad
+    method, mid = msg["method"], msg.get("id")
+    if "id" not in msg:
         return None  # a notification: JSON-RPC forbids any reply
     if method == "initialize":
         return {"jsonrpc": "2.0", "id": mid, "result": {
