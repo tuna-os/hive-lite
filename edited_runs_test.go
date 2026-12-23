@@ -104,12 +104,121 @@ func TestEditWhoseWorkflowSkipsThePR(t *testing.T) {
 	r.fk.runs = nil
 	r.fk.checkRuns[pr.Head.SHA][0].Conclusion = "success"
 	r.tick(t)
-	r.idles(t, "the path filter may still match")
-	r.ageEdit(t, editedStart+time.Minute)
+	r.clearBackoff(t)
 	r.tick(t)
 	r.tick(t)
-	if b := r.bead(t, 7); b.Escalated || b.Verdict != "APPROVE" {
+	if b := r.bead(t, 7); b.Escalated || b.EditWait != "" || b.Verdict != "APPROVE" {
 		t.Fatalf("held by a workflow that its paths filter keeps off the PR: %+v", b)
+	}
+}
+
+func TestEditWhoseFilteredRunIsLate(t *testing.T) {
+	for name, filter := range map[string]string{
+		"paths match":       "paths: [README.md]",
+		"branches match":    "branches: [ma*]",
+		"filter not parsed": "paths: *shared",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := editedRig(t, strings.Replace(gateWFPaths, "paths: [docs/**]", filter, 1), ":", described)
+			r.fk.runs = nil
+			r.fk.checkRuns[pr.Head.SHA][0].Conclusion = "success"
+			r.tick(t)
+			r.idles(t, "no run yet")
+			reviews := roleRuns(t, r, "reviewer")
+			r.ageEdit(t, editedStart+time.Minute)
+			r.tick(t)
+			r.setGateRun(pr, 9, "in_progress", "")
+			r.tick(t)
+			if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "no run of gate.yml") || roleRuns(t, r, "reviewer") != reviews {
+				t.Fatalf("a late run was taken for a run that the filter skips: %+v", b)
+			}
+		})
+	}
+}
+
+func TestEditIsNotMixedUpWithAnEarlierEvent(t *testing.T) {
+	const labeledWF = "on:\n  pull_request:\n    types: [synchronize, labeled, edited]\njobs: {}\n"
+	event := func(name string) func(*rig, *fakePR) {
+		return func(r *rig, pr *fakePR) {
+			r.fk.events = map[int][]map[string]any{pr.Number: {{"event": name, "created_at": time.Now().UTC().Format(time.RFC3339)}}}
+		}
+	}
+	for name, tc := range map[string]struct {
+		wf      string
+		earlier func(*rig, *fakePR)
+	}{
+		"push": {gateWF, func(r *rig, _ *fakePR) { r.fk.runs = nil }},
+		"body edit": {gateWF, func(r *rig, pr *fakePR) {
+			r.fk.bodyEdits = map[int][]time.Time{pr.Number: {pr.CreatedAt, time.Now()}}
+		}},
+		"title edit":     {gateWF, event("renamed")},
+		"label":          {labeledWF, event("labeled")},
+		"history unread": {gateWF, func(r *rig, _ *fakePR) { r.fk.editsLost = true }},
+	} {
+		for _, second := range []string{"", "failure", "success"} {
+			t.Run(name+", then "+second, func(t *testing.T) {
+				r, pr := editedRig(t, tc.wf, ":", described)
+				tc.earlier(r, pr)
+				r.tick(t)
+				r.setGateRun(pr, 9, "completed", "success")
+				r.idles(t, "the only new run may be about the earlier event")
+				if second != "" {
+					r.setGateRun(pr, 10, "completed", second)
+				}
+				if second == "success" && name != "history unread" {
+					r.clearBackoff(t)
+					r.tick(t)
+					r.tick(t)
+					if b := r.bead(t, 7); b.Verdict != "APPROVE" {
+						t.Fatalf("both runs passed, so the edit's run passed: %+v", b)
+					}
+					return
+				}
+				r.idles(t, "one of the new runs may be about the earlier event")
+				r.ageEdit(t, editedStart+time.Minute)
+				r.tick(t)
+				if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, "cannot tell") {
+					t.Fatalf("a run of an earlier event was used: %+v", b)
+				}
+			})
+		}
+	}
+}
+
+func TestEditAfterAPushedEdit(t *testing.T) {
+	r, pr := editedRig(t, gateWF, "echo more >> README.md", described)
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "")
+	r.setGateRun(pr, 9, "completed", "success")
+	r.a.cfg.Agents["conflict"].Cmd = []string{"sh", "-c", "cat >/dev/null; echo '" + strings.Replace(described, "Appends", "Adds", 1) + "'"}
+	for _, id := range []int64{12, 15} {
+		b := r.bead(t, 7)
+		b.Stage, b.Direction, b.DirectionPending = StPROpen, "Correct it again.", true
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.clearBackoff(t)
+		r.tick(t)
+		r.idles(t, "no run of this edit")
+		r.setGateRun(pr, id, "completed", "success")
+		r.clearBackoff(t)
+		r.tick(t)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA {
+			t.Fatalf("an edit before the push, or one that has its run, counts as owed: %+v", b)
+		}
+		r.a.cfg.Agents["conflict"].Cmd[2] = strings.Replace(r.a.cfg.Agents["conflict"].Cmd[2], "Adds", "Writes", 1)
+	}
+}
+
+func TestEditOfAConflictingPRWaitsForTargetRuns(t *testing.T) {
+	r, pr := editedRig(t, strings.Replace(gateWF, "pull_request:", "pull_request_target:", 1), ":", described)
+	r.fk.runs[0].Event = "pull_request_target"
+	r.tick(t)
+	r.fk.conflict = true
+	r.idles(t, "GitHub starts pull_request_target runs on a conflicting PR")
+	if b := r.bead(t, 7); b.editedAt(pr.Head.SHA) == nil {
+		t.Fatalf("the wait was dropped: %+v", b)
 	}
 }
 
@@ -157,7 +266,7 @@ func TestOneEditPerRoundAndBeforeThePush(t *testing.T) {
 			if edits != 1 || !strings.HasPrefix(pr.Body, "Refs #7\n\nAppends a line.") {
 				t.Fatalf("%d edits, body\n%s", edits, pr.Body)
 			}
-			if b := r.bead(t, 7); (head() != old) != (b.EditWait == "") {
+			if b := r.bead(t, 7); (head() != old) != (b.editedAt(b.HeadSHA) == nil) {
 				t.Fatalf("wrong head to wait on: %+v", b)
 			}
 		})
@@ -180,22 +289,72 @@ func TestEditedTriggers(t *testing.T) {
 	const pull, target = "pull_request", "pull_request_target"
 	for name, tc := range map[string]struct {
 		src  string
-		want map[string]bool
+		want map[string]string
 	}{
 		"default types":    {"on:\n  pull_request:\n  issues:\n    types: [edited]\njobs: {}", nil},
 		"short forms":      {"on: [push, pull_request]\njobs: {}", nil},
-		"flow list":        {"on:\n  pull_request:\n    types: [opened, edited]\n", map[string]bool{pull: false}},
-		"long flow list":   {"on:\n  pull_request:\n    types: [opened,\n      edited]\n", map[string]bool{pull: false}},
-		"block list, CRLF": {"on:\r\n  pull_request:\r\n    types:\r\n      - opened # x\r\n      - \"edited\"\r\n    branches: [main]\r\n", map[string]bool{pull: true}},
-		"flat block list":  {"'on':\n  pull_request_target:\n    types:\n    - edited\n    paths-ignore: [x]\n", map[string]bool{target: true}},
-		"flow map":         {"on: {push: {}, pull_request: {types: [edited]}, issues: {types: [opened]}}\njobs: {}", map[string]bool{pull: false}},
+		"flow list":        {"on:\n  pull_request:\n    types: [opened, edited]\n", map[string]string{pull: "opened edited"}},
+		"long flow list":   {"on:\n  pull_request:\n    types: [opened,\n      edited]\n", map[string]string{pull: "opened edited"}},
+		"block list, CRLF": {"on:\r\n  pull_request:\r\n    types:\r\n      - opened # x\r\n      - \"edited\"\r\n    branches: [main]\r\n", map[string]string{pull: "opened edited"}},
+		"flat block list":  {"'on':\n  pull_request_target:\n    types:\n    - edited\n    paths-ignore: [x]\n", map[string]string{target: "edited"}},
+		"flow map":         {"on: {push: {}, pull_request: {types: [edited]}, issues: {types: [opened]}}\njobs: {}", map[string]string{pull: "edited"}},
 		"other event":      {"on: {pull_request: {types: [opened]}, issues: {types: [edited]}}\n", nil},
-		"both, scalar":     {"on:\n  pull_request_target:\n    types: edited\n  pull_request:\n    branches: [a]\n    types: edited\n", map[string]bool{pull: true, target: false}},
+		"both, scalar":     {"on:\n  pull_request_target:\n    types: edited\n  pull_request:\n    branches: [a]\n    types: edited\n", map[string]string{pull: "edited", target: "edited"}},
 		"commented out":    {"on:\n  pull_request:\n    # types: [edited]\n", nil},
 		"in a job":         {"on:\n  push:\njobs:\n  pull_request:\n    types: [edited]\n", nil},
+		"alias":            {"on:\n  pull_request: *shared\n", map[string]string{pull: ""}},
+		"alias of types":   {"on:\n  pull_request:\n    types: *shared\n", map[string]string{pull: ""}},
 	} {
-		if got := editedTriggers(tc.src); !maps.Equal(got, tc.want) {
+		got := map[string]string{}
+		for event, tr := range editedTriggers(tc.src) {
+			got[event] = strings.Join(tr.types, " ")
+		}
+		if !maps.Equal(got, tc.want) {
 			t.Errorf("%s: got %v, want %v", name, got, tc.want)
 		}
+	}
+}
+
+func TestFilterExcludes(t *testing.T) {
+	files := []string{"README.md", "docs/a/b.md", "src/x.go"}
+	for conf, want := range map[string]bool{
+		"":                                                 false,
+		"branches: [main]":                                 false,
+		"branches: main":                                   false,
+		"branches: ['release/**']":                         true,
+		"branches:\n  - dev\n  - 'v[0-9]+'":                true,
+		"branches:\n  - '**'\n  - '!main'":                 true,
+		"branches: ['!main', '**']":                        false,
+		"branches: ['!main']":                              false,
+		"branches-ignore: [ma?in]":                         true,
+		"branches-ignore: [dev]":                           false,
+		"paths: ['*.go']":                                  true,
+		"paths: ['**.go']":                                 false,
+		"paths: ['**/x.go', web/**]":                       false,
+		"paths: ['**/README.md']":                          false,
+		"paths: ['docs/*']":                                true,
+		"paths: ['docs/**/*.md']":                          false,
+		"paths: [web/**, '!web/x']":                        true,
+		"paths: ['src/**', '!src/x.go']":                   true,
+		"paths: [READMEXmd]":                               true,
+		"paths: [README.md":                                false,
+		"paths: *shared":                                   false,
+		"paths:\n  - *shared":                              false,
+		"paths: ['a[']":                                    false,
+		"paths: [\"a\\tb\"]":                               false,
+		"paths-ignore: ['docs/**', '*.md']":                false,
+		"paths-ignore: ['docs/**', '*.md', 'src/**']":      true,
+		"paths-ignore:\n- docs/**\n- '*'\ntypes: [edited]": false,
+		"branches: [dev]\npaths: *shared":                  true,
+		"branches: [main]\npaths: [web/**]":                true,
+		"{types: [edited], paths: [web/**]}":               true,
+		"{paths: web/**, types: [edited]}":                 true,
+	} {
+		if got := filterExcludes(conf, "main", files); got != want {
+			t.Errorf("%q: excluded %v, want %v", conf, got, want)
+		}
+	}
+	if filterExcludes("paths: [web/**]", "main", nil) {
+		t.Error("excluded although the changed files are not known")
 	}
 }

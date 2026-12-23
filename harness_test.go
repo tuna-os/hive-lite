@@ -91,6 +91,8 @@ type fakeGH struct {
 	dirs                                       map[string]bool
 	issueListCode                              int
 	onEdit                                     func()
+	bodyEdits                                  map[int][]time.Time
+	editsErr, editsLost                        bool
 }
 
 func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
@@ -442,6 +444,14 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 				f.onEdit()
 			}
 			f.prs[num(1)].Body = b
+			if f.bodyEdits == nil {
+				f.bodyEdits = map[int][]time.Time{}
+			}
+			if len(f.bodyEdits[num(1)]) == 0 {
+				f.bodyEdits[num(1)] = []time.Time{f.prs[num(1)].CreatedAt}
+			}
+			f.bodyEdits[num(1)] = append(f.bodyEdits[num(1)], time.Now())
+			f.editsErr = f.editsErr || f.editsLost
 		}
 		if b, ok := in["title"].(string); ok {
 			f.prs[num(1)].Title = b
@@ -697,6 +707,20 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			id := fmt.Sprintf("P%d", len(f.boards)+1)
 			f.boards = append(f.boards, id)
 			out(map[string]any{"data": map[string]any{"createProjectV2": map[string]any{"projectV2": map[string]any{"id": id, "url": "https://example/projects/" + id}}}})
+			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "userContentEdits") {
+			if f.editsErr {
+				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": "Something went wrong"}}})
+				return
+			}
+			all := f.bodyEdits[int(in["variables"].(map[string]any)["number"].(float64))]
+			nodes := []map[string]any{}
+			for _, at := range all {
+				nodes = append(nodes, map[string]any{"editedAt": at.UTC().Format(time.RFC3339)})
+			}
+			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
+				"userContentEdits": map[string]any{"totalCount": len(all), "nodes": nodes}}}}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "isInMergeQueue") {

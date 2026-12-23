@@ -183,12 +183,12 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				}
 			}
 			if errors.Is(res.Err, errNoChange) && fb != nil && metadataFixable(fb.Why) && (len(wrong) > 0 || ans.Description != "") {
-				undo, err := r.editBody(ctx, runID, b, pr.Number,
+				edit, err := r.editBody(ctx, runID, b, pr.Number,
 					r.correctedBody(fb.Why, name, ans.Description, append([]int{b.Issue}, others...), leftOpen(b, others, ans)))
 				if err != nil {
 					return err
 				}
-				if undo != nil || len(wrong) > 0 {
+				if edit != nil || len(wrong) > 0 {
 					wt.Reset(ctx)
 					b.Retries++
 					if fb.Why == "decision" {
@@ -338,18 +338,21 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		return err
 	}
 	if fb != nil {
-		undo, err := r.editBody(ctx, runID, b, pr.Number, r.correctedBody(fb.Why, agent, ans.Description, nums, open))
+		edit, err := r.editBody(ctx, runID, b, pr.Number, r.correctedBody(fb.Why, agent, ans.Description, nums, open))
 		if err != nil {
 			return err
 		}
 		if err := wt.Push(ctx, b.Repo, pr.Head.Ref, false); err != nil {
-			if undo != nil {
-				undo()
+			if edit != nil {
+				edit.undo()
 			}
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
 		b.EditWait = ""
+		if edit != nil {
+			b.setEditWait(editWait{Head: wt.Head(ctx), Edits: edit.edits})
+		}
 		f := *fb
 		if f.Why == "conflict" {
 			b.countConflict(true)

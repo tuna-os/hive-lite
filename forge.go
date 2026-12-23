@@ -435,6 +435,51 @@ func (f *Forge) QueueState(ctx context.Context, repo string, pr int) (inQueue, o
 	return p.IsInMergeQueue, p.State == "OPEN", p.HeadRefOid, nil
 }
 
+type bodyEdits struct {
+	Total int
+	At    []time.Time
+}
+
+func (f *Forge) BodyEdits(ctx context.Context, repo string, pr int) (bodyEdits, error) {
+	owner, name, _ := strings.Cut(repo, "/")
+	var out struct {
+		Data struct {
+			Repository struct {
+				PullRequest *struct {
+					UserContentEdits *struct {
+						TotalCount int `json:"totalCount"`
+						Nodes      []struct {
+							EditedAt time.Time `json:"editedAt"`
+						} `json:"nodes"`
+					} `json:"userContentEdits"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	q := `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { userContentEdits(first: 100) { totalCount nodes { editedAt } } } } }`
+	if err := f.gh.Do(ctx, "POST", "/graphql", map[string]any{"query": q, "variables": map[string]any{"owner": owner, "name": name, "number": pr}}, &out); err != nil {
+		return bodyEdits{}, err
+	}
+	if len(out.Errors) > 0 {
+		return bodyEdits{}, errors.New(out.Errors[0].Message)
+	}
+	p := out.Data.Repository.PullRequest
+	if p == nil {
+		return bodyEdits{}, fmt.Errorf("no PR #%d in %s", pr, repo)
+	}
+	var e bodyEdits
+	if u := p.UserContentEdits; u != nil {
+		e.Total = u.TotalCount
+		for _, n := range u.Nodes {
+			e.At = append(e.At, n.EditedAt)
+		}
+	}
+	return e, nil
+}
+
 var errConflict = errors.New("the PR has merge conflicts with its base")
 
 func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method string) error {

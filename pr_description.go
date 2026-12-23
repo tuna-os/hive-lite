@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"regexp"
@@ -83,7 +82,12 @@ func (r *Roles) correctedBody(why, agent, text string, nums, open []int) func(st
 	}
 }
 
-func (r *Roles) editBody(ctx context.Context, runID string, b *Bead, pr int, change func(string) string) (undo func(), err error) {
+type madeEdit struct {
+	undo  func()
+	edits int
+}
+
+func (r *Roles) editBody(ctx context.Context, runID string, b *Bead, pr int, change func(string) string) (*madeEdit, error) {
 	p, err := r.forge.GetPR(ctx, b.Repo, pr)
 	if err != nil {
 		return nil, err
@@ -93,21 +97,29 @@ func (r *Roles) editBody(ctx context.Context, runID string, b *Bead, pr int, cha
 		return nil, nil
 	}
 	w := editWait{Head: p.Head.SHA}
-	if w.Runs, err = r.expectEdited(ctx, b.Repo, p); err != nil {
+	if was := b.editWait(); was.Head == w.Head {
+		w.Edits = was.Edits
+	}
+	runs, headAt, err := r.expectEdited(ctx, b.Repo, p)
+	if err != nil {
 		return nil, fmt.Errorf("which checks an edit of the description starts: %w", err)
 	}
-	w.At = time.Now().Unix()
+	before, err := r.forge.BodyEdits(ctx, b.Repo, pr)
+	if err != nil {
+		return nil, fmt.Errorf("the edits of the description: %w", err)
+	}
 	if err := r.forge.write(ctx, runID, "PATCH", fmt.Sprintf("/repos/%s/pulls/%d", b.Repo, pr), b.Repo, map[string]string{"body": body}, nil); err != nil {
 		return nil, err
 	}
-	b.EditWait = ""
-	if len(w.Runs) > 0 {
-		raw, _ := json.Marshal(w)
-		b.EditWait = string(raw)
+	w.Runs, w.At = runs, time.Now().Unix()
+	h, edits := r.historyAt(ctx, b.Repo, p, headAt, before, w.Edits)
+	for i := range w.Runs {
+		w.Runs[i].Owed = h.owed(w.Runs[i])
 	}
+	b.setEditWait(w)
 	b.CIHandledSHA = ""
 	b.BackoffUntil = max(b.BackoffUntil, time.Now().Add(proofSettle).Unix())
-	return func() {
+	undo := func() {
 		ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer stop()
 		if _, err := r.editBody(ctx, runID, b, pr, func(now string) string {
@@ -118,5 +130,6 @@ func (r *Roles) editBody(ctx context.Context, runID string, b *Bead, pr int, cha
 		}); err != nil {
 			log.Printf("%s: PR #%d: putting the old description back: %v", b.ID, pr, err)
 		}
-	}, nil
+	}
+	return &madeEdit{undo, edits}, nil
 }
