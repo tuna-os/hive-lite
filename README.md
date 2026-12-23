@@ -29,6 +29,7 @@ Items labelled `needs_human` wait for you:
 
 - Comment to answer. The decider acts on it.
 - Remove the label to try again.
+- Merge the PR, if the item waits only for that. The decider then rules on what is left.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
 
 ## Owner steps
@@ -41,6 +42,28 @@ Triage, the worker and the reviewers report a step only you can do as `owner_ste
 - `main` works without it: the PR merges, and the step gets its own issue.
 - An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
 
+## Security scan
+
+Off by default. **Before you turn it on for a real repo, a person must review the disclosure path, and
+the App needs `repository_advisories: write`.**
+
+```toml
+[intake]
+security_scan_hours   = 24
+security_repos        = ["owner/name"]
+security_private_from = "high"
+security_osv          = false
+```
+
+`security_osv = true` looks up the packages in `go.mod`, `Cargo.lock` and npm `package-lock.json` (v2, v3):
+
+- It sends their ecosystem, name and version to api.osv.dev, a third party. For a private repo that
+  discloses its dependencies.
+- Packages from git, another registry or an unknown source are not sent, only counted for the agent.
+- The agent triages the matches. A failed lookup does not stop the scan.
+- Every scan checks all these files, but an unchanged repo waits for its next full scan
+  (`security_full_days`, default 30).
+
 ## Find it
 
 | Topic | File |
@@ -51,6 +74,7 @@ Triage, the worker and the reviewers report a step only you can do as `owner_ste
 | Merge gate | `merge_gate.go`, `quorum.go` |
 | Owner steps | `owner_step.go` |
 | GitHub | `forge.go`, `checks.go`, `github.go` |
+| Security scan | `security_scan.go`, `security_secrets.go`, `security_deps.go` |
 | Sandbox and proxy | `sandbox.go`, `proxy.go` |
 | Settings | `config.go` |
 | Deployment | `deploy/` |

@@ -30,6 +30,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false
 	}
 	needsHuman := g.cfg.parkedFor(is.Labels)
+	if b.Stage == StMerged && b.Escalated && b.OwnerSteps == "" {
+		needsHuman = g.mergedWhileParked(ctx, b, is, needsHuman)
+	}
 	if !(b.Stage == StNeedsHuman && b.Escalated && needsHuman) {
 		b.MergeWait = ""
 	}
@@ -71,7 +74,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				return candidate{}, false
 			}
 			b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
-			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+			return g.askDecider(ctx, b, is, pr)
 		}
 	}
 	if g.addMissedLabel(ctx, b) {
@@ -87,6 +90,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		}
 		g.fixProbeComment(ctx, b, is)
 		if c := g.maintainerAnswer(ctx, b, is); c != nil {
+			note, err := g.mergedNote(ctx, b, pr)
+			if err != nil {
+				log.Printf("%s: %s answered, but the item stays parked: %v", b.ID, c.User.Login, err)
+				g.forge.queue.unsee(b.ID)
+				return candidate{}, false
+			}
 			_ = g.unlabel(ctx, "", b, is)
 			g.queue(ctx, b, "", false)
 			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
@@ -98,7 +107,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			if g.answersStep(c.User.Login) {
 				b.moveSteps(stepAsked, stepAnswered)
 			}
-			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); %srule on that answer:\n%s", c.User.Login, c.ID, b.answeredStepNote(), trunc(c.Body, 3000))
+			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); %srule on that answer:\n%s", c.User.Login, c.ID, b.answeredStepNote(), trunc(c.Body, 3000)) + b.dropMergedPR(note)
 			b.LastError = b.DecideWhy
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			if g.deciderOn() {
@@ -113,8 +122,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			if time.Now().Unix() < b.BackoffUntil {
 				return candidate{}, false
 			}
-			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
-		} else if why := g.probeReleased(ctx, b, is); why != "" {
+			return g.askDecider(ctx, b, is, pr)
+		} else if why := g.probeReleased(ctx, b, is, pr); why != "" {
 			g.queue(ctx, b, "", false)
 			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
@@ -129,7 +138,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0
 			b.ConflictRounds, b.ConflictUnproven = 0, 0
 			g.store.ForgetConflicts(b.ID)
-			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+			return g.askDecider(ctx, b, is, pr)
 		} else if pr != nil && quorumParked(b.parkedWhy()) && g.unparkForQuorum(ctx, b, is, pr) {
 			needsHuman = false
 		} else if pr != nil && (b.MergeWait != "" || mergeOnly(b.LastError)) {
@@ -175,7 +184,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		if time.Now().Unix() < b.BackoffUntil {
 			return candidate{}, false
 		}
-		return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+		return g.askDecider(ctx, b, is, pr)
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman && pr != nil && gateParked(b.LastError) && time.Now().Unix() >= b.BackoffUntil {
 		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
@@ -250,7 +259,12 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if pr == nil {
 		if b.PR != 0 {
-			if p, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil && p.Merged {
+			p, err := g.forge.GetPR(ctx, b.Repo, b.PR)
+			if err != nil && !isNotFound(err) {
+				log.Printf("%s: has PR #%d merged? %v", b.ID, b.PR, err)
+				return candidate{}, false
+			}
+			if err == nil && p.Merged {
 				if !g.stepsBeforeMerged(b) {
 					return candidate{}, false
 				}
@@ -575,7 +589,7 @@ func (g *Governor) conflictCap(b *Bead, sha string) string {
 	why := ""
 	switch {
 	case g.conflictsSpent(b):
-		why = fmt.Sprintf("%d %s: that is the limit for one PR, also when rounds resolve the conflict and the base then moves on (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
+		why = fmt.Sprintf("%d %s: that is the limit for one PR, counting only rounds that failed or whose head GitHub never reported mergeable (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
 	case b.ConflictRounds >= g.cfg.Governor.MaxRetries:
 		why = fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(sha))
 	default:

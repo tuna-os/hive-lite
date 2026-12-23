@@ -152,7 +152,7 @@ func (a *app) wire() {
 	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
 	a.intake = newIntake(a.cfg, a.store, a.forge, a.roles)
 	a.intake.kick = a.gov.Poke
-	a.secscan = &SecurityScan{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}
+	a.secscan = &SecurityScan{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles, osvURL: securityOSVURL}
 	if a.contrib = newContributeHub(a.cfg, a.store, a.forge, a.gh, a.roles.git); a.contrib != nil {
 		a.gov.contrib = a.contrib
 		a.contrib.kick = a.gov.Poke

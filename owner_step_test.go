@@ -1513,3 +1513,69 @@ func TestOwnerStepWithdrawnByARefusedClose(t *testing.T) {
 		t.Fatalf("not merged, or a withdrawn step was filed: %+v", r.bead(t, 7))
 	}
 }
+
+// A PR with a step on record is merged by hand while its item is parked. The
+// step is filed. The item leaves the queue when it waited only for that merge;
+// parked for something else, it stays there, and an answer given before the
+// step was filed still reaches the decider.
+func TestOwnerStepOfAPRMergedWhileParked(t *testing.T) {
+	merge := func(r *rig) {
+		r.fk.mu.Lock()
+		defer r.fk.mu.Unlock()
+		pr := r.fk.onlyPR()
+		pr.Merged, pr.State = true, "closed"
+	}
+	filed := func(t *testing.T, r *rig) {
+		t.Helper()
+		if got := r.ownerIssues(); len(got) != 1 {
+			t.Fatalf("want the step filed as one issue, got %d: %+v", len(got), r.bead(t, 7))
+		}
+	}
+	t.Run("for the step", func(t *testing.T) {
+		r := signRig(t, breaksMain, "")
+		r.settle(t)
+		if b := r.bead(t, 7); !b.Escalated || !strings.HasPrefix(b.LastError, ownerStepWhy) {
+			t.Fatalf("not held for the step: %+v", b)
+		}
+		merge(r)
+		r.tick(t)
+		filed(t, r)
+		r.tick(t)
+		if b := r.bead(t, 7); b.Escalated || hasLabel(r.fk.issues[7].Labels, "needs-human") {
+			t.Fatalf("still asks the owner before a merge that is done: %+v", b)
+		}
+	})
+	for name, answered := range map[string]bool{"for something else": false, "for something else, and answered": true} {
+		t.Run(name, func(t *testing.T) {
+			r := signRig(t, breaksMain, "")
+			log := filepath.Join(t.TempDir(), "prompts")
+			r.a.cfg.Agents["fake"].Env["PROMPT_LOG"] = log
+			r.a.cfg.Agents["fake"].Cmd[2] = strings.Replace(r.a.cfg.Agents["fake"].Cmd[2], "p=$(cat)", `p=$(cat); printf '%s' "$p" >> "$PROMPT_LOG"`, 1)
+			r.settle(t)
+			b := r.bead(t, 7)
+			r.a.gov.escalateWith(context.Background(), b, whoOwner, deciderEscalated+"choose a name", "", false)
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			merge(r)
+			if answered {
+				r.says(t, "boss", "OWNER", "Call it tromso.")
+			}
+			r.tick(t)
+			filed(t, r)
+			if !answered {
+				r.settle(t)
+				if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || !hasLabel(r.fk.issues[7].Labels, "needs-human") {
+					t.Fatalf("left the queue without an answer: %+v", b)
+				}
+				r.says(t, "boss", "OWNER", "Call it tromso.")
+			}
+			r.settle(t)
+			filed(t, r)
+			prompts, _ := os.ReadFile(log)
+			if !strings.Contains(string(prompts), answeredWhy+" (boss") {
+				t.Fatalf("the answer did not reach the decider: %+v", r.bead(t, 7))
+			}
+		})
+	}
+}

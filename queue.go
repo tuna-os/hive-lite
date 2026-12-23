@@ -25,6 +25,14 @@ func (q *queueState) init() {
 	}
 }
 
+// unsee makes the next look read the item's comments again, for an answer that
+// could not be acted on.
+func (q *queueState) unsee(id string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.seen, id)
+}
+
 func (f *Forge) gql(ctx context.Context, repo, q string, vars map[string]any, out any) error {
 	var r struct {
 		Data   json.RawMessage `json:"data"`
