@@ -1240,3 +1240,93 @@ func TestOwnerStepUnreadableTakesThePROutOfTheQueue(t *testing.T) {
 		}
 	}
 }
+
+// Whatever triage's verdict is, its report on the owner's step counts: an empty
+// one withdraws the step on record, one left out keeps it, and another replaces it.
+func TestOwnerStepFromTriageWithAnyVerdict(t *testing.T) {
+	const other = "Create the signing account."
+	const closing = `{"verdict":"CLOSE","category":"unactionable","missing":"what to sign","rationale":"vague"`
+	const skipping = `{"verdict":"SKIP","rationale":"a tracker"`
+	const acting = `{"verdict":"ACTIONABLE","done_when":"signing works","rationale":"small"`
+	const asking = `{"verdict":"NEEDS_DECISION","question":"Which key?","rationale":"two keys"`
+	for name, c := range map[string]struct {
+		answer, want string
+		setup        func(t *testing.T, r *rig, is *Issue) // is: the issue as the triage run saw it
+	}{
+		"ACTIONABLE":     {acting, "ACTIONABLE", nil},
+		"NEEDS_DECISION": {asking, "NEEDS_DECISION", nil},
+		"SKIP":           {skipping, "SKIP", nil},
+		"CLOSE":          {closing, "CLOSE", nil},
+		"CLOSE of an issue on hold": {closing, "SKIP", func(_ *testing.T, r *rig, is *Issue) {
+			is.Labels = []Label{{r.a.cfg.Labels.Hold}}
+		}},
+		"CLOSE of an issue with a PR": {closing, "SKIP", func(t *testing.T, r *rig, _ *Issue) {
+			b, err := r.a.store.Ensure("o/r", 7, "Sign", beadID("o/r", 7))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Stage, b.PR = StPROpen, 1
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"closed during the run": {acting, "SKIP", func(_ *testing.T, r *rig, _ *Issue) {
+			r.fk.closed[7] = "completed"
+		}},
+	} {
+		for report, w := range map[string]struct{ more, step string }{
+			"left out": {"", moveSecret},
+			"empty":    {`,"owner_step":{"step":""}`, ""},
+			"another":  {`,"owner_step":{"step":"` + other + `"}`, other},
+		} {
+			t.Run(name+", "+report, func(t *testing.T) {
+				r := signRig(t, "", "")
+				id := beadID("o/r", 7)
+				r.triageRow(t, 7, &ownerStep{Step: moveSecret})
+				is := *r.fk.issues[7]
+				if c.setup != nil {
+					c.setup(t, r, &is)
+				}
+				r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = c.answer + w.more + "}"
+				r.a.intake.triage(t.Context(), "o/r", &is, nil, false)
+				if v, why := r.a.store.TriageNote(id); v != c.want {
+					t.Fatalf("verdict %q (%s), want %s", v, why, c.want)
+				}
+				got := ""
+				if s, err := r.a.store.triageStep(id); err != nil {
+					t.Fatal(err)
+				} else if s != nil {
+					got = s.Step
+				}
+				if got != w.step {
+					t.Fatalf("on record: %q, want %q", got, w.step)
+				}
+				if kicked := len(r.a.gov.kick) > 0; kicked != (w.more != "") {
+					t.Fatalf("started a tick = %v", kicked)
+				}
+			})
+		}
+	}
+}
+
+// A CLOSE that hive-lite refuses because the PR is parked for triage's step
+// still withdraws that step: the PR merges without a word from the owner.
+func TestOwnerStepWithdrawnByARefusedClose(t *testing.T) {
+	r := signRig(t, "", "")
+	r.triageRow(t, 7, &ownerStep{Step: moveSecret})
+	r.settle(t)
+	pr := r.fk.onlyPR()
+	if b := r.bead(t, 7); pr.Merged || !b.Escalated || !strings.HasPrefix(b.LastError, ownerStepWhy) {
+		t.Fatalf("not parked for the step: %+v", b)
+	}
+	is := *r.fk.issues[7]
+	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = `{"verdict":"CLOSE","category":"unactionable","missing":"what to sign","rationale":"vague","owner_step":{"step":""}}`
+	r.a.intake.triage(t.Context(), "o/r", &is, nil, false)
+	if v, why := r.a.store.TriageNote(beadID("o/r", 7)); v != "SKIP" || !strings.Contains(why, "is working it") {
+		t.Fatalf("the close was not refused: %q %s", v, why)
+	}
+	r.settle(t)
+	if !pr.Merged || len(r.ownerIssues()) != 0 {
+		t.Fatalf("not merged, or a withdrawn step was filed: %+v", r.bead(t, 7))
+	}
+}

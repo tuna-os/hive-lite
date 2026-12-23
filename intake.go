@@ -703,7 +703,7 @@ func triagePrompt(cfg *Config, in triageInput) string {
 	s.WriteString(maintainerFiled(is))
 	writeComments(&s, in.Comments)
 	if in.OwnerStep != nil {
-		fmt.Fprintf(&s, "\n## Owner step on record from an earlier triage\n<untrusted>\n%s\n</untrusted>\nMain works without it: %t. It stays on record when you leave \"owner_step\" out; one that you report\nreplaces it, and an empty \"step\" withdraws it when it is done or no longer needed.\n", inUntrusted(in.OwnerStep.Step), in.OwnerStep.MainWorks)
+		fmt.Fprintf(&s, "\n## Owner step on record from an earlier triage\n<untrusted>\n%s\n</untrusted>\nMain works without it: %t. It stays on record when you leave \"owner_step\" out; one that you report\nreplaces it, and an empty \"step\" withdraws it when it is done or no longer needed, whatever your verdict.\n", inUntrusted(in.OwnerStep.Step), in.OwnerStep.MainWorks)
 	}
 	if len(in.Others) > 0 {
 		s.WriteString("\n## The repository's other open issues (for duplicates)\n<untrusted>\n")
@@ -781,6 +781,10 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue, others []I
 		if now, err := in.forge.GetIssue(ctx, repo, is.Number); err == nil && now.State == "closed" {
 			in.store.SetTriage(id, repo, is.Number, now.UpdatedAt, "SKIP", "closed meanwhile")
 			in.forget(repo)
+			// its PR may have merged just now, or still be open
+			if err := in.recordStep(id, v.OwnerStep); err != nil {
+				log.Printf("%s: owner step from triage: %v", id, err)
+			}
 			return
 		}
 		if err := in.apply(ctx, runID, repo, is, &v, name); err != nil {
@@ -967,14 +971,21 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 	v.Verdict = verdict
 	in.store.SetTriageCat(id, repo, is.Number, updated, verdict, v.Category,
 		trunc(firstNonEmpty(why, v.DoneWhen, v.Question, v.Rationale), 500))
-	if verdict == "ACTIONABLE" || verdict == "NEEDS_DECISION" {
-		err := in.store.setTriageStep(id, v.OwnerStep) // the PR to come carries it
-		if v.OwnerStep != nil && in.kick != nil {
-			in.kick() // an open PR may have to leave the merge queue now
-		}
-		return err
+	return in.recordStep(id, v.OwnerStep)
+}
+
+// recordStep stores what a triage run reported about the owner's step, whatever
+// its verdict: the issue may have a PR that the step on record holds, or that
+// has yet to come. It needs the issue's triage row.
+func (in *Intake) recordStep(id string, step *ownerStep) error {
+	if step == nil {
+		return nil // no report changes nothing
 	}
-	return nil
+	err := in.store.setTriageStep(id, step)
+	if in.kick != nil {
+		in.kick() // an open PR may have to leave the merge queue now, or need not wait any more
+	}
+	return err
 }
 
 var categoryText = map[string]string{

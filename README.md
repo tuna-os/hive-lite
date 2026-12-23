@@ -659,9 +659,9 @@ A later answer without the field keeps the step. One with an empty `"step"` with
 said before, on the same head too, and what its role said for earlier heads; reviewers of one head cannot
 withdraw each other's.
 
-What triage reports is stored with its verdict and goes on the record of every PR that works the issue, also
-one that a person opened or that a bundle shares, until one merges. The worker and the reviewers cannot
-withdraw it: only a later triage or the owner's answer can.
+What triage reports is stored with its verdict, whichever that is, and goes on the record of every PR that
+works the issue, also one that a person opened or that a bundle shares, until one merges. The worker and the
+reviewers cannot withdraw it: only a later triage or the owner's answer can.
 
 A bundle is split instead of waiting for the owner. What the worker and the reviewers of its shared PR reported
 then goes on the record of each of its issues, as nobody knows which one it is about. The owner is asked for
