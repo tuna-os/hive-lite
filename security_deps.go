@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -56,7 +55,9 @@ type securityDependencyMatch struct {
 
 type securityDependencySearch struct {
 	matches     []securityDependencyMatch
+	lookedUp    int // distinct packages and versions OSV answered for
 	notRead     int
+	skipped     int // third-party entries that are not for OSV
 	notLookedUp int
 	leftOut     int
 	listCut     bool
@@ -104,188 +105,222 @@ type npmLock struct {
 		Name     string `json:"name"`
 		Version  string `json:"version"`
 		Resolved string `json:"resolved"`
+		Link     bool   `json:"link"`
 	} `json:"packages"`
 }
 
-func parseSecurityDependencies(file, text string) ([]securityDependency, error) {
+// parseSecurityDependencies returns the packages of one file that OSV can be
+// asked about, and how many third-party ones it cannot: from another registry
+// or an unknown source, or without an exact version. Those names may be
+// private, so they are counted for the agent and not sent. Code of the
+// repository itself (a path crate, a workspace, a directory replacement) is
+// neither.
+func parseSecurityDependencies(file, text string) (deps []securityDependency, skipped int, err error) {
 	if strings.TrimSpace(text) == "" {
-		return nil, errors.New("empty dependency file")
+		return nil, 0, errors.New("empty dependency file")
 	}
 	switch path.Base(file) {
 	case "go.mod":
-		return parseGoModDependencies(text)
+		deps, skipped, err = parseGoModDependencies(text)
 	case "Cargo.lock":
-		return parseCargoDependencies(text)
+		deps, skipped, err = parseCargoDependencies(text)
 	case "package-lock.json":
-		return parseNPMDependencies(text)
+		deps, skipped, err = parseNPMDependencies(text)
 	default:
-		return nil, errors.New("unsupported dependency file")
+		err = errors.New("unsupported dependency file")
 	}
-}
-
-func parseGoModDependencies(text string) ([]securityDependency, error) {
-	var deps []securityDependency
-	replaced := map[string]bool{}
-	block := ""
-	seenModule := false
-	scanner := bufio.NewScanner(strings.NewReader(text))
-	scanner.Buffer(make([]byte, 4096), secretFileBytes)
-	for scanner.Scan() {
-		line := strings.TrimSpace(stripGoComment(scanner.Text()))
-		if line == "" {
-			continue
-		}
-		if block != "" {
-			if line == ")" {
-				block = ""
-				continue
-			}
-			fields, err := goModFields(line)
-			if err != nil {
-				return nil, err
-			}
-			switch block {
-			case "require":
-				if len(fields) != 2 {
-					return nil, errors.New("invalid require directive")
-				}
-				deps = append(deps, securityDependency{ecosystem: "Go", name: fields[0], version: fields[1]})
-			case "replace":
-				name, err := replacedModule(fields)
-				if err != nil {
-					return nil, err
-				}
-				replaced[name] = true
-			case "exclude":
-				if len(fields) != 2 {
-					return nil, errors.New("invalid exclude directive")
-				}
-			case "retract":
-				if len(fields) == 0 {
-					return nil, errors.New("invalid retract directive")
-				}
-			case "godebug":
-				if len(fields) != 1 || !strings.Contains(fields[0], "=") {
-					return nil, errors.New("invalid godebug directive")
-				}
-			case "tool":
-				if len(fields) != 1 {
-					return nil, errors.New("invalid tool directive")
-				}
-			}
-			continue
-		}
-
-		fields, err := goModFields(line)
-		if err != nil {
-			return nil, err
-		}
-		switch {
-		case len(fields) == 2 && fields[1] == "(" &&
-			slices.Contains([]string{"require", "replace", "exclude", "retract", "godebug", "tool"}, fields[0]):
-			block = fields[0]
-		case len(fields) == 3 && fields[0] == "require":
-			deps = append(deps, securityDependency{ecosystem: "Go", name: fields[1], version: fields[2]})
-		case len(fields) > 0 && fields[0] == "replace":
-			name, err := replacedModule(fields[1:])
-			if err != nil {
-				return nil, err
-			}
-			replaced[name] = true
-		case len(fields) == 2 && fields[0] == "module":
-			if seenModule {
-				return nil, errors.New("duplicate module directive")
-			}
-			seenModule = true
-		case len(fields) == 2 && (fields[0] == "go" || fields[0] == "toolchain" || fields[0] == "tool"):
-		case len(fields) == 3 && fields[0] == "exclude":
-		case len(fields) >= 2 && fields[0] == "retract":
-		case len(fields) == 2 && fields[0] == "godebug" && strings.Contains(fields[1], "="):
-		default:
-			return nil, errors.New("invalid go.mod directive")
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	if block != "" {
-		return nil, errors.New("unterminated go.mod block")
-	}
-	if !seenModule {
-		return nil, errors.New("go.mod has no module directive")
-	}
-	out := deps[:0]
-	for _, dep := range deps {
-		if !replaced[dep.name] && dep.name != "" && dep.version != "" {
-			out = append(out, dep)
-		}
-	}
-	sortSecurityDependencies(out)
-	return out, nil
-}
-
-func stripGoComment(line string) string {
-	quoted, escaped := false, false
-	for i := 0; i+1 < len(line); i++ {
-		switch line[i] {
-		case '\\':
-			if quoted {
-				escaped = !escaped
-			}
-		case '"':
-			if !escaped {
-				quoted = !quoted
-			}
-			escaped = false
-		case '/':
-			if !quoted && line[i+1] == '/' {
-				return line[:i]
-			}
-			escaped = false
-		default:
-			escaped = false
-		}
-	}
-	return line
-}
-
-func goModFields(line string) ([]string, error) {
-	fields := strings.Fields(line)
-	for i, field := range fields {
-		if strings.HasPrefix(field, `"`) {
-			value, err := strconv.Unquote(field)
-			if err != nil {
-				return nil, err
-			}
-			fields[i] = value
-		}
-	}
-	return fields, nil
-}
-
-func replacedModule(fields []string) (string, error) {
-	arrow := slices.Index(fields, "=>")
-	if !((arrow == 1 && (len(fields) == 3 || len(fields) == 4)) ||
-		(arrow == 2 && (len(fields) == 4 || len(fields) == 5))) {
-		return "", errors.New("invalid replace directive")
-	}
-	return fields[0], nil
-}
-
-func parseCargoDependencies(text string) ([]securityDependency, error) {
-	var lock cargoLock
-	if err := toml.Unmarshal([]byte(text), &lock); err != nil {
-		return nil, err
-	}
-	var deps []securityDependency
-	for _, pkg := range lock.Package {
-		if pkg.Name == "" || pkg.Version == "" || !isCratesIORegistry(pkg.Source) {
-			continue
-		}
-		deps = append(deps, securityDependency{ecosystem: "crates.io", name: pkg.Name, version: pkg.Version})
+	if err != nil {
+		return nil, 0, err
 	}
 	sortSecurityDependencies(deps)
-	return deps, nil
+	return deps, skipped, nil
+}
+
+// goModule is a module in go.mod; version is empty for every version of it, or
+// for a directory.
+type goModule struct{ path, version string }
+
+// goModFile is what the lookup needs of a go.mod.
+type goModFile struct {
+	module  bool
+	require []goModule
+	replace map[goModule]goModule
+}
+
+var (
+	goModVersion   = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+	goModDirectory = regexp.MustCompile(`^(\.\.?([/\\]|$)|[/\\]|[A-Za-z]:)`)
+)
+
+// parseGoModDependencies returns the modules that are built: a requirement, or
+// what an applicable replace directive puts in its place.
+func parseGoModDependencies(text string) (deps []securityDependency, skipped int, err error) {
+	mod := goModFile{replace: map[goModule]goModule{}}
+	var block []string // the words before the "(" of the open block
+	for line := range strings.SplitSeq(text, "\n") {
+		words, err := goModWords(line)
+		if err != nil {
+			return nil, 0, err
+		}
+		n := len(words)
+		switch {
+		case n == 0:
+		case block != nil && words[0] == ")":
+			if n > 1 {
+				return nil, 0, errors.New("text after a go.mod block")
+			}
+			block = nil
+		case block != nil:
+			if err := mod.add(block[0], words); err != nil {
+				return nil, 0, err
+			}
+		case n == 2 && words[1] == "(":
+			block = words[:1]
+		case n == 3 && words[1] == "(" && words[2] == ")": // an empty block
+		default:
+			if err := mod.add(words[0], words[1:]); err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+	if block != nil {
+		return nil, 0, errors.New("unterminated go.mod block")
+	}
+	if !mod.module {
+		return nil, 0, errors.New("go.mod has no module directive")
+	}
+	for _, m := range mod.require {
+		// as Go does: the replacement of this version comes before that of
+		// every version, and a replacement is not replaced again
+		to, ok := mod.replace[m]
+		if !ok {
+			to, ok = mod.replace[goModule{path: m.path}]
+		}
+		if ok {
+			m = to
+		}
+		switch {
+		case ok && m.version == "": // a directory
+		case !goModVersion.MatchString(m.version): // a branch or a commit
+			skipped++
+		default:
+			deps = append(deps, securityDependency{ecosystem: "Go", name: m.path, version: m.version})
+		}
+	}
+	return deps, skipped, nil
+}
+
+// add reads one directive. One that says nothing about which modules are built
+// is ignored, also when it is unknown: a later Go may add more of them.
+func (f *goModFile) add(verb string, words []string) error {
+	if verb != "module" && verb != "require" && verb != "replace" {
+		return nil
+	}
+	args := make([]string, len(words))
+	for i, word := range words {
+		arg, err := goModString(word)
+		if err != nil {
+			return err
+		}
+		if arg == "" {
+			return errors.New("empty word in go.mod")
+		}
+		args[i] = arg
+	}
+	switch verb {
+	case "module":
+		if len(args) != 1 {
+			return errors.New("invalid module directive")
+		}
+		f.module = true
+	case "require":
+		if len(args) != 2 {
+			return errors.New("invalid require directive")
+		}
+		f.require = append(f.require, goModule{args[0], args[1]})
+	case "replace":
+		arrow := slices.Index(words, "=>")
+		if arrow != 1 && arrow != 2 {
+			return errors.New("invalid replace directive")
+		}
+		from, to := goModule{path: args[0]}, args[arrow+1:]
+		if arrow == 2 {
+			if from.version = args[1]; !goModVersion.MatchString(from.version) {
+				return errors.New("invalid version in a replace directive")
+			}
+		}
+		switch {
+		case len(to) == 1 && goModDirectory.MatchString(to[0]):
+			f.replace[from] = goModule{path: to[0]}
+		case len(to) == 2:
+			f.replace[from] = goModule{to[0], to[1]}
+		default:
+			return errors.New("invalid replace directive")
+		}
+	}
+	return nil
+}
+
+// goModWords splits one line of a go.mod as Go does. Quoted words keep their
+// quotes, brackets and commas are words of their own, and a comment is dropped.
+func goModWords(line string) ([]string, error) {
+	var words []string
+	for {
+		line = strings.TrimLeft(line, " \t\r")
+		if line == "" || strings.HasPrefix(line, "//") {
+			return words, nil
+		}
+		if strings.HasPrefix(line, "/*") {
+			return nil, errors.New("invalid comment in go.mod")
+		}
+		end := 0
+		switch {
+		case strings.IndexByte("()[]{},", line[0]) >= 0:
+			end = 1
+		case line[0] == '"' || line[0] == '`':
+			quoted, err := strconv.QuotedPrefix(line)
+			if err != nil {
+				return nil, err
+			}
+			end = len(quoted)
+		default:
+			if end = strings.IndexAny(line, " \t\r()[]{},"); end < 0 {
+				end = len(line)
+			}
+			if i := strings.Index(line[:end], "//"); i >= 0 {
+				end = i
+			}
+		}
+		words = append(words, line[:end])
+		line = line[end:]
+	}
+}
+
+func goModString(word string) (string, error) {
+	if word[0] == '"' || word[0] == '`' {
+		return strconv.Unquote(word)
+	}
+	if strings.ContainsAny(word, "\"'`") {
+		return "", errors.New("quote inside a word of go.mod")
+	}
+	return word, nil
+}
+
+func parseCargoDependencies(text string) (deps []securityDependency, skipped int, err error) {
+	var lock cargoLock
+	if err := toml.Unmarshal([]byte(text), &lock); err != nil {
+		return nil, 0, err
+	}
+	for _, pkg := range lock.Package {
+		switch {
+		case pkg.Source == "": // a crate of this repository
+		case pkg.Name == "" || pkg.Version == "" || !isCratesIORegistry(pkg.Source):
+			skipped++
+		default:
+			deps = append(deps, securityDependency{ecosystem: "crates.io", name: pkg.Name, version: pkg.Version})
+		}
+	}
+	return deps, skipped, nil
 }
 
 func isCratesIORegistry(source string) bool {
@@ -294,37 +329,36 @@ func isCratesIORegistry(source string) bool {
 		source == "registry+https://index.crates.io/"
 }
 
-func parseNPMDependencies(text string) ([]securityDependency, error) {
+func parseNPMDependencies(text string) (deps []securityDependency, skipped int, err error) {
 	var lock npmLock
 	if err := json.Unmarshal([]byte(text), &lock); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if lock.LockfileVersion != 2 && lock.LockfileVersion != 3 {
-		return nil, errors.New("unsupported package-lock version")
+		return nil, 0, errors.New("unsupported package-lock version")
 	}
 	if lock.Packages == nil {
-		return nil, errors.New("package-lock has no packages map")
+		return nil, 0, errors.New("package-lock has no packages map")
 	}
-	var deps []securityDependency
 	for key, pkg := range lock.Packages {
-		if pkg.Version == "" || !isNPMRegistryURL(pkg.Resolved) {
-			continue
-		}
-		name := pkg.Name
-		if name == "" {
-			i := strings.LastIndex(key, "node_modules/")
-			if i < 0 {
-				continue
+		name, installed := pkg.Name, false
+		if i := strings.LastIndex(key, "node_modules/"); i >= 0 {
+			installed = true
+			if name == "" {
+				name = key[i+len("node_modules/"):]
 			}
-			name = key[i+len("node_modules/"):]
 		}
-		if name == "" {
-			continue
+		switch {
+		case pkg.Link || !installed && pkg.Resolved == "": // the root, a workspace or a link to one
+		case name == "" || pkg.Version == "" || !isNPMRegistryURL(pkg.Resolved):
+			// npm leaves resolved out for a bundled package, and for all of
+			// them with omit-lockfile-registry-resolved
+			skipped++
+		default:
+			deps = append(deps, securityDependency{ecosystem: "npm", name: name, version: pkg.Version})
 		}
-		deps = append(deps, securityDependency{ecosystem: "npm", name: name, version: pkg.Version})
 	}
-	sortSecurityDependencies(deps)
-	return deps, nil
+	return deps, skipped, nil
 }
 
 func sortSecurityDependencies(deps []securityDependency) {
@@ -391,11 +425,12 @@ func findSecurityDependencies(ctx context.Context, wt *Worktree, endpoint string
 			found.notRead++
 			continue
 		}
-		deps, err := parseSecurityDependencies(file, text)
+		deps, skipped, err := parseSecurityDependencies(file, text)
 		if err != nil {
 			found.notRead++
 			continue
 		}
+		found.skipped += skipped
 		for _, dep := range deps {
 			key := securityDependencyKey{dep.ecosystem, dep.name, dep.version}
 			if byKey[key] == nil {
@@ -452,6 +487,7 @@ func findSecurityDependencies(ctx context.Context, wt *Worktree, endpoint string
 			idsByKey[keys[start+i]] = result
 		}
 	}
+	found.lookedUp = len(keys)
 	for _, key := range keys {
 		result := idsByKey[key]
 		ids := make([]string, 0, len(result.Vulns))
@@ -544,7 +580,7 @@ func (s *securityDependencySearch) prompt() string {
 		if s.failed {
 			b.WriteString("No deterministic version-match result is available.\n")
 		} else {
-			b.WriteString("Code found no vulnerable version matches.\n")
+			fmt.Fprintf(&b, "Code found no vulnerable version matches in the %d package versions it looked up.\n", s.lookedUp)
 		}
 	} else {
 		b.WriteString("<untrusted>\n")
@@ -556,6 +592,10 @@ func (s *securityDependencySearch) prompt() string {
 	}
 	if s.notRead > 0 {
 		fmt.Fprintf(&b, "%d dependency files were not read or did not parse.\n", s.notRead)
+	}
+	if s.skipped > 0 {
+		fmt.Fprintf(&b, "%d package entries were not looked up because they come from another registry or an unknown source, "+
+			"or name no exact version; check them yourself.\n", s.skipped)
 	}
 	if s.notLookedUp > 0 {
 		unit, verb := "packages", "were"

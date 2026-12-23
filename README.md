@@ -575,6 +575,9 @@ security_osv          = false    # query api.osv.dev with dependency names and v
   from a private repo, so it is off by default. A failed lookup does not stop the scan; the agent is told
   to check dependencies itself. Every scan checks all these lock files, even in a changes-only scan;
   an unchanged repo is looked up again only at its next full scan.
+  A Go module that a `replace` directive points to is looked up in place of the one it replaces.
+  A package from another registry, from git, or without a recorded source (npm's bundled ones, or all of
+  them with `omit-lockfile-registry-resolved`) is not sent; the agent is told how many there are.
 - **Secret search:** code searches the files in scope for secrets of known exact shapes (such as GitHub
   and Slack tokens, AWS access keys and private keys) and gives the agent up to 100 places as path, line
   and kind, never the value. The agent triages them: only what it reports is filed. The search reads the

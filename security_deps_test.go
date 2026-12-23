@@ -19,6 +19,8 @@ func TestParseSecurityDependencies(t *testing.T) {
 		file string
 		text string
 		want []securityDependency
+
+		skipped int
 	}{
 		{
 			name: "go mod",
@@ -33,6 +35,7 @@ replace example.com/replaced => example.com/fork v1.1.0
 replace example.com/old v1.0.0 => example.com/new v1.1.0
 `,
 			want: []securityDependency{
+				{ecosystem: "Go", name: "example.com/fork", version: "v1.1.0"},
 				{ecosystem: "Go", name: "example.com/one", version: "v1.2.3"},
 				{ecosystem: "Go", name: "example.com/two", version: "v2.3.4"},
 			},
@@ -65,6 +68,7 @@ source = "registry+https://example.com/index"
 				{ecosystem: "crates.io", name: "one", version: "1.0.0"},
 				{ecosystem: "crates.io", name: "two", version: "2.0.0"},
 			},
+			skipped: 2, // git and the other registry
 		},
 		{
 			name: "npm",
@@ -74,21 +78,35 @@ source = "registry+https://example.com/index"
 				{ecosystem: "npm", name: "@scope/nested", version: "2.0.0"},
 				{ecosystem: "npm", name: "@scope/pkg", version: "1.0.0"},
 			},
+			skipped: 2, // file: and the other host
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseSecurityDependencies(tt.file, tt.text)
+			got, skipped, err := parseSecurityDependencies(tt.file, tt.text)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("got %#v, want %#v", got, tt.want)
 			}
+			if skipped != tt.skipped {
+				t.Errorf("skipped %d, want %d", skipped, tt.skipped)
+			}
 		})
 	}
 	for name, contents := range map[string]string{
-		"bad go.mod":           "require (\nnot a valid require line\n",
+		"bad go.mod":           "module x\nrequire (\nnot a valid require line\n)\n",
+		"open go.mod block":    "module x\nrequire (\nexample.com/a v1.0.0\n",
+		"text after block":     "module x\nrequire (\n) example.com/a v1.0.0\n",
+		"go.mod no module":     "require example.com/a v1.0.0\n",
+		"open go.mod quote":    "module x\nrequire `example.com/a v1.0.0\n",
+		"quote in go.mod word": "module x\nrequire 'example.com/a' v1.0.0\n",
+		"empty go.mod word":    "module x\nrequire \"\" v1.0.0\n",
+		"go.mod C comment":     "module x\n/* no */\n",
+		"replace no version":   "module x\nreplace example.com/a => example.com/b\n",
+		"replace a branch":     "module x\nreplace example.com/a main => example.com/b v1.0.0\n",
+		"replace no target":    "module x\nreplace example.com/a =>\n",
 		"bad Cargo.lock":       "[[package]\nname = [",
 		"bad package-lock":     `{"lockfileVersion":2,"packages":`,
 		"npm v1":               `{"lockfileVersion":1,"dependencies":{}}`,
@@ -101,7 +119,7 @@ source = "registry+https://example.com/index"
 			} else if strings.Contains(name, "package") || strings.Contains(name, "npm") {
 				file = "package-lock.json"
 			}
-			if _, err := parseSecurityDependencies(file, contents); err == nil {
+			if _, _, err := parseSecurityDependencies(file, contents); err == nil {
 				t.Fatal("malformed or unsupported lockfile was accepted")
 			}
 		})
@@ -340,5 +358,140 @@ func TestSecurityDependencyPromptMasksSecretPath(t *testing.T) {
 	}}}
 	if p := deps.prompt(); strings.Contains(p, strings.Repeat("a", 36)) || !strings.Contains(p, "[REDACTED]") {
 		t.Errorf("secret-shaped path was not masked:\n%s", p)
+	}
+}
+
+// lookUp runs the lookup on one committed file and returns what OSV was asked
+// about, as "ecosystem name version", and the prompt section.
+func lookUp(t *testing.T, file, text string) ([]string, string) {
+	t.Helper()
+	asked := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req osvQueryBatch
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		for _, q := range req.Queries {
+			asked = append(asked, q.Package.Ecosystem+" "+q.Package.Name+" "+q.Version)
+		}
+		json.NewEncoder(w).Encode(osvQueryBatchResponse{Results: make([]osvQueryResult, len(req.Queries))})
+	}))
+	defer server.Close()
+	wt, _ := bigChange(t, map[string]string{file: text})
+	put(t, wt.Dir, file, text)
+	found, err := findSecurityDependencies(context.Background(), wt, server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return asked, found.prompt()
+}
+
+// Every valid go.mod spelling has to reach OSV as the module that is built: a
+// module that is dropped without a word reads as an all-clear.
+func TestGoModLookupAsksAboutWhatIsBuilt(t *testing.T) {
+	const a = "Go example.com/a v1.2.0"
+	for name, tt := range map[string]struct {
+		text    string
+		want    []string
+		skipped int
+	}{
+		"ignore line":                {"go 1.25\nignore ./node_modules\nrequire example.com/a v1.2.0", []string{a}, 0},
+		"ignore block":               {"ignore (\n\t./node_modules\n\tstatic\n)\nrequire example.com/a v1.2.0", []string{a}, 0},
+		"directive of a later Go":    {"future x y z\nfuture (\n\tx y\n)\nrequire example.com/a v1.2.0", []string{a}, 0},
+		"other directives":           {"go 1.25\ntoolchain go1.25.1\ngodebug default=go1.21\ntool example.com/a/cmd\nexclude example.com/a v1.1.0\nretract [v1.0.0, v1.1.0] // bad\nretract (\n\tv1.3.0\n\t[v1.4.0, v1.5.0]\n)\nrequire example.com/a v1.2.0", []string{a}, 0},
+		"backquoted":                 {"require `example.com/a` `v1.2.0`", []string{a}, 0},
+		"double-quoted":              {`require "example.com/a" "v1.2.0"`, []string{a}, 0},
+		"backquoted module":          {"require (\n\t`example.com/a` v1.2.0\n)\nreplace `example.com/a` => `example.com/b` v1.1.0", []string{"Go example.com/b v1.1.0"}, 0},
+		"block without a space":      {"require(\n\texample.com/a v1.2.0\n)", []string{a}, 0},
+		"commented block":            {"require ( // direct\n\texample.com/a v1.2.0// indirect\n) // end", []string{a}, 0},
+		"empty blocks":               {"replace ()\nexclude( )\nrequire example.com/a v1.2.0", []string{a}, 0},
+		"CRLF":                       {"require (\r\n\texample.com/a v1.2.0\r\n)\r\n", []string{a}, 0},
+		"incompatible":               {"require example.com/a v2.0.0+incompatible", []string{"Go example.com/a v2.0.0+incompatible"}, 0},
+		"replace of another version": {"require example.com/a v1.2.0\nreplace example.com/a v1.0.0 => example.com/b v1.1.0", []string{a}, 0},
+		"replace of this version":    {"require example.com/a v1.2.0\nreplace example.com/a v1.2.0 => example.com/b v1.1.0", []string{"Go example.com/b v1.1.0"}, 0},
+		"replace pins the module":    {"require example.com/a v1.2.0\nreplace example.com/a => example.com/a v1.1.0", []string{"Go example.com/a v1.1.0"}, 0},
+		"the exact replace wins":     {"require example.com/a v1.2.0\nreplace (\n\texample.com/a v1.2.0 => example.com/b v1.1.0\n\texample.com/a => example.com/c v1.0.0\n)", []string{"Go example.com/b v1.1.0"}, 0},
+		"replace comes first":        {"replace example.com/a => example.com/b v1.1.0\nrequire example.com/a v1.2.0", []string{"Go example.com/b v1.1.0"}, 0},
+		"replace is not chained":     {"require example.com/a v1.2.0\nreplace example.com/a => example.com/b v1.1.0\nreplace example.com/b => example.com/c v1.0.0", []string{"Go example.com/b v1.1.0"}, 0},
+		"directory replace":          {"require example.com/a v1.2.0\nreplace example.com/a => ../a", []string{}, 0},
+		"directory for a version":    {"require example.com/a v1.2.0\nreplace example.com/a v1.0.0 => ./a", []string{a}, 0},
+		"a branch as version":        {"require example.com/a v1.2.0\nrequire example.com/b main", []string{a}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			asked, p := lookUp(t, "go.mod", "module example.com/app\n"+tt.text+"\n")
+			if !reflect.DeepEqual(asked, tt.want) {
+				t.Errorf("OSV was asked about %q, want %q", asked, tt.want)
+			}
+			if strings.Contains(p, "did not parse") {
+				t.Errorf("a valid go.mod was rejected:\n%s", p)
+			}
+			checkSkipped(t, p, tt.skipped)
+		})
+	}
+}
+
+func checkSkipped(t *testing.T, p string, want int) {
+	t.Helper()
+	line := fmt.Sprintf("%d package entries were not looked up because", want)
+	if want == 0 && strings.Contains(p, "package entries were not looked up because") || want > 0 && !strings.Contains(p, line) {
+		t.Errorf("the prompt does not say that %d packages were held back:\n%s", want, p)
+	}
+}
+
+// A third-party package that is not sent to OSV is counted for the agent.
+func TestLockEntriesHeldBackAreCounted(t *testing.T) {
+	for name, tt := range map[string]struct {
+		file, text string
+		want       []string
+		skipped    int
+	}{
+		"npm without resolved": {"package-lock.json", `{"lockfileVersion":3,"packages":{
+			"":{"name":"root","version":"1.0.0"},
+			"node_modules/tar":{"version":"6.0.0","integrity":"sha512-x"},
+			"node_modules/npm/node_modules/ini":{"version":"1.0.0","inBundle":true}}}`, []string{}, 2},
+		"npm from elsewhere": {"package-lock.json", `{"lockfileVersion":3,"packages":{
+			"node_modules/ok":{"version":"1.0.0","resolved":"https://registry.npmjs.org/ok/-/ok-1.0.0.tgz"},
+			"node_modules/alias":{"name":"real","version":"2.0.0","resolved":"https://registry.npmjs.org/real/-/real-2.0.0.tgz"},
+			"node_modules/other":{"version":"1.0.0","resolved":"https://npm.example.com/other.tgz"},
+			"node_modules/git":{"version":"1.0.0","resolved":"git+ssh://git@github.com/x/git.git#abc"},
+			"node_modules/tarball":{"version":"1.0.0","resolved":"file:vendor/tarball.tgz"},
+			"node_modules/bare":{"resolved":"https://registry.npmjs.org/bare/-/bare-1.0.0.tgz"}}}`,
+			[]string{"npm ok 1.0.0", "npm real 2.0.0"}, 4},
+		"npm workspace": {"package-lock.json", `{"lockfileVersion":3,"packages":{
+			"":{"name":"root","version":"1.0.0","workspaces":["packages/*"]},
+			"node_modules/mine":{"resolved":"packages/mine","link":true},
+			"packages/mine":{"name":"mine","version":"1.0.0"}}}`, []string{}, 0},
+		"cargo": {"Cargo.lock", `version = 4
+[[package]]
+name = "mine"
+version = "1.0.0"
+[[package]]
+name = "ok"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "other"
+version = "1.0.0"
+source = "registry+https://example.com/index"
+[[package]]
+name = "sparse"
+version = "1.0.0"
+source = "sparse+https://example.com/index/"
+[[package]]
+name = "git"
+version = "1.0.0"
+source = "git+https://example.com/repo#abc"
+`, []string{"crates.io ok 1.0.0"}, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			asked, p := lookUp(t, tt.file, tt.text)
+			if !reflect.DeepEqual(asked, tt.want) {
+				t.Errorf("OSV was asked about %q, want %q", asked, tt.want)
+			}
+			checkSkipped(t, p, tt.skipped)
+			if n := fmt.Sprintf("in the %d package versions it looked up", len(tt.want)); !strings.Contains(p, n) {
+				t.Errorf("the prompt does not say %q:\n%s", n, p)
+			}
+		})
 	}
 }

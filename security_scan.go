@@ -290,8 +290,8 @@ func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState)
 		if err != nil {
 			return err
 		}
-		log.Printf("%s: security scan: dependency lookup found %d file matches; %d files not read, %d packages not looked up; failed=%v",
-			repo, len(deps.matches), deps.notRead, deps.notLookedUp, deps.failed)
+		log.Printf("%s: security scan: dependency lookup found %d file matches; %d files not read, %d entries skipped, %d packages over the limit; failed=%v",
+			repo, len(deps.matches), deps.notRead, deps.skipped, deps.notLookedUp, deps.failed)
 		prompt += deps.prompt()
 	}
 	prompt += secrets.prompt()
