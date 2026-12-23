@@ -114,6 +114,11 @@ type Config struct {
 		// hourly ("Reply with exactly: OK"); a success clears it. A Go
 		// duration, default "2h"; a huge value turns probing off.
 		ProbeAfter string `toml:"probe_after"`
+		// CarryOnAfter: how long a person's PR that names an issue sits
+		// untouched before hive-lite continues it on its own branch and
+		// CLOSES the original (stale.go). A Go duration, default "48h";
+		// "off" leaves such PRs alone.
+		CarryOnAfter string `toml:"carry_on_after"`
 	} `toml:"governor"`
 
 	// Tune lets hive-lite choose max_parallel itself (tune.go). Off by default.
@@ -130,6 +135,9 @@ type Config struct {
 		// Empty: the worker's agents.
 		Triager []string `toml:"triager"`
 		Scanner []string `toml:"scanner"`
+		// Security runs the scheduled security scans (security_scan.go).
+		// Empty: the reviewer's agents.
+		Security []string `toml:"security"`
 		// InOrder names roles that try their agents in the order listed,
 		// the next one only while the earlier ones cool down or are not set
 		// up, instead of spreading work least recently used first. A worker
@@ -145,7 +153,7 @@ type Config struct {
 		ScanBelow   int    `toml:"scan_below"`       // scan only a repo with fewer open actionable issues (default 5)
 		MaxFindings int    `toml:"max_findings"`     // issues one scan may open (default 3)
 		Parallel    int    `toml:"parallel"`         // intake runs at once (default 2)
-		Actionable  string `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable)
+		Actionable  string `toml:"actionable_label"` // what triage and scans set (default stage/010-actionable; labels.actionable when both are off)
 		Decision    string `toml:"decision_label"`   // a person must decide (default stage/045-needs-decision)
 		Covered     string `toml:"covered_label"`    // re-triaged once no live PR covers it (default stage/040-covered-by-pr)
 		// CoveredStaleDays: how many days a PR covers an issue after its last
@@ -162,6 +170,13 @@ type Config struct {
 		// Decisions: the maintainer's project-wide decisions triage weighs
 		// (an issue resting on a dropped plan is obsolete), one line each.
 		Decisions []string `toml:"decisions"`
+		// The scheduled security scan (security_scan.go). Off unless
+		// security_scan_hours is above 0, and then only for security_repos.
+		SecurityScanHours   int      `toml:"security_scan_hours"`   // between two scans of a repo; 0: off
+		SecurityRepos       []string `toml:"security_repos"`        // the repos scanned, each also in forge.repos
+		SecurityPrivateFrom string   `toml:"security_private_from"` // the blocking bar, no default: low | medium | high | critical
+		SecurityFullDays    int      `toml:"security_full_days"`    // between two scans of the whole tree (default 30)
+		SecurityMaxFindings int      `toml:"security_max_findings"` // new findings one scan may file (default 5)
 	} `toml:"intake"`
 
 	// E2EProof: "owner/name" -> the required check that wants the URL of a
@@ -421,6 +436,9 @@ func (c *Config) defaults() {
 	if g.ProbeAfter == "" {
 		g.ProbeAfter = "2h"
 	}
+	if g.CarryOnAfter == "" {
+		g.CarryOnAfter = "48h"
+	}
 	if g.IdleTimeoutSec == 0 {
 		g.IdleTimeoutSec = 120
 	}
@@ -448,7 +466,16 @@ func (c *Config) defaults() {
 	if len(c.Roles.Scanner) == 0 {
 		c.Roles.Scanner = c.Roles.Worker
 	}
+	if len(c.Roles.Security) == 0 && c.Intake.SecurityScanHours > 0 {
+		c.Roles.Security = c.Roles.Reviewer
+	}
 	in := &c.Intake
+	if in.SecurityFullDays <= 0 {
+		in.SecurityFullDays = 30
+	}
+	if in.SecurityMaxFindings <= 0 {
+		in.SecurityMaxFindings = 5
+	}
 	if in.ScanBelow <= 0 {
 		in.ScanBelow = 5
 	}
@@ -465,7 +492,12 @@ func (c *Config) defaults() {
 		in.CoveredStaleDays = 3
 	}
 	if in.Actionable == "" {
-		in.Actionable = "stage/010-actionable"
+		// With intake off nothing here sets the stage label: one on the forge
+		// is another hive's, and must not admit work (#297).
+		in.Actionable = c.Labels.Actionable
+		if in.Triage || in.ScanHours > 0 {
+			in.Actionable = "stage/010-actionable"
+		}
 	}
 	if in.Decision == "" {
 		in.Decision = "stage/045-needs-decision"
@@ -571,6 +603,11 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("governor.autonomy_mode %q: advisory | pr-hold | auto-merge", c.Governor.AutonomyMode)
 	}
+	if v := c.Governor.CarryOnAfter; v != "off" {
+		if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+			return fmt.Errorf("governor.carry_on_after %q: a duration above 0, such as \"48h\", or \"off\"", v)
+		}
+	}
 	switch c.Governor.PostReviews {
 	case "final", "all":
 	default:
@@ -602,10 +639,13 @@ func (c *Config) validate() error {
 			return fmt.Errorf("agents.%s.max_parallel %d: must be >= 0 (0 means unlimited)", n, a.MaxParallel)
 		}
 	}
-	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner) {
+	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner, c.Roles.Security) {
 		if err := c.validateAgent(n); err != nil {
 			return err
 		}
+	}
+	if err := c.validateSecurityScan(); err != nil {
+		return err
 	}
 	switch c.Sandbox.Engine {
 	case "podman":
@@ -664,6 +704,28 @@ func (c *Config) probeAfter() time.Duration {
 		return d
 	}
 	return 2 * time.Hour
+}
+
+// carryOnAfter is how long a PR sits untouched before hive-lite takes it
+// over (stale.go); 0 when it takes over none.
+func (c *Config) carryOnAfter() time.Duration {
+	if c.mode() == "advisory" {
+		return 0
+	}
+	v := c.Governor.CarryOnAfter
+	if v == "" {
+		return 48 * time.Hour
+	}
+	d, _ := time.ParseDuration(v) // "off", and anything validate refuses: 0
+	return max(d, 0)
+}
+
+// carryOnStatus is carry-on's part of the startup log.
+func (c *Config) carryOnStatus() string {
+	if d := c.carryOnAfter(); d > 0 {
+		return fmt.Sprintf("on after %s: an untouched PR that names an issue is continued on a hive-lite/ branch and the original is closed ([governor] carry_on_after = \"off\" stops this)", d)
+	}
+	return "off"
 }
 
 func (c *Config) mode() string { return c.Governor.AutonomyMode }

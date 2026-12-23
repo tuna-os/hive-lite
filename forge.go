@@ -35,6 +35,8 @@ type Forge struct {
 
 	queue queueState // the maintainer's queue (queue.go)
 
+	registry string // the container registry's URL; empty: ghcr.io (done_probe.go)
+
 	pacLogged sync.Map // checks whose unreadable cluster log was logged (pac_log.go)
 }
 
@@ -141,6 +143,16 @@ type PRState struct {
 	MergeableState string `json:"mergeable_state"`
 }
 
+// mergesCleanly: GitHub computed that the PR does not conflict with its base.
+// "unknown" is not computed yet, and "draft" can hide a conflict.
+func (p *PRState) mergesCleanly() bool {
+	switch p.MergeableState {
+	case "clean", "unstable", "has_hooks", "behind", "blocked":
+		return true
+	}
+	return false
+}
+
 func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in, out any) error {
 	if f.cfg.mode() == "advisory" && !strings.HasSuffix(path, "/comments") && !(method == "PATCH" && strings.Contains(path, "/issues/comments/")) {
 		f.store.Audit(runID, method, path, repo, "DENY", "advisory mode: comments only")
@@ -158,13 +170,19 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 	return err
 }
 
+// admissionLabels: an open issue that carries any of these is admitted.
+func (c *Config) admissionLabels() []string {
+	names := []string{c.Labels.Actionable}
+	if l := c.Intake.Actionable; l != "" && l != names[0] {
+		names = append(names, l)
+	}
+	return names
+}
+
 // ActionableIssues returns open issues that carry labels.actionable or
 // intake.actionable_label (what triage sets), each once.
 func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, error) {
-	names := []string{f.cfg.Labels.Actionable}
-	if l := f.cfg.Intake.Actionable; l != "" && l != names[0] {
-		names = append(names, l)
-	}
+	names := f.cfg.admissionLabels()
 	var out []Issue
 	seen := map[int]bool{}
 	var firstErr error
@@ -343,6 +361,9 @@ type CI struct {
 	Checks       []CheckRun // the checks that gate the merge, newest run of each
 	HeadFailures []CheckRun
 	Idle         bool // nothing on the sha is still running
+	// Stuck: the checks that hold the sha in pending and will not move
+	// (stuckChecks). State stays pending: a stuck check is never green.
+	Stuck []CheckRun
 }
 
 func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
@@ -373,9 +394,10 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 		ci.HeadState, ci.Checks = headState, headChecks
 		ci.HeadFailures = failedHeadChecks(headChecks)
 		ci.Idle = idle(runs.CheckRuns, st.Statuses)
-		if ci.State == "pending" && ci.Idle {
-			// A required check is missing and nothing else runs, so it may
-			// never come (a renamed job). A failure the PR caused is worth
+		ci.Stuck = f.stuckChecks(ctx, repo, runs.CheckRuns, st.Statuses, time.Now())
+		if ci.State == "pending" && (ci.Idle || len(ci.Stuck) > 0 && len(ci.Failed) == 0) {
+			// A required check is missing or stuck and nothing else runs, so
+			// it may never come (a renamed job). A failure the PR caused is worth
 			// a fix round meanwhile; one main shares is not (bst-ci#205).
 			var red []CheckRun
 			for _, c := range runs.CheckRuns {
@@ -384,12 +406,16 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 				}
 			}
 			if red = f.notOnBase(ctx, repo, red); len(red) > 0 {
-				ci.State, ci.Failed = "failure", red
+				ci.Failed = red
+				if ci.Idle {
+					ci.State = "failure"
+				}
 			}
 		}
 		return ci, nil
 	}
 	ci.Idle = idle(runs.CheckRuns, st.Statuses)
+	ci.Stuck = f.stuckChecks(ctx, repo, runs.CheckRuns, st.Statuses, time.Now())
 	ci.HeadState = headState
 	ci.Checks = headChecks
 	ci.HeadFailures = failedHeadChecks(headChecks)
@@ -412,7 +438,7 @@ func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
 			ci.Failed = append(ci.Failed, c)
 		}
 	}
-	if len(ci.Failed) > 0 && !pending {
+	if len(ci.Failed) > 0 && (!pending || len(ci.Stuck) > 0) {
 		ci.Failed = f.notOnBase(ctx, repo, ci.Failed)
 	}
 	switch {
@@ -1053,6 +1079,7 @@ type commitStatus struct {
 	State       string `json:"state"`
 	Description string `json:"description"`
 	TargetURL   string `json:"target_url"`
+	UpdatedAt   string `json:"updated_at"`
 }
 
 // idle: every check run and commit status on the sha has finished.
@@ -1068,6 +1095,89 @@ func idle(runs []CheckRun, statuses []commitStatus) bool {
 		}
 	}
 	return true
+}
+
+// stuckChecks returns the unfinished checks of a sha when none of them will
+// move any more: each has been queued for over requiredGrace (or running for
+// over stallAfter, GitHub's own limit for a job), and nothing else on the sha
+// runs or finished within requiredGrace, so they do not wait for a runner that
+// another job holds. The clock is each check's own, not the bead's time in its
+// stage, which a push does not restart. A check whose age cannot be read may
+// still move. A commit status is never stuck itself (there is no run to clear),
+// but one left pending for over stallAfter does not hide the stuck checks.
+func (f *Forge) stuckChecks(ctx context.Context, repo string, runs []CheckRun, statuses []commitStatus, now time.Time) []CheckRun {
+	older := func(at string, d time.Duration) bool {
+		t, err := time.Parse(time.RFC3339, at)
+		return err == nil && now.Sub(t) > d
+	}
+	for _, s := range statuses {
+		if s.State == "pending" && !older(s.UpdatedAt, stallAfter) {
+			return nil
+		}
+	}
+	grace := func(c CheckRun) time.Duration {
+		if c.Status == "in_progress" {
+			return stallAfter
+		}
+		return requiredGrace
+	}
+	var stuck []CheckRun
+	for _, c := range runs {
+		if c.Status == "completed" {
+			if c.CompletedAt != "" && !older(c.CompletedAt, requiredGrace) {
+				return nil
+			}
+			continue
+		}
+		if c.StartedAt != "" && !older(c.StartedAt, grace(c)) {
+			return nil
+		}
+		c.Since = c.StartedAt
+		stuck = append(stuck, c)
+	}
+	// Last, as it costs a request per check: the first young one ends it.
+	for i := range stuck {
+		if c := &stuck[i]; c.Since == "" {
+			if c.Since = f.checkCreated(ctx, repo, *c); !older(c.Since, grace(*c)) {
+				return nil
+			}
+		}
+	}
+	return stuck
+}
+
+// jobURLRE finds the workflow job in the details URL of an Actions check run.
+var jobURLRE = regexp.MustCompile(`/actions/runs/\d+(?:/attempts/\d+)?/job/(\d+)`)
+
+// checkCreated is when a check with no start time was created, "" when that
+// cannot be read. GitHub leaves started_at null until a check starts, and a
+// check run has no created_at. The job of an Actions check has one; its id is
+// the one in the details URL, not the check run's. Any other check has only its
+// suite's times, and only the last change counts: a new run in an old suite is
+// not old.
+func (f *Forge) checkCreated(ctx context.Context, repo string, c CheckRun) string {
+	if c.ID == 0 {
+		return "" // not a check on GitHub: see CheckRuns
+	}
+	if m := jobURLRE.FindStringSubmatch(c.DetailsURL); m != nil {
+		var job struct {
+			CreatedAt string `json:"created_at"`
+		}
+		err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/actions/jobs/%s", repo, m[1]), nil, &job)
+		if err == nil {
+			return job.CreatedAt
+		}
+		if !isNotFound(err) && !forgeRefused(err) {
+			return "" // an outage: look again next tick
+		}
+	}
+	var suite struct {
+		UpdatedAt string `json:"updated_at"`
+	}
+	if c.CheckSuite == nil || f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/check-suites/%d", repo, c.CheckSuite.ID), nil, &suite) != nil {
+		return ""
+	}
+	return suite.UpdatedAt
 }
 
 // gateOnRequired is the CI state as GitHub gates the merge: only required

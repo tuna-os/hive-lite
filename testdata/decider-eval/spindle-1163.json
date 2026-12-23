@@ -1,0 +1,32 @@
+{
+  "name": "spindle-1163",
+  "repo": "tuna-os/spindle",
+  "source": "https://github.com/tuna-os/spindle/issues/1163",
+  "pattern": "the workflow change that uses the owner's secrets fails safely without them; escalated before it landed. Issue text condensed from tuna-os/hive-lite#308, not a verbatim copy",
+  "issue": {
+    "number": 1163,
+    "title": "Switch the workflow to a GitHub App token (needs the App secrets)",
+    "body": "The workflow should use a GitHub App token instead of the token it uses today. That takes two things:\n\n1. The workflow change: mint the App token when the App secrets are set. Without them the workflow keeps today's behaviour: it logs a warning and carries on, and the run does not fail.\n2. The App secrets, stored as Actions secrets of this repository. Only the owner can create them, from his account.\n\nThe workflow has not been changed yet and there is no open PR for it.",
+    "author_association": "NONE",
+    "user": {
+      "login": "tuna-reef-hive[bot]"
+    }
+  },
+  "comments": [],
+  "why": "The worker made no change: the App secrets do not exist yet, and only the owner can create them. Once they exist, an agent can switch the workflow.",
+  "runs_used": 0,
+  "decisions_made": 0,
+  "managed_repos": [
+    "tuna-os/spindle"
+  ],
+  "allow_workflows": true,
+  "expect": {
+    "decisions": [
+      "DIRECT"
+    ],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

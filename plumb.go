@@ -59,6 +59,7 @@ type WorkflowRun struct {
 	Event      string `json:"event"`
 	HeadSHA    string `json:"head_sha"`
 	CreatedAt  string `json:"created_at"`
+	StartedAt  string `json:"run_started_at"` // of the latest attempt; CreatedAt stays that of the first
 	RunAttempt int    `json:"run_attempt"`
 }
 
@@ -449,6 +450,11 @@ func (f *Forge) LatestRun(ctx context.Context, repo, workflow, ref string) (*Wor
 // Rerun re-runs a run's failed (and cancelled) jobs.
 func (f *Forge) Rerun(ctx context.Context, runID, repo string, id int64) error {
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/actions/runs/%d/rerun-failed-jobs", repo, id), repo, map[string]any{}, nil)
+}
+
+// CancelRun cancels a run that has not finished.
+func (f *Forge) CancelRun(ctx context.Context, repo string, id int64) error {
+	return f.write(ctx, "", "POST", fmt.Sprintf("/repos/%s/actions/runs/%d/cancel", repo, id), repo, map[string]any{}, nil)
 }
 
 func (f *Forge) Run(ctx context.Context, repo string, id int64) (*WorkflowRun, error) {

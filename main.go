@@ -118,6 +118,7 @@ type app struct {
 	roles   *Roles
 	gov     *Governor
 	intake  *Intake
+	secscan *SecurityScan
 	contrib *ContributeHub
 	start   time.Time
 }
@@ -155,6 +156,7 @@ func (a *app) wire() {
 	a.wireRoles()
 	a.gov = newGovernor(a.cfg, a.store, a.forge, a.roles)
 	a.intake = newIntake(a.cfg, a.store, a.forge, a.roles)
+	a.secscan = &SecurityScan{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}
 	if a.contrib = newContributeHub(a.cfg, a.store, a.forge, a.gh, a.roles.git); a.contrib != nil {
 		a.gov.contrib = a.contrib
 		a.contrib.kick = a.gov.Poke
@@ -199,7 +201,10 @@ func cmdRun(cfgPath string) error {
 	go a.roles.sb.Prewarm(ctx)
 	go a.roles.sb.ReapLoop(ctx)
 	log.Printf("hive-lite: mode=%s engine=%s repos=%d status=%s proxy=%s", a.cfg.mode(), a.cfg.Sandbox.Engine, len(a.cfg.Forge.Repos), a.cfg.Listen, a.cfg.Proxy.Listen)
+	log.Printf("hive-lite: admits issues labelled %q", a.cfg.admissionLabels())
+	log.Printf("hive-lite: carry-on of stale PRs: %s", a.cfg.carryOnStatus())
 	go a.intake.Loop(ctx)
+	go a.secscan.Loop(ctx)
 	go (&Plumber{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}).Loop(ctx)
 	a.gov.Loop(ctx)
 	for _, s := range servers {
@@ -701,6 +706,7 @@ idle_timeout_sec = 120
 max_retries      = 3
 budget_usd_daily = 25.0
 post_reviews     = "final"        # final | all
+carry_on_after   = "48h"          # outside advisory mode: a person's PR that names an issue and is untouched this long is continued by hive-lite and CLOSED; "off" leaves it alone
 
 [roles]
 worker   = ["claude"]

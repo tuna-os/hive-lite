@@ -195,6 +195,29 @@ func FindSecret(s string) (category string, found bool) {
 	return "", false
 }
 
+// SecretSpans reports where in s ScrubString would mask, as [start, end) byte
+// offsets in table order; spans may overlap. With exact set it leaves out the
+// heuristic shapes, as FindSecret does. It is for a caller that looks at a
+// decoded or joined copy of a text and has to mask the original.
+func SecretSpans(s string, exact bool) [][2]int {
+	var out [][2]int
+	for _, p := range secretPatterns {
+		if exact && p.heuristic {
+			continue
+		}
+		for _, m := range p.regexp.FindAllStringSubmatchIndex(s, -1) {
+			from, to := m[0], m[1]
+			if p.category == "api-key" {
+				from = m[4] // group 1 is the character before the key
+			}
+			if p.skip == nil || !p.skip(s[from:to]) {
+				out = append(out, [2]int{from, to})
+			}
+		}
+	}
+	return out
+}
+
 func lacksASCIIDigit(s string) bool {
 	for _, r := range s {
 		if r >= '0' && r <= '9' {
