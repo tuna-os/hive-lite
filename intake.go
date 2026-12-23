@@ -46,6 +46,7 @@ type Intake struct {
 	drained map[string]time.Time      // repo -> the list in which its backlog had nothing to judge
 	covered map[string][]coveredIssue // repo -> its issues marked covered when last listed; forget keeps it
 	rr      int
+	self    string // the login hive-lite writes as, once known
 }
 
 type prList struct {
@@ -264,7 +265,7 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 		in.mu.Lock()
 		busy := in.running[id]
 		in.mu.Unlock()
-		if busy || !in.untriaged(is) {
+		if busy || !in.untriaged(is) || in.securityFinding(ctx, repo, is) {
 			continue
 		}
 		verdict, updated, at := in.store.Triage(id)
@@ -320,6 +321,49 @@ func (in *Intake) untriaged(is *Issue) bool {
 		}
 	}
 	return true
+}
+
+// securityFinding: a security review or scan filed it, and nobody admitted it.
+// A person decides whether it is worked, by labelling it: triage never does.
+// The store knows the ones this host filed. For another host's there is the
+// marker, which anyone can write, so it counts only as the first line of an
+// issue by hive-lite's own account.
+func (in *Intake) securityFinding(ctx context.Context, repo string, is *Issue) bool {
+	if slices.ContainsFunc(in.cfg.admissionLabels(), func(l string) bool { return hasLabel(is.Labels, l) }) {
+		return false
+	}
+	filed, err := in.store.SecurityIssue(repo, is.Number)
+	if err != nil {
+		log.Printf("%s: intake: is it a security finding? It waits: %v", beadID(repo, is.Number), err)
+		return true
+	}
+	if filed || !filedMarkerRE.MatchString(is.Body) {
+		return filed
+	}
+	self, err := in.login(ctx)
+	if err != nil {
+		log.Printf("%s: intake: it has a security finding's marker, and waits until hive-lite can tell its own login: %v", beadID(repo, is.Number), bare(err))
+		return true
+	}
+	return strings.EqualFold(is.User.Login, self)
+}
+
+// login is the login that hive-lite's writes carry, asked for once.
+func (in *Intake) login(ctx context.Context) (string, error) {
+	in.mu.Lock()
+	self := in.self
+	in.mu.Unlock()
+	if self != "" {
+		return self, nil
+	}
+	self, err := in.forge.gh.self(ctx)
+	if err != nil {
+		return "", err
+	}
+	in.mu.Lock()
+	in.self = self
+	in.mu.Unlock()
+	return self, nil
 }
 
 // ---- the backlog ----
@@ -383,7 +427,7 @@ func (in *Intake) backlogOrder() []string {
 func (in *Intake) backlogCandidate(ctx context.Context, repo string, issues []Issue) *Issue {
 	var cands []*Issue
 	for i := range issues {
-		if is := &issues[i]; !in.untriaged(is) && in.backlogOK(is) {
+		if is := &issues[i]; !in.untriaged(is) && in.backlogOK(is) && !in.securityFinding(ctx, repo, is) {
 			cands = append(cands, is)
 		}
 	}

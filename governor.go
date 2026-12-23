@@ -449,7 +449,8 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		if p.Merged {
-			b.Stage, b.WaitUntil, b.WaitThen, b.ConflictRounds = StMerged, 0, "", 0
+			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
+			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
 			b.OwnerSteps = ""
@@ -534,7 +535,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// its stage, so without a fresh start a re-escalation would
 			// find the same comment "after it was queued" and loop.
 			_ = g.store.RestartStage(b.ID)
-			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
+			b.resetConflicts()
 			b.DirectedNoChangeSHA = "" // the answer may be to try again
 			g.store.ForgetConflicts(b.ID)
 			if g.answersStep(c.User.Login) { // a colleague may have answered an operator's escalation
@@ -562,7 +564,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// The person's step is done, and nobody had to say so (done_probe.go).
 			g.queue(ctx, b, "", false)
 			_ = g.store.RestartStage(b.ID)
-			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
+			b.ConflictRounds, b.ConflictUnproven = 0, 0 // ConflictTotal stays: a check is no person's word
 			g.store.ForgetConflicts(b.ID)
 			b.DecideWhy, b.LastError = why, why
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
@@ -574,7 +577,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			// No operator came: the decider rules again on today's state. The
 			// label stays until it does, and escalating again adds no comment.
 			b.DecideWhy = unansweredWhy + "; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act. The earlier reason:\n" + trunc(b.LastError, 3000)
-			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0, 0
+			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0
+			b.ConflictRounds, b.ConflictUnproven = 0, 0 // ConflictTotal stays: no person came
 			g.store.ForgetConflicts(b.ID)
 			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 		} else if pr != nil && quorumParked(b.LastError) && g.unparkForQuorum(ctx, b, is, pr) {
@@ -659,7 +663,8 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	if b.Stage == StNeedsHuman && b.Escalated && !needsHuman {
 		// A human removed the needs-human label: that is the retry signal.
-		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0, 0
+		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0
+		b.resetConflicts()
 		b.MergedOpenRounds = 0     // a person said go on: a multi-part issue gets its phases again
 		b.moveSteps(stepAsked, "") // anyone may take a label off: it does not answer for the owner
 		g.store.ForgetConflicts(b.ID)
@@ -730,7 +735,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			if p, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil && p.Merged {
 				b.Stage = StMerged
 
-				b.ConflictRounds = 0
+				b.resetConflicts()
 				return candidate{}, false
 			}
 		}
@@ -769,12 +774,18 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false // GitHub has not caught up with our push yet
 	}
 	if g.contrib != nil && g.store.ConflictPushed(b.ID, pr.Number, pr.Head.SHA) {
-		b.ConflictRounds++
+		b.countConflict(true)
 	}
 	if pr.Head.SHA != b.HeadSHA {
 		b.HeadSHA = pr.Head.SHA // pushed by us or by a human
 		if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
 			b.LastError, b.MalformedNoChange = "", 0 // an earlier no-change or review failure does not carry over to a new head
+		}
+	}
+	if b.ConflictUnproven > 0 {
+		// Before main moves again: did the last conflict round do its job?
+		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.Head.SHA == pr.Head.SHA && p.mergesCleanly() {
+			b.proveConflicts()
 		}
 	}
 	if b.Stage == StActionable || b.Stage == StClaimed {
@@ -803,6 +814,10 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				why += "; the last round made no change: " + b.LastError
 			}
 			g.escalate(ctx, b, why)
+			return candidate{}, false
+		}
+		if limit := conflictTotalFactor * gc.MaxRetries; fb.Why == "conflict" && b.ConflictTotal >= limit {
+			g.escalate(ctx, b, fmt.Sprintf("%d %s: that is the limit for one PR, also when rounds resolve the conflict and the base then moves on (last head %s)", b.ConflictTotal, parkConflictCap, short(pr.Head.SHA)))
 			return candidate{}, false
 		}
 		// a failed conflict round counts in ConflictRounds, not in Retries
@@ -1734,7 +1749,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				return fmt.Errorf("merge: %w", err)
 			} else {
 				b.Stage = StMerged
-				b.ConflictRounds = 0
+				b.resetConflicts()
 				log.Printf("%s: decider merged guarded PR #%d on its review quorum", b.ID, pr.Number)
 			}
 			return nil
@@ -1792,7 +1807,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 		b.Stage = StMerged
 
-		b.ConflictRounds = 0
+		b.resetConflicts()
 		log.Printf("%s: decider merged PR #%d", b.ID, pr.Number)
 	case "CLOSE_ISSUE":
 		reason := d.CloseReason
@@ -2528,16 +2543,19 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			if c.role == "reviewer" {
 				b.LastError = fmt.Sprintf("%s%d): %s", reviewFailMark, prevFails+1, err.Error())
 			}
-			tries := &b.Retries
+			tries := 0
 			if c.role == "worker" && c.fb != nil && c.fb.Why == "conflict" && !errors.Is(err, errInfra) && !errors.Is(err, errQuota) {
-				tries = &b.ConflictRounds // it ran and failed; publish counts the pushed ones
+				b.countConflict(false) // it ran and failed; publish counts the pushed ones
+				tries = b.ConflictRounds
 				if errors.Is(err, errNoChange) {
 					b.LastError = conflictMark(c.pr.Head.SHA) + ": " + b.LastError
 				}
+			} else {
+				b.Retries++
+				tries = b.Retries
 			}
-			*tries++
 			// exponential backoff: 1, 2, 4 … minutes
-			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(*tries-1, 6)) * time.Minute).Unix()
+			b.BackoffUntil = time.Now().Add(time.Duration(1<<min(tries-1, 6)) * time.Minute).Unix()
 			if b.Stage == StClaimed {
 				b.Stage = StActionable
 			} else if c.role == "reviewer" {
@@ -2701,7 +2719,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				log.Printf("%s: merged PR #%d", b.ID, b.PR)
 				b.Stage = StMerged
 
-				b.ConflictRounds = 0
+				b.resetConflicts()
 			}
 			_ = g.store.Save(b)
 			break // one merge per repo per tick
@@ -2865,6 +2883,11 @@ var gateRecheck = 10 * time.Minute
 // parkConflictCap follows the round count in the reason for parking a PR that
 // used up its conflict rounds.
 const parkConflictCap = "conflict rounds did not converge"
+
+// conflictTotalFactor times max_retries is the hard limit on a PR's conflict
+// rounds. It includes the ones a mergeable head forgave, so a base that always
+// moves on first cannot keep a PR in conflict rounds for good.
+const conflictTotalFactor = 3
 
 // parkNoRequired starts the reason for parking a PR whose required check
 // never reports.

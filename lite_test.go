@@ -8307,6 +8307,109 @@ func TestConflictRoundsStayBoundedByRetries(t *testing.T) {
 	}
 }
 
+// overtaken runs one cycle of a PR that keeps up with a busy base: main moves,
+// GitHub calls the PR dirty, a conflict round pushes a merge of main, and
+// GitHub then reports that head with the given mergeable_state. It returns
+// false when no round was pushed.
+func overtaken(t *testing.T, r *rig, pr *fakePR, i int, state string) bool {
+	t.Helper()
+	remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+	head := remoteHead()
+	tip := r.pushToMain(t, "README.md", fmt.Sprintf("base moved again %d", i))
+	r.fk.conflict = true
+	r.fk.syncHeads(t, r.remote, "") // a dirty PR gets no checks
+	for j := 0; j < 6 && remoteHead() == head; j++ {
+		r.clearBackoff(t)
+		r.tick(t)
+		if r.bead(t, 7).Escalated {
+			break
+		}
+	}
+	if remoteHead() == head {
+		return false
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != tip {
+		t.Fatalf("conflict round %d did not merge main's tip %s: parents %v", i, short(tip), ps)
+	}
+	r.fk.conflict = false
+	pr.MergeableState = state
+	r.fk.syncHeads(t, r.remote, "") // CI has not reported yet
+	r.clearBackoff(t)
+	r.tick(t)
+	return true
+}
+
+// A conflict round that made the PR mergeable did its job. When main then moves
+// on and conflicts again, that is not a round that failed to converge, so it
+// does not count toward the cap (hive-lite#313).
+func TestOvertakenConflictRoundsDoNotReachTheCap(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	for i := 1; i <= r.a.cfg.Governor.MaxRetries+1; i++ {
+		if !overtaken(t, r, pr, i, "clean") {
+			t.Fatalf("conflict round %d was not dispatched: %+v", i, r.bead(t, 7))
+		}
+	}
+	if b := r.bead(t, 7); b.Escalated || b.ConflictRounds != 0 || b.ConflictTotal != r.a.cfg.Governor.MaxRetries+1 {
+		t.Fatalf("after the overtaken conflict rounds: %+v", b)
+	}
+}
+
+// Rounds that main keeps overtaking still end: their total, which only a merge
+// or a person resets, has a hard limit. The label coming off starts it afresh.
+func TestOvertakenConflictRoundsHaveAHardLimit(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	pr := approvedPR(t, r)
+	limit := conflictTotalFactor * r.a.cfg.Governor.MaxRetries
+	for i := 1; i <= limit; i++ {
+		if !overtaken(t, r, pr, i, "blocked") {
+			t.Fatalf("conflict round %d of %d was not dispatched: %+v", i, limit, r.bead(t, 7))
+		}
+	}
+	if overtaken(t, r, pr, limit+1, "blocked") {
+		t.Fatalf("a conflict round ran past the hard limit of %d: %+v", limit, r.bead(t, 7))
+	}
+	b := r.bead(t, 7)
+	if b.Stage != StNeedsHuman || !b.Escalated || roleRuns(t, r, "decider") != 0 || !strings.Contains(b.LastError, fmt.Sprintf("%d %s", limit, parkConflictCap)) {
+		t.Fatalf("not with a person at the hard limit: %+v", b)
+	}
+
+	r.fk.mu.Lock()
+	r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+	r.fk.mu.Unlock()
+	if !overtaken(t, r, pr, limit+2, "clean") {
+		t.Fatalf("removing the label did not start the PR again: %+v", r.bead(t, 7))
+	}
+	if b := r.bead(t, 7); b.ConflictTotal != 1 || roleRuns(t, r, "decider") != 0 {
+		t.Fatalf("no fresh budget after the label came off: %+v", b)
+	}
+}
+
+// Only GitHub's word that a head merges forgives a round, and only the rounds
+// that pushed: one that ran and failed resolved nothing.
+func TestOnlyAMergeableHeadForgivesPushedConflictRounds(t *testing.T) {
+	for state, want := range map[string]int{
+		"clean": 1, "unstable": 1, "has_hooks": 1, "behind": 1, "blocked": 1,
+		"": 2, "unknown": 2, "dirty": 2, "draft": 2,
+	} {
+		t.Run("state "+state, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			b := r.bead(t, 7)
+			b.countConflict(false) // a failed round came first
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			if !overtaken(t, r, pr, 1, state) {
+				t.Fatalf("no conflict round: %+v", r.bead(t, 7))
+			}
+			if b := r.bead(t, 7); b.ConflictRounds != want || b.ConflictTotal != 2 {
+				t.Fatalf("%d rounds count of %d, want %d of 2: %+v", b.ConflictRounds, b.ConflictTotal, want, b)
+			}
+		})
+	}
+}
+
 func TestTrimCleanupDropsPostJobLines(t *testing.T) {
 	ts := "2026-01-01T00:00:00.0000000Z "
 	in := ts + "build\n" + ts + "::error::emerge failed\n" + ts + "Post job cleanup.\n" + ts + "[command]/usr/bin/git version\n" + ts + "Cleaning up orphan processes\n"

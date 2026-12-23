@@ -55,6 +55,7 @@ and skips any that is resting: a usage limit rests an agent until the reset time
 | reviewer | the same, never the PR's author | diff, issue, checks that have not passed | APPROVE or REQUEST_CHANGES, with what it `needs` when no push can supply it (a re-run, a proof, PR metadata) |
 | decider | opus, opus-b, agy-opus, kiro-opus | issue, discussion, PR, checks, why it is stuck | DIRECT, MERGE, CLOSE_ISSUE, RUN, WAIT_UNTIL or ESCALATE, with evidence |
 | triager / scanner | the decider's / the reviewer's agents | an issue, or a repo | a verdict, or findings |
+| security | the reviewer's agents; off by default | a repo read-only, whole or what changed | findings with a CVSS vector; code decides where each is filed |
 | plumber | the workers, then a reviewer | the last 6 h of clogs | a fix to hive-lite itself |
 
 The plumber keeps the pipeline itself healthy: it finds the *cause* of a clog in hive-lite's own
@@ -180,7 +181,7 @@ first, so work spreads across every source instead of draining the first.
 - **The status page** lists every agent with its state and when it was last used.
 - **Agents at once, tuned (`[tune]`):** with `enabled = true`, hive-lite moves `max_parallel` itself between `min_parallel` and `max_parallel` of that section (default: half of `[governor].max_parallel`, and that number).
   - It holds a limit for an hour and counts the worker runs that succeeded. After 6 hours in which work waited for a slot, it compares that limit with the ones `step` (2) above and below. A higher limit must finish 5% more, and by more than the noise between hours, or the lower one wins. Samples older than 7 days are dropped, so it checks again as the work and the host change.
-  - When the host's disk pressure (`io_pressure_high`, 60%) or memory pressure (`memory_pressure_high`, 10%) is high, it cuts the limit by a quarter at once, at most every 10 minutes, and gives it back in steps once the host has been calm for 15 minutes. The figures are "some avg60" of `/proc/pressure`.
+  - When the host's disk pressure (`io_pressure_high`, 60%) or memory pressure (`memory_pressure_high`, 10%) is high, it cuts the limit by a quarter at once, at most every 10 minutes, and gives it back in steps once the host has been calm for 5 minutes. The figures are "some avg60" of `/proc/pressure`.
   - It keeps its choice over a restart. Per-agent caps are not touched. `hive-lite tune` prints the results per limit; each change is logged with its reason.
 - **Open PRs, tuned (`[tune] open_prs = true`):** keeps the queue for GitHub's hosted runners short. Every 10 minutes it reads how long CI jobs waited in the repos that have PRs open. While the median is above `ci_wait_high_min` (15), the repo with the most jobs gets a fifth fewer PR slots, at most every 30 minutes. One with under a tenth of the jobs is never cut. A repo always keeps a third of its cap, and at least 2. Below half of that wait, a fifth of the cap comes back every 30 minutes. `max_open_prs` and `max_open_prs_repo` stay the upper limit, and PRs already open go on. Off by default; it does not need `enabled`.
 - **Per-agent concurrency:** `agents.<name>.max_parallel` limits simultaneous runs of an agent; it defaults to unlimited (`0`). When a worker is at its cap, hive-lite tries the next available worker, and in the other roles an agent at its cap goes after the free ones; the limit also applies across roles and probes.
@@ -215,7 +216,7 @@ disable the jcode agents and restore the prior pi lane configuration.
 - A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
 - A fix round for a review fixes every point and the other cases of the same kind in the PR.
 - A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update. If GitHub refuses the update because the PR conflicts with its base, a conflict round follows instead.
-- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`. When the worker leaves the conflict untouched, the decider rules on its reason after that one round.
+- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`. A round that pushed stops counting toward it once GitHub reports a head of the PR mergeable: the round resolved its conflict, and a later one comes from a base that moved on. A round that failed keeps counting. All conflict rounds together have a hard limit of 3 x `max_retries`, which only a merge or a person resets. When the worker leaves the conflict untouched, the decider rules on its reason after that one round.
 
 **E2E proof** (off by default). Some repos require a check that passes only when the PR's description names a green end-to-end run. No agent can know that URL, so hive-lite writes the line (`e2e_proof.go`):
 
@@ -315,6 +316,14 @@ hive-lite review-file -config ~/.config/hive-lite/<instance>/hive.toml \
 - **Below the bar,** a finding becomes a public issue, `security-review: <title>`, with its details
   and `Refs #<gate>`. It gets no label. Mentions, issue references (`#14`, `GH-14`, issue and PR
   URLs) and HTML comments in the agent's text are made inert with an invisible space.
+- **Secrets:** a finding whose text seems to hold one (a known token format, a private key, a value
+  given to a `password`, `token` or the like, a password in a URL, a long random string) goes to an
+  advisory whatever its severity, with the secret masked as `[REDACTED]`. When in doubt it counts as
+  a secret. Escapes (HTML entities, backslashes, `\u005f`, `%5F`) are resolved first, and a known
+  token format is also found, and every part of it masked, when it is split over lines or fields; the
+  mask may then take some words after it too. If a text is escaped over more than a few times, every
+  text of the finding is masked whole. This is pattern matching: a secret that looks like an ordinary
+  word, or that is encoded in another way, can pass. The saved report keeps the original text.
 - **At or above the bar,** it becomes a draft security advisory, plus a public issue that gives only
   the GHSA id and `Refs #<gate>`. hive-lite never publishes the advisory.
 - **App permission:** blocking findings need `repository_advisories: write` ("Repository security
@@ -390,7 +399,7 @@ maintainer's behalf (`[roles] decider`, Opus by default in `deploy/`):
 | the worker made no change (it does not know what is wanted) | 3 blind retries, then `needs-human` | the decider rules after the first |
 | worker failed `max_retries` times | `needs-human` | ruling |
 | fix rounds did not converge | `needs-human` | ruling |
-| conflict rounds did not converge | `needs-human` | an operator at once: no ruling clears that cap |
+| conflict rounds did not converge (the cap or the hard limit) | `needs-human` | an operator at once: no ruling clears either |
 | approved PR, repo reports no CI | `needs-human` | ruling (it can merge) |
 | parked before the decider existed | stays parked | ruled on, label removed |
 
@@ -514,6 +523,12 @@ A scan files at most `max_findings` (default 3) issues, labelled
 fingerprint is kept in SQLite (`findings`) and in a marker in the issue body.
 Scans skip anything an open issue already names.
 
+**Security findings are left to a person.** Triage never judges an issue that a
+security review or scan filed, so it never becomes actionable by itself. To have
+the agents work one, put the actionable label on it. hive-lite knows such an issue
+by its own record of filing it, or by the marker that starts it, which counts only
+in an issue written by hive-lite's own account.
+
 `hive-lite status` shows a 24-hour count of verdicts and filed findings, and
 every verdict kept per repo, a CLOSE split by category (a)-(e). It also counts
 the open issues marked covered by a PR: how many have a live PR, how many are
@@ -524,6 +539,56 @@ last fetched, so it is missing when the daemon is not running.
 The triage eval (`triage_eval_test.go`, `testdata/triage-eval/`) holds real
 tunaOS and tuna-desktop issues judged by hand; it runs a real agent in a
 checkout when `HIVE_LITE_TRIAGE_EVAL=1` and `HIVE_LITE_EVAL_AGENT` are set.
+
+## Scheduled security scan (off by default)
+
+A standing security review of each listed repo, whatever the size of its backlog
+(`security_scan.go`). **Before you turn it on for a real repo, a person must review the disclosure
+path, and the App needs `repository_advisories: write`** (#281).
+
+```toml
+[roles]
+security = ["opus"]              # default: the reviewer's agents
+
+[intake]
+security_scan_hours   = 24       # between two scans of a repo; 0 (default): off
+security_repos        = ["owner/name"]  # only these are scanned; each must be in forge.repos
+security_private_from = "high"   # the blocking bar: low | medium | high | critical; no default
+security_full_days    = 30       # between two scans of the whole tree
+security_max_findings = 5        # new findings one scan may file
+```
+
+- **Scope:** the first scan reads the whole tree. Later ones read the diff since the last scanned
+  commit, and an unchanged repo costs no run. The whole tree is read again every
+  `security_full_days`, after a force push, and when more than 500 files changed or their
+  list is longer than 80 kB. The agent is shown the first 80 kB of the diff, without files over 8 MB,
+  and is told to read the rest in the checkout.
+- **What it looks for:** injection and path handling, authentication and authorization, secrets in the
+  tree, CI workflow risks, and dependencies with known vulnerabilities. The agent does all of this by
+  reading; there are no deterministic secret or dependency scanners yet.
+- **Sandbox:** as in a [review-only run](#review-only-runs-an-independent-security-review): a
+  read-only checkout, no forge credentials, and an answer that is dropped if the checkout changed.
+- **At or above the bar,** a finding becomes a draft security advisory and nothing else. Unlike
+  `review-file`, there is no public reference to it. If the advisory cannot be created, nothing is
+  published and hive-lite tries again every 6 hours.
+- **Below the bar,** it becomes an issue, `security-scan: <title>`, without a label. One that names
+  the file or title of a blocking finding from the same scan goes to a draft advisory too, as do all
+  findings of the scan when that file or title is escaped too deeply to compare.
+- **Secrets are private at any severity:** a finding classified as a credential weakness, or as a
+  stored, logged or exposed secret (by its CWE, such as CWE-798, CWE-522 or CWE-200), or whose text
+  seems to hold a secret, goes to a draft advisory only. A secret filed under an unrelated CWE is
+  recognised only by the pattern matching on the text. Secrets that code recognises are masked in the
+  advisory too; see [Filing the findings](#filing-the-findings) for what it can miss.
+- **No duplicates:** the fingerprint is the CWE, the file and the symbol, not the line or the wording.
+  A known finding is not filed again, also when its issue was closed. The exception: one filed as an
+  issue that a later scan rates as blocking gets an advisory. The issue stays: look at it.
+- **Changing the bar:** a finding not filed yet is held to the lower of the old and the new bar.
+- **Limits:** scans run one at a time, and none starts once `budget_usd_daily` is spent. If a scan finds
+  more than the cap, the blocking and most severe come first, and the next scan covers the same
+  commits again. An answer over 256 KiB counts as a failed scan. A failed scan is tried again after 6 hours, or after `security_scan_hours` if shorter.
+- **Logs** give counts, run ids and finding numbers, never an agent's text. The full report is in
+  `<data_dir>/reviews/<run id>.json`, readable by the daemon's user only.
+- **Advisory mode** (`autonomy_mode = "advisory"`) may file nothing, so it does not scan.
 
 ## The maintainer's queue: what truly needs you
 
