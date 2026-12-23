@@ -113,6 +113,13 @@ var deciderSchema = json.RawMessage(`{
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "keep_issue_open": {"type": "boolean"},
     "who":          {"type": "string", "enum": ["owner", "operator"]},
+    "done_probe":   {"type": "object", "required": ["kind"],
+                     "properties": {"kind":     {"type": "string", "enum": ["pr_merged", "issue_closed", "workflow_succeeded", "manifest_present", "manifest_refused", "flatpark_pr"]},
+                                    "repo":     {"type": "string"},
+                                    "number":   {"type": "integer"},
+                                    "workflow": {"type": "string"},
+                                    "image":    {"type": "string"},
+                                    "app":      {"type": "string"}}},
     "follow_ups":   {"type": "array", "items": {"type": "object", "required": ["repo", "title", "body"],
                      "properties": {"repo":        {"type": "string"},
                                     "title":       {"type": "string"},
@@ -141,11 +148,12 @@ type Decision struct {
 	Decision     string     `json:"decision"`
 	Direction    string     `json:"direction"`
 	CloseReason  string     `json:"close_reason"`
-	KeepOpen     bool       `json:"keep_issue_open"`    // the open PR must not close the issue
-	Who          string     `json:"who,omitempty"`      // ESCALATE: "owner" or "operator"
-	Until        string     `json:"until,omitempty"`    // WAIT_UNTIL: RFC 3339 date to check back
-	Then         string     `json:"then,omitempty"`     // WAIT_UNTIL: what to check when the date arrives
-	WaitsOn      []string   `json:"waits_on,omitempty"` // WAIT_UNTIL: the open issues it waits for ("owner/repo#N")
+	KeepOpen     bool       `json:"keep_issue_open"`      // the open PR must not close the issue
+	Who          string     `json:"who,omitempty"`        // ESCALATE: "owner" or "operator"
+	DoneProbe    *DoneProbe `json:"done_probe,omitempty"` // ESCALATE: how to tell that the step is done
+	Until        string     `json:"until,omitempty"`      // WAIT_UNTIL: RFC 3339 date to check back
+	Then         string     `json:"then,omitempty"`       // WAIT_UNTIL: what to check when the date arrives
+	WaitsOn      []string   `json:"waits_on,omitempty"`   // WAIT_UNTIL: the open issues it waits for ("owner/repo#N")
 	FollowUps    []FollowUp `json:"follow_ups,omitempty"`
 	Rationale    string     `json:"rationale"`
 	Evidence     []Evidence `json:"evidence"`
@@ -441,6 +449,16 @@ Rule exactly one way:
   When the step left is one of (a)-(g), ESCALATE it to him: a draft or "proposed" answer in the
   repo still chooses for him. When the open PR does not need that step, never hold the PR for it:
   rule on the PR now (a RUN, a MERGE), and the step gets its own issue later.
+  When the finished step leaves a result that hive-lite can see, add "done_probe": hive-lite checks
+  it about hourly, and once it holds the item leaves the queue and you rule again. Exactly one of:
+  {"kind": "pr_merged" | "issue_closed", "repo": "owner/name", "number": 41},
+  {"kind": "workflow_succeeded", "repo": "owner/name", "workflow": "<file in .github/workflows>"}
+  (the latest run on the default branch, started after your ruling),
+  {"kind": "manifest_present" | "manifest_refused", "image": "ghcr.io/owner/name:tag"} (an anonymous
+  pull works, or is refused; always name a tag that exists now or will, since a wrong one reads as refused), or
+  {"kind": "flatpark_pr", "app": "org.tunaos.<Name>"} (a PR for that app in flatpark/flatpark is open or merged).
+  Otherwise only managed repositories and their owners' ghcr.io packages. Leave it out when none of these
+  shows that this step is done, or when it already holds now.
 
 Evidence (required for every ruling except ESCALATE): list what your ruling rests on, as items
 hive-lite can check before it acts. A ruling whose evidence does not check out is rejected.
@@ -484,7 +502,7 @@ Your final message must be only this JSON object:
    "until": "<RFC 3339 for WAIT_UNTIL>", "then": "<what to check for WAIT_UNTIL>",
    "waits_on": ["<owner/repo#123, for WAIT_UNTIL>"],
    "close_reason": "completed" | "not_planned", "keep_issue_open": true | false,
-   "who": "<for ESCALATE: owner | operator>",
+   "who": "<for ESCALATE: owner | operator>", "done_probe": {"kind": "..."},
    "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": false}],
    "rationale": "<1-3 sentences, public; an owner ESCALATE adds his numbered steps>",
    "evidence": [{"kind": "...", "ref": "...", "claim": "..."}]}
@@ -1780,7 +1798,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	}
 	section("rules")
 	if repos := cfg.allManagedRepos(); len(repos) > 0 {
-		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups may target only these)\n%s\n", strings.Join(repos, ", "))
+		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups and done_probe may target only these)\n%s\n", strings.Join(repos, ", "))
 	}
 	section("repos")
 	if in.Facts != "" {

@@ -35,6 +35,8 @@ type Forge struct {
 
 	queue queueState // the maintainer's queue (queue.go)
 
+	registry string // the container registry's URL; empty: ghcr.io (done_probe.go)
+
 	pacLogged sync.Map // checks whose unreadable cluster log was logged (pac_log.go)
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -342,6 +343,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		case is != nil && g.cfg.parkedFor(is.Labels):
 			// a person parked it: it waits on them, not in the queue
 			b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, parkedByLabel
+			b.DoneProbe = "" // of an earlier escalation
 		case prs[b.Issue] == nil && !(g.contrib != nil && g.store.Leased(b.ID)) && cover.freesSlot(ctx, b.Issue):
 			continue // it waits on someone's PR, and holds no slot meanwhile
 		default:
@@ -506,6 +508,9 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 		}
 	}
+	if g.addMissedLabel(ctx, b) {
+		return candidate{}, false
+	}
 	if b.Stage == StNeedsHuman && b.Escalated && needsHuman {
 		// Parked for the owner or an operator: frozen until they act. Their comment is
 		// their answer, and the decider takes it from there.
@@ -518,6 +523,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 				g.queue(ctx, b, whoOperator, true)
 			}
 		}
+		g.fixProbeComment(ctx, b, is)
 		if c := g.maintainerAnswer(ctx, b, is); c != nil {
 			_ = g.unlabel(ctx, "", b, is)
 			g.queue(ctx, b, "", false)
@@ -541,6 +547,18 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 			if time.Now().Unix() < b.BackoffUntil {
 				return candidate{}, false
 			}
+			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
+		} else if why := g.probeReleased(ctx, b, is); why != "" {
+			// The person's step is done, and nobody had to say so (done_probe.go).
+			g.queue(ctx, b, "", false)
+			_ = g.store.RestartStage(b.ID)
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.ConflictRounds, b.MalformedNoChange = 0, false, 0, 0, 0, 0, 0
+			g.store.ForgetConflicts(b.ID)
+			b.DecideWhy, b.LastError = why, why
+			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
+			// That escalation is over: a next step gets its own comment, which
+			// tells its person, and not a silent edit of this one.
+			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
 			return candidate{bead: b, issue: is, pr: pr, role: "decider"}, true
 		} else if g.operatorRetryDue(b, is) {
 			// No operator came: the decider rules again on today's state. The
@@ -1818,9 +1836,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		// again continues that escalation: no new comment, no new ping
 		// (about 14 items re-pinged in 3 minutes on 2026-12-20)
 		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
+		if d.DoneProbe != nil || !strings.HasPrefix(b.DecideWhy, unansweredWhy) { // unanswered: the old probe still holds
+			g.setProbe(b, d.DoneProbe, d.who())
+		}
 		b.DecideWhy = ""
 		wasEscalated := b.Escalated
-		g.escalateWith(ctx, b, d.who(), "the decider escalated: "+d.Rationale, formatFollowUps(filed), continuing)
+		g.escalateWith(ctx, b, d.who(), deciderEscalated+d.Rationale, formatFollowUps(filed), continuing)
 		if wasEscalated && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
@@ -1835,6 +1856,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	}
 	return nil
 }
+
+// deciderEscalated starts the reason of an item that an ESCALATE ruling parked.
+const deciderEscalated = "the decider escalated: "
 
 // Who an escalation is for. The owner gets only what needs him: his
 // accounts and consoles, secrets and keys, org-admin settings, a product or
@@ -1864,6 +1888,9 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 	if g.deciderOn() {
 		who = whoOperator
 	}
+	if !b.Escalated {
+		b.DoneProbe = "" // of an earlier escalation
+	}
 	g.escalateWith(ctx, b, who, why, "", false)
 }
 
@@ -1874,12 +1901,23 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		return
 	}
 	b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, ""
-	if b.Escalated {
-		return
+	probe := probeNote(b)
+	m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker)
+	mWho, mWhy, _ := strings.Cut(m.Key, "\x00")
+	mWhy, mProbe, _ := strings.Cut(mWhy, "\x00")
+	parked := b.Escalated
+	if parked {
+		if mProbe == probe {
+			return
+		}
+		// Still the same escalation, to the same person, but its comment names
+		// a check that hive-lite no longer runs, or lacks the one it runs.
+		who = cmp.Or(mWho, who)
+	} else {
+		// one line per new escalation: escalations per hour are counted from
+		// the log ("needs an operator" / "needs the owner")
+		log.Printf("%s: %s: %s", b.ID, escalationLog(who), trunc(firstLine(why), 200))
 	}
-	// one line per new escalation: escalations per hour are counted from
-	// the log ("needs an operator" / "needs the owner")
-	log.Printf("%s: %s: %s", b.ID, escalationLog(who), trunc(firstLine(why), 200))
 	label := g.cfg.Labels.NeedsHuman
 	if who == whoOperator {
 		label = g.cfg.Labels.Operator
@@ -1901,8 +1939,11 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		}
 		body += fmt.Sprintf(". No agent touches it until you act: **comment with your answer** (the decider takes it from there), or remove the `%s` label to let hive-lite try again.", label)
 	}
-	if extra != "" {
+	if !parked { // else the caller comments it
 		body += extra
+	}
+	if probe != "" {
+		body += "\n\n" + probe
 	}
 	if b.VerdictBody != "" && b.PostedReviewSHA != b.ReviewSHA {
 		body += "\n\n<details><summary>last review</summary>\n\n" + b.VerdictBody + "\n</details>"
@@ -1910,26 +1951,30 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	// Escalated means "a park label is on the issue": removing it is the
 	// person's retry signal. Advisory mode cannot label, so there a parked
 	// bead stays parked. GitHub creates a missing label on first use.
-	if g.cfg.mode() != "advisory" && g.forge.AddLabel(ctx, "", b.Repo, b.Issue, label) == nil {
+	if !parked && g.cfg.mode() != "advisory" && g.forge.AddLabel(ctx, "", b.Repo, b.Issue, label) == nil {
 		b.Escalated = true
 	}
 	// One comment per escalation episode, so one notification and one ping.
 	// The same item escalated again to the same person edits it: after
 	// they answered (continuing), or within a day for the same reason
 	// (tunaOS#4154 got two operator escalations 56 minutes apart). An
-	// unchanged reason is not even an edit.
+	// unchanged reason and probe are not even an edit.
 	key := who + "\x00" + why
-	m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker)
-	mWho, mWhy, _ := strings.Cut(m.Key, "\x00")
-	same := m.ID != 0 && mWho == who &&
+	if probe != "" {
+		key += "\x00" + probe
+	}
+	same := parked || m.ID != 0 && mWho == who &&
 		(continuing || (escalationClass(mWhy) == escalationClass(why) && time.Since(time.Unix(m.At, 0)) < escalationWindow))
 	body = escalationMarker + "\n" + body
 	switch {
-	case same && mWhy == why:
+	case same && mWhy == why && mProbe == probe:
 	case same:
 		body += fmt.Sprintf("\n\n<sub>escalated again %s</sub>", time.Now().UTC().Format("2006-01-02 15:04 UTC"))
-		if _, err := g.forge.UpsertComment(ctx, "", b.Repo, b.Issue, escalationMarker, body); err == nil {
-			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{ID: m.ID, At: time.Now().Unix(), Key: key})
+		if id, err := g.forge.UpsertComment(ctx, "", b.Repo, b.Issue, escalationMarker, body); err == nil {
+			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{ID: id, At: time.Now().Unix(), Key: key})
+		} else if m.ID != 0 { // the comment is as it was: fixProbeComment tries again an interval from now
+			log.Printf("%s: edit the escalation comment: %v", b.ID, err)
+			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{ID: m.ID, At: time.Now().Unix(), Key: m.Key})
 		}
 	default:
 		if id, err := g.forge.post(ctx, "", b.Repo, b.Issue, body); err == nil {
