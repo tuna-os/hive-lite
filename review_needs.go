@@ -12,9 +12,10 @@ import (
 )
 
 // reviewNeeds is what a REQUEST_CHANGES verdict waits for when no push to the
-// branch can supply it. A worker has no forge access, so a fix round for one
-// ends in "no change": five did in six hours (hive-lite#283). It blocks the
-// merge like any other REQUEST_CHANGES.
+// branch can supply it. A worker has no forge access, so a fix round for a
+// re-run or a proof ends in "no change": five did in six hours (hive-lite#283).
+// The PR's text is different on hive-lite's own PR: a fix round can write it
+// (workerWritesText). It blocks the merge like any other REQUEST_CHANGES.
 type reviewNeeds struct {
 	Kind   string   `json:"kind"`             // rerun | proof | metadata
 	Checks []string `json:"checks,omitempty"` // rerun: the names of the checks
@@ -87,11 +88,19 @@ func dropBlocker(b *Bead, pr *PRState) {
 // noPushHelps starts the reason the decider gets for a non-code blocker.
 const noPushHelps = "the review found no defect in the code and blocks on something no push can supply"
 
+// workerWritesText: a fix round can replace the PR's title and description,
+// because the PR is hive-lite's own and no contributor's.
+func (g *Governor) workerWritesText(b *Bead, pr *PRState) bool {
+	_, _, n, adopted, ok := g.store.ContribPR(b.ID)
+	return ownsPR(b, pr) && !(ok && !adopted && n == pr.Number)
+}
+
 // supplyNeeds acts on a review's non-code blocker without a worker. Checks to
 // re-run get one re-run per head, and when they pass the head is reviewed
-// again, as it is when the PR's text changed. A contributor is asked to edit
-// their own PR; everything else is the decider's. review reports that the
-// caller must have the head reviewed again now.
+// again, as it is when the PR's text changed. Text to change comes here only
+// on a PR hive-lite does not own (step sends its own to a fix round): a
+// contributor is asked to edit their own PR. Everything else is the decider's.
+// review reports that the caller must have the head reviewed again now.
 func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRState, n *reviewNeeds) (c candidate, ok, review bool) {
 	b.Stage = StPROpen
 	if n.edited(pr) {

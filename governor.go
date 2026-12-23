@@ -528,7 +528,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 	}
 	reviewAgain := false
 	if b.Stage == StNeedsHuman && !needsHuman && pr != nil {
-		if n := neededAt(b, pr.Head.SHA); n != nil && (b.Escalated || strings.HasPrefix(b.DecideWhy, noPushHelps) && n.edited(pr)) {
+		if n := neededAt(b, pr.Head.SHA); n != nil && (b.Escalated || (n.Kind == "metadata" || strings.HasPrefix(b.DecideWhy, noPushHelps)) && n.edited(pr)) {
 			// A person took the label off, or edited the PR before the ruling
 			// on its text: what the review asked for may be there now, at the
 			// same head. A reviewer looks again before anyone rules. (An edit
@@ -891,6 +891,11 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		return candidate{}, false
 	}
 	if n := neededAt(b, pr.Head.SHA); n != nil {
+		if n.Kind == "metadata" && !n.edited(pr) && g.workerWritesText(b, pr) {
+			// "review", not "metadata": fix bounds the rounds, and gives the
+			// decider the review when one makes no change or they run out
+			return fix(&Feedback{Why: "review", Verdict: b.VerdictBody})
+		}
 		if c, ok, review := g.supplyNeeds(ctx, b, is, pr, n); !review {
 			return c, ok
 		}

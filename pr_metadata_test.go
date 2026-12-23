@@ -807,3 +807,133 @@ func TestPRChangeReadsUnusualPaths(t *testing.T) {
 		t.Errorf("summary:\n%s", s)
 	}
 }
+
+// loggedAfter is what the agents were asked since the log was before bytes long.
+func loggedAfter(t *testing.T, plog string, before int) string {
+	t.Helper()
+	data, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data[before:])
+}
+
+// Approvals and a MERGE ruling given before a person asked for changes do not
+// carry over to the text a fix round then wrote at the same head.
+func TestTextRoundRestartsTheQuorumAndRuling(t *testing.T) {
+	r, plog := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	pr := openedPR(t, r)
+	r.tick(t) // the review quorum
+	b, head, title := r.bead(t, 7), pr.Head.SHA, pr.Title
+	if as, _ := r.a.store.Approvals(b.ID, head); len(as) != 2 {
+		t.Fatalf("the quorum did not approve: %+v", as)
+	}
+	setCI := func(status, conclusion string) {
+		r.fk.mu.Lock()
+		defer r.fk.mu.Unlock()
+		r.fk.checkRuns = map[string][]CheckRun{head: {{ID: 1, Name: "test", Status: status, Conclusion: conclusion}}}
+	}
+	setCI("in_progress", "")
+	if err := r.a.store.AddApproval(b.ID, head, deciderAgent, ""); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.mu.Lock()
+	pr.reviews = append(pr.reviews, Review{ID: 5, User: User{"alice"}, State: "CHANGES_REQUESTED",
+		Body: "this loosens the guard, and fix the description", AuthorAssociation: "MEMBER"})
+	r.fk.mu.Unlock()
+	r.a.cfg.Agents["fake"].Env["WORKER_PR_TEXT"] = "1"
+	before := len(loggedAfter(t, plog, 0))
+	r.clearBackoff(t)
+	r.tick(t) // the text-only fix round
+	if pr.Title == title || pr.Head.SHA != head || pr.Merged {
+		t.Fatalf("not a text-only round: title=%q head=%s merged=%v bead=%+v", pr.Title, pr.Head.SHA, pr.Merged, r.bead(t, 7))
+	}
+	if as, _ := r.a.store.Approvals(b.ID, head); len(as) != 0 {
+		t.Errorf("approvals of the old text were kept: %+v", as)
+	}
+	setCI("completed", "success")
+	drive(t, r, pr, 8)
+	if !pr.Merged || pr.Head.SHA != head {
+		t.Fatalf("not merged at the reviewed head: %+v", r.bead(t, 7))
+	}
+	asked := loggedAfter(t, plog, before)
+	if n := strings.Count(asked, "You are the independent reviewer"); n != 2 {
+		t.Errorf("%d reviews after the request, want 2", n)
+	}
+	if n := strings.Count(asked, "You decide on behalf of the maintainer"); n != 1 {
+		t.Errorf("%d rulings after the request, want 1", n)
+	}
+}
+
+const needsMetadata = `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"metadata"}`
+
+// A review that is only about the PR's text gets a worker, not a ruling.
+func TestMetadataReviewGetsATextRound(t *testing.T) {
+	r, sha := blockedRig(t, needsMetadata, redJob, filepath.Join(t.TempDir(), "prompts"))
+	env := r.a.cfg.Agents["fake"].Env
+	env["WORKER_PR_TEXT"], env["WORKER_PR_TITLE"], env["WORKER_PR_BODY"] = "1", "fix: the right unit", "It changes the right unit."
+	r.tick(t)
+	pr, b := r.fk.onlyPR(), r.bead(t, 7)
+	if pr.Title != "fix: the right unit" || !strings.Contains(pr.Body, "It changes the right unit.") || pr.Head.SHA != sha {
+		t.Errorf("title=%q body=%q head=%s, was %s", pr.Title, pr.Body, pr.Head.SHA, sha)
+	}
+	if b.Decisions != 0 || b.Retries != 1 || b.Stage != StPROpen || b.Verdict != "" || b.ReviewSHA != "" {
+		t.Errorf("want one fix round, no ruling and a new review due: %+v", b)
+	}
+}
+
+// failedTextRound is a PR whose worker answered a metadata review with no
+// change, so a ruling is due.
+func failedTextRound(t *testing.T) (r *rig, sha, plog string) {
+	t.Helper()
+	plog = filepath.Join(t.TempDir(), "prompts")
+	r, sha = blockedRig(t, needsMetadata, redJob, plog)
+	r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = "1"
+	r.tick(t) // the fix round
+	if b := r.bead(t, 7); b.Retries != 1 || b.Decisions != 0 || !strings.Contains(b.LastError, errNoChange.Error()) {
+		t.Fatalf("no fix round without a change: %+v", b)
+	}
+	return r, sha, plog
+}
+
+func TestFailedTextRoundGoesToTheDecider(t *testing.T) {
+	r, _, plog := failedTextRound(t)
+	for range 2 {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); b.Retries != 1 || !b.Escalated {
+		t.Fatalf("want a ruling and no second worker round: %+v", b)
+	}
+	asked := loggedAfter(t, plog, 0)
+	if n := strings.Count(asked, "### The independent reviewer requested changes"); n != 1 {
+		t.Errorf("%d worker rounds, want 1", n)
+	}
+	_, ruling, _ := strings.Cut(asked, "You decide on behalf of the maintainer")
+	_, why, ok := strings.Cut(ruling, "the fix round made no change (last feedback: review)")
+	if !ok || !strings.Contains(why, "Last review:") || !strings.Contains(why, "The title names the wrong unit.") {
+		t.Errorf("the decider was not given the review:\n%s", ruling)
+	}
+}
+
+// An edit made while that ruling is due is reviewed first, and spends none.
+func TestEditAfterAFailedTextRoundIsReviewedFirst(t *testing.T) {
+	r, sha, _ := failedTextRound(t)
+	b := r.bead(t, 7)
+	b.Stage, b.DecideWhy = StNeedsHuman, "the fix round made no change (last feedback: review): "+b.LastError
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.mu.Lock()
+	for _, p := range r.fk.prs {
+		p.Title = "fix: the right unit"
+	}
+	r.fk.mu.Unlock()
+	r.a.cfg.Agents["fake"].Env["VERDICT_JSON"] = `{"verdict":"APPROVE","summary":"ok"}`
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != sha || b.Decisions != 0 || b.Escalated {
+		t.Fatalf("the edited PR was not reviewed before a ruling: %+v", b)
+	}
+}
