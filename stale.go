@@ -113,7 +113,7 @@ func continuePR(ctx context.Context, git *Git, forge *Forge, gh *GH, b *Bead, pr
 		return nil, err
 	}
 	branch := branchFor(b.Issue)
-	if _, err := git.run(ctx, mirror, "fetch", "--force", git.remote(b.Repo), fmt.Sprintf("+refs/pull/%d/head:refs/heads/%s", pr.Number, branch)); err != nil {
+	if _, err := git.runInMirror(ctx, mirror, "fetch", "--force", git.remote(b.Repo), fmt.Sprintf("+refs/pull/%d/head:refs/heads/%s", pr.Number, branch)); err != nil {
 		return nil, err
 	}
 	if _, err := git.run(ctx, mirror, "push", "--force", git.remote(b.Repo), "refs/heads/"+branch+":refs/heads/"+branch); err != nil {
