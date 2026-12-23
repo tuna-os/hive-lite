@@ -215,7 +215,7 @@ disable the jcode agents and restore the prior pi lane configuration.
 - A review starts only once CI is green, and the reviewer reports every defect in that one review. It sees what the last review asked for, checks that it is fixed, and still reviews the whole diff. Quorum reviewers do not see earlier reviews.
 - A fix round for a review fixes every point and the other cases of the same kind in the PR.
 - A PR whose CI failed while it is behind its base gets the base merged in once. If CI still fails on that merge commit, a fix round (or the decider) follows, never a second update. If GitHub refuses the update because the PR conflicts with its base, a conflict round follows instead.
-- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`.
+- A conflict round (merging a moving base into the PR) does not use up a fix round. Conflict rounds have their own cap, also `max_retries`. When the worker leaves the conflict untouched, the decider rules on its reason after that one round.
 
 **E2E proof** (off by default). Some repos require a check that passes only when the PR's description names a green end-to-end run. No agent can know that URL, so hive-lite writes the line (`e2e_proof.go`):
 
@@ -235,6 +235,11 @@ dispatch = false           # true: start the workflow on a head that has no run 
 - **Otherwise** (the run failed, the workflow may not be started, or the check fails with the right line in place) the PR takes the usual path for red CI.
 
 **Pause.** `hive-lite pause merge|close|all [why]` stops that class of write until `hive-lite resume`. While merges are paused, approved PRs wait. While closes are paused, a CLOSE_ISSUE ruling is posted as a proposal for a person. The pause is kept in SQLite, so only a person lifts it; a restart does not. The status view shows it.
+
+**Carry-on of stale PRs** (on by default, except in `advisory` mode). hive-lite takes over a PR that its author left, and **closes the original PR**. `[governor] carry_on_after` sets how long a PR must sit untouched first, as a Go duration (default `"48h"`). `carry_on_after = "off"` leaves such PRs open and untouched.
+- **Which PRs:** an open PR from a branch in the same repo, not opened by a bot, that names an open issue there (`Closes #N` or `Refs #N`). Neither the PR nor the issue needs a hive-lite label, so a new instance can take over a person's PR on its first tick. A hold, `needs-human` or operator label, `do-not-merge`, or one of `[intake] skip_labels` on the PR keeps it out.
+- **What happens:** its commits move to `hive-lite/<N>`, a new PR from there credits the author, the original gets a comment that points to it and is closed, and the issue gets the actionable label. At most one such PR per repo is in progress at a time, within the repo's PR cap.
+- **The startup log** says whether carry-on is on, and after how long. Turning it off does not stop PRs that were already taken over.
 
 **Backpressure.** Four rules keep a full repo from backing up the pipeline:
 - **Admission:** a repo takes at most `max_queued` issues that have not started (default `max_open_prs` + 2). `max_open_prs_repo = { "owner/name" = N }` gives one repo its own PR cap, and that repo then queues N + 2. Further labelled issues wait on the forge, outside the pipeline, and the status page counts them ("N waiting for a queue slot").
