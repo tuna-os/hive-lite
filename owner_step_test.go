@@ -54,12 +54,13 @@ func signRig(t *testing.T, worker, reviewer string) *rig {
 	sh(t, dir, "git", "push", "-q", "origin", "main")
 	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat)
 case "$p" in
+*"You triage issue"*) printf '%s' "$p" > "$TRIAGE_PROMPT"; echo "$TRIAGE_JSON" ;;
 *"You are the security reviewer"*) echo '{"verdict":"APPROVE","summary":"signing is safe"}' ;;
 *"You are the independent reviewer"*) echo "{\"verdict\":\"APPROVE\",\"summary\":\"looks right\"$REVIEWER_MORE}" ;;
 *) printf '%s' "$SIGN" > .github/workflows/sign.yml; echo "{\"summary\":\"Signing reads the key from the environment.\",\"title\":\"ci: sign from the environment\"$WORKER_MORE}" ;;
 esac`}
 	env := r.a.cfg.Agents["fake"].Env // the decider's too
-	env["SIGN"] = signEnv
+	env["SIGN"], env["TRIAGE_PROMPT"] = signEnv, filepath.Join(t.TempDir(), "triage")
 	for k, v := range map[string]string{"WORKER_MORE": worker, "REVIEWER_MORE": reviewer} {
 		if v != "" {
 			env[k] = "," + v
@@ -439,5 +440,155 @@ func TestDeclareStep(t *testing.T) {
 	b.declareStep(byReviewer, "one", "h5", &ownerStep{Step: "c"})
 	if got := held(b); got != "c" {
 		t.Fatalf("a new step does not hold: %q", got)
+	}
+}
+
+// triaged puts issue 7 through triage, whose verdict carries the extra fields.
+func (r *rig) triaged(t *testing.T, verdict, more string) {
+	t.Helper()
+	r.a.cfg.Intake.Triage = true
+	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = `{"verdict":"` + verdict + `","done_when":"signing reads the environment","question":"Which key?","rationale":"small"` + more + `}`
+	r.fk.mu.Lock()
+	r.fk.issues[7].Labels, r.fk.issues[7].UpdatedAt = nil, "t1"
+	r.fk.mu.Unlock()
+	r.intake(t)
+	if v, _, _ := r.a.store.Triage(beadID("o/r", 7)); v != verdict {
+		t.Fatalf("triage: %q, want %s", v, verdict)
+	}
+}
+
+// Triage of tromso#724 saw the owner's step before any code was written. It
+// counts for the PR when neither the worker nor the reviewer repeats it, or
+// even says that there is none.
+func TestOwnerStepFromTriage(t *testing.T) {
+	none := `"owner_step":{"step":""}`
+	for name, c := range map[string]struct {
+		step, others string
+		holds        bool
+	}{
+		"main breaks without it":        {breaksMain, "", true},
+		"left out whether main works":   {`"owner_step":{"step":"` + moveSecret + `"}`, "", true},
+		"the others cannot withdraw it": {breaksMain, none, true},
+		"main works without it":         {mainWorks, "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := signRig(t, c.others, c.others)
+			r.triaged(t, "ACTIONABLE", ","+c.step)
+			if !strings.Contains(comments(r, 7), moveSecret) {
+				t.Fatalf("the status comment does not name the step:\n%s", comments(r, 7))
+			}
+			r.settle(t)
+			pr := r.fk.onlyPR()
+			if pr.Merged == c.holds {
+				t.Fatalf("merged = %v: %+v", pr.Merged, r.bead(t, 7))
+			}
+			if c.holds {
+				if b := r.bead(t, 7); b.Verdict != "APPROVE" || !b.Escalated || strings.Count(comments(r, 7), "@boss") != 1 {
+					t.Fatalf("the owner was not asked once with the PR ready: %+v\n%s", b, comments(r, 7))
+				}
+				r.says(t, "boss", "OWNER", "Done.")
+				r.settle(t)
+				if !pr.Merged || len(r.ownerIssues()) != 0 {
+					t.Fatalf("not merged after his answer, or filed a step that is done: %+v", r.bead(t, 7))
+				}
+			} else if got := r.ownerIssues(); len(got) != 1 || !hasLabel(got[0].Labels, "needs-human") {
+				t.Fatalf("want the step filed once, got %d", len(got))
+			}
+			if s, err := r.a.store.triageStep(beadID("o/r", 7)); err != nil || s != nil {
+				t.Fatalf("the issue's next PR would ask for the step again: %+v %v", s, err)
+			}
+		})
+	}
+}
+
+// A later triage that leaves the field out keeps the step, and an empty one
+// withdraws it, also from the open PR. The triager is told what is on record.
+func TestOwnerStepTriagedAgain(t *testing.T) {
+	r := signRig(t, "", "")
+	r.triaged(t, "NEEDS_DECISION", ","+breaksMain)
+	id := beadID("o/r", 7)
+	again := func(more string) {
+		t.Helper()
+		r.a.store.db.Exec(`UPDATE triage SET verdict = 'FAILED', at = 0 WHERE id = ?`, id)
+		r.triaged(t, "ACTIONABLE", more)
+	}
+	again("")
+	if p, _ := os.ReadFile(r.a.cfg.Agents["fake"].Env["TRIAGE_PROMPT"]); !strings.Contains(string(p), moveSecret) {
+		t.Fatal("the triager is not told of the step on record")
+	}
+	if s, err := r.a.store.triageStep(id); err != nil || s == nil || s.Step != moveSecret || s.MainWorks {
+		t.Fatalf("the step got lost: %+v %v", s, err)
+	}
+	if p, err := r.a.roles.workerPrompt(t.Context(), &Bead{ID: id, Repo: "o/r", Issue: 7}, r.fk.issues[7], nil, nil, t.TempDir()); err != nil || !strings.Contains(p, "from the triage (holds the merge") {
+		t.Fatalf("the first worker is not told of the step: %v", err)
+	}
+	r.tick(t)
+	if held := r.bead(t, 7).openSteps(declaredStep.holds); held != moveSecret {
+		t.Fatalf("not on the PR's record: %q", held)
+	}
+	again(`,"owner_step":{"step":" "}`)
+	r.settle(t)
+	if !r.fk.onlyPR().Merged || len(r.ownerIssues()) != 0 {
+		t.Fatalf("a withdrawn step still counts: %+v", r.bead(t, 7))
+	}
+}
+
+// A step that triage found outlives a PR that is closed without a merge.
+func TestOwnerStepFromTriageOutlivesAClosedPR(t *testing.T) {
+	r := signRig(t, "", "")
+	r.triaged(t, "ACTIONABLE", ","+breaksMain)
+	r.tick(t)
+	b := r.bead(t, 7)
+	b.setOwnerSteps(nil) // what closing the PR does
+	is, pr := r.fk.issues[7], &r.fk.onlyPR().PRState
+	r.a.gov.step(context.Background(), b, is, pr, "idle")
+	if got := b.openSteps(declaredStep.holds); got != moveSecret {
+		t.Fatalf("the next PR lost the step: %q", got)
+	}
+}
+
+// One PR for several issues carries what triage found for each of them, and
+// drops it with an issue that leaves the bundle.
+func TestOwnerStepFromTriageInABundle(t *testing.T) {
+	r := bundleRig(t)
+	id := beadID("o/r", 8)
+	r.a.store.SetTriageCat(id, "o/r", 8, "t1", "ACTIONABLE", "", "d")
+	if err := r.a.store.setTriageStep(id, &ownerStep{Step: moveSecret}); err != nil {
+		t.Fatal(err)
+	}
+	bundledPR(t, r)
+	b := r.bead(t, 7)
+	if got := b.openSteps(declaredStep.holds); got != moveSecret {
+		t.Fatalf("the companion's step is not on the shared PR: %q", got)
+	}
+	if err := r.a.store.splitOff(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.a.store.syncTriageSteps(b); err != nil || b.OwnerSteps != "" {
+		t.Fatalf("the step stayed after its issue left: %s %v", b.OwnerSteps, err)
+	}
+}
+
+// A database from before triage recorded owner steps gets the column.
+func TestTriageStepColumnIsAdded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lite.db")
+	s, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetTriageCat("o/r#7", "o/r", 7, "t1", "ACTIONABLE", "", "d")
+	if _, err := s.db.Exec(`ALTER TABLE triage DROP COLUMN owner_step`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = openStore(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.setTriageStep("o/r#7", &ownerStep{Step: moveSecret}); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := s.triageStep("o/r#7"); err != nil || st == nil || st.Step != moveSecret {
+		t.Fatalf("not kept: %+v %v", st, err)
 	}
 }

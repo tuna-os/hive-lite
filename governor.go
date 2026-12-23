@@ -463,6 +463,12 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 // step derives one bead's stage from the forge and its own record.
 func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
 	gc := g.cfg.Governor
+	if pr != nil { // whoever opened it, and whenever triage judged the issue
+		if err := g.store.syncTriageSteps(b); err != nil {
+			log.Printf("%s: owner steps from triage: %v", b.ID, err)
+			return candidate{}, false // it must not merge past a step we could not read
+		}
+	}
 	// Before all else, so that a parked PR and one whose RUN is the E2E run get
 	// their line too. Only the wait that comes with it moves the item.
 	proof := g.e2eProof(ctx, b, pr)

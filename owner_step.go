@@ -3,21 +3,23 @@ package main
 // Owner steps a PR declares. A PR can be right and still need something only
 // the owner can do: tromso#734 moved signing to an environment whose secrets
 // he had yet to move. It said so in its description, was merged, and nothing
-// was signed until he found out (hive-lite#312). So the worker and the
+// was signed until he found out (hive-lite#312). So triage, the worker and the
 // reviewers report the step as data, and whether the default branch works
 // without it. A step it does not work without holds the finished PR until the
 // owner answers. Any other step becomes its own issue once the PR merges.
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
 )
 
-// ownerStepSchema is the "owner_step" field of a worker's and a reviewer's
-// answer. Only the step is required: an answer that fails the schema is lost
+// ownerStepSchema is the "owner_step" field of triage's, a worker's and a
+// reviewer's answer. Only the step is required: an answer that fails the schema is lost
 // whole, and the step with it.
 const ownerStepSchema = `{"type": "object", "required": ["step"],
                  "properties": {"step": {"type": "string"}, "main_works_without": {"type": "boolean"}}}`
@@ -48,13 +50,14 @@ const (
 // declaredStep is a step on record for the bead's PR.
 type declaredStep struct {
 	ownerStep
-	By    string `json:"by"`              // byWorker or byReviewer
-	Voice string `json:"voice,omitempty"` // which of a role's reporters on one head
-	Head  string `json:"head"`            // the PR head it was reported for
+	By    string `json:"by"`              // byTriage, byWorker or byReviewer
+	Voice string `json:"voice,omitempty"` // which of a role's reporters on one head; triage's is the issue's bead
+	Head  string `json:"head"`            // the PR head it was reported for; triage has none
 	State string `json:"state,omitempty"`
 }
 
 const (
+	byTriage   = "triage"
 	byWorker   = "worker"
 	byReviewer = "reviewer"
 
@@ -79,6 +82,10 @@ func (b *Bead) setOwnerSteps(ds []declaredStep) {
 	}
 }
 
+func cleanStep(step string) string {
+	return trunc(strings.TrimSpace(strings.ReplaceAll(step, "<!--", "")), 1500)
+}
+
 // declareStep records what by reported for head. No report (nil) changes
 // nothing: a step must not get lost because a later run did not repeat it. A
 // report replaces what the same voice said before, and what its role said for
@@ -89,7 +96,7 @@ func (b *Bead) declareStep(by, voice, head string, s *ownerStep) {
 		return
 	}
 	n := declaredStep{ownerStep: *s, By: by, Voice: voice, Head: head}
-	n.Step = trunc(strings.TrimSpace(strings.ReplaceAll(n.Step, "<!--", "")), 1500)
+	n.Step = cleanStep(n.Step)
 	var out []declaredStep
 	for _, d := range b.ownerSteps() {
 		same := strings.EqualFold(d.Step, n.Step)
@@ -159,7 +166,7 @@ func (b *Bead) stepsNote() string {
 		}
 		fmt.Fprintf(&s, "- from the %s (%s): %s\n", d.By, state, d.Step)
 	}
-	s.WriteString("</untrusted>\nThey stay on record when you leave \"owner_step\" out. One that you report replaces your\nown last report and what your role reported for earlier heads, so name every step still needed; an empty\n\"step\" withdraws them when the change no longer needs one.\n")
+	s.WriteString("</untrusted>\nThey stay on record when you leave \"owner_step\" out. One that you report replaces your\nown last report and what your role reported for earlier heads, so name every step still needed; an empty\n\"step\" withdraws them when the change no longer needs one. One from triage is not yours to withdraw: when the\nchange does not need it, say so in the summary.\n")
 	return s.String()
 }
 
@@ -238,10 +245,89 @@ func (g *Governor) fileOwnerSteps(ctx context.Context) {
 				}
 				log.Printf("%s: filed the owner step of PR #%d as #%d", b.ID, b.PR, filed[0].Number)
 			}
+			// Triage's are done or filed now: the issue's next PR starts without them.
+			if err := g.store.clearTriageSteps(b); err != nil {
+				log.Printf("%s: owner steps: %v", b.ID, err)
+				continue
+			}
 			b.OwnerSteps = ""
 			if err := g.store.Save(b); err != nil {
 				log.Printf("%s: save: %v", b.ID, err)
 			}
 		}
 	}
+}
+
+// ---- what triage found ----
+
+// triageStep is the owner step triage has on record for an issue, or nil.
+func (s *Store) triageStep(id string) (*ownerStep, error) {
+	var j string
+	err := s.db.QueryRow(`SELECT owner_step FROM triage WHERE id = ?`, id).Scan(&j)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && j == "" {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var st ownerStep
+	return &st, json.Unmarshal([]byte(j), &st)
+}
+
+// setTriageStep records what triage reported for a judged issue. As for a PR,
+// no report (nil) keeps the step on record and an empty one withdraws it.
+func (s *Store) setTriageStep(id string, step *ownerStep) error {
+	if step == nil {
+		return nil
+	}
+	j := ""
+	if n := cleanStep(step.Step); n != "" {
+		raw, _ := json.Marshal(ownerStep{Step: n, MainWorks: step.MainWorks})
+		j = string(raw)
+	}
+	_, err := s.db.Exec(`UPDATE triage SET owner_step = ? WHERE id = ?`, j, id)
+	return err
+}
+
+// syncTriageSteps puts on the record of b's PR what triage found for its issue
+// and for the others in its bundle, and takes off what no longer applies. The
+// triage row is the source, so a step outlives a PR closed without a merge.
+func (s *Store) syncTriageSteps(b *Bead) error {
+	comps, err := s.companions(b.ID)
+	if err != nil {
+		return err
+	}
+	found := map[string]*ownerStep{}
+	ids := []string{b.ID}
+	for _, c := range comps {
+		ids = append(ids, c.ID)
+	}
+	for _, id := range ids {
+		if found[id], err = s.triageStep(id); err != nil {
+			return err
+		}
+	}
+	var keep []declaredStep
+	for _, d := range b.ownerSteps() {
+		if d.By != byTriage || d.State == stepSettled || found[d.Voice] != nil {
+			keep = append(keep, d)
+		}
+	}
+	b.setOwnerSteps(keep)
+	for _, id := range ids {
+		b.declareStep(byTriage, id, "", found[id])
+	}
+	return nil
+}
+
+// clearTriageSteps forgets the steps from triage that b's merged PR carried.
+func (s *Store) clearTriageSteps(b *Bead) error {
+	for _, d := range b.ownerSteps() {
+		if d.By == byTriage {
+			if err := s.setTriageStep(d.Voice, &ownerStep{}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

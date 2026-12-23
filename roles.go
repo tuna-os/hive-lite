@@ -1313,6 +1313,10 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			}
 		}
 	}
+	// after the split: a step of an issue left out does not hold this PR
+	if err := r.store.syncTriageSteps(b); err != nil {
+		log.Printf("%s: owner steps from triage: %v", b.ID, err) // the next tick reads them again
+	}
 	return nil
 }
 
@@ -1406,6 +1410,13 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
+		}
+		if r.store != nil {
+			found := &Bead{ID: b.ID} // the PR's own record starts when it opens
+			if err := r.store.syncTriageSteps(found); err != nil {
+				return "", err
+			}
+			s.WriteString(found.stepsNote())
 		}
 		return s.String(), nil
 	}

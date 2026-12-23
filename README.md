@@ -634,7 +634,7 @@ James's behalf ...") is never his answer.
 ## Owner steps a PR declares
 
 A PR can be right and still need a step only the owner can do, such as moving a secret into the
-environment a workflow now reads. The worker, the reviewers and the workflow security review report it
+environment a workflow now reads. Triage, the worker, the reviewers and the workflow security review report it
 as data: `"owner_step": {"step": "...", "main_works_without": true | false}` (`owner_step.go`).
 - **The default branch does not work without it** (or the answer does not say): the PR is finished and
   reviewed, and then waits. The owner is asked once, with the PR ready. His comment goes to the decider,
@@ -647,6 +647,10 @@ as data: `"owner_step": {"step": "...", "main_works_without": true | false}` (`o
 A later answer without the field keeps the step. One with an empty `"step"` withdraws what the same reporter
 said before, on the same head too, and what its role said for earlier heads; reviewers of one head cannot
 withdraw each other's.
+
+What triage reports is stored with its verdict and goes on the record of every PR that works the issue, also
+one that a person opened or that a bundle shares, until one merges. The worker and the reviewers cannot
+withdraw it: only a later triage or the owner's answer can.
 
 ## Workflow edits and their safety check
 

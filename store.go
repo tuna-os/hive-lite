@@ -164,7 +164,8 @@ CREATE TABLE IF NOT EXISTS triage (
     verdict TEXT NOT NULL,
     why TEXT NOT NULL DEFAULT '',
     at INTEGER NOT NULL,
-    category TEXT NOT NULL DEFAULT ''  -- a CLOSE's reason: a done, b duplicate, c obsolete, d unactionable, e low value
+    category TEXT NOT NULL DEFAULT '', -- a CLOSE's reason: a done, b duplicate, c obsolete, d unactionable, e low value
+    owner_step TEXT NOT NULL DEFAULT '' -- a step only the owner can do that the issue's change needs (ownerStep), as JSON
 );
 CREATE TABLE IF NOT EXISTS findings (
     repo TEXT NOT NULL,
@@ -305,6 +306,7 @@ func openStore(path string) (*Store, error) {
 	// columns added to tables an earlier build created
 	for _, c := range [][3]string{
 		{"triage", "category", `TEXT NOT NULL DEFAULT ''`},
+		{"triage", "owner_step", `TEXT NOT NULL DEFAULT ''`},
 		{"contrib_tasks", "conflict_head", `TEXT NOT NULL DEFAULT ''`},
 	} {
 		var n int
