@@ -52,6 +52,12 @@ func main() {
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
+	if cmd == netnsListenCmd && len(args) == 1 {
+		if err := netnsListen(args[0]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	cfgPath := fs.String("config", envDefault("HIVE_LITE_CONFIG", "hive.toml"), "config file")
 	dir := fs.String("dir", ".", "init: target directory")
@@ -207,6 +213,7 @@ func cmdRun(cfgPath string) error {
 	log.Printf("hive-lite: admits issues labelled %q", a.cfg.admissionLabels())
 	log.Printf("hive-lite: carry-on of stale PRs: %s", a.cfg.carryOnStatus())
 	go a.intake.Loop(ctx)
+	go (&AdvisoryTriage{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}).Loop(ctx)
 	go a.secscan.Loop(ctx)
 	go (&Plumber{cfg: a.cfg, store: a.store, forge: a.forge, roles: a.roles}).Loop(ctx)
 	a.gov.Loop(ctx)
@@ -344,6 +351,8 @@ func cmdStatus(cfgPath string) error {
 	if err != nil {
 		return err
 	}
+	// Read from the database, never over the status API: they are private.
+	defer printAdvisories(cfg)
 	if resp, err := http.Get("http://" + strings.Replace(cfg.Listen, "0.0.0.0", "127.0.0.1", 1) + "/api/status"); err == nil {
 		defer resp.Body.Close()
 		var v statusView
@@ -598,6 +607,12 @@ func (a *app) itemPage(w http.ResponseWriter, r *http.Request) {
 	runs, err := a.store.ItemRuns(id)
 	if err != nil {
 		http.Error(w, "store", http.StatusInternalServerError)
+		return
+	}
+	// A private run may have created the intake bead, so an empty page of it
+	// would tell that there was one.
+	if n == intakeIssue && len(runs) == 0 {
+		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

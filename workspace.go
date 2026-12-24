@@ -587,7 +587,7 @@ func removeTree(dir string) error {
 	}
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
-			_ = os.Chmod(p, 0o755)
+			_ = os.Chmod(p, 0o700)
 		}
 		return nil
 	})

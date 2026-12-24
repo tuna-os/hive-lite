@@ -382,13 +382,17 @@ func (rf *reviewFiler) details(fd SecurityFinding) string {
 	return s.String()
 }
 
-func inertText(s string) string {
-	s = strings.Map(func(r rune) rune {
+func noControls(s string) string {
+	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return -1
 		}
 		return r
 	}, s)
+}
+
+func inertText(s string) string {
+	s = noControls(s)
 	s = entityRE.ReplaceAllStringFunc(s, func(m string) string {
 		if u := html.UnescapeString(m); m[1] != '#' && (u == m || strings.HasSuffix(u, ";")) {
 			return m

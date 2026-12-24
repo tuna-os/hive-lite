@@ -102,6 +102,8 @@ type Config struct {
 		SecurityOSV         bool     `toml:"security_osv"`
 	} `toml:"intake"`
 
+	Advisories AdvisoryConfig `toml:"advisories"`
+
 	E2EProof map[string]*E2EProof `toml:"e2e_proof"`
 
 	Plumber struct {
@@ -211,6 +213,8 @@ type Provider struct {
 	KeyEnv   string   `toml:"key_env"`
 	Auth     string   `toml:"auth"`
 	Allow    []string `toml:"allow"`
+
+	NoTraining bool `toml:"no_training"`
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -539,6 +543,9 @@ func (c *Config) validate() error {
 		if err := c.validateAgent(n); err != nil {
 			return err
 		}
+	}
+	if err := c.validateAdvisories(); err != nil {
+		return err
 	}
 	if err := c.validateSecurityScan(); err != nil {
 		return err

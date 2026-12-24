@@ -248,3 +248,25 @@ func TestCheckoutsOfOneRepoRunSideBySide(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestRemoveTreeOpensNothingToOtherUsers(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "run")
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(parent, 0o700) }()
+	if err := removeTree(dir); err == nil {
+		t.Skip("this user removes it anyway")
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		t.Errorf("mode %v", fi.Mode().Perm())
+	}
+}

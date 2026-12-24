@@ -120,6 +120,42 @@ security_osv          = false
 - Every scan checks all these files, but an unchanged repo waits for its next full scan
   (`security_full_days`, default 30).
 
+## Security advisories
+
+Off by default. hive-lite triages the advisories in triage or draft state of the repos in `forge.repos`:
+it reproduces the report, then writes the result into the advisory only. It changes no code and never
+accepts, closes or publishes an advisory.
+
+The result goes above the report in the advisory's description, with the agent's text shown as code. Anyone
+who can read the advisory, an outside reporter too, sees it before a maintainer has checked it.
+
+```toml
+[advisories]
+agents = ["claude-private"]
+
+[agents.claude-private]
+backend  = "claude"
+model    = "claude-sonnet-5-5"
+provider = "anthropic"
+
+[providers.anthropic]
+upstream    = "https://api.anthropic.com"
+key_env     = "ANTHROPIC_API_KEY"
+no_training = true
+```
+
+- `no_training = true` is your word that training on inputs is off for the account. It is not checked.
+- Agents: `claude` on `api.anthropic.com` only; `codex` cannot run privately yet. No `env`, `home_files` or
+  other harness, and no agent outside the list takes over.
+- Engine `podman` only. The host needs `nsenter`, the runner image `bash`.
+- No way out of the sandbox: it has no network but a model endpoint served by the daemon. Lockfile
+  dependencies are downloaded before, without the report, and only their caches reach the agent.
+- The App needs `repository_advisories: write`, and `autonomy_mode` must not be `advisory`.
+- Three tries without a result, an hour apart, leave the advisory to you. `hive-lite status` lists the open
+  ones; no reminder is sent.
+- If the log says `NEEDS A PERSON NOW`, a result may be on a published or closed advisory: remove it.
+- Before you publish, reload the advisory page, so that you see a result written while it was open.
+
 ## Find it
 
 | Topic | File |
@@ -133,6 +169,7 @@ security_osv          = false
 | Owner steps | `owner_step.go` |
 | GitHub | `forge.go`, `checks.go`, `github.go` |
 | Security scan | `security_scan.go`, `security_secrets.go`, `security_deps.go` |
+| Advisory triage | `advisory.go`, `private_run.go` |
 | Sandbox and proxy | `sandbox.go`, `proxy.go` |
 | Settings | `config.go` |
 | Deployment | `deploy/` |
