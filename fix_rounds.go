@@ -67,8 +67,8 @@ func (s *itemStep) conflictRound(ctx context.Context, cause string) *outcome {
 	if s.inQueue() || g.conflictCapped(ctx, b, pr.Head.SHA) {
 		return rest()
 	}
-	if strings.HasPrefix(b.LastError, errBaseMerged) && b.Retries >= g.cfg.Governor.MaxRetries {
-		return decided(g.park(ctx, b, is, pr, fmt.Sprintf("%s (%d rounds at %s)", errBaseMerged, b.Retries, short(pr.Head.SHA))))
+	if why := g.baseMergedCap(ctx, b, pr); why != "" {
+		return decided(g.park(ctx, b, is, pr, why))
 	}
 	if !conflictNoChange(b, pr.Head.SHA) {
 		g.markConflict(b, pr.Head.SHA)

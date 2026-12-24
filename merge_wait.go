@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -181,7 +182,7 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 	maxTries := g.cfg.Governor.MaxRetries
 	ours := pr.Head.Repo != nil && strings.EqualFold(pr.Head.Repo.FullName, b.Repo)
 	conflict := func() (candidate, bool) {
-		capped := g.conflictCap(b, sha)
+		capped := cmp.Or(g.conflictCap(b, sha), g.baseMergedCap(ctx, b, pr))
 		switch {
 		case !ours:
 			return stuck("it conflicts with its base, and its branch is on a fork that hive-lite does not push to")
