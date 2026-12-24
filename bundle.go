@@ -520,6 +520,7 @@ This PR takes on several small issues together. Do all of them, each completely,
 one is due; in the summary give each issue its own heading. If you cannot finish one, leave it out rather than half
 done, and list its number in your final message as "not_done": [<issue numbers>]: the PR then does not close
 it. Use "not_done" and not "partial" for that.
+Do not split this PR, for independent changes or for its size: the rule to keep a PR small does not apply to it.
 `
 
 const bundleReviewNote = `
