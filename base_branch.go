@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 )
 
@@ -125,6 +126,43 @@ func (in *Intake) setTriagedBase(id string, v *triageVerdict) (bool, error) {
 	}
 	return branch != "", in.store.SetBase(id, branch)
 }
+
+const baseMismatchMark = "base mismatch: "
+
+var (
+	wrongBaseRE   = regexp.MustCompile(`(?i)\bwrong base branch\b|\bbase branch is wrong\b`)
+	landsOnRE     = regexp.MustCompile(`(?i)\b(?:belongs?|has to land|must land|(?:has|needs) to go) (?:on|in|into)\b`)
+	checkoutIsFmt = "(?i)\\bthis checkout is (?:of |on )?(?:the branch )?[`\"]?%s(?:[`\"\\s,;:)]|\\.(?:\\s|$)|$)"
+)
+
+// baseMismatch is the error of a first round that made no change because the
+// work belongs on another branch than base, which it started from; nil when the
+// answer does not say so. The name the agent gives comes from untrusted text:
+// it is only shown, and the base stays for triage or a ruling to set.
+func baseMismatch(base string, ans workerAnswer) error {
+	target := cleanBranch(ans.TargetBranch)
+	switch {
+	case target != "":
+		if target == base {
+			return nil
+		}
+	case ans.AlreadyDone:
+		return nil
+	case wrongBaseRE.MatchString(ans.Summary):
+	default:
+		here := regexp.MustCompile(fmt.Sprintf(checkoutIsFmt, regexp.QuoteMeta(base)))
+		if !here.MatchString(ans.Summary) || !landsOnRE.MatchString(ans.Summary) {
+			return nil
+		}
+	}
+	err := fmt.Errorf("%sthe worker started from `%s`, but reports that the work belongs on %s. The base branch has to be settled first: %w", baseMismatchMark, base, showBranch(target), errNoChange)
+	if ans.Summary != "" {
+		err = fmt.Errorf("%w; the agent said: %s", err, trunc(ans.Summary, 1500))
+	}
+	return err
+}
+
+func baseMismatched(b *Bead) bool { return strings.HasPrefix(b.LastError, baseMismatchMark) }
 
 func baseNote(base, def string) string {
 	return fmt.Sprintf("\n## Base branch\nThis item's base branch is `%s`, not the default branch `%s`: its work starts from `%s` and its PR merges into it.\n"+
