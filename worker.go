@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -104,6 +105,7 @@ Rules:
 type Feedback struct {
 	Why       string
 	Checks    []CheckRun
+	Behind    []CheckRun // red on the head but not required: see behindGate
 	Verdict   string
 	Human     *Review
 	Conflicts []string
@@ -743,17 +745,38 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	switch fb.Why {
 	case "ci":
 		where := ".github/workflows"
-		for _, c := range fb.Checks {
+		behind := fb.Behind[:min(len(fb.Behind), maxBehindLogs)]
+		checks := slices.Concat(behind, fb.Checks)
+		for _, c := range checks {
 			if isPaCCheck(c, "", r.cfg.PaC()) {
 				where = ".tekton (Pipelines-as-Code checks are defined in .tekton/*.yaml; the check text below holds the failing step's log), and for GitHub Actions checks .github/workflows"
 				break
 			}
 		}
 		fmt.Fprintf(&s, "\n### Failing CI\nReproduce each failure here first: find the failing step in %s, run its command, and see it fail. Fix it and run the command again until it passes, then run the PR's other checks the same way. Do not leave CI to tell you whether it worked; each push costs an hour. If a step cannot run here or cannot finish within the run limits above, run the part of it that failed (one test, one mutant) and say in the summary which step CI must confirm and why.\n", where)
-		for _, c := range fb.Checks {
-			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s\n%s\n", c.Name, c.Conclusion, c.Output.Title, trunc(c.Output.Summary, 3000))
+		if len(behind) > 0 {
+			s.WriteString("\nSome checks below are not required for the merge but failed on this head. A required check that only collects other jobs' results fails because of them: look for the cause in their logs first.\n")
+		}
+		for i, c := range checks {
+			// Anyone who can report a check names the ones behind the gate, so
+			// their names go inside the block.
+			head, named := checkName(c.Name), ""
+			if i < len(behind) {
+				head, named = "A check that is not required", "Check: "+head+"\n"
+			}
+			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s%s\n%s\n", head, c.Conclusion, named, inUntrusted(c.Output.Title), inUntrusted(trunc(c.Output.Summary, 3000)))
 			if lg := r.forge.CheckLog(ctx, b.Repo, c); lg != "" {
-				fmt.Fprintf(&s, "\nLog tail:\n```\n%s\n```\n", fence(lg))
+				fmt.Fprintf(&s, "\nLog tail:\n```\n%s\n```\n", inUntrusted(fence(lg)))
+			}
+			s.WriteString("</untrusted>\n")
+		}
+		if rest := failedCheckNames(fb.Behind[len(behind):]); len(rest) > 0 {
+			s.WriteString("\nOther checks that are not required and failed on this head:\n<untrusted>\n")
+			for _, name := range rest[:min(len(rest), maxBehindNames)] {
+				fmt.Fprintf(&s, "- %s\n", checkName(name))
+			}
+			if n := len(rest) - maxBehindNames; n > 0 {
+				fmt.Fprintf(&s, "and %d more\n", n)
 			}
 			s.WriteString("</untrusted>\n")
 		}

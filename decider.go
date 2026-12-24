@@ -87,7 +87,12 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		in.Diff, in.Commits = wt.RangeDiff(ctx, pr.Base.Ref)
 		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err == nil {
 			in.CI = &ci
-			in.FailLogs = r.failLogs(ctx, b.Repo, ci.Failed)
+			failed := ci.Failed
+			if len(failed) > 0 {
+				behind := r.forge.behindGate(ctx, b.Repo, pr.Base.Ref, failed, ci.HeadFailures)
+				failed = gateLast(withDescriptions(behind, r.cfg.PaC()), failed)
+			}
+			in.FailLogs = r.failLogs(ctx, b.Repo, failed)
 		}
 		if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 			in.Checks = latestRuns(runs)
@@ -209,15 +214,18 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 
 var errRunRefRejected = errors.New("RUN ref rejected")
 
+// failLogChecks is how many failed checks' logs failLogs gives.
+const failLogChecks = 3
+
 func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) string {
-	const maxChecks, budget = 3, 4000
+	const budget = 4000
 	var s strings.Builder
 	for i, c := range failed {
-		if i == maxChecks {
+		if i == failLogChecks {
 			break
 		}
 		if lg := r.forge.CheckLogTail(ctx, repo, c, budget); lg != "" {
-			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", trunc(c.Name, 200), c.Conclusion, fence(lg))
+			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", checkName(c.Name), c.Conclusion, inUntrusted(fence(lg)))
 		}
 	}
 	return s.String()

@@ -40,3 +40,53 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: deploy image tests (Python, stdlib only)
         run: python3 -m unittest deploy.test_images
+  private-run-podman:
+    name: private-run-podman
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      LITE_PRIVATE_PODMAN_IMAGE: localhost/hive-lite-private-stub:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install what rootless podman needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends slirp4netns dbus-user-session
+      - name: Start a systemd user session
+        run: |
+          uid=$(id -u)
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$uid.service"
+          export XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+          systemctl --user start dbus.socket
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Show podman
+        run: |
+          podman version
+          podman info
+      - name: Build the stub image
+        run: podman build --network=host --tag "$LITE_PRIVATE_PODMAN_IMAGE" testdata/private-podman
+      - name: Check that podman can set the limits
+        run: |
+          podman run --rm --network=none --userns=keep-id --memory=64m --pids-limit=100 \
+            "$LITE_PRIVATE_PODMAN_IMAGE" cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max
+      - name: Staged triage under real podman
+        run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/private-run.txt"
+          go test -race -count=1 -v -run 'TestPrivateRunRealPodman' . | tee "$out"
+          grep -q '^--- PASS: TestPrivateRunRealPodman ' "$out" || { echo "the test did not run"; exit 1; }
+          if grep -e '--- SKIP' "$out"; then echo "a part of the test was skipped"; exit 1; fi
+      - name: Say what failed
+        if: failure()
+        run: |
+          out="$RUNNER_TEMP/private-run.txt"
+          [ -s "$out" ] || exit 0
+          text=$(grep -v '^=== ' "$out" | tail -c 3500 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=TestPrivateRunRealPodman::$text"
