@@ -152,6 +152,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			b.Retries++
 			b.ConflictTotal++
 			b.ConflictRuns++
+			b.countBaseMerged(pr.Head.SHA)
 			b.LastError, b.BackoffUntil = errBaseMerged, time.Now().Add(2*time.Minute).Unix()
 			return nil
 		}

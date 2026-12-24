@@ -509,11 +509,25 @@ func (s *itemStep) awaitEditedChecks(ctx context.Context) *outcome {
 	return rest()
 }
 
-func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead) bool {
-	if !strings.HasPrefix(b.LastError, errBaseMerged) || b.Retries < g.cfg.Governor.MaxRetries {
+// baseMergedCap says why no conflict round may run at the PR's head any more: max_retries
+// of them found the base already merged in, so another one cannot push either. Only a new
+// head or a base that moved since gives a round something to do; a release does not.
+func (g *Governor) baseMergedCap(ctx context.Context, b *Bead, pr *PRState) string {
+	n := b.baseMergedRounds(pr.Head.SHA)
+	if n < g.cfg.Governor.MaxRetries {
+		return ""
+	}
+	if behind, err := g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err == nil && behind > 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s (%d rounds at the unchanged head %s). Another round cannot push anything: the PR needs a new head, or GitHub has to compute its mergeability again", errBaseMerged, n, short(pr.Head.SHA))
+}
+
+func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead, pr *PRState) bool {
+	why := g.baseMergedCap(ctx, b, pr)
+	if why == "" {
 		return false
 	}
-	why := fmt.Sprintf("%s (%d rounds)", errBaseMerged, b.Retries)
 	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 		b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, why
 		return true
@@ -606,8 +620,9 @@ const stallAfter = 6 * time.Hour
 
 const reopenGrace = 10 * time.Minute
 
-func (g *Governor) gateConflict(ctx context.Context, b *Bead, sha string) bool {
-	if g.conflictCapped(ctx, b, sha) || g.baseMergedLoop(ctx, b) {
+func (g *Governor) gateConflict(ctx context.Context, b *Bead, pr *PRState) bool {
+	sha := pr.Head.SHA
+	if g.conflictCapped(ctx, b, sha) || g.baseMergedLoop(ctx, b, pr) {
 		return false
 	}
 	if !strings.HasPrefix(b.LastError, errBaseMerged) {

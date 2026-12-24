@@ -327,7 +327,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return nil
 		}
 		if errors.Is(err, errConflict) {
-			if baseMerged {
+			if baseMerged || g.baseMergedCap(ctx, b, pr) != "" {
 				g.escalate(ctx, b, fmt.Sprintf("%s: the decider ruled MERGE but GitHub still refuses it", errBaseMerged))
 				return nil
 			}
