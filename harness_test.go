@@ -403,7 +403,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		all := []Issue{}
 		for _, n := range slices.Sorted(maps.Keys(f.issues)) {
-			all = append(all, *f.issues[n])
+			is := *f.issues[n]
+			is.State = "open"
+			if reason, closed := f.closed[n]; closed {
+				is.State, is.StateReason = "closed", reason
+			}
+			all = append(all, is)
 		}
 		linked(w, r, all)
 	case p == "/issues" && r.Method == "GET":

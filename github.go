@@ -336,8 +336,10 @@ type Issue struct {
 	User              User      `json:"user"`
 	HTMLURL           string    `json:"html_url"`
 	PullRequest       *struct{} `json:"pull_request"`
+	CreatedAt         string    `json:"created_at"`
 	UpdatedAt         string    `json:"updated_at"`
 	State             string    `json:"state"`
+	StateReason       string    `json:"state_reason"`
 	Assignees         []User    `json:"assignees"`
 	AuthorAssociation string    `json:"author_association"`
 }

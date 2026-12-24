@@ -35,6 +35,7 @@ type Config struct {
 		NeedsHuman string   `toml:"needs_human"`
 		Operator   string   `toml:"operator"`
 		First      string   `toml:"first"`
+		GoodEnough string   `toml:"good_enough"`
 		PR         []string `toml:"pr"`
 	} `toml:"labels"`
 
@@ -110,6 +111,8 @@ type Config struct {
 		Stores   []string `toml:"stores"`
 		Test     []string `toml:"test"`
 		MaxLines int      `toml:"max_lines"`
+		// Areas filed only when an item is blocked; [] files them like any other.
+		QuietAreas []string `toml:"quiet_areas"`
 	} `toml:"plumber"`
 
 	Contribute struct {
@@ -266,6 +269,9 @@ func (c *Config) defaults() {
 	if c.Plumber.Dir == "" {
 		c.Plumber.Dir = "lite"
 	}
+	if c.Plumber.QuietAreas == nil {
+		c.Plumber.QuietAreas = []string{"evidence", "pr-text"}
+	}
 	if c.Plumber.MaxLines == 0 {
 		c.Plumber.MaxLines = 400
 	}
@@ -302,6 +308,9 @@ func (c *Config) defaults() {
 	}
 	if l.First == "" {
 		l.First = "hive-lite/first"
+	}
+	if l.GoodEnough == "" {
+		l.GoodEnough = "hive-lite/good-enough"
 	}
 	g := &c.Governor
 	if g.AutonomyMode == "" {
