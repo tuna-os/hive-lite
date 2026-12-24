@@ -28,6 +28,7 @@ type fakePR struct {
 	PRState
 	reviews []Review
 	files   []string
+	renamed map[string]string // a file's previous name
 }
 
 type fakeGH struct {
@@ -625,12 +626,16 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		out(map[string]any{"message": "Updating pull request branch."})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "files" && r.Method == "GET":
 		files := []string{"README.md"}
-		if fp := f.prs[num(1)]; fp != nil && fp.files != nil {
-			files = fp.files
+		var renamed map[string]string
+		if fp := f.prs[num(1)]; fp != nil {
+			renamed = fp.renamed
+			if fp.files != nil {
+				files = fp.files
+			}
 		}
 		l := []map[string]string{}
 		for _, name := range files {
-			l = append(l, map[string]string{"filename": name})
+			l = append(l, map[string]string{"filename": name, "previous_filename": renamed[name]})
 		}
 		out(l)
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET" && f.prErr != 0 && num(1) == f.prErr:

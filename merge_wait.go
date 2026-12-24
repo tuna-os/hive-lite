@@ -32,6 +32,7 @@ type mergeWait struct {
 	Err     string `json:"err,omitempty"`
 	Note    string `json:"note,omitempty"`
 	Noted   string `json:"noted,omitempty"`
+	Refused string `json:"refused,omitempty"` // the head whose branch update GitHub refused over a conflict
 }
 
 func mergeOnly(lastErr string) bool {
@@ -193,6 +194,7 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 		case mw.Tries >= 2*maxTries || (strings.HasPrefix(mw.Err, errBaseMerged) && mw.Tries >= maxTries):
 			return stuck("it conflicts with its base, and the conflict rounds failed: " + mw.Err)
 		case g.holdConflict(ctx, b, pr):
+			g.noteMergeWait(ctx, b, mw, fmt.Sprintf("PR #%d is **not ready to merge yet**: it conflicts with `%s`, and hive-lite resolves that after PR #%d, which changes the same files, has merged (or after %s at the latest).", pr.Number, pr.Base.Ref, b.heldFor(), conflictHoldMax))
 			return wait(time.Minute)
 		}
 		g.noteMergeWait(ctx, b, mw, refreshing)
@@ -216,6 +218,9 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 	switch n, err := 0, error(nil); {
 	case behind && !ours:
 		notUpdated = onFork
+	case due && mw.Refused == sha:
+		// Asking again while the conflict round waits would only be refused again.
+		return conflict()
 	case due:
 		if n, err = g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, sha); err != nil {
 			notUpdated = "hive-lite could not see how far it is behind its base: " + trunc(err.Error(), 300)
@@ -228,6 +233,7 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 		err = g.forge.UpdateBranch(ctx, b.Repo, pr.Number, sha)
 		if errors.Is(err, errConflict) {
+			mw.Refused = sha
 			return conflict()
 		}
 		if err == nil {

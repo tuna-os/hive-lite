@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1888,6 +1889,13 @@ func TestConflictRoundStartsAtOnce(t *testing.T) {
 			}
 		},
 		"B is dirty too": func(r *rig, b, c *fakePR) { b.MergeableState = "dirty" },
+		"B lacks the proof its label asks for": func(r *rig, b, c *fakePR) {
+			b.Labels = append(b.Labels, Label{"needs-e2e"})
+			unqueue(r, b, "")
+		},
+		"the forge refused to merge B": func(r *rig, b, c *fakePR) { unqueue(r, b, "merge: 405 review required") },
+		"B broke the merge queue":      func(r *rig, b, c *fakePR) { unqueue(r, b, queueCauseMark+b.Head.SHA) },
+		"B's checks run again":         func(r *rig, b, c *fakePR) { unqueue(r, b, ""); r.fk.checks[b.Head.SHA] = "pending" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, b, c := overlapRig(t)
@@ -1898,6 +1906,144 @@ func TestConflictRoundStartsAtOnce(t *testing.T) {
 				t.Fatalf("no round: %+v", r.bead(t, 8))
 			}
 		})
+	}
+}
+
+// unqueue puts B back as approved and merge-ready, out of the queue.
+func unqueue(r *rig, b *fakePR, lastError string) {
+	r.fk.inQueue[b.Number] = false
+	bead, err := r.a.store.Bead(beadID("o/r", 7))
+	if err != nil {
+		panic(err)
+	}
+	bead.LastError = lastError
+	if err := r.a.store.Save(bead); err != nil {
+		panic(err)
+	}
+}
+
+// The control for the unqueued cases of TestConflictRoundStartsAtOnce.
+func TestAnApprovedGreenPROutsideTheQueueIsAboutToMerge(t *testing.T) {
+	r, b, _ := overlapRig(t)
+	unqueue(r, b, "")
+	if !r.a.gov.aboutToMerge(context.Background(), r.bead(t, 7), "main") {
+		t.Fatalf("B holds nothing: %+v", r.bead(t, 7))
+	}
+}
+
+func TestConflictRoundWaitsForARenamedFile(t *testing.T) {
+	r, b, c := overlapRig(t)
+	b.files, b.renamed = []string{"NEW.md"}, map[string]string{"NEW.md": "README.md"}
+	head := c.Head.SHA
+	r.tick(t)
+	if remoteHead(t, r, c) != head {
+		t.Fatalf("a round started although B renames C's file: %+v", r.bead(t, 8))
+	}
+}
+
+// A hold delays only the conflict round, not other work on the item.
+func TestConflictHoldDelaysNoOtherWork(t *testing.T) {
+	change := func(t *testing.T, r *rig, set func(*Bead)) {
+		t.Helper()
+		bead := r.bead(t, 8)
+		set(bead)
+		if err := r.a.store.Save(bead); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, pend := range map[string]func(t *testing.T, r *rig, c *fakePR){
+		"a person requests changes": func(t *testing.T, r *rig, c *fakePR) {
+			rv := Review{ID: 99, State: "CHANGES_REQUESTED", AuthorAssociation: "OWNER", Body: "also this"}
+			rv.User.Login = "owner"
+			c.reviews = append(c.reviews, rv)
+		},
+		"the decider directs": func(t *testing.T, r *rig, c *fakePR) {
+			change(t, r, func(b *Bead) { b.Direction, b.DirectionPending = "do it differently", true })
+		},
+		"the reviewer requests changes": func(t *testing.T, r *rig, c *fakePR) {
+			change(t, r, func(b *Bead) { b.ReviewSHA, b.Verdict, b.VerdictBody = c.Head.SHA, "REQUEST_CHANGES", "fix it" })
+		},
+		"the review needs a re-run": func(t *testing.T, r *rig, c *fakePR) {
+			change(t, r, func(b *Bead) {
+				b.ReviewSHA, b.Verdict, b.ReviewNeeds = c.Head.SHA, "REQUEST_CHANGES", reviewNeeds{Kind: "rerun", Checks: []string{"ci"}}.String()
+			})
+		},
+		"a check fails": func(t *testing.T, r *rig, c *fakePR) { r.fk.checks[c.Head.SHA] = "failure" },
+		"a check was refused": func(t *testing.T, r *rig, c *fakePR) {
+			change(t, r, func(b *Bead) { b.LastError = refusedCIMark(c.Head.SHA, []string{"ci"}) })
+			r.fk.behind, r.fk.updateRefuse = 1, true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _, c := overlapRig(t)
+			// The rig's worker resolves conflicts for a conflict round's prompt only.
+			conflictWorker(t, r, "sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md; echo done >> README.md", "done")
+			head, runs := c.Head.SHA, roleRuns(t, r, "worker")
+			r.tick(t)
+			r.tick(t)
+			if remoteHead(t, r, c) != head || roleRuns(t, r, "worker") != runs {
+				t.Fatal("the round was not held")
+			}
+			pend(t, r, c)
+			r.tick(t)
+			if roleRuns(t, r, "worker") != runs+1 || remoteHead(t, r, c) == head {
+				t.Fatalf("no worker round: %+v", r.bead(t, 8))
+			}
+		})
+	}
+}
+
+func TestMergeWaitHoldDoesNotRepeatARefusedBranchUpdate(t *testing.T) {
+	r, b, c := overlapRig(t)
+	bead := r.bead(t, 8)
+	bead.Stage, bead.Escalated, bead.LastError = StNeedsHuman, true, ownerMerges
+	bead.ReviewSHA, bead.Verdict = c.Head.SHA, "APPROVE"
+	if err := r.a.store.Save(bead); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.a.store.setStageSince(bead.ID, time.Now().Add(-2*mergeWaitUpdateStrict)); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.issues[8].Labels = append(r.fk.issues[8].Labels, Label{r.a.cfg.Labels.NeedsHuman})
+	c.MergeableState = "behind"
+	r.fk.behind, r.fk.updateRefuse = 1, true
+	again := func() {
+		t.Helper()
+		bead := r.bead(t, 8)
+		bead.MergeWait = strings.Replace(bead.MergeWait, `"until":`, `"was_until":`, 1)
+		if err := r.a.store.Save(bead); err != nil {
+			t.Fatal(err)
+		}
+		r.tick(t)
+	}
+	updates := func() (n int) {
+		r.fk.mu.Lock()
+		defer r.fk.mu.Unlock()
+		for _, w := range r.fk.writes {
+			if strings.Contains(w, "/update-branch") {
+				n++
+			}
+		}
+		return n
+	}
+	head := c.Head.SHA
+	for range 3 {
+		again()
+	}
+	if n := updates(); n != 1 || remoteHead(t, r, c) != head {
+		t.Fatalf("%d branch updates while held, head moved: %v", n, remoteHead(t, r, c) != head)
+	}
+	want := fmt.Sprintf("after PR #%d, which changes the same files", b.Number)
+	r.fk.mu.Lock()
+	noted := slices.ContainsFunc(r.fk.comments[8], func(c Comment) bool { return strings.Contains(c.Body, want) })
+	r.fk.mu.Unlock()
+	if !noted {
+		t.Fatalf("no comment says what the PR waits for: %+v", r.fk.comments[8])
+	}
+	b.files = []string{"OTHER.md"}
+	again()
+	if remoteHead(t, r, c) == head || updates() != 1 {
+		t.Fatalf("no round, or another update: %d %+v", updates(), r.bead(t, 8))
 	}
 }
 
