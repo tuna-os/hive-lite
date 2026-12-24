@@ -19,6 +19,9 @@ rust-toolchain.toml pin installs itself), gcc/clang, pkg-config with the GTK 4, 
 and WebKitGTK headers, Go, Node, Python, just, headless LibreOffice (soffice), xvfb-run, ImageMagick
 and poppler. Build caches are shared between runs, so cargo builds are incremental. There is no
 podman, KVM or GPU, and no CI artifacts but those an "Input files" section lists.
+A build in a root or CARGO_HOME of your own sees all of the host's cores and none of the limits here:
+set CARGO_BUILD_JOBS=4, CARGO_PROFILE_DEV_DEBUG=0 and CARGO_PROFILE_TEST_DEBUG=0 there, and build only
+the packages you need. Twenty links at once do not fit in this container's memory and stall the host.
 `
 
 func (r *Roles) envNote() string {
