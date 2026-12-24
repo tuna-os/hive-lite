@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -253,7 +254,9 @@ func allHeadCheckState(required []string, runs []CheckRun, statuses []commitStat
 	}
 	for _, s := range statuses {
 		present[s.Context] = true
-		checks = append(checks, CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State, DetailsURL: s.TargetURL})
+		c := CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State, DetailsURL: s.TargetURL}
+		c.Output.Summary = s.Description
+		checks = append(checks, c)
 		switch s.State {
 		case "pending":
 			pending = true
@@ -315,7 +318,8 @@ func (f *Forge) notOnBase(ctx context.Context, repo, base string, failed []Check
 
 // behindGate is the head's red checks that gating leaves out and that are not
 // red on base too. When a required check only collects other jobs' results, the
-// log that says why it failed is one of these. They never decide CI.State.
+// log that says why it failed is one of these. Those most likely to say why come
+// first, so that the bounds on logs do not cut them. They never decide CI.State.
 func (f *Forge) behindGate(ctx context.Context, repo, base string, gating, head []CheckRun) []CheckRun {
 	var red []CheckRun
 	for _, c := range head {
@@ -329,6 +333,7 @@ func (f *Forge) behindGate(ctx context.Context, repo, base string, gating, head 
 	if len(red) == 0 {
 		return nil
 	}
+	slices.SortStableFunc(red, func(a, b CheckRun) int { return f.logRank(a) - f.logRank(b) })
 	red = f.notOnBase(ctx, repo, base, red)
 	base, err := f.orDefault(ctx, repo, base)
 	if err != nil || base == "" {
@@ -343,6 +348,42 @@ func (f *Forge) behindGate(ctx context.Context, repo, base string, gating, head 
 			return s.Context == c.Name && (s.State == "failure" || s.State == "error")
 		})
 	})
+}
+
+// logRank orders checks by what they can show: a job or PipelineRun log, then
+// the check's own text, then only a title or description, then nothing.
+func (f *Forge) logRank(c CheckRun) int {
+	switch {
+	case hasFetchedLog(c, f.cfg.PaC()):
+		return 0
+	case c.Output.Text != "":
+		return 1
+	case c.Output.Title != "" || c.Output.Summary != "":
+		return 2
+	}
+	return 3
+}
+
+func hasFetchedLog(c CheckRun, pac pacConf) bool {
+	return c.App != nil && c.App.Slug == "github-actions" && c.ID != 0 || isPaCCheck(c, "", pac)
+}
+
+// withDescriptions gives failLogs, which reads logs only, the title and summary
+// of a check that has nothing else to show.
+func withDescriptions(checks []CheckRun, pac pacConf) []CheckRun {
+	out := slices.Clone(checks)
+	for i := range out {
+		if c := &out[i]; c.Output.Text == "" && !hasFetchedLog(*c, pac) {
+			c.Output.Text = strings.TrimSpace(c.Output.Title + "\n" + c.Output.Summary)
+		}
+	}
+	return out
+}
+
+// checkName makes a check's name, which a PR's own workflow can choose, one
+// bounded line that cannot close an <untrusted> block.
+func checkName(name string) string {
+	return inUntrusted(trunc(strings.Join(strings.Fields(name), " "), 200))
 }
 
 // maxBehindLogs bounds how many of the checks behindGate finds bring their log

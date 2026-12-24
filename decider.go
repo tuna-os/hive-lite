@@ -89,7 +89,8 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			in.CI = &ci
 			failed := ci.Failed
 			if len(failed) > 0 {
-				failed = gateLast(r.forge.behindGate(ctx, b.Repo, pr.Base.Ref, failed, ci.HeadFailures), failed)
+				behind := r.forge.behindGate(ctx, b.Repo, pr.Base.Ref, failed, ci.HeadFailures)
+				failed = gateLast(withDescriptions(behind, r.cfg.PaC()), failed)
 			}
 			in.FailLogs = r.failLogs(ctx, b.Repo, failed)
 		}
@@ -224,7 +225,7 @@ func (r *Roles) failLogs(ctx context.Context, repo string, failed []CheckRun) st
 			break
 		}
 		if lg := r.forge.CheckLogTail(ctx, repo, c, budget); lg != "" {
-			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", trunc(c.Name, 200), c.Conclusion, fence(lg))
+			fmt.Fprintf(&s, "#### %s (%s)\n```\n%s\n```\n", checkName(c.Name), c.Conclusion, inUntrusted(fence(lg)))
 		}
 	}
 	return s.String()

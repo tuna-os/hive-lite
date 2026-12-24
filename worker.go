@@ -756,17 +756,23 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		if len(behind) > 0 {
 			s.WriteString("\nSome checks below are not required for the merge but failed on this head. A required check that only collects other jobs' results fails because of them: look for the cause in their logs first.\n")
 		}
-		for _, c := range checks {
-			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s\n%s\n", c.Name, c.Conclusion, c.Output.Title, trunc(c.Output.Summary, 3000))
+		for i, c := range checks {
+			// Anyone who can report a check names the ones behind the gate, so
+			// their names go inside the block.
+			head, named := checkName(c.Name), ""
+			if i < len(behind) {
+				head, named = "A check that is not required", "Check: "+head+"\n"
+			}
+			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s%s\n%s\n", head, c.Conclusion, named, inUntrusted(c.Output.Title), inUntrusted(trunc(c.Output.Summary, 3000)))
 			if lg := r.forge.CheckLog(ctx, b.Repo, c); lg != "" {
-				fmt.Fprintf(&s, "\nLog tail:\n```\n%s\n```\n", fence(lg))
+				fmt.Fprintf(&s, "\nLog tail:\n```\n%s\n```\n", inUntrusted(fence(lg)))
 			}
 			s.WriteString("</untrusted>\n")
 		}
 		if rest := failedCheckNames(fb.Behind[len(behind):]); len(rest) > 0 {
 			s.WriteString("\nOther checks that are not required and failed on this head:\n<untrusted>\n")
 			for _, name := range rest[:min(len(rest), maxBehindNames)] {
-				fmt.Fprintf(&s, "- %s\n", trunc(name, 200))
+				fmt.Fprintf(&s, "- %s\n", checkName(name))
 			}
 			if n := len(rest) - maxBehindNames; n > 0 {
 				fmt.Fprintf(&s, "and %d more\n", n)

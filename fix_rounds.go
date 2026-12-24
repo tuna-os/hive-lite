@@ -107,7 +107,9 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	if proofOnly {
 		return decided(g.park(ctx, b, is, pr, g.proofNeeds(ctx, p, b.Repo, pr)))
 	}
-	head, _ := p.split(s.ci.HeadFailures)
+	// Without an e2e_proof entry the gate is known by its name on the head, where
+	// it need not be required.
+	head, _ := g.cfg.proofGate(b.Repo, s.ci.HeadFailures).split(s.ci.HeadFailures)
 	behind := g.forge.behindGate(ctx, b.Repo, pr.Base.Ref, gating, head)
 	return s.fix(ctx, &Feedback{Why: "ci", Checks: failed, Behind: behind})
 }
