@@ -252,9 +252,14 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			room--
 			continue
 		}
-		is := listed[b.Issue]
+		is, off := listed[b.Issue], ""
+		if is == nil {
+			if off, err = g.offList(ctx, repo, b.Issue); err != nil {
+				log.Printf("%s: keeps its place in the queue: %v", b.ID, err)
+			}
+		}
 		switch {
-		case is == nil && len(issues) < 100:
+		case off != "":
 			b.Stage, b.LastError = StClosed, "the issue is closed or no longer labelled actionable"
 		case is != nil && g.cfg.parkedFor(is.Labels):
 			b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, parkedByLabel
@@ -371,6 +376,10 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 				log.Printf("%s: parked, but its issue is closed: %s", b.ID, b.Stage)
 				_ = g.store.Save(b)
 			}
+			continue
+		}
+		if b.PR != 0 && prs[b.Issue] != nil && listed[b.Issue] == nil {
+			g.parkUnlisted(ctx, b.ID)
 			continue
 		}
 		if b.PR == 0 || prs[b.Issue] != nil {

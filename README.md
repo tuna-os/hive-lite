@@ -32,6 +32,9 @@ Items labelled `needs_human` wait for you:
 - Merge the PR, if the item waits only for that. The decider then rules on what is left.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
 
+When you close an issue or take its actionable label off while its PR is open, the item is parked: no agent
+pushes to the PR, and hive-lite does not merge it. Reopen or label the issue again to go on.
+
 ## Input files
 
 A ruling can give the worker files from CI runs and releases of managed repositories (`input_files`).

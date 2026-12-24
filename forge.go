@@ -96,12 +96,10 @@ func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, err
 	names := f.cfg.admissionLabels()
 	var out []Issue
 	seen := map[int]bool{}
-	var firstErr error
 	for _, name := range names {
-		var is []Issue
-		err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/issues?state=open&per_page=100&labels=%s", repo, url.QueryEscape(name)), nil, &is)
-		if err != nil && firstErr == nil {
-			firstErr = err
+		is, err := allPages[Issue](ctx, f.gh, fmt.Sprintf("/repos/%s/issues?state=open&labels=%s", repo, url.QueryEscape(name)))
+		if err != nil {
+			return nil, err
 		}
 		for _, i := range is {
 			if i.PullRequest == nil && !seen[i.Number] {
@@ -110,12 +108,12 @@ func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, err
 			}
 		}
 	}
-	return out, firstErr
+	return out, nil
 }
 
 func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map[int]*PRState, error) {
-	var prs []PRState
-	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls?state=open&per_page=100", repo), nil, &prs); err != nil {
+	prs, err := allPages[PRState](ctx, f.gh, fmt.Sprintf("/repos/%s/pulls?state=open", repo))
+	if err != nil {
 		return nil, nil, err
 	}
 	out, all := map[int]*PRState{}, map[int]*PRState{}
@@ -600,9 +598,13 @@ func (f *Forge) OpenIssues(ctx context.Context, repo string, pages int) ([]Issue
 
 func allPages[T any](ctx context.Context, gh *GH, path string) ([]T, error) {
 	var all []T
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
 	for page := 1; ; page++ {
 		var pg []T
-		if err := gh.Do(ctx, "GET", fmt.Sprintf("%s?per_page=100&page=%d", path, page), nil, &pg); err != nil {
+		if err := gh.Do(ctx, "GET", fmt.Sprintf("%s%sper_page=100&page=%d", path, sep, page), nil, &pg); err != nil {
 			return nil, err
 		}
 		all = append(all, pg...)

@@ -1190,6 +1190,9 @@ func TestE2EProofQueuedByAPersonLeavesTheQueueBeforeAnythingElse(t *testing.T) {
 			if got := strings.Contains(pr.Body, greenURL); got != tc.edited {
 				t.Fatalf("line written: %v, want %v", got, tc.edited)
 			}
+			if name == "no longer labelled actionable" {
+				b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, parkedUnlisted+"the issue is no longer labelled actionable"
+			}
 			if now := r.bead(t, 8); now.Stage != b.Stage || now.LastError != b.LastError || now.Escalated != b.Escalated {
 				t.Fatalf("left its place: %+v", now)
 			}
