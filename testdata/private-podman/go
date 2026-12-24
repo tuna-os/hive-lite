@@ -1,0 +1,2 @@
+#!/bin/sh
+mkdir -p "$HOME/go/pkg/mod" && printf fetched > "$HOME/go/pkg/mod/probe"

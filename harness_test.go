@@ -79,6 +79,7 @@ type fakeGH struct {
 	repos                                      map[string]*fakeGH
 	jobs                                       map[int64][]map[string]any
 	jobMade                                    map[int64]string
+	jobLogs                                    map[int64]string
 	cancel409                                  bool
 	jobCode                                    int
 	suites                                     map[int64]map[string]any
@@ -101,6 +102,7 @@ type fakeGH struct {
 	checksErr                                  bool
 	advisories                                 []map[string]any
 	advisoryListCode, advisoryPostCode         int
+	advisoryPatchCode                          int
 	advisoryLost                               bool
 	advisoryHidden                             bool
 	tokenPerms                                 map[string]string
@@ -285,7 +287,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(f.suites[id])
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "jobs" && seg[3] == "logs":
-		_, _ = w.Write([]byte("step 3: assertion failed: wanted green"))
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		_, _ = w.Write([]byte(cmp.Or(f.jobLogs[id], "step 3: assertion failed: wanted green")))
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "rerun-failed-jobs":
 		if f.rerun403 {
 			w.Header().Set("X-RateLimit-Remaining", "4000")
@@ -413,6 +416,24 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		w.WriteHeader(201)
 		out(in)
+	case len(seg) == 2 && seg[0] == "security-advisories":
+		i := slices.IndexFunc(f.advisories, func(a map[string]any) bool { return a["ghsa_id"] == seg[1] })
+		switch {
+		case i < 0:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case r.Method == "PATCH" && f.advisoryPatchCode != 0:
+			b, _ := json.Marshal(in)
+			w.WriteHeader(f.advisoryPatchCode)
+			out(map[string]string{"message": "refused: " + string(b)})
+			return
+		case r.Method == "PATCH":
+			if _, ok := in["severity"]; ok {
+				delete(f.advisories[i], "cvss_vector_string")
+			}
+			maps.Copy(f.advisories[i], in)
+		}
+		out(f.advisories[i])
 	case p == "/issues" && r.Method == "GET" && r.URL.Query().Get("state") == "all":
 		if f.issueListCode != 0 {
 			w.WriteHeader(f.issueListCode)

@@ -77,7 +77,7 @@ func (f *Forge) audited(ctx context.Context, runID, method, path, repo string, i
 	reason := "ok"
 	if err != nil {
 		reason = err.Error()
-		if strings.HasSuffix(path, "/security-advisories") {
+		if strings.Contains(path, "/security-advisories") {
 			reason = bare(err).Error()
 		}
 	}

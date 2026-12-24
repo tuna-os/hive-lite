@@ -129,6 +129,7 @@ func (s *itemStep) pendingWork(ctx context.Context) (fb *Feedback, now bool) {
 func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	p := g.cfg.proofGate(b.Repo, failed)
+	gating := failed
 	failed, proofRed := p.split(failed)
 	own, onBase := g.forge.splitOnBase(ctx, b.Repo, pr.Base.Ref, failed)
 	proofOnly := proofRed && len(own) == 0
@@ -153,5 +154,9 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	if proofOnly {
 		return decided(g.park(ctx, b, is, pr, g.proofNeeds(ctx, p, b.Repo, pr)))
 	}
-	return s.fix(ctx, &Feedback{Why: "ci", Checks: failed})
+	// Without an e2e_proof entry the gate is known by its name on the head, where
+	// it need not be required.
+	head, _ := g.cfg.proofGate(b.Repo, s.ci.HeadFailures).split(s.ci.HeadFailures)
+	behind := g.forge.behindGate(ctx, b.Repo, pr.Base.Ref, gating, head)
+	return s.fix(ctx, &Feedback{Why: "ci", Checks: failed, Behind: behind})
 }

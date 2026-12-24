@@ -4,6 +4,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -103,6 +106,7 @@ CREATE TABLE IF NOT EXISTS runs (
     tokens_out INTEGER NOT NULL DEFAULT 0,
     tokens_cache_read INTEGER NOT NULL DEFAULT 0,
     tokens_cache_write INTEGER NOT NULL DEFAULT 0,
+    private INTEGER NOT NULL DEFAULT 0,  -- on an undisclosed report: counted in the spend, listed nowhere
     posted TEXT NOT NULL DEFAULT ''  -- the full text of the ruling the run made (GitHub shows only the latest, in short)
 );
 
@@ -197,6 +201,15 @@ CREATE TABLE IF NOT EXISTS scanned (
     repo TEXT PRIMARY KEY,
     at INTEGER NOT NULL,
     filed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS advisories (
+    repo TEXT NOT NULL,
+    ghsa TEXT NOT NULL,
+    state TEXT NOT NULL,
+    mark TEXT NOT NULL DEFAULT '',
+    tries INTEGER NOT NULL DEFAULT 0,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo, ghsa)
 );
 CREATE TABLE IF NOT EXISTS follow_ups (
     repo TEXT NOT NULL,
@@ -310,6 +323,9 @@ func (b *Bead) countBaseMerged(sha, tip string) {
 var storePragmas = "?_pragma=busy_timeout(5000)"
 
 func openStore(path string) (*Store, error) {
+	if err := closeStoreFiles(path); err != nil {
+		return nil, fmt.Errorf("store: closing it to other users: %w", err)
+	}
 	db, err := sql.Open("sqlite", "file:"+path+storePragmas)
 	if err != nil {
 		return nil, err
@@ -341,6 +357,7 @@ func openStore(path string) (*Store, error) {
 		{"triage", "owner_step", `TEXT NOT NULL DEFAULT ''`},
 		{"contrib_tasks", "conflict_head", `TEXT NOT NULL DEFAULT ''`},
 		{"beads", "conflict_hold", `TEXT NOT NULL DEFAULT ''`},
+		{"runs", "private", `INTEGER NOT NULL DEFAULT 0`},
 	} {
 		var n int
 		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c[0], c[1]).Scan(&n)
@@ -354,6 +371,29 @@ func openStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("store: backfill stage_since: %w", err)
 	}
 	return &Store{db}, nil
+}
+
+func closeStoreFiles(path string) error {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		return f.Close()
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	for _, p := range []string{path, path + "-wal", path + "-shm", path + "-journal"} {
+		fi, err := os.Stat(p)
+		if err == nil && fi.Mode()&0o077 != 0 {
+			err = os.Chmod(p, fi.Mode()&^0o077)
+		}
+		if err != nil && (p == path || !errors.Is(err, fs.ErrNotExist)) {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrate(db *sql.DB) error {
@@ -597,12 +637,13 @@ type Run struct {
 	Status, Detail        string
 	TokIn, TokOut         int64
 	TokCacheR, TokCacheW  int64
+	Private               bool
 }
 
 func (s *Store) StartRun(r *Run) error {
 	r.Started = time.Now().Unix()
-	_, err := s.db.Exec(`INSERT INTO runs (id, bead_id, role, agent_cli, started_at) VALUES (?, ?, ?, ?, ?)`,
-		r.ID, r.Bead, r.Role, r.Agent, r.Started)
+	_, err := s.db.Exec(`INSERT INTO runs (id, bead_id, role, agent_cli, started_at, private) VALUES (?, ?, ?, ?, ?, ?)`,
+		r.ID, r.Bead, r.Role, r.Agent, r.Started, r.Private)
 	return err
 }
 
@@ -616,7 +657,7 @@ func (s *Store) FinishRun(r *Run) error {
 
 func (s *Store) Runs(limit int) ([]Run, error) {
 	rows, err := s.db.Query(`SELECT id, bead_id, role, agent_cli, started_at, COALESCE(finished_at,0), COALESCE(exit_code,0),
-		COALESCE(est_cost_usd,0), status, detail FROM runs ORDER BY started_at DESC, rowid DESC LIMIT ?`, limit)
+		COALESCE(est_cost_usd,0), status, detail FROM runs WHERE private = 0 ORDER BY started_at DESC, rowid DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -841,7 +882,7 @@ type ItemRun struct {
 }
 
 func (s *Store) ItemRuns(bead string) ([]ItemRun, error) {
-	rows, err := s.db.Query(`SELECT role, agent_cli, status, posted, started_at, detail LIKE ? FROM runs WHERE bead_id = ? ORDER BY started_at, rowid`, watchdogMark+"%", bead)
+	rows, err := s.db.Query(`SELECT role, agent_cli, status, posted, started_at, detail LIKE ? FROM runs WHERE bead_id = ? AND private = 0 ORDER BY started_at, rowid`, watchdogMark+"%", bead)
 	if err != nil {
 		return nil, err
 	}
