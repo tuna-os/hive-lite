@@ -16,10 +16,22 @@ const conflictHoldMax = 2 * time.Hour
 // maxPRFiles is where PRFiles stops: a list that long may be cut off.
 const maxPRFiles = 300
 
-// holdConflict says whether the conflict round at pr's head waits for another PR that
-// changes the same files and is about to merge: a round now would have to be repeated.
-// ConflictHold keeps the head, when its wait began, and the PR it waits for.
+// holdConflict holds the conflict round at pr's head if it has a reason to wait, and says
+// whether it did.
 func (g *Governor) holdConflict(ctx context.Context, b *Bead, pr *PRState) bool {
+	hold := g.conflictHold(ctx, b, pr)
+	if hold != nil {
+		hold()
+	}
+	return hold != nil
+}
+
+// conflictHold is the hold that the conflict round at pr's head can take, or nil: a round
+// now would have to be repeated while another PR that changes the same files is about to
+// merge. Only calling it records and logs the hold, so a caller that starts a round after
+// all leaves no trace of one. ConflictHold keeps the head, when its wait began, and the PR
+// it waits for.
+func (g *Governor) conflictHold(ctx context.Context, b *Bead, pr *PRState) (hold func()) {
 	var head string
 	var since int64
 	var on int
@@ -27,24 +39,25 @@ func (g *Governor) holdConflict(ctx context.Context, b *Bead, pr *PRState) bool 
 		since, on = time.Now().Unix(), 0
 	}
 	if time.Since(time.Unix(since, 0)) >= conflictHoldMax {
-		return false
+		return nil
 	}
 	blocker := g.overtakes(ctx, b, pr, on)
 	if blocker == 0 {
-		return false
+		return nil
 	}
-	// A parked item keeps its age in its person's queue.
-	if on == 0 && b.Stage != StNeedsHuman {
-		if err := g.store.RestartStage(b.ID); err != nil {
-			log.Printf("%s: restart its stage: %v", b.ID, err)
+	return func() {
+		// A parked item keeps its age in its person's queue.
+		if on == 0 && b.Stage != StNeedsHuman {
+			if err := g.store.RestartStage(b.ID); err != nil {
+				log.Printf("%s: restart its stage: %v", b.ID, err)
+			}
 		}
+		if blocker != on {
+			log.Printf("%s: PR #%d conflicts with its base: its conflict round waits for PR #%d, which changes the same files and is about to merge (at most until %s)",
+				b.ID, pr.Number, blocker, time.Unix(since, 0).Add(conflictHoldMax).UTC().Format(time.RFC3339))
+		}
+		b.ConflictHold = fmt.Sprintf("%s %d %d", pr.Head.SHA, since, blocker)
 	}
-	if blocker != on {
-		log.Printf("%s: PR #%d conflicts with its base: its conflict round waits for PR #%d, which changes the same files and is about to merge (at most until %s)",
-			b.ID, pr.Number, blocker, time.Unix(since, 0).Add(conflictHoldMax).UTC().Format(time.RFC3339))
-	}
-	b.ConflictHold = fmt.Sprintf("%s %d %d", pr.Head.SHA, since, blocker)
-	return true
 }
 
 // heldFor is the PR that b's held conflict round waits for.

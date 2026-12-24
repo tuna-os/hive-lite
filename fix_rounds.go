@@ -74,12 +74,13 @@ func (s *itemStep) conflictRound(ctx context.Context, cause string) *outcome {
 		return decided(g.park(ctx, b, is, pr, why))
 	}
 	if !conflictNoChange(b, pr.Head.SHA) {
-		if g.holdConflict(ctx, b, pr) {
+		if hold := g.conflictHold(ctx, b, pr); hold != nil {
 			switch fb, now := s.pendingWork(ctx); {
 			case fb != nil:
 				// Before the mark, which would hide how the last such round ended.
 				return s.fix(ctx, fb)
 			case !now:
+				hold()
 				g.markConflict(b, pr.Head.SHA)
 				// Not merge-ready: it conflicts, and nothing may wait for it.
 				b.Stage = StPROpen

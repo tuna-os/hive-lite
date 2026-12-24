@@ -1974,22 +1974,39 @@ func TestConflictHoldDelaysNoOtherWork(t *testing.T) {
 			r.fk.behind, r.fk.updateRefuse = 1, true
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			r, _, c := overlapRig(t)
-			// The rig's worker resolves conflicts for a conflict round's prompt only.
-			conflictWorker(t, r, "sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md; echo done >> README.md", "done")
-			head, runs := c.Head.SHA, roleRuns(t, r, "worker")
-			r.tick(t)
-			r.tick(t)
-			if remoteHead(t, r, c) != head || roleRuns(t, r, "worker") != runs {
-				t.Fatal("the round was not held")
+		for _, held := range []bool{true, false} {
+			when := " before any hold"
+			if held {
+				when = " during a hold"
 			}
-			pend(t, r, c)
-			r.tick(t)
-			if roleRuns(t, r, "worker") != runs+1 || remoteHead(t, r, c) == head {
-				t.Fatalf("no worker round: %+v", r.bead(t, 8))
-			}
-		})
+			t.Run(name+when, func(t *testing.T) {
+				r, _, c := overlapRig(t)
+				// The rig's worker resolves conflicts for a conflict round's prompt only.
+				conflictWorker(t, r, "sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md; echo done >> README.md", "done")
+				var buf syncBuf
+				log.SetOutput(&buf)
+				t.Cleanup(func() { log.SetOutput(os.Stderr) })
+				head, runs := c.Head.SHA, roleRuns(t, r, "worker")
+				if held {
+					r.tick(t)
+					r.tick(t)
+					if remoteHead(t, r, c) != head || roleRuns(t, r, "worker") != runs {
+						t.Fatal("the round was not held")
+					}
+				}
+				before := r.bead(t, 8).ConflictHold
+				logged := strings.Count(buf.String(), "waits for PR")
+				pend(t, r, c)
+				r.tick(t)
+				if roleRuns(t, r, "worker") != runs+1 || remoteHead(t, r, c) == head {
+					t.Fatalf("no worker round: %+v", r.bead(t, 8))
+				}
+				// A round that starts is not logged or recorded as held.
+				if got := r.bead(t, 8).ConflictHold; got != before || strings.Count(buf.String(), "waits for PR") != logged {
+					t.Fatalf("a hold was recorded (%q, before %q):\n%s", got, before, buf.String())
+				}
+			})
+		}
 	}
 }
 
