@@ -12,6 +12,7 @@ repos = [
   "tuna-os/brussels",
   "tuna-os/tunaos-packages",
   "tuna-os/installer",
+  "tuna-os/fisherman",
   "tuna-os/remora",
   "tuna-os/bst-ci",
   "tuna-os/iso-builder",

@@ -48,6 +48,13 @@ func TestDeployConfigsListEachRepoOnce(t *testing.T) {
 	if reef["tuna-os/escape-hatch"] {
 		t.Error("reef lists tuna-os/escape-hatch, which school works")
 	}
+	// installer uses fisherman as a submodule, so the same spoke works both.
+	if !school["tuna-os/fisherman"] {
+		t.Error("school does not list tuna-os/fisherman")
+	}
+	if reef["tuna-os/fisherman"] {
+		t.Error("reef lists tuna-os/fisherman, which school works")
+	}
 	for r := range reef {
 		if school[r] {
 			t.Errorf("both reef and school list %s", r)
