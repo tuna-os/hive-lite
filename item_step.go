@@ -516,12 +516,16 @@ func (s *itemStep) awaitEditedChecks(ctx context.Context) *outcome {
 // baseMergedCap says why no conflict round may run at the PR's head any more: max_retries
 // of them found the base already merged in, so another one cannot push either. Only a new
 // head or a base that moved since gives a round something to do; a release does not.
+// It asks git for the base's tip, as the rounds do: GitHub's compare can call a head behind
+// that already holds its base, and would then let the rounds repeat without end.
 func (g *Governor) baseMergedCap(ctx context.Context, b *Bead, pr *PRState) string {
-	n := b.baseMergedRounds(pr.Head.SHA)
+	n, merged := b.baseMergedRounds(pr.Head.SHA)
 	if n < g.cfg.Governor.MaxRetries {
 		return ""
 	}
-	if behind, err := g.forge.BehindBy(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err == nil && behind > 0 {
+	if tip, err := g.roles.git.RemoteTip(ctx, b.Repo, pr.Base.Ref); err != nil {
+		log.Printf("%s: no more conflict rounds at %s: the tip of %s is unknown: %v", b.ID, short(pr.Head.SHA), pr.Base.Ref, err)
+	} else if tip != merged {
 		return ""
 	}
 	return fmt.Sprintf("%s (%d rounds at the unchanged head %s). Another round cannot push anything: the PR needs a new head, or GitHub has to compute its mergeability again", errBaseMerged, n, short(pr.Head.SHA))

@@ -1634,10 +1634,91 @@ func TestAlreadyMergedRoundsAreBoundedPerHeadAcrossReleases(t *testing.T) {
 			r.fk.syncHeads(t, r.remote, "")
 			r.clearBackoff(t)
 			r.tick(t)
-			if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictUnproven != 0 || b.baseMergedRounds(pr.Head.SHA) != 0 {
+			if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictUnproven != 0 || strings.HasPrefix(b.BaseMerged, pr.Head.SHA) {
 				t.Fatalf("the round that merged and pushed spends a cap: %+v", b)
 			}
 		})
+	}
+}
+
+// tuna-desktop#1045: the compare API said that the head was behind while git found
+// the base in it, so the head's cap never held.
+func TestAlreadyMergedRoundsAreBoundedWhateverTheCompareSays(t *testing.T) {
+	for name, c := range map[string]struct {
+		behind      int
+		compareFail bool
+		ci          string
+		total       int // conflict rounds that earlier heads spent
+	}{
+		"merge gate, behind":                   {behind: 1, ci: "success"},
+		"merge gate, compare fails":            {compareFail: true, ci: "success"},
+		"checks fail, behind":                  {behind: 1, ci: "build-red"},
+		"checks fail, compare fails":           {compareFail: true, ci: "build-red"},
+		"behind, parked by the PR's total cap": {behind: 1, ci: "success", total: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf syncBuf
+			log.SetOutput(&buf)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			r := newRig(t, "auto-merge")
+			pr := approvedPR(t, r)
+			head, max := pr.Head.SHA, r.a.cfg.Governor.MaxRetries
+			rounds := func() int { return strings.Count(buf.String(), "dispatch fix conflict") }
+			ticks := func() {
+				for range 3*max + 4 {
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+			}
+			if c.total > 0 {
+				if _, err := r.a.store.db.Exec(`UPDATE beads SET conflict_total = ?`, conflictTotalFactor*max-c.total); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.fk.conflict, r.fk.behind, r.fk.compareFail = true, c.behind, c.compareFail
+			r.fk.syncHeads(t, r.remote, c.ci)
+			want, reason := max, errBaseMerged
+			if c.total > 0 {
+				want, reason = c.total, parkConflictCap
+			}
+			for release := range 3 {
+				ticks()
+				if n := rounds(); n != want {
+					t.Fatalf("%d conflict rounds at one head after %d releases, want %d: %+v", n, release, want, r.bead(t, 7))
+				}
+				if b := r.bead(t, 7); !b.Escalated || !strings.Contains(b.LastError, reason) {
+					t.Fatalf("not parked for %q: %+v", reason, b)
+				}
+				want, reason = max, errBaseMerged // a release does not restart the head's count
+				r.fk.mu.Lock()
+				r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+				r.fk.mu.Unlock()
+			}
+			if got := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); got != head {
+				t.Fatal("the head moved, so the test proves nothing")
+			}
+
+			tip := r.pushToMain(t, "README.md", "a line someone else landed")
+			ticks()
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != tip {
+				t.Fatalf("the moved base was not merged in: parents %v; %+v", ps, r.bead(t, 7))
+			}
+		})
+	}
+}
+
+func TestBaseMergedCapHoldsWhenTheBaseTipIsUnknown(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	b := r.bead(t, 7)
+	b.BaseMerged = fmt.Sprintf("%s %d", pr.Head.SHA, r.a.cfg.Governor.MaxRetries)
+	if why := r.a.gov.baseMergedCap(context.Background(), b, &pr.PRState); why != "" {
+		t.Fatalf("a record without a tip gets one round, which records it: %s", why)
+	}
+	gone := pr.PRState
+	gone.Base.Ref = "gone"
+	if why := r.a.gov.baseMergedCap(context.Background(), b, &gone); !strings.Contains(why, errBaseMerged) {
+		t.Fatalf("a round may run though the base's tip is unknown: %q", why)
 	}
 }
 
@@ -1647,9 +1728,11 @@ func TestMergeWaitAlreadyMergedRoundsHonourTheHeadsCap(t *testing.T) {
 	r.fk.conflict, pr.MergeableState = true, "dirty"
 	b := r.bead(t, 7)
 	b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, "it changes a guarded path: "+ownerMerges
+	tip := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", "main"))
 	for range r.a.cfg.Governor.MaxRetries {
-		b.countBaseMerged(pr.Head.SHA)
+		b.countBaseMerged(pr.Head.SHA, tip)
 	}
+	r.fk.behind = 1 // a stale compare
 	if c, ok := r.a.gov.keepMergeable(context.Background(), b, r.fk.issues[7], &pr.PRState); ok {
 		t.Fatalf("a %s round ran past the cap of its head", c.role)
 	}
