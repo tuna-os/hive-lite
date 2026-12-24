@@ -56,6 +56,10 @@ type fakeGH struct {
 	queued                                     []string
 	inQueue                                    map[int]bool
 	dequeued                                   int
+	parents                                    map[string]string
+	onBase                                     map[string]bool
+	queueEventsBy                              map[int][]map[string]any
+	branchUpdates                              []int
 	queueEvents                                []map[string]any
 	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
@@ -587,7 +591,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			http.Error(w, `{"message":"bad gateway"}`, 502)
 			return
 		}
-		out(map[string]any{"behind_by": f.behind, "ahead_by": 1})
+		ahead := 1
+		if _, head, ok := strings.Cut(seg[1], "..."); ok && f.onBase[head] {
+			ahead = 0
+		}
+		out(map[string]any{"behind_by": f.behind, "ahead_by": ahead})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
 		if f.updateFail != nil {
 			http.Error(w, f.updateFail.Body, f.updateFail.Status)
@@ -597,6 +605,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			http.Error(w, `{"message":"merge conflict between base and head"}`, 422)
 			return
 		}
+		f.branchUpdates = append(f.branchUpdates, num(1))
 		w.WriteHeader(http.StatusAccepted)
 		out(map[string]any{"message": "Updating pull request branch."})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "files" && r.Method == "GET":
@@ -676,6 +685,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		parents, msg := []map[string]string{{"sha": "a"}}, "fix: address ci feedback"
 		if f.updated[seg[1]] {
 			parents, msg = append(parents, map[string]string{"sha": "b"}), "Merge branch 'main' into hive-lite/8"
+		}
+		if p := f.parents[seg[1]]; p != "" {
+			parents[0]["sha"] = p
 		}
 		out(map[string]any{"sha": seg[1], "parents": parents, "commit": map[string]any{"message": msg, "committer": map[string]any{"date": f.commitAt[seg[1]]}}})
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
@@ -793,7 +805,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "REMOVED_FROM_MERGE_QUEUE_EVENT") {
 			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
-				"timelineItems": map[string]any{"nodes": append([]map[string]any{}, f.queueEvents...)}}}}})
+				"timelineItems": map[string]any{"nodes": append(append([]map[string]any{}, f.queueEvents...), f.queueEventsBy[int(in["variables"].(map[string]any)["number"].(float64))]...)}}}}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "isInMergeQueue") {
