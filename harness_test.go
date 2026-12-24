@@ -61,6 +61,7 @@ type fakeGH struct {
 	queueEventsBy                              map[int][]map[string]any
 	branchUpdates                              []int
 	queueEvents                                []map[string]any
+	queueEventsErr                             bool
 	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
 	timeline                                   map[int]string
@@ -606,6 +607,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		f.branchUpdates = append(f.branchUpdates, num(1))
+		if f.queueEventsBy != nil {
+			f.queueEventsBy[num(1)] = append(f.queueEventsBy[num(1)], commitEvent("Merge branch 'main' into "+f.prs[num(1)].Head.Ref, 2))
+		}
 		w.WriteHeader(http.StatusAccepted)
 		out(map[string]any{"message": "Updating pull request branch."})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "files" && r.Method == "GET":
@@ -804,6 +808,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "REMOVED_FROM_MERGE_QUEUE_EVENT") {
+			if f.queueEventsErr {
+				http.Error(w, `{"message":"bad gateway"}`, 502)
+				return
+			}
 			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
 				"timelineItems": map[string]any{"nodes": append(append([]map[string]any{}, f.queueEvents...), f.queueEventsBy[int(in["variables"].(map[string]any)["number"].(float64))]...)}}}}})
 			return
@@ -930,6 +938,11 @@ func (f *fakeGH) syncHeads(t *testing.T, remote string, state string) {
 			f.checks[pr.Head.SHA] = state
 		}
 	}
+}
+
+// commitEvent is a PullRequestCommit item of a PR's timeline.
+func commitEvent(message string, parents int) map[string]any {
+	return map[string]any{"__typename": "PullRequestCommit", "commit": map[string]any{"message": message, "parents": map[string]any{"totalCount": parents}}}
 }
 
 func (f *fakeGH) runQueue() {
