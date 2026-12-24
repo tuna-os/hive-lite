@@ -104,7 +104,7 @@ func (in *Intake) scan(ctx context.Context, repo string, issues []Issue) {
 	if len(in.cfg.DenyPaths) > 0 {
 		fmt.Fprintf(&s, "\nhive-lite's agents may not change these paths, so do not report what needs a change there: %s\n", strings.Join(in.cfg.DenyPaths, ", "))
 	}
-	if ci, err := in.forge.CIState(ctx, repo, wt.Head(ctx)); err == nil {
+	if ci, err := in.forge.CIState(ctx, repo, "", wt.Head(ctx)); err == nil {
 		s.WriteString("\n## Checks on the default branch's head\n")
 		s.WriteString(ciNote(ci))
 	}

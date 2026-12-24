@@ -123,7 +123,10 @@ func continuePR(ctx context.Context, git *Git, forge *Forge, gh *GH, b *Bead, pr
 		ID int64 `json:"id"`
 	}
 	_ = gh.Do(ctx, "GET", "/users/"+login, nil, &u)
-	base, _ := forge.DefaultBranch(ctx, b.Repo)
+	base, err := forge.BaseBranch(ctx, b)
+	if err != nil {
+		return nil, err
+	}
 	body := fmt.Sprintf("Continues #%d by @%s: %s, so hive-lite carries it on from the same commits.\n\n%s #%d\n\nCo-authored-by: %s <%d+%s@users.noreply.github.com>",
 		pr.Number, login, why, keyword, b.Issue, login, u.ID, login)
 	np, err := forge.OpenPR(ctx, "", b.Repo, branch, base, pr.Title, body)

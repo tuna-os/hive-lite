@@ -144,6 +144,7 @@ type Worktree struct {
 	Dir, Base   string
 	mirror      string
 	mergeParent string
+	Target      string // the branch that a new PR from here merges into
 	Conflicts   []string
 	conflictSum string
 }
@@ -244,6 +245,18 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	}
 	w.conflictSum = w.sumConflicts()
 	return w.Conflicts, nil
+}
+
+// MergeMoved fetches branch again and merges it into the commit that the round
+// made. It returns errAlreadyMerged when that commit holds the branch's tip.
+func (w *Worktree) MergeMoved(ctx context.Context, repo, branch string) ([]string, error) {
+	ref := "refs/heads/" + branch
+	if _, err := w.g.runInMirror(ctx, w.mirror, "fetch", "--force", w.g.remote(repo), "+"+ref+":"+ref); err != nil {
+		return nil, fmt.Errorf("%w: fetch %s: %w", errForgeDown, ref, err)
+	}
+	w.Base, w.mergeParent, w.Conflicts = w.Head(ctx), "", nil
+	w.Reset(ctx) // what the agent and verify left behind is not part of the merge
+	return w.MergeIn(ctx, branch)
 }
 
 // CommitMerge records a merge that git resolved alone, and takes the result as
@@ -413,6 +426,7 @@ func (w *Worktree) Diff(ctx context.Context) string {
 }
 
 func (w *Worktree) RangeDiff(ctx context.Context, base string) (diff, log string) {
+	base = "refs/heads/" + base // a tag may have the same name
 	diff, _ = w.g.run(ctx, w.Dir, "diff", base+"...HEAD")
 	log, _ = w.g.run(ctx, w.Dir, "log", "--format=%h %s", base+"..HEAD")
 	return diff, log

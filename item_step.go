@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -301,7 +302,7 @@ func (s *itemStep) recheckParkedGate(ctx context.Context) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	if b.Stage == StNeedsHuman && b.Escalated && s.needsHuman && pr != nil && gateParked(b.LastError) && time.Now().Unix() >= b.BackoffUntil {
 		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
-		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil && ci.State == "success" && !g.proofKeepsPark(b, pr, ci) &&
+		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err == nil && ci.State == "success" && !g.proofKeepsPark(b, pr, ci) &&
 			!(strings.HasPrefix(b.LastError, parkStuck+" ") && g.stuckHolds(b, pr.Head.SHA, ci)) {
 			if err := g.unlabel(ctx, "", b, is); err == nil {
 				why, _, _ := strings.Cut(b.LastError, "\n")
@@ -356,6 +357,12 @@ func (s *itemStep) continueAfterMerge(ctx context.Context) *outcome {
 	g, b, is := s.g, s.b, s.issue
 	if b.Stage == StMerged && !s.needsHuman && b.PR != 0 {
 		if !strings.HasPrefix(b.LastError, mergedOpenMark) {
+			if err := g.closeAfterMerge(ctx, b); err != nil {
+				if !errors.Is(err, errPaused) {
+					log.Printf("%s: close the issue after PR #%d: %v", b.ID, b.PR, err)
+				}
+				return rest()
+			}
 			b.LastError = fmt.Sprintf("%s%d", mergedOpenMark, b.PR)
 			b.BackoffUntil = time.Now().Add(nextPartGrace).Unix()
 			return rest()

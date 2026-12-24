@@ -44,7 +44,7 @@ func (s *itemStep) followDirections(ctx context.Context) *outcome {
 
 func (s *itemStep) readCI(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
-	state, err := g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+	state, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 	if err != nil {
 		return rest()
 	}
@@ -69,7 +69,7 @@ func (s *itemStep) clearStuckChecks(ctx context.Context) *outcome {
 		}
 		if s.ci.State == "success" && neededAt(b, pr.Head.SHA) == nil && !g.cfg.requiredChecksOnly(b.Repo) {
 			red := slices.DeleteFunc(slices.Clone(s.ci.HeadFailures), func(c CheckRun) bool { return c.Conclusion == "pending" })
-			s.ci.Failed = g.forge.notOnBase(ctx, b.Repo, red)
+			s.ci.Failed = g.forge.notOnBase(ctx, b.Repo, pr.Base.Ref, red)
 		}
 		if len(s.ci.Failed) == 0 || b.CIHandledSHA == pr.Head.SHA {
 			beside := "nothing else runs there"
