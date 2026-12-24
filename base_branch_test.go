@@ -413,3 +413,25 @@ func TestItemWithABaseBranchIsNotBundled(t *testing.T) {
 		}
 	}
 }
+
+// A target branch keeps an issue from the worker only while no base branch
+// makes that work possible.
+func TestTargetBranchYieldsToABaseBranch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		target, base, recorded, want string
+	}{
+		"no base branch":              {longLived, "", "", "NEEDS_DECISION"},
+		"a base branch in the answer": {longLived, longLived, "", "ACTIONABLE"},
+		"a base branch on record":     {longLived, "", longLived, "ACTIONABLE"},
+		"another base on record":      {longLived, "", "release/1", "NEEDS_DECISION"},
+		"the default as the base":     {longLived, "main", longLived, "NEEDS_DECISION"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := triageVerdict{Verdict: "ACTIONABLE", DoneWhen: "x", TargetBranch: tc.target, BaseBranch: tc.base}
+			v.keepOffOtherBranch("main", tc.recorded)
+			if v.Verdict != tc.want {
+				t.Errorf("verdict %s, want %s", v.Verdict, tc.want)
+			}
+		})
+	}
+}
