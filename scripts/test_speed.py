@@ -84,10 +84,52 @@ class BacklogTests(unittest.TestCase):
             "issue_to_merge_h_median\n",
         )
 
+def merged_pr(number, hours, additions, deletions, head="hive-lite/1"):
+    return {
+        "number": number, "headRefName": head, "repository": {"nameWithOwner": "tuna-os/x"},
+        "createdAt": "2026-12-20T00:00:00Z", "mergedAt": f"2026-12-20T{hours:02d}:00:00Z",
+        "closedAt": f"2026-12-20T{hours:02d}:00:00Z", "merged": True,
+        "additions": additions, "deletions": deletions,
+        "commits": {"nodes": []}, "closingIssuesReferences": {"nodes": []},
+    }
+
+
+class SizeTests(unittest.TestCase):
+    def test_json_reports_median_pr_size_and_cycle_by_size_band(self):
+        rows = [
+            merged_pr(1, 1, 30, 20),    # 50: top of the first band
+            merged_pr(2, 3, 51, 0),     # 51
+            merged_pr(3, 5, 100, 100),  # 200: still within the split limit
+            merged_pr(4, 9, 200, 1),    # 201
+        ]
+        output = io.StringIO()
+        with (
+            patch.object(sys, "argv", [
+                "speed.py", "--json", "--since", "2026-12-20", "--until", "2026-12-21",
+            ]),
+            patch.object(speed, "prs", return_value=rows),
+            contextlib.redirect_stdout(output),
+        ):
+            speed.main()
+
+        got = json.loads(output.getvalue())
+        self.assertEqual(got["hive-lite"]["pr_size_median"], 125.5)
+        self.assertEqual(got["hive-lite"]["by_size"], {
+            "0-50": {"merged": 1, "cycle_h_median": 1.0},
+            "51-200": {"merged": 2, "cycle_h_median": 4.0},
+            "201-500": {"merged": 1, "cycle_h_median": 9.0},
+            "501+": {"merged": 0, "cycle_h_median": None},
+        })
+        self.assertIsNone(got["hive"]["pr_size_median"])
+
+    def test_query_asks_for_pr_size(self):
+        self.assertIn(" additions deletions", speed.Q)
+
 
 def lite_pr(number, body="", issues=(), merged="2026-12-20T10:00:00Z"):
     return {"number": number, "headRefName": f"hive-lite/{number}", "body": body,
             "createdAt": "2026-12-20T01:00:00Z", "mergedAt": merged, "closedAt": merged, "merged": True,
+            "additions": 1, "deletions": 0,
             "repository": {"nameWithOwner": "tuna-os/a"}, "commits": {"nodes": []},
             "closingIssuesReferences": {"nodes": [
                 {"number": number, "createdAt": at, "repository": {"nameWithOwner": "tuna-os/a"},
