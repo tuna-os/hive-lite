@@ -97,7 +97,7 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	if len(onBase) > 0 {
 		failed = own
 	}
-	updated, err := g.updateStale(ctx, b, pr)
+	updated, err := g.updateStale(ctx, b, pr, failed)
 	if errors.Is(err, errConflict) {
 		return s.conflictRound(ctx, ", so GitHub refused to update its branch")
 	}

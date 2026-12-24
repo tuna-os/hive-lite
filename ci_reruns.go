@@ -212,7 +212,7 @@ func (g *Governor) matchingFailedChecks(ctx context.Context, repo, sha string, n
 
 const branchUpdatedMark = "branch updated onto its base: "
 
-func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) (bool, error) {
+func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState, failed []CheckRun) (bool, error) {
 	if strings.HasPrefix(b.LastError, branchUpdatedMark) || pr.Base.Ref == "" ||
 		pr.Head.Repo == nil || !strings.EqualFold(pr.Head.Repo.FullName, b.Repo) {
 		return false, nil
@@ -222,6 +222,9 @@ func (g *Governor) updateStale(ctx context.Context, b *Bead, pr *PRState) (bool,
 		return false, nil
 	}
 	if done, err := g.forge.UpdatedOnto(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err != nil || done {
+		return false, nil
+	}
+	if g.prsOwnFailure(ctx, b, pr, failed) {
 		return false, nil
 	}
 	if err := g.forge.UpdateBranch(ctx, b.Repo, pr.Number, pr.Head.SHA); err != nil {

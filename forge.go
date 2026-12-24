@@ -630,3 +630,24 @@ func (f *Forge) CreateIssue(ctx context.Context, runID, repo, title, body string
 	err := f.write(ctx, runID, "POST", "/repos/"+repo+"/issues", repo, req, &is)
 	return is.Number, err
 }
+
+// BaseChanges lists the files that the base changed since the head branched off
+// it. GitHub gives at most 300 files: complete is false when there may be more.
+func (f *Forge) BaseChanges(ctx context.Context, repo, base, head string) (files []string, complete bool, err error) {
+	var c struct {
+		Files []struct {
+			Filename string `json:"filename"`
+			Previous string `json:"previous_filename"`
+		} `json:"files"`
+	}
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(head), url.PathEscape(base)), nil, &c); err != nil {
+		return nil, false, err
+	}
+	for _, x := range c.Files {
+		files = append(files, x.Filename)
+		if x.Previous != "" {
+			files = append(files, x.Previous)
+		}
+	}
+	return files, len(c.Files) < 300, nil
+}
