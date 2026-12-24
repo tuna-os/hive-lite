@@ -231,7 +231,7 @@ type wfResult struct {
 }
 
 func (r *Roles) WorkflowGate(ctx context.Context, repo string, pr *PRState) (touched bool, findings []string, err error) {
-	key := repo + "@" + pr.Head.SHA
+	key := repo + "@" + pr.Head.SHA + " onto " + pr.Base.Ref
 	r.wf.mu.Lock()
 	if res, ok := r.wf.seen[key]; ok {
 		r.wf.mu.Unlock()
@@ -278,7 +278,7 @@ func (r *Roles) WorkflowGate(ctx context.Context, repo string, pr *PRState) (tou
 		if err != nil {
 			return false, nil, err
 		}
-		required, err := r.forge.RequiredChecks(ctx, repo)
+		required, err := r.forge.RequiredChecks(ctx, repo, pr.Base.Ref)
 		if err != nil {
 			return false, nil, fmt.Errorf("%w: required checks: %w", errInfra, err)
 		}

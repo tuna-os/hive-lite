@@ -190,8 +190,10 @@ func (g *Governor) status(ctx context.Context, runID string, b *Bead, detail, ne
 	if b.PR != 0 && b.PR != b.Issue {
 		fmt.Fprintf(&s, " · PR #%d", b.PR)
 		if b.HeadSHA != "" {
-			if ci, err := g.forge.CIState(ctx, b.Repo, b.HeadSHA); err == nil && ci.State != "" {
-				fmt.Fprintf(&s, " · CI `%s` on %s", ci.State, short(b.HeadSHA))
+			if pr, err := g.forge.GetPR(ctx, b.Repo, b.PR); err == nil {
+				if ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, b.HeadSHA); err == nil && ci.State != "" {
+					fmt.Fprintf(&s, " · CI `%s` on %s", ci.State, short(b.HeadSHA))
+				}
 			}
 		}
 	}

@@ -39,7 +39,7 @@ func (g *Governor) groupMainBreakages(ctx context.Context, repo string, issues [
 	if g.cfg.mode() == "advisory" || len(issues) == 0 || len(prs) == 0 {
 		return nil, nil
 	}
-	required, err := g.forge.RequiredChecks(ctx, repo)
+	required, err := g.forge.RequiredChecks(ctx, repo, "")
 	if err != nil {
 		return nil, fmt.Errorf("main-wide failure: required checks: %w", err)
 	}

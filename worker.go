@@ -110,18 +110,22 @@ type Feedback struct {
 const errBaseMerged = "GitHub reports a conflict but the base is already merged in"
 
 func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback) error {
-	ref, err := r.forge.DefaultBranch(ctx, b.Repo)
-	if err != nil {
-		return err
-	}
+	var ref, base string
 	if fb != nil {
 		ref = pr.Head.Ref
+	} else {
+		var err error
+		if base, err = r.forge.BaseBranch(ctx, b); err != nil {
+			return err
+		}
+		ref = "refs/heads/" + base // a tag may have the same name
 	}
 	wt, err := r.git.Checkout(ctx, b.Repo, ref, strings.NewReplacer("/", "_", "#", "-").Replace(b.ID))
 	if err != nil {
 		return err
 	}
 	defer wt.Remove()
+	wt.Target = base
 	inputs := r.cfg.inputsDir(wt.Dir)
 	if err := removeTree(inputs); err != nil {
 		return fmt.Errorf("the worker did not start: clear the input files of an earlier run: %w", err)
@@ -459,12 +463,8 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if err := wt.Push(ctx, b.Repo, branchFor(b.Issue), true); err != nil {
 		return err
 	}
-	base, err := r.forge.DefaultBranch(ctx, b.Repo)
-	if err != nil {
-		return err
-	}
 	body := r.prBody(b, others, open, ans.NotDone, keep(ans.Summary, open), agent)
-	p, err := r.forge.OpenPR(ctx, runID, b.Repo, branchFor(b.Issue), base, trunc(subject, 100), body)
+	p, err := r.forge.OpenPR(ctx, runID, b.Repo, branchFor(b.Issue), wt.Target, trunc(subject, 100), body)
 	if err != nil {
 		return err
 	}
@@ -573,6 +573,13 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("\nThe previous attempt hit the run timeout. Take a smaller slice of the issue, make a focused change, and mark the result partial if more work remains. Do not retry the same oversized approach.\n")
 	}
 	if fb == nil {
+		base, err := r.store.Base(b.ID)
+		if err != nil {
+			return "", err
+		}
+		if base != "" {
+			fmt.Fprintf(&s, "\n## Base branch\nThis checkout is of the branch `%s`, not of the default branch: the PR merges into `%s`. Judge what is already done, and what fits, by this checkout.\n", base, base)
+		}
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
