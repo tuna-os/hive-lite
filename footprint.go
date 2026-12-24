@@ -18,25 +18,14 @@ import (
 	"time"
 )
 
-// The memory and CPU footprint of hive-lite's own agent runs
-// (tuna-os/hive-lite#137), so agent CLIs can be compared on real work. A
-// small shell loop inside the sandbox samples /proc and the sandbox's cgroup
-// into a file in the run's HOME; the daemon reads it when the launch ends.
-
 const (
-	footprintFile     = ".hive-lite-footprint" // in the run's HOME
-	footprintMaxBytes = 256 << 10              // about 10 hours of samples
-	footprintMaxKB    = 1 << 34                // 16 TiB: more memory than any sandbox has
+	footprintFile     = ".hive-lite-footprint"
+	footprintMaxBytes = 256 << 10
+	footprintMaxKB    = 1 << 34
 	footprintMaxCores = 1024
-	footprintDays     = 21 // how far back the report goes
+	footprintDays     = 21
 )
 
-// footprintScript starts the sampler, then becomes the agent ("$@"). $0 is
-// the sample file: a variable of the script could shadow one the agent gets.
-// Only the sampler's own subshell has its output closed, and it is detached,
-// so the agent has no child it did not start (unless the agent is PID 1). It
-// uses shell builtins and sleep only: the time is /proc's boot time plus
-// uptime. It ends by itself once the agent ($$) is gone.
 const footprintScript = `( (
 bt=0
 while read -r k v _; do case $k in btime) bt=$v; break;; esac; done </proc/stat
@@ -54,37 +43,28 @@ done
 ) &) </dev/null >/dev/null 2>&1
 exec "$@"`
 
-// footprintCommand wraps an agent's command in the sampler; file is the
-// sample file as the sandbox sees it.
 func footprintCommand(file string, command []string) []string {
 	return append([]string{"/bin/sh", "-c", footprintScript, file}, command...)
 }
 
-// sampled says whether this launch records its footprint. Engine local does
-// not: its /proc shows the whole host.
 func (l *watchLauncher) sampled(command []string) bool {
 	return l.home != "" && len(command) > 0 && l.s.cfg.containerized() && !l.s.cfg.Sandbox.NoFootprint
 }
 
-// sample wraps one launch's command, and returns the new command and what to
-// call when the launch is over.
 func (l *watchLauncher) sample(command []string) ([]string, func()) {
 	file, start := filepath.Join(l.home, footprintFile), time.Now()
-	_ = os.RemoveAll(file) // a corrective retry runs in the same HOME
+	_ = os.RemoveAll(file)
 	return footprintCommand(path.Join(sandboxHome, footprintFile), command), func() {
 		l.foot.add(readFootprint(file, int64(time.Since(start).Seconds())+60))
 	}
 }
 
-// footSample is one line of the sample file.
 type footSample struct {
-	at    int64 // unix time
-	rssKB int64 // sum over the sandbox's processes
-	cpuUS int64 // CPU time the sandbox has used; 0: not readable
+	at    int64
+	rssKB int64
+	cpuUS int64
 }
 
-// readFootprint reads a launch's samples. The agent can write the file, or
-// put something else in its place, so nothing about it is trusted.
 func readFootprint(file string, maxWall int64) []footSample {
 	f, err := os.OpenFile(file, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -101,13 +81,11 @@ func readFootprint(file string, maxWall int64) []footSample {
 	return parseFootprint(b, maxWall)
 }
 
-// parseFootprint keeps the lines that can be true: three whole numbers, time
-// and CPU that never go back, a span of at most maxWall seconds.
 func parseFootprint(b []byte, maxWall int64) []footSample {
 	var out []footSample
-	var cpu footSample // the last sample with a CPU figure
+	var cpu footSample
 	lines := strings.Split(string(b), "\n")
-	for _, ln := range lines[:len(lines)-1] { // what follows the last newline is cut off or empty
+	for _, ln := range lines[:len(lines)-1] {
 		var n [3]int64
 		fs := strings.Fields(ln)
 		ok := len(fs) == len(n)
@@ -133,18 +111,16 @@ func parseFootprint(b []byte, maxWall int64) []footSample {
 	return out
 }
 
-// Footprint is what a run's launches used, taken together.
 type Footprint struct {
 	PeakRSSMiB, MedianRSSMiB float64
-	CPUSec                   float64 // 0: not measured
-	PeakCPUPct               float64 // of one core, between two samples
-	WallSec                  float64 // between the first and the last sample
+	CPUSec                   float64
+	PeakCPUPct               float64
+	WallSec                  float64
 	Samples                  int
 
-	rssKB []int64 // every sample, for the median
+	rssKB []int64
 }
 
-// add takes in one launch's samples.
 func (f *Footprint) add(ss []footSample) {
 	if len(ss) == 0 {
 		return
@@ -173,7 +149,6 @@ func (f *Footprint) add(ss []footSample) {
 	f.PeakRSSMiB, f.MedianRSSMiB = slices.Max(mib), median(mib)
 }
 
-// median sorts v; 0 for none.
 func median(v []float64) float64 {
 	if len(v) == 0 {
 		return 0
@@ -182,7 +157,6 @@ func median(v []float64) float64 {
 	return (v[(len(v)-1)/2] + v[len(v)/2]) / 2
 }
 
-// p90 sorts v and takes the nearest rank; 0 for none.
 func p90(v []float64) float64 {
 	if len(v) == 0 {
 		return 0
@@ -191,7 +165,6 @@ func p90(v []float64) float64 {
 	return v[(9*len(v)+9)/10-1]
 }
 
-// SaveFootprint records a run's footprint, if it has one.
 func (s *Store) SaveFootprint(runID string, f Footprint) error {
 	if f.Samples == 0 {
 		return nil
@@ -201,8 +174,6 @@ func (s *Store) SaveFootprint(runID string, f Footprint) error {
 	return err
 }
 
-// FootprintDay is one agent's runs on one UTC day. It is served in public:
-// aggregates and agent names only.
 type FootprintDay struct {
 	Day           string  `json:"day"`
 	Agent         string  `json:"agent"`
@@ -210,12 +181,10 @@ type FootprintDay struct {
 	PeakRSSMedian float64 `json:"peak_rss_mib_median"`
 	PeakRSSP90    float64 `json:"peak_rss_mib_p90"`
 	MedianRSS     float64 `json:"median_rss_mib_median"`
-	CPUSecMedian  float64 `json:"cpu_sec_median"` // over the runs with a CPU figure; 0: none
-	MeanCores     float64 `json:"mean_cores"`     // likewise
+	CPUSecMedian  float64 `json:"cpu_sec_median"`
+	MeanCores     float64 `json:"mean_cores"`
 }
 
-// FootprintDays aggregates the last footprintDays UTC days, today included,
-// by day and agent.
 func (s *Store) FootprintDays(now time.Time) ([]FootprintDay, error) {
 	rows, err := s.db.Query(`SELECT date(r.started_at, 'unixepoch') AS day, r.agent_cli, f.peak_rss_mib, f.median_rss_mib, f.cpu_sec, f.wall_sec
 		FROM run_footprints f JOIN runs r ON r.id = f.run_id WHERE r.started_at >= ? ORDER BY day, r.agent_cli`,
@@ -227,7 +196,7 @@ func (s *Store) FootprintDays(now time.Time) ([]FootprintDay, error) {
 	out := []FootprintDay{}
 	var peak, med, cpu []float64
 	var cpuSum, wallSum float64
-	flush := func() { // completes the last row of out
+	flush := func() {
 		if len(out) == 0 {
 			return
 		}

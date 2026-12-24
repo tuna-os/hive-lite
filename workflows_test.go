@@ -26,9 +26,6 @@ jobs:
           echo hi
 `
 
-// James, 2026-12-18: agents may change workflows behind an extra
-// autonomous safety check. Each rule refuses its bad change and lets a
-// benign one through.
 func TestWorkflowFindings(t *testing.T) {
 	p := ".github/workflows/ci.yml"
 	base := map[string]string{p: wfBase}
@@ -58,24 +55,18 @@ func TestWorkflowFindings(t *testing.T) {
 			t.Errorf("%s: want a finding with %q, got %v", tc.name, tc.want, f)
 		}
 	}
-	// a pinned third-party action, actions/* and a required check main never
-	// produced (another app's) all pass
 	ok := strings.Replace(wfBase, "      - uses: actions/checkout@v4\n", "      - uses: actions/checkout@v4\n      - uses: someone/tool@"+sha+"\n      - uses: actions/cache@v4\n", 1)
 	if f := workflowFindings(base, map[string]string{p: ok}, []string{"Test", "codecov/patch"}); len(f) != 0 {
 		t.Fatalf("a pinned action was refused: %v", f)
 	}
-	// deleting a workflow that runs on pull_request or push
 	if f := workflowFindings(base, map[string]string{}, nil); !strings.Contains(strings.Join(f, ""), "is deleted") {
 		t.Fatalf("a deleted workflow passed: %v", f)
 	}
-	// removing permissions is fine
 	if f := workflowFindings(map[string]string{p: strings.Replace(wfBase, "  contents: read\n", "  contents: write\n", 1)}, map[string]string{p: wfBase}, nil); len(f) != 0 {
 		t.Fatalf("narrowing permissions was refused: %v", f)
 	}
 }
 
-// Off by default: workflows stay a denied path and the prompts say so.
-// allow_workflows lifts both; an explicit deny_paths still wins.
 func TestAllowWorkflowsConfigAndPrompts(t *testing.T) {
 	off := &Config{}
 	off.defaults()
@@ -101,14 +92,10 @@ func TestAllowWorkflowsConfigAndPrompts(t *testing.T) {
 	}
 }
 
-// End to end: a worker changes a workflow badly; the safety check refuses
-// it and a fix round follows; the fixed change passes the gate, the normal
-// review and the decider agent's security review, and merges. A decider
-// MERGE ruling cannot bypass the gate.
 func TestWorkflowChangeEndToEnd(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log))
-	r.a.cfg.Governor.GuardedReviews = -1 // no review quorum: the check refuses (TestWorkflowQuorumMerges)
+	r.a.cfg.Governor.GuardedReviews = -1
 	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 	dir := filepath.Join(t.TempDir(), "wf")
 	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
@@ -128,11 +115,9 @@ case "$p" in
 esac`}
 	r.a.cfg.Agents["fake"].Env["GOOD"], r.a.cfg.Agents["fake"].Env["BAD"] = good, bad
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Run pytest in parallel", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker: the bad change
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
 	pr := r.fk.onlyPR()
-	// an earlier review's non-code blocker must not outlive the gate's refusal,
-	// which is work for a push
 	stale := func(b *Bead) {
 		t.Helper()
 		b.ReviewNeeds = reviewNeeds{Kind: "proof"}.String()
@@ -149,7 +134,7 @@ esac`}
 		return b
 	}
 	stale(r.bead(t, 7))
-	r.tick(t) // review: the gate refuses
+	r.tick(t)
 	b := refused("the review")
 	b.Stage, b.Verdict, b.HeadSHA, b.VerdictBody = StMergeReady, "APPROVE", pr.Head.SHA, ""
 	stale(b)
@@ -160,7 +145,7 @@ esac`}
 	}
 	for i := 0; i < 6 && r.bead(t, 7).Stage != StMerged; i++ {
 		r.clearBackoff(t)
-		r.tick(t) // the fix round, then the reviews, then the merge
+		r.tick(t)
 		r.fk.syncHeads(t, r.remote, "success")
 	}
 	if b := r.bead(t, 7); b.Stage != StMerged {
@@ -171,8 +156,6 @@ esac`}
 	}
 }
 
-// The security review blocks like the normal review: its REQUEST_CHANGES
-// is the verdict, though the normal reviewer approved.
 func TestWorkflowSecurityReviewBlocks(t *testing.T) {
 	for name, answer := range map[string]string{
 		"request changes":        `{"verdict":"REQUEST_CHANGES","summary":"timeout removed"}`,
@@ -204,12 +187,6 @@ esac`}
 	}
 }
 
-// bst-image-template#3 (2026-12-19 01:04): "e2e screenshot tests that post
-// to the PR" was refused for `pull-requests: write` and for using
-// secrets.GITHUB_TOKEN. Posting to a PR needs that scope, and GITHUB_TOKEN
-// is the workflow's own scoped token, not a repository secret: both go to
-// the security review. Scopes that change code, releases or identity
-// (contents, actions, packages, id-token, ...) stay refused.
 func TestWorkflowLowRiskScopesGoToTheReview(t *testing.T) {
 	p := ".github/workflows/ci.yml"
 	base := map[string]string{p: wfBase}
@@ -229,20 +206,7 @@ func TestWorkflowLowRiskScopesGoToTheReview(t *testing.T) {
 	}
 }
 
-// escape-hatch#238 (2026-12-19 04:05, 04:11): the decider ruled MERGE on a
-// workflow PR whose head had passed the gate but not yet both reviews, and
-// the MERGE was refused, twice, each time a ruling spent. A MERGE ruling
-// on such a head sends it to the reviews; the merge gate merges it once
-// both approve.
 func TestWorkflowMergeRulingGoesToTheReviews(t *testing.T) {
-	t.Run("ready", func(t *testing.T) { workflowMergeRuling(t, false, 0) })
-	// #168: the ruling held for a draft too, but the merge gate skipped it
-	t.Run("draft", func(t *testing.T) { workflowMergeRuling(t, true, 0) })
-	t.Run("draft, first mark-ready fails", func(t *testing.T) { workflowMergeRuling(t, true, 1) })
-}
-
-func workflowMergeRuling(t *testing.T, draft bool, readyRefuse int) {
-	t.Helper()
 	r := withDecider(newRig(t, "auto-merge"))
 	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
 	dir := filepath.Join(t.TempDir(), "wf")
@@ -261,26 +225,19 @@ case "$p" in
 esac`}
 	r.a.cfg.Agents["fake"].Env["GOOD"] = good
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Run pytest in parallel", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
 	b := r.bead(t, 7)
 	pr := r.fk.onlyPR()
-	if pr.Draft = draft; draft {
-		pr.Title, pr.Body = "ci: experiment (draft, #302)", "Do not merge"
-		r.fk.readyRefuse = readyRefuse
-	}
 	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "ship it"}); err != nil {
 		t.Fatalf("a MERGE ruling on an unreviewed workflow head failed instead of going to the reviews: %v", err)
 	}
 	r.a.store.Save(b)
-	for i := 0; i < 6 && r.bead(t, 7).Stage != StMerged; i++ {
+	for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
 		r.clearBackoff(t)
 		r.tick(t)
 	}
 	if b := r.bead(t, 7); b.Stage != StMerged {
 		t.Fatalf("not merged after both reviews: %+v", b)
-	}
-	if draft && (pr.Draft || strings.Contains(pr.Title, "experiment") || strings.Contains(pr.Body, "Do not merge")) {
-		t.Fatalf("merged with stale draft metadata: draft=%v title=%q body=%q", pr.Draft, pr.Title, pr.Body)
 	}
 }

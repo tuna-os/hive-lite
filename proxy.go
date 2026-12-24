@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -16,15 +17,6 @@ import (
 	"time"
 )
 
-// Proxy is the local policy proxy for model traffic (spec §7.3). A sandbox
-// never holds a provider key: it gets a per-run token and a base URL pointing
-// here. The proxy checks the token and the method/path allowlist, swaps in
-// the real key held in the daemon's memory, records the call in audit_log and
-// forwards. Every request also feeds the run's idle watchdog.
-//
-// Forge writes do not pass through here: sandboxes have no forge access at
-// all; the daemon pushes and calls the forge after the run (forge.write
-// audits those).
 type Proxy struct {
 	cfg   *Config
 	store *Store
@@ -35,16 +27,17 @@ type Proxy struct {
 type grant struct {
 	runID, repo string
 	prov        *Provider
-	last        atomic.Int64 // unix nanos of last traffic
+	last        atomic.Int64
 	inFlight    atomic.Int64
-	starting    atomic.Bool // the agent's container does not run yet
+	starting    atomic.Bool
+	private     bool
+	limited     atomic.Bool
 }
 
 func newProxy(cfg *Config, store *Store) *Proxy {
 	return &Proxy{cfg: cfg, store: store, runs: map[string]*grant{}}
 }
 
-// Grant issues a run token for prov. revoke must be called when the run ends.
 func (p *Proxy) Grant(runID, repo string, prov *Provider) (tok string, g *grant, revoke func()) {
 	b := make([]byte, 24)
 	_, _ = rand.Read(b)
@@ -61,11 +54,8 @@ func (p *Proxy) Grant(runID, repo string, prov *Provider) (tok string, g *grant,
 	}
 }
 
-// hold stops the idle clock until started: a kube session's pod may wait
-// minutes for a node or an image, and no agent is silent in that time.
 func (g *grant) hold() { g.starting.Store(true) }
 
-// started runs the idle clock from now: the agent's container runs.
 func (g *grant) started() {
 	g.last.Store(time.Now().UnixNano())
 	g.starting.Store(false)
@@ -78,7 +68,6 @@ func (g *grant) idle() time.Duration {
 	return time.Since(time.Unix(0, g.last.Load()))
 }
 
-// BaseURL is what a sandbox uses for prov.
 func (p *Proxy) BaseURL(prov *Provider) string {
 	_, port, _ := net.SplitHostPort(p.cfg.Proxy.Listen)
 	return "http://" + p.cfg.Sandbox.ProxyHost + ":" + port + "/p/" + prov.Name
@@ -105,11 +94,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		provName, path, _ = strings.Cut(rest, "/")
 		path = "/" + path
 	} else if g != nil {
-		// A client that resolves some paths against the host root (muse
-		// fetches /muse-code/models there) still carries its run token:
-		// the token names the provider. The allowlist still applies, and
-		// the path goes to the upstream's host root, not under its path
-		// (api.meta.ai serves the catalog at /muse-code/models, not /v1/...).
 		provName, path, root = g.prov.Name, r.URL.Path, true
 	} else {
 		http.NotFound(w, r)
@@ -123,14 +107,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny("", "", "unknown or expired run token")
 		return
 	}
-	g.started() // whoever holds the run's token is running
+	g.started()
 	if g.prov.Name != provName {
 		deny(g.runID, g.repo, "run is not granted provider "+provName)
 		return
 	}
 	if !canonical(path, r.URL.RawPath) {
-		// tuna-os/hive-lite#1: /v1/messages/../../admin passed a prefix
-		// allowlist and reached the upstream with the real key
 		deny(g.runID, g.repo, "path is not canonical (.., ., //, or an encoded slash)")
 		return
 	}
@@ -150,7 +132,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.store.Audit(g.runID, r.Method, "/p/"+provName+path, g.repo, "ALLOW", "forwarded to "+up.Host)
 	rp := &httputil.ReverseProxy{
-		FlushInterval: -1, // stream SSE as it comes
+		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(up)
 			pr.Out.URL.Path = strings.TrimRight(up.Path, "/") + path
@@ -180,16 +162,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			g.last.Store(time.Now().UnixNano())
+			g.limited.Store(resp.StatusCode == http.StatusTooManyRequests)
 			resp.Body = activityReader{resp.Body, g}
 			return nil
 		},
+	}
+	if g.private {
+		rp.ErrorLog = log.New(io.Discard, "", 0)
+		rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
+			log.Print(advisoryLog + "a model request of a private run failed: " + up.Host + " gave no valid answer")
+			w.WriteHeader(http.StatusBadGateway)
+		}
 	}
 	g.inFlight.Add(1)
 	defer g.inFlight.Add(-1)
 	rp.ServeHTTP(w, r)
 }
 
-// activityReader marks the run live while a long response streams.
 type activityReader struct {
 	io.ReadCloser
 	g *grant
@@ -203,9 +192,6 @@ func (a activityReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// canonical: the path is what path.Clean makes of it (no "..", ".", or
-// empty segments; one trailing slash allowed) and carries no encoded slash
-// or dot, so the path the allowlist checks is the path the upstream serves.
 func canonical(p, raw string) bool {
 	if p == "" || p[0] != '/' {
 		return false

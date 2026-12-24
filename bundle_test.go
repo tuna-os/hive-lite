@@ -11,15 +11,12 @@ import (
 	"time"
 )
 
-// kdeIssues are three small related issues and one unrelated one.
 func kdeIssues(r *rig) {
 	for n, title := range map[int]string{7: "fix(kde): panel overlaps the dock", 8: "fix(kde): clock font too small", 9: "fix(kde): tray icon blurry", 20: "Lifafa: quick reply"} {
 		r.fk.issues[n] = &Issue{Number: n, Title: title, Body: "Small.", Labels: []Label{{"hive/actionable"}}}
 	}
 }
 
-// bundleRig has bundling on for o/r and one worker at a time, so the first
-// dispatch (issue 7, the longest waiting) forms the bundle.
 func bundleRig(t *testing.T, env ...string) *rig {
 	t.Helper()
 	r := newRig(t, "auto-merge", env...)
@@ -58,7 +55,6 @@ func (r *rig) openPRs() []*fakePR {
 	return out
 }
 
-// bundledPR ticks once and returns the PR that took on all three issues.
 func bundledPR(t *testing.T, r *rig) *fakePR {
 	t.Helper()
 	r.tick(t)
@@ -69,8 +65,6 @@ func bundledPR(t *testing.T, r *rig) *fakePR {
 	return prs[0]
 }
 
-// wantSingles checks that every issue is queued on its own again and that
-// nothing was parked or handed to a person.
 func wantSingles(t *testing.T, r *rig) {
 	t.Helper()
 	for _, n := range []int{7, 8, 9} {
@@ -97,12 +91,10 @@ func TestBundleOffByDefault(t *testing.T) {
 	}
 }
 
-// Three related small issues share one PR; it closes them all, the
-// companions follow the lead to merged, and the log counts the issues.
 func TestBundleOnePRClosesAll(t *testing.T) {
 	plog := filepath.Join(t.TempDir(), "prompts")
 	r := bundleRig(t, "PROMPT_LOG="+plog)
-	r.a.cfg.Governor.MaxParallel = 3 // free slots must not start a companion's own worker
+	r.a.cfg.Governor.MaxParallel = 3
 	out := captureLog(t)
 	pr := bundledPR(t, r)
 	for _, n := range []int{7, 8, 9} {
@@ -117,7 +109,7 @@ func TestBundleOnePRClosesAll(t *testing.T) {
 		t.Errorf("commit message:\n%s", msg)
 	}
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // review; the companions follow
+	r.tick(t)
 	for _, n := range []int{8, 9} {
 		if b := r.bead(t, n); b.Stage != StPROpen || b.PR != pr.Number {
 			t.Fatalf("#%d does not follow the lead: %+v", n, b)
@@ -146,10 +138,11 @@ func TestBundleOnePRClosesAll(t *testing.T) {
 	if !strings.Contains(string(data), `"not_done"`) || !strings.Contains(string(data), "Check each issue it says it closes") {
 		t.Error("the bundle's instructions are missing")
 	}
+	if !strings.Contains(bundleObjective, "Do not split this PR, for independent changes or for its size") || !strings.Contains(string(data), bundleObjective) {
+		t.Error("the bundle worker is not exempt from the split rules")
+	}
 }
 
-// A bundle that keeps failing review or CI goes back to single issues: none
-// is parked, none reaches the decider or a person, and each gets its own PR.
 func TestBundleSplitsAfterRepeatedFailure(t *testing.T) {
 	for _, tc := range []struct{ name, checks string }{{"review", "success"}, {"ci", "failure"}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -188,14 +181,12 @@ func TestBundleSplitsAfterRepeatedFailure(t *testing.T) {
 	}
 }
 
-// The worker fails before there is a PR: the issues are worked alone, and
-// the failure does not count against the lead.
 func TestBundleSplitsWhenTheWorkerFails(t *testing.T) {
 	r := bundleRig(t, "WORKER_NOCHANGE=1")
 	r.a.cfg.Roles.Decider = []string{"fake"}
 	r.tick(t)
 	r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = ""
-	r.fk.issues[7].Labels = append(r.fk.issues[7].Labels, Label{"hive/hold"}) // keep the queue still
+	r.fk.issues[7].Labels = append(r.fk.issues[7].Labels, Label{"hive/hold"})
 	r.fk.issues[8].Labels = append(r.fk.issues[8].Labels, Label{"hive/hold"})
 	r.fk.issues[9].Labels = append(r.fk.issues[9].Labels, Label{"hive/hold"})
 	r.tick(t)
@@ -205,8 +196,6 @@ func TestBundleSplitsWhenTheWorkerFails(t *testing.T) {
 	wantSingles(t, r)
 }
 
-// An outage is nobody's failure: the issues are freed and may share a PR
-// again on the next try.
 func TestBundleSurvivesAnOutage(t *testing.T) {
 	r := bundleRig(t, "WORKER_FAIL=usage limit reached")
 	r.tick(t)
@@ -232,15 +221,13 @@ func TestBundleSurvivesAnOutage(t *testing.T) {
 	}
 }
 
-// After a restart a companion is not free (a contributor could take it)
-// until the governor has seen whether the lead got its PR out.
 func TestBundleAcrossARestart(t *testing.T) {
 	for _, pushed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pr=%v", pushed), func(t *testing.T) {
 			r := bundleRig(t)
 			if pushed {
 				bundledPR(t, r)
-				b := r.bead(t, 7) // the daemon died before it saved the PR
+				b := r.bead(t, 7)
 				b.PR, b.Stage = 0, StClaimed
 				_ = r.a.store.Save(b)
 			} else if err := r.a.store.OpenBundle("o/r#7", []string{"o/r#8", "o/r#9"}); err != nil {
@@ -252,7 +239,7 @@ func TestBundleAcrossARestart(t *testing.T) {
 			if b := r.bead(t, 8); b.Stage != StClaimed {
 				t.Fatalf("the companion is free before the first tick: %+v", b)
 			}
-			r.a.cfg.Governor.MaxParallel = 0 // look at the reconcile alone
+			r.a.cfg.Governor.MaxParallel = 0
 			r.fk.syncHeads(t, r.remote, "pending")
 			r.tick(t)
 			b := r.bead(t, 8)
@@ -263,7 +250,6 @@ func TestBundleAcrossARestart(t *testing.T) {
 	}
 }
 
-// not_done leaves an issue out of the PR, and frees it at once.
 func TestBundleWorkerLeavesOneOut(t *testing.T) {
 	r := bundleRig(t)
 	agent := filepath.Join(t.TempDir(), "agent.sh")
@@ -290,9 +276,9 @@ func TestLeftOpen(t *testing.T) {
 	}{
 		{nil, workerAnswer{Summary: "done"}, "[]"},
 		{nil, workerAnswer{Summary: "done", Partial: true}, "[7]"},
-		{nil, workerAnswer{Summary: "done", NotDone: []int{7}}, "[]"}, // not a bundle: only partial counts
+		{nil, workerAnswer{Summary: "done", NotDone: []int{7}}, "[]"},
 		{two, workerAnswer{Summary: "done"}, "[]"},
-		{two, workerAnswer{Summary: "done", Partial: true}, "[7 8 9]"}, // it does not say which
+		{two, workerAnswer{Summary: "done", Partial: true}, "[7 8 9]"},
 		{two, workerAnswer{Summary: "#8 stays open", Partial: true, NotDone: []int{8}}, "[8]"},
 		{two, workerAnswer{Summary: "Refs #9"}, "[9]"},
 	} {
@@ -302,8 +288,6 @@ func TestLeftOpen(t *testing.T) {
 	}
 }
 
-// A person's hold, or closing one of the issues, takes the bundle apart
-// instead of merging what they stopped.
 func TestBundleSplitsWhenAPersonStopsAnIssue(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -336,8 +320,6 @@ func TestBundleSplitsWhenAPersonStopsAnIssue(t *testing.T) {
 	}
 }
 
-// The merge queue merges on GitHub's side and closes the issues before
-// hive-lite hears of it: that is a merge, not a person closing them.
 func TestBundleMergedByTheQueue(t *testing.T) {
 	r := bundleRig(t)
 	pr := bundledPR(t, r)
@@ -359,7 +341,6 @@ func TestBundleMergedByTheQueue(t *testing.T) {
 	}
 }
 
-// A person closes the shared PR: every issue starts over, alone.
 func TestBundlePRClosedByAPerson(t *testing.T) {
 	r := bundleRig(t)
 	pr := bundledPR(t, r)
@@ -374,10 +355,9 @@ func TestBundlePRClosedByAPerson(t *testing.T) {
 	wantSingles(t, r)
 }
 
-// A bundle that turns out to change a guarded path never gets to a review.
 func TestBundleTouchingAGuardedPathSplits(t *testing.T) {
 	r := bundleRig(t)
-	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"} // what the fake worker changes
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
 	pr := bundledPR(t, r)
 	r.fk.syncHeads(t, r.remote, "success")
 	r.tick(t)
@@ -387,8 +367,6 @@ func TestBundleTouchingAGuardedPathSplits(t *testing.T) {
 	wantSingles(t, r)
 }
 
-// GitHub refuses to close the PR: nothing is parked and nothing is half
-// split; a later tick finishes it.
 func TestBundleSplitWaitsForGitHub(t *testing.T) {
 	r := bundleRig(t)
 	r.a.cfg.Roles.Decider = []string{"fake"}
@@ -447,8 +425,6 @@ func TestPickBundle(t *testing.T) {
 	}
 	cfg.Governor.BundleMaxRepo = map[string]int{"O/R": 3}
 
-	// the most related first (a shared directory and the scope), then the
-	// lowest number, at most two companions
 	if got := pick(lead, mk(5, "fix(kde): clock", ""), mk(3, "fix(kde): tray", ""), mk(4, "fix(kde): dock", "See src/kde/dock.rs."), mk(2, "Unrelated work elsewhere", "")); got != "[4 3]" {
 		t.Errorf("picked %s, want [4 3]", got)
 	}
@@ -537,7 +513,6 @@ func TestBundleMaxRepoValidated(t *testing.T) {
 	}
 }
 
-// A person who names an issue in an open PR has it in hand.
 func TestNamedByPRs(t *testing.T) {
 	got := namedByPRs(map[int]*PRState{1: {PR: PR{Title: "x", Body: "Closes #4\nRefs #5, see #6"}}})
 	if !got[4] || !got[5] || got[6] {
@@ -545,54 +520,33 @@ func TestNamedByPRs(t *testing.T) {
 	}
 }
 
-// A fix round that rewrites a bundle's PR body keeps the PR's link to every
-// issue it works, and closes none the worker left out.
-func TestBundleFixRoundTextKeepsEveryLink(t *testing.T) {
-	for _, tc := range []struct {
-		name, change, answer string
-		open                 int
-	}{
-		{"text only", "", `{"summary":"Rewrote the description."}`, 0},
-		{"with code", "echo y >> README.md", `{"summary":"Fixed it and rewrote the description."}`, 0},
-		{"one left out", "", `{"summary":"Rewrote the description.","not_done":[9]}`, 9},
+func TestBundleEditLeavesOneOut(t *testing.T) {
+	for name, tc := range map[string]struct{ verdict, change, flag string }{
+		"metadata":            {metadataVerdict, "", ""},
+		"review, clean tree":  {`{"verdict":"REQUEST_CHANGES","summary":"#9 is not done"}`, "", `,"edit_pr":true`},
+		"review, with a push": {`{"verdict":"REQUEST_CHANGES","summary":"#9 is not done"}`, "echo more >> README.md", `,"edit_pr":true`},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := bundleRig(t, "RC_FIRST=1", "RC_COUNT="+filepath.Join(t.TempDir(), "n"))
+		t.Run(name, func(t *testing.T) {
+			r := bundleRig(t, "VERDICT_JSON="+tc.verdict)
 			pr := bundledPR(t, r)
-			r.fk.syncHeads(t, r.remote, "success")
-			r.tick(t) // reviewer requests changes
-			agent := filepath.Join(t.TempDir(), "agent.sh")
-			os.WriteFile(agent, []byte("#!/bin/sh\ncat >/dev/null\nmkdir -p .hive\n"+tc.change+
-				"\necho 'New text. Closes #8. Fixes #300.' > "+prBodyPath+"\necho '"+tc.answer+"'\n"), 0o755)
-			r.a.cfg.Agents["fake"].Cmd = []string{agent}
-			r.tick(t) // the fix round
-			if !strings.Contains(pr.Body, "New text.") || closingRE(300).MatchString(pr.Body) {
-				t.Fatalf("the body was not rewritten:\n%s", pr.Body)
+			if !closingRE(9).MatchString(pr.Body) {
+				t.Fatalf("#9 is not in the PR to begin with:\n%s", pr.Body)
 			}
-			for _, n := range []int{7, 8, 9} {
-				if got, want := closingRE(n).MatchString(pr.Body), n != tc.open; got != want {
-					t.Errorf("closes #%d: %v, want %v:\n%s", n, got, want, pr.Body)
-				}
+			pr.Body = strings.Replace(pr.Body, "Closes #8", "Refs #8", 1)
+			r.fk.syncHeads(t, r.remote, "success")
+			r.tick(t)
+			answerWith(r, filepath.Join(t.TempDir(), "prompts"), tc.change,
+				`{"summary":"The panel and the clock.","title":"fix(kde): two","not_done":[9]`+tc.flag+`}`)
+			r.tick(t)
+			if !strings.HasPrefix(pr.Body, "Closes #7\nRefs #8 (part of it: the issue stays open for the rest)\n\nThe panel and the clock.") || strings.Contains(pr.Body, "#9") {
+				t.Fatalf("want #7 closed, #8 referred to and #9 left out:\n%s", pr.Body)
+			}
+			if b := r.bead(t, 9); b.Stage != StActionable || b.PR != 0 || r.a.store.bundleState("o/r#9") != "split" {
+				t.Fatalf("#9 is not free: %+v", b)
+			}
+			if b := r.bead(t, 8); b.PR != pr.Number || r.a.store.bundleState("o/r#8") != "open" {
+				t.Fatalf("#8 left the bundle: %+v", b)
 			}
 		})
-	}
-}
-
-// A no-change round that writes a new title and says the work is partial
-// does both: the title changes and the PR stops closing the issue.
-func TestFixRoundTitleAndPartialBothApply(t *testing.T) {
-	r := newRig(t, "auto-merge", "RC_FIRST=1", "RC_COUNT="+filepath.Join(t.TempDir(), "n"))
-	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t)
-	pr := r.fk.onlyPR()
-	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // reviewer requests changes
-	agent := filepath.Join(t.TempDir(), "agent.sh")
-	os.WriteFile(agent, []byte("#!/bin/sh\ncat >/dev/null\nmkdir -p .hive\necho 'docs: first part' > "+prTitlePath+
-		"\necho '{\"summary\":\"Only the first part.\",\"partial\":true}'\n"), 0o755)
-	r.a.cfg.Agents["fake"].Cmd = []string{agent}
-	r.tick(t) // the fix round
-	if pr.Title != "docs: first part" || closingRE(7).MatchString(pr.Body) || !strings.Contains(pr.Body, "Refs #7") {
-		t.Fatalf("title %q, body:\n%s", pr.Title, pr.Body)
 	}
 }

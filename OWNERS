@@ -1,5 +1,3 @@
-# Pipelines-as-Code runs PR checks only for trusted senders. hive-lite pushes
-# as these GitHub Apps, which are not org members, so they are listed here.
 approvers:
   - hanthor
   - hanthor-hive-agent[bot]

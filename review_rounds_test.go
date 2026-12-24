@@ -10,23 +10,18 @@ import (
 	"time"
 )
 
-// Reviews that name one defect at a time cost a push and a full CI run each:
-// 181 of 247 change requests on 2026-12-21 named exactly one, and most of
-// what later reviews found was already there. The reviewer is told to report
-// everything at once and sees what the last review asked for; the worker is
-// told to fix the whole class.
 func TestReviewRoundsCarryTheLastReview(t *testing.T) {
 	dir := t.TempDir()
 	plog := filepath.Join(dir, "prompts")
 	r := newRig(t, "auto-merge", "PROMPT_LOG="+plog, "RC_FIRST=1", "RC_COUNT="+filepath.Join(dir, "n"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker opens the PR
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // review: changes requested ("again")
+	r.tick(t)
 	first := short(r.fk.onlyPR().Head.SHA)
-	r.tick(t) // fix round
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t) // second review
+	r.tick(t)
 	data, err := os.ReadFile(plog)
 	if err != nil {
 		t.Fatal(err)
@@ -56,12 +51,11 @@ func TestReviewRoundsCarryTheLastReview(t *testing.T) {
 	}
 }
 
-// Only a change request on an earlier head is shown.
 func TestEarlierReview(t *testing.T) {
 	for _, b := range []*Bead{
 		{},
 		{Verdict: "APPROVE", VerdictBody: "ok", ReviewSHA: "aaaaaaa"},
-		{Verdict: "REQUEST_CHANGES", VerdictBody: "x", ReviewSHA: "bbbbbbb"}, // this head
+		{Verdict: "REQUEST_CHANGES", VerdictBody: "x", ReviewSHA: "bbbbbbb"},
 		{Verdict: "REQUEST_CHANGES", ReviewSHA: "aaaaaaa"},
 	} {
 		if got := earlierReview(b, "bbbbbbb"); got != "" {
@@ -70,7 +64,6 @@ func TestEarlierReview(t *testing.T) {
 	}
 }
 
-// A quorum's reviews are independent: none is shown an earlier review.
 func TestQuorumReviewersDoNotSeeEarlierReviews(t *testing.T) {
 	r, plog := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
 	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
@@ -89,12 +82,10 @@ func TestQuorumReviewersDoNotSeeEarlierReviews(t *testing.T) {
 }
 
 const (
-	redJob = "Build OCI (KDE, x86_64)" // not required: the merge gate is green without it
+	redJob = "Build OCI (KDE, x86_64)"
 	redPaC = "Pipelines as Code CI / bst-validate"
 )
 
-// blockedRig has a PR for issue 7 whose reviewer answers verdict, with a green
-// required check and the given optional check failed on the head.
 func blockedRig(t *testing.T, verdict, check, plog string) (*rig, string) {
 	t.Helper()
 	r := withDecider(newRig(t, "auto-merge", "VERDICT_JSON="+verdict, "PROMPT_LOG="+plog))
@@ -102,20 +93,17 @@ func blockedRig(t *testing.T, verdict, check, plog string) (*rig, string) {
 		"DECISION_JSON": `{"decision":"ESCALATE","who":"operator","rationale":"a person must do it"}`}
 	r.fk.required = []string{"test"}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker opens the PR
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
 	sha := r.fk.onlyPR().Head.SHA
 	setCheck(r, sha, CheckRun{ID: 2, Name: check, Status: "completed", Conclusion: "failure"})
-	r.tick(t) // review
+	r.tick(t)
 	if b := r.bead(t, 7); b.Verdict != "REQUEST_CHANGES" || b.ReviewSHA != sha {
 		t.Fatalf("no blocking review: %+v", b)
 	}
 	return r, sha
 }
 
-// setCheck puts cs next to the green required check on sha. Those that are not
-// Pipelines-as-Code checks are jobs of Actions run 42, which has completed when
-// they all have.
 func setCheck(r *rig, sha string, cs ...CheckRun) {
 	r.fk.mu.Lock()
 	defer r.fk.mu.Unlock()
@@ -134,7 +122,6 @@ func setCheck(r *rig, sha string, cs ...CheckRun) {
 	r.fk.checkRuns = map[string][]CheckRun{sha: all}
 }
 
-// reruns counts the re-runs hive-lite asked for, of either kind.
 func reruns(r *rig) int {
 	n := strings.Count(comments(r, r.fk.onlyPR().Number), "/retest bst-validate")
 	r.fk.mu.Lock()
@@ -163,28 +150,25 @@ func rerunVerdict(check string) string {
 	return `{"verdict":"REQUEST_CHANGES","summary":"The code is fine; ` + check + ` died on a network error.","needs":"rerun","checks":["` + check + `"]}`
 }
 
-// hive-lite#283: a review that only asks for a re-run gets the re-run, once
-// per head, and never a worker. A green re-run is reviewed again: the re-run
-// itself approves nothing.
 func TestReviewThatNeedsARerunGetsOneAndNoWorker(t *testing.T) {
 	for _, check := range []string{redJob, redPaC} {
 		t.Run(check, func(t *testing.T) {
 			plog := filepath.Join(t.TempDir(), "prompts")
 			r, sha := blockedRig(t, rerunVerdict(check), check, plog)
-			r.tick(t) // the re-run
+			r.tick(t)
 			if n := reruns(r); n != 1 {
 				t.Fatalf("%d re-runs, want 1: %v", n, r.fk.writes)
 			}
 			noFixRound(t, r, plog)
 			setCheck(r, sha, CheckRun{ID: 3, Name: check, Status: "in_progress"})
 			r.clearBackoff(t)
-			r.tick(t) // still running: wait
+			r.tick(t)
 			if b := r.bead(t, 7); b.Decisions != 0 || b.Verdict != "REQUEST_CHANGES" {
 				t.Fatalf("did not wait for the re-run: %+v", b)
 			}
 			setCheck(r, sha, CheckRun{ID: 3, Name: check, Status: "completed", Conclusion: "success"})
 			r.a.cfg.Agents["fake"].Env["VERDICT_JSON"] = `{"verdict":"APPROVE","summary":"ok"}`
-			r.tick(t) // green: a fresh review
+			r.tick(t)
 			noFixRound(t, r, plog)
 			if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewNeeds != "" || b.Decisions != 0 {
 				t.Fatalf("no fresh review after the re-run: %+v", b)
@@ -198,8 +182,6 @@ func TestReviewThatNeedsARerunGetsOneAndNoWorker(t *testing.T) {
 	}
 }
 
-// One re-run per head: a check that fails again, or a second review that asks
-// again although the check is green now, goes to the decider.
 func TestReviewRerunIsBoundedPerHead(t *testing.T) {
 	for _, second := range []string{"failure", "success"} {
 		t.Run(second, func(t *testing.T) {
@@ -222,8 +204,6 @@ func TestReviewRerunIsBoundedPerHead(t *testing.T) {
 	}
 }
 
-// GitHub refuses to re-run a run that is still going: the head's one re-run
-// waits, unspent, for the run's other jobs, whether the review named them or not.
 func TestReviewRerunWaitsForTheRunToComplete(t *testing.T) {
 	const other = "Build OCI (GNOME, x86_64)"
 	for name, v := range map[string]string{
@@ -257,8 +237,6 @@ func TestReviewRerunWaitsForTheRunToComplete(t *testing.T) {
 	}
 }
 
-// A check that turns green without hive-lite's re-run gets a fresh review,
-// and a review that still asks for the re-run then goes to the decider.
 func TestReviewRerunNoLongerNeeded(t *testing.T) {
 	for _, conclusion := range []string{"success", "skipped", "neutral"} {
 		t.Run(conclusion, func(t *testing.T) {
@@ -276,8 +254,6 @@ func TestReviewRerunNoLongerNeeded(t *testing.T) {
 	}
 }
 
-// Until the re-run reports, the newest result is still the old failure. It is
-// no second failure: hive-lite waits, and says so when nothing ever comes.
 func TestReviewRerunIgnoresTheOldFailure(t *testing.T) {
 	for _, check := range []string{redJob, redPaC} {
 		for _, then := range []string{"new check", "same check", "nothing"} {
@@ -286,7 +262,7 @@ func TestReviewRerunIgnoresTheOldFailure(t *testing.T) {
 				r, sha := blockedRig(t, rerunVerdict(check), check, plog)
 				old := CheckRun{ID: 2, Name: check, Status: "completed", Conclusion: "failure", CompletedAt: "2026-12-22T10:00:00Z"}
 				setCheck(r, sha, old)
-				r.tick(t) // the re-run
+				r.tick(t)
 				for range 2 {
 					r.clearBackoff(t)
 					r.tick(t)
@@ -299,7 +275,7 @@ func TestReviewRerunIgnoresTheOldFailure(t *testing.T) {
 				switch then {
 				case "new check":
 					setCheck(r, sha, old, CheckRun{ID: 3, Name: check, Status: "completed", Conclusion: "failure"})
-				case "same check": // updated in place
+				case "same check":
 					old.CompletedAt = "2026-12-22T10:20:00Z"
 					setCheck(r, sha, old)
 				case "nothing":
@@ -313,7 +289,7 @@ func TestReviewRerunIgnoresTheOldFailure(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					if check == redJob { // its run is still going: however long that takes, wait
+					if check == redJob {
 						past()
 						r.tick(t)
 						if b := r.bead(t, 7); b.Escalated || time.Since(time.Unix(neededAt(b, sha).Since, 0)) > plumbStart {
@@ -338,14 +314,12 @@ func TestReviewRerunIgnoresTheOldFailure(t *testing.T) {
 	}
 }
 
-// A person who supplies what the review asked for does not change the head.
-// Taking the park label off gets the head a fresh review, not the old one.
 func TestSuppliedBlockerIsReviewedAgain(t *testing.T) {
 	for name, v := range map[string]string{
 		"proof": `{"verdict":"REQUEST_CHANGES","summary":"No boot proof.","needs":"proof"}`,
 		"rerun": `{"verdict":"REQUEST_CHANGES","summary":"Re-run it.","needs":"rerun","checks":["nope"]}`,
 	} {
-		for _, rulingsLeft := range []bool{false, true} { // an escalation may leave some
+		for _, rulingsLeft := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/%v", name, rulingsLeft), func(t *testing.T) {
 				plog := filepath.Join(t.TempDir(), "prompts")
 				r, sha := blockedRig(t, v, redJob, plog)
@@ -374,7 +348,6 @@ func TestSuppliedBlockerIsReviewedAgain(t *testing.T) {
 	}
 }
 
-// Taking the label off keeps what is no outdated blocker: a ruling's approval.
 func TestLabelRemovalKeepsAnApproval(t *testing.T) {
 	r, sha := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"title","needs":"proof"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
 	r.tick(t)
@@ -392,8 +365,6 @@ func TestLabelRemovalKeepsAnApproval(t *testing.T) {
 	}
 }
 
-// A PR parked on a red merge gate goes back "into the pipeline (review, then
-// the merge gate)" once CI is green: also when its last review was a blocker.
 func TestGateRecheckReviewsABlockerAgain(t *testing.T) {
 	r, _ := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"title","needs":"proof"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
 	r.tick(t)
@@ -409,8 +380,6 @@ func TestGateRecheckReviewsABlockerAgain(t *testing.T) {
 	}
 }
 
-// An edited title or description is reviewed before anyone rules on the old
-// one. An item parked for a person stays parked: the PR's author can edit too.
 func TestEditedPRIsReviewedBeforeARuling(t *testing.T) {
 	edit := func(r *rig) {
 		r.fk.mu.Lock()
@@ -422,12 +391,12 @@ func TestEditedPRIsReviewedBeforeARuling(t *testing.T) {
 	for _, state := range []string{"reviewed", "proof added", "ruling due", "parked"} {
 		t.Run(state, func(t *testing.T) {
 			needs := "metadata"
-			if state == "proof added" || state == "parked" { // the proof goes in the description
+			if state == "proof added" || state == "parked" {
 				needs = "proof"
 			}
 			r, sha := blockedRig(t, `{"verdict":"REQUEST_CHANGES","summary":"The title names the wrong unit.","needs":"`+needs+`"}`, redJob, filepath.Join(t.TempDir(), "prompts"))
 			switch state {
-			case "ruling due": // the decider's agents were resting
+			case "ruling due":
 				b := r.bead(t, 7)
 				b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, noPushHelps+": x", errLimit.Error()
 				if err := r.a.store.Save(b); err != nil {
@@ -454,17 +423,12 @@ func TestEditedPRIsReviewedBeforeARuling(t *testing.T) {
 	}
 }
 
-// What neither hive-lite nor a worker can supply goes straight to the decider,
-// with the review quoted: a proof, or a re-run of a check that is not on the
-// head or that GitHub refuses to re-run. The PR's title or description goes to
-// a worker first on hive-lite's own PR (TestMetadataReviewGetsATextRound), and
-// to its author on a contributor's (TestContributorIsAskedToEditTheirPR).
 func TestReviewWithNonCodeBlockerGoesToTheDecider(t *testing.T) {
 	for name, v := range map[string]string{
 		"proof":         `{"verdict":"REQUEST_CHANGES","summary":"The title names no boot proof.","needs":"proof","comments":[]}`,
 		"unknown check": `{"verdict":"REQUEST_CHANGES","summary":"The title check needs a re-run.","needs":"rerun","checks":["nope"]}`,
 		"no check":      `{"verdict":"REQUEST_CHANGES","summary":"The title check needs a re-run.","needs":"rerun"}`,
-		"approve":       `{"verdict":"APPROVE","summary":"The title is wrong, else fine.","needs":"proof"}`,
+		"approve":       `{"verdict":"APPROVE","summary":"The title names no boot proof, else fine.","needs":"proof"}`,
 		"refused":       strings.Replace(rerunVerdict(redJob), "The code", "The title and code", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -485,7 +449,6 @@ func TestReviewWithNonCodeBlockerGoesToTheDecider(t *testing.T) {
 	}
 }
 
-// A review with a defect is a fix round, whatever else it asks for.
 func TestReviewWithDefectsStillGetsAFixRound(t *testing.T) {
 	for name, v := range map[string]string{
 		"plain": `{"verdict":"REQUEST_CHANGES","summary":"off by one"}`,
@@ -501,8 +464,6 @@ func TestReviewWithDefectsStillGetsAFixRound(t *testing.T) {
 	}
 }
 
-// A run that someone dispatched by hand may publish, and never gates a PR:
-// no review re-runs one, so that ask goes to the decider.
 func TestReviewNeverRerunsADispatchedRun(t *testing.T) {
 	plog := filepath.Join(t.TempDir(), "prompts")
 	r, sha := blockedRig(t, rerunVerdict(redJob), redJob, plog)
@@ -519,8 +480,6 @@ func TestReviewNeverRerunsADispatchedRun(t *testing.T) {
 	noFixRound(t, r, plog)
 }
 
-// settle never leaves an approval that names a blocker, and records only the
-// blockers hive-lite knows how to route, when there is no defect beside them.
 func TestSettle(t *testing.T) {
 	for _, c := range []struct{ answer, verdict, kind string }{
 		{`{"verdict":"APPROVE"}`, "APPROVE", ""},
@@ -547,7 +506,6 @@ func TestSettle(t *testing.T) {
 	}
 }
 
-// A head whose CI was already ruled on gets no re-run through a review.
 func TestReviewRerunAfterACIRuling(t *testing.T) {
 	r, sha := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
 	b := r.bead(t, 7)
@@ -561,8 +519,6 @@ func TestReviewRerunAfterACIRuling(t *testing.T) {
 	}
 }
 
-// When GitHub does not say what the run is, nothing is re-run: it may be
-// going still, or be a dispatched one.
 func TestReviewRerunWaitsWhenTheRunCannotBeRead(t *testing.T) {
 	r, sha := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
 	r.fk.runErr = true
@@ -578,7 +534,6 @@ func TestReviewRerunWaitsWhenTheRunCannotBeRead(t *testing.T) {
 	}
 }
 
-// A blocker holds for the head it was found on, and only while it blocks.
 func TestNeededAt(t *testing.T) {
 	b := &Bead{Verdict: "REQUEST_CHANGES", ReviewSHA: "a", ReviewNeeds: reviewNeeds{Kind: "proof"}.String()}
 	if n := neededAt(b, "a"); n == nil || n.Kind != "proof" {
@@ -593,8 +548,6 @@ func TestNeededAt(t *testing.T) {
 	}
 }
 
-// A run that is gone cannot be waited for: GitHub refuses its re-run, and the
-// decider hears of it.
 func TestReviewRerunOfARunThatIsGone(t *testing.T) {
 	r, _ := blockedRig(t, rerunVerdict(redJob), redJob, filepath.Join(t.TempDir(), "prompts"))
 	r.fk.runs, r.fk.rerun403 = nil, true
@@ -604,8 +557,6 @@ func TestReviewRerunOfARunThatIsGone(t *testing.T) {
 	}
 }
 
-// Two failed jobs of one run are one re-run, and a named check that has not
-// come back is waited for: it is not green.
 func TestReviewRerunOfTwoJobsOfOneRun(t *testing.T) {
 	const other = "Build OCI (GNOME, x86_64)"
 	v := strings.Replace(rerunVerdict(redJob), `"checks":[`, `"checks":["`+other+`",`, 1)

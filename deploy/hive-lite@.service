@@ -1,9 +1,3 @@
-# systemd --user template: one hive-lite per hive identity (hive-lite@school,
-# hive-lite@reef). Rootless: the daemon drives rootless podman sandboxes.
-#   install -Dm755 hive-lite ~/.local/bin/hive-lite
-#   ~/.config/hive-lite/<instance>/{hive.toml,env,gh-app-key.pem}  (0600)
-#   install -Dm644 hive-lite@.service ~/.config/systemd/user/
-#   systemctl --user enable --now hive-lite@<instance>
 [Unit]
 Description=hive-lite (%i)
 After=network-online.target
@@ -12,17 +6,13 @@ Wants=network-online.target
 [Service]
 EnvironmentFile=%h/.config/hive-lite/%i/env
 Environment=HIVE_LITE_CONFIG=%h/.config/hive-lite/%i/hive.toml
-# go (linuxbrew) for the plumber's gate; podman and git from /usr/bin
 Environment=PATH=/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
 ExecStartPre=/usr/bin/mkdir -p %h/.local/state/hive-lite
 ExecStart=%h/.local/bin/hive-lite run
-# hosts without a persistent user journal (karnataka) would drop the logs
 StandardOutput=append:%h/.local/state/hive-lite/%i.log
 StandardError=append:%h/.local/state/hive-lite/%i.log
 Restart=on-failure
 RestartSec=10
-# the daemon is ~50 MB; git clones and fetches of large repos (page cache,
-# index-pack) are what need headroom. MemoryHigh reclaims cache first.
 MemoryHigh=1G
 MemoryMax=4G
 

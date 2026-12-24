@@ -13,9 +13,6 @@ import (
 	"testing"
 )
 
-// what Pipelines-as-Code wrote into tuna-check on tuna-desktop#2127: the
-// failing step's last lines are sccache's statistics, printed after the
-// error (tuna-desktop#2141)
 const pacSccacheText = `<ul>
 <li><b>Namespace</b>: <a href="https://dashboard.is.not.configured">pac-tuna-os</a></li>
 <li><b>PipelineRun:</b> <a href="https://dashboard.is.not.configured">tuna-check-k8q7f</a></li>
@@ -30,8 +27,6 @@ Compile errors                       1
 Non-cacheable calls                  0
 </pre>`
 
-// fakeKubectl puts a kubectl on PATH that lists one failed pod of
-// tuna-check-k8q7f in pac-tuna-os and prints its log; every call is logged.
 func fakeKubectl(t *testing.T, podLog string) (calls string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -48,7 +43,7 @@ esac
 `
 	os.WriteFile(filepath.Join(dir, "kubectl"), []byte(script), 0o755)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	setPacKube(t, kubeAPI{tokenPath: filepath.Join(dir, "no-token")}) // not in a cluster
+	setPacKube(t, kubeAPI{tokenPath: filepath.Join(dir, "no-token")})
 	return calls
 }
 
@@ -59,9 +54,6 @@ func setPacKube(t *testing.T, k kubeAPI) {
 	t.Cleanup(func() { pacKube = old })
 }
 
-// fakeKubeAPI serves h over TLS as the in-cluster API server and takes every
-// kubectl off PATH, as in the daemon image. Every request must be a GET with
-// the service account's token.
 func fakeKubeAPI(t *testing.T, h http.HandlerFunc) {
 	t.Helper()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -93,8 +85,6 @@ const pacPods = `{"items":[
 {"metadata":{"name":"lint-pod"},"spec":{"containers":[{"name":"step-lint"}]},"status":{"phase":"Succeeded"}},
 {"metadata":{"name":"check-pod"},"spec":{"initContainers":[{"name":"prepare"}],"containers":[{"name":"step-check"},{"name":"step-late"}]},"status":{"phase":"Failed"}}]}`
 
-// The daemon image ships no kubectl: in a cluster the failed pod's log comes
-// from the Kubernetes API, with the daemon's service account (#242).
 func TestPaCCheckLogReadsTheKubernetesAPIWithoutKubectl(t *testing.T) {
 	fakeKubeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		switch q := r.URL.Query(); {
@@ -104,7 +94,7 @@ func TestPaCCheckLogReadsTheKubernetesAPIWithoutKubectl(t *testing.T) {
 			fmt.Fprint(w, "+ cargo test\n"+strings.Repeat("   Compiling filler v0.1.0\n", 1000)+
 				"error: test foo failed\n"+strings.Repeat("Cache hits 790\n", 1000))
 		case r.URL.Path == pacPodsPath+"/check-pod/log" && q.Get("container") == "step-late":
-			w.WriteHeader(http.StatusBadRequest) // never started: the other steps still count
+			w.WriteHeader(http.StatusBadRequest)
 		case r.URL.Path == pacPodsPath+"/check-pod/log" && q.Get("container") == "prepare":
 		default:
 			t.Errorf("unexpected read of %s", r.URL)
@@ -121,15 +111,13 @@ func TestPaCCheckLogReadsTheKubernetesAPIWithoutKubectl(t *testing.T) {
 	}
 }
 
-// A cluster log that cannot be read leaves the check's text, and the daemon
-// says why, once per check.
 func TestPaCCheckLogSaysWhyTheClusterLogIsMissing(t *testing.T) {
 	forbidden := func(w http.ResponseWriter, msg string) {
 		w.WriteHeader(http.StatusForbidden)
 		fmt.Fprintf(w, `{"kind":"Status","message":%q}`, msg)
 	}
 	for name, tc := range map[string]struct {
-		api  http.HandlerFunc // nil: not in a cluster, no kubectl
+		api  http.HandlerFunc
 		want string
 	}{
 		"no kubectl": {nil, "executable file not found"},
@@ -164,7 +152,6 @@ func TestPaCCheckLogSaysWhyTheClusterLogIsMissing(t *testing.T) {
 			if s := logged.String(); strings.Count(s, "\n") != 1 || !strings.Contains(s, tc.want) || !strings.Contains(s, "tuna-check-k8q7f") {
 				t.Fatalf("want one line with %q, logged:\n%s", tc.want, s)
 			}
-			// another check gets its own line
 			c.ID++
 			f.CheckLogTail(context.Background(), "o/r", c, 4000)
 			if s := logged.String(); strings.Count(s, "\n") != 2 {
@@ -187,9 +174,6 @@ func TestPaCRunFromCheckText(t *testing.T) {
 	}
 }
 
-// A PaC check whose text holds no error line gets the failed pod's log from
-// the cluster, so the worker and the decider see the error; a check whose
-// text already shows the error, or a cluster with no kubectl, keeps the text.
 func TestPaCCheckLogReadsTheClusterWhenTheSnippetHasNoError(t *testing.T) {
 	var noise strings.Builder
 	for i := 0; i < 400; i++ {
@@ -208,7 +192,6 @@ func TestPaCCheckLogReadsTheClusterWhenTheSnippetHasNoError(t *testing.T) {
 	if !strings.Contains(got, "could not compile `tuna-shell`") {
 		t.Fatalf("the cluster log's error is missing:\n%s", got)
 	}
-	// the snippet already has the error: no cluster read
 	os.Remove(calls)
 	c.Output.Text = pacSccacheText + "\nerror: linking failed"
 	if got := f.CheckLog(context.Background(), "tuna-os/tuna-desktop", c); !strings.Contains(got, "linking failed") {
@@ -217,7 +200,6 @@ func TestPaCCheckLogReadsTheClusterWhenTheSnippetHasNoError(t *testing.T) {
 	if _, err := os.Stat(calls); err == nil {
 		t.Fatal("read the cluster for a snippet that already shows the error")
 	}
-	// no kubectl: the text, as before
 	t.Setenv("PATH", t.TempDir())
 	c.Output.Text = pacSccacheText
 	if got := f.CheckLog(context.Background(), "tuna-os/tuna-desktop", c); !strings.Contains(got, "Compile errors") {
@@ -240,7 +222,6 @@ func TestPaCCheckLogTailKeepsEarlierFailureMarkerFromTriggeringClusterRead(t *te
 	}
 }
 
-// The decider sees the failed checks' error lines, not only their names.
 func TestDeciderPromptCarriesFailLogs(t *testing.T) {
 	cfg := &Config{}
 	cfg.defaults()
@@ -266,9 +247,6 @@ func TestTailBufKeepsTheEnd(t *testing.T) {
 	}
 }
 
-// mesonPodLog is the log of a gtk-office-suite-test pod: the test failures,
-// then more than 12 KB of skipped tests, the summary and sccache's statistics
-// (#254).
 func mesonPodLog() string {
 	var b strings.Builder
 	for i := range 300 {
@@ -290,10 +268,6 @@ Bail out! ERROR:../tests/ruler.c:212:test_ruler_drag: assertion failed (width ==
 
 const sccacheStats = "Compile requests                   812\nCache hits                         790\nCompile errors                       0\n"
 
-// A test runner's failure far before the end of the pod's log reaches the
-// worker (CheckLog) and the decider (failLogs), read either way (#254). The
-// check's own text holds only the runner's summary, which names no test: it
-// must not stop the cluster read.
 func TestPaCCheckLogShowsTestRunnerFailureBeforeLongSummary(t *testing.T) {
 	c := sccacheCheck()
 	c.Output.Text += "\n<pre>Ok: 299\nExpected Fail: 0\nFail: 1\nSkipped: 300\ntest result: FAILED. 41 passed; 1 failed</pre>"
@@ -329,8 +303,6 @@ func TestPaCCheckLogShowsTestRunnerFailureBeforeLongSummary(t *testing.T) {
 	}
 }
 
-// skipReports are the forms a step's list of explained skips takes; the words
-// in the reasons ("exit code", "Error:") tell of no failure (#267).
 var skipReports = map[string]string{
 	"list under its count": "10 skipped test(s), all explained:\n  test-needs-display-1: needs a display (exit code 77)\n  test-needs-display-2: Error: no display",
 	"list above its count": "Skips:\n  test-needs-display-2: Error: no display\n10 skipped test(s), all explained",
@@ -342,8 +314,6 @@ var skipReports = map[string]string{
 	"colored":              "\x1b[33mSKIP\x1b[0m test-needs-display-2: Error: no display",
 }
 
-// A snippet that holds only a skip report and sccache's statistics shows no
-// failure: the worker and the decider get the failing test from the cluster.
 func TestPaCCheckLogReadsTheClusterWhenTheSnippetHasOnlyExplainedSkips(t *testing.T) {
 	for name, report := range skipReports {
 		t.Run(name, func(t *testing.T) {
@@ -366,7 +336,6 @@ func TestPaCCheckLogReadsTheClusterWhenTheSnippetHasOnlyExplainedSkips(t *testin
 					}
 				}
 			}
-			// an unreadable cluster leaves the check's text
 			captureLog(t)
 			t.Setenv("PATH", t.TempDir())
 			if got := f.CheckLog(context.Background(), "o/r", c); !strings.Contains(got, "Compile requests") {
@@ -376,7 +345,6 @@ func TestPaCCheckLogReadsTheClusterWhenTheSnippetHasOnlyExplainedSkips(t *testin
 	}
 }
 
-// A real error still stops the cluster read, also next to a skip report.
 func TestShowsFailure(t *testing.T) {
 	for _, l := range []string{
 		"error[E0425]: cannot find value `skip` in this scope",
@@ -401,7 +369,6 @@ func TestShowsFailure(t *testing.T) {
 			}
 		}
 	}
-	// that a test failed, without the reason, is not enough
 	for _, l := range []string{
 		"Fail:               1",
 		"test result: FAILED. 41 passed; 1 failed; 0 ignored",
@@ -443,8 +410,6 @@ func TestFailureExcerptKeepsTestRunnerFailures(t *testing.T) {
 	}
 }
 
-// Lines that report no failure are no markers: an excerpt of them would be
-// noise. With no marker at all, the tail gets the whole budget.
 func TestFailureExcerptWithoutMarkerIsATailOfTheWholeBudget(t *testing.T) {
 	for _, l := range []string{
 		"  2/300 suite / test-b   SKIP   0.01s",

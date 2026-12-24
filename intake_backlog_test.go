@@ -8,7 +8,6 @@ import (
 	"testing"
 )
 
-// backlogRig is a rig with triage on and the maintainer named.
 func backlogRig(t *testing.T, triageJSON string, env ...string) *rig {
 	t.Helper()
 	r := newRig(t, "auto-merge", append([]string{"TRIAGE_JSON=" + triageJSON}, env...)...)
@@ -23,9 +22,6 @@ func triageRuns(t *testing.T, log string) int {
 	return strings.Count(string(p), "You triage issue")
 }
 
-// An issue the older hive labelled actionable, which hive-lite never
-// judged, is triaged once: told its labels are no verdict, given a
-// done-when in the status comment, and not judged again.
 func TestBacklogTriagesLabelledUnjudgedIssue(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := backlogRig(t, `{"verdict":"ACTIONABLE","category":"done","done_when":"go test ./parser covers the empty file","rationale":"vague but good: sharpened"}`, "PROMPT_LOG="+log)
@@ -50,12 +46,11 @@ func TestBacklogTriagesLabelledUnjudgedIssue(t *testing.T) {
 	if n := strings.Count(labelNames(r.fk.issues[5].Labels), "stage/010-actionable"); n != 1 {
 		t.Fatalf("labels: %v", r.fk.issues[5].Labels)
 	}
-	r.fk.issues[5].UpdatedAt = "2026-02-01T00:00:00Z" // agents comment on it: no second judgement
+	r.fk.issues[5].UpdatedAt = "2026-02-01T00:00:00Z"
 	r.intake(t)
 	if n := triageRuns(t, log); n != 1 {
 		t.Fatalf("%d triage runs, want 1", n)
 	}
-	// the governor's status comment keeps triage's done-when in view
 	b, _ := r.a.store.Ensure("o/r", 5, "parser is flaky", beadID("o/r", 5))
 	r.a.gov.status(t.Context(), "", b, "working on it", "")
 	if c := r.fk.comments[5]; len(c) != 1 || !strings.Contains(c[0].Body, "**Done when** (triage): go test ./parser covers the empty file") {
@@ -63,8 +58,6 @@ func TestBacklogTriagesLabelledUnjudgedIssue(t *testing.T) {
 	}
 }
 
-// Escalated issues, ones hive-lite is working, and ones an open hive-lite PR
-// works are not judged; held and never-close labels keep it off too.
 func TestBacklogSkipsEscalatedAndInProgress(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	r := backlogRig(t, `{"verdict":"CLOSE","category":"done","close_reason":"completed","rationale":"done","evidence":[{"kind":"file","ref":"README.md","claim":"it is there"}]}`, "PROMPT_LOG="+log)
@@ -95,7 +88,6 @@ func TestBacklogSkipsEscalatedAndInProgress(t *testing.T) {
 	if n := triageRuns(t, log); n != 0 || len(r.fk.closed) != 0 {
 		t.Fatalf("%d triage runs, closed %v: want none", n, r.fk.closed)
 	}
-	// a free one is judged
 	r.fk.issues[9] = &Issue{Number: 9, Title: "free", Labels: st, UpdatedAt: "a"}
 	r.intake(t)
 	if r.fk.closed[9] != "completed" || len(r.fk.closed) != 1 {
@@ -103,8 +95,6 @@ func TestBacklogSkipsEscalatedAndInProgress(t *testing.T) {
 	}
 }
 
-// backlog_per_tick bounds the backlog judged a tick, oldest-updated first,
-// and focus repos come first.
 func TestBacklogRateLimit(t *testing.T) {
 	r := backlogRig(t, `{"verdict":"SKIP","rationale":"a discussion"}`)
 	r.a.cfg.Intake.Parallel = 10
@@ -129,7 +119,7 @@ func TestBacklogRateLimit(t *testing.T) {
 	if got := judged(); len(got) != 4 {
 		t.Fatalf("judged %v after two ticks, want 4", got)
 	}
-	r.a.cfg.Intake.BacklogPerTick = -1 // off
+	r.a.cfg.Intake.BacklogPerTick = -1
 	r.intake(t)
 	if got := judged(); len(got) != 4 {
 		t.Fatalf("judged %v with the backlog off", got)
@@ -142,8 +132,6 @@ func TestBacklogRateLimit(t *testing.T) {
 	}
 }
 
-// An outside contributor's issue is never closed for low value alone: it
-// goes to the maintainer. The maintainer's own can be.
 func TestBacklogNeverClosesContributorForLowValue(t *testing.T) {
 	low := `{"verdict":"CLOSE","category":"low_value","close_reason":"not_planned","rationale":"The README scopes this repo to the desktop image; a game launcher is out of it.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the scope"}]}`
 	r := backlogRig(t, low)
@@ -166,7 +154,6 @@ func TestBacklogNeverClosesContributorForLowValue(t *testing.T) {
 		t.Fatalf("counts %v", m)
 	}
 
-	// the maintainer's own, and a bot's, close as not planned
 	r2 := backlogRig(t, low)
 	r2.a.cfg.Intake.Parallel = 4
 	r2.fk.issues[5] = &Issue{Number: 5, Title: "x", User: User{"boss"}, Labels: []Label{{"stage/010-actionable"}}, UpdatedAt: "a"}
@@ -175,7 +162,6 @@ func TestBacklogNeverClosesContributorForLowValue(t *testing.T) {
 	if r2.fk.closed[5] != "not_planned" || r2.fk.closed[6] != "not_planned" {
 		t.Fatalf("closed %v", r2.fk.closed)
 	}
-	// a low-value close must cite a scope document
 	r3 := backlogRig(t, `{"verdict":"CLOSE","category":"low_value","rationale":"meh","evidence":[{"kind":"issue","ref":"#7","claim":"x"}]}`)
 	r3.fk.issues[5] = &Issue{Number: 5, Title: "x", User: User{"boss"}, Labels: []Label{{"stage/010-actionable"}}, UpdatedAt: "a"}
 	r3.fk.issues[7] = &Issue{Number: 7, Title: "y", Labels: []Label{{"epic"}}, UpdatedAt: "a"}
@@ -185,8 +171,6 @@ func TestBacklogNeverClosesContributorForLowValue(t *testing.T) {
 	}
 }
 
-// The category decides the close state: done is completed, the rest not
-// planned, whatever close_reason the model gave; each needs its evidence.
 func TestBacklogClosePaths(t *testing.T) {
 	for _, tc := range []struct {
 		name, json, want string
@@ -225,8 +209,6 @@ func TestBacklogClosePaths(t *testing.T) {
 	}
 }
 
-// A hold, pinned or epic label keeps triage from closing, even an issue
-// that reaches apply (the new-issue path with a label added meanwhile).
 func TestTriageNeverClosesGuardedLabels(t *testing.T) {
 	r := backlogRig(t, `{"verdict":"CLOSE","category":"done","rationale":"r","evidence":[{"kind":"file","ref":"README.md","claim":"x"}]}`)
 	is := &Issue{Number: 5, Title: "x", Labels: []Label{{"Pinned"}}, UpdatedAt: "a"}
@@ -237,5 +219,22 @@ func TestTriageNeverClosesGuardedLabels(t *testing.T) {
 	}
 	if _, gone := r.fk.closed[5]; gone || v.Verdict != "SKIP" {
 		t.Fatalf("closed a pinned issue (verdict %s)", v.Verdict)
+	}
+}
+
+// With closes paused, triage neither closes nor announces a close.
+func TestTriageSaysNothingWhenClosesArePaused(t *testing.T) {
+	r := backlogRig(t, `{"verdict":"SKIP"}`)
+	if err := r.a.store.Pause("close", "not approved"); err != nil {
+		t.Fatal(err)
+	}
+	is := &Issue{Number: 5, Title: "x", UpdatedAt: "a"}
+	r.fk.issues[5] = is
+	v := &triageVerdict{Verdict: "CLOSE", Category: "done", CloseReason: "completed", Rationale: "r"}
+	if err := r.a.intake.apply(t.Context(), "", "o/r", is, v, "fake"); err != nil {
+		t.Fatal(err)
+	}
+	if _, gone := r.fk.closed[5]; gone || v.Verdict != "SKIP" || len(r.fk.comments[5]) != 0 {
+		t.Fatalf("closed=%v verdict=%s comments=%d", gone, v.Verdict, len(r.fk.comments[5]))
 	}
 }

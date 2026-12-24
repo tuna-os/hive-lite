@@ -1,7 +1,4 @@
-# hive-lite@school on karnataka, beside the school hive. It works issues that carry
-# hive-lite/actionable (a maintainer's label), and runs in auto-merge mode (see [governor]).
 # [intake] actionable_label is pinned to the same label, so the namespace stays isolated from
-# the full hive's stage/010-actionable. Per-repo PR/queue caps and feed-skip.txt still apply.
 
 data_dir = "/var/home/james/.local/share/hive-lite/school"
 listen   = "127.0.0.1:3107"
@@ -15,6 +12,7 @@ repos = [
   "tuna-os/brussels",
   "tuna-os/tunaos-packages",
   "tuna-os/installer",
+  "tuna-os/fisherman",
   "tuna-os/remora",
   "tuna-os/bst-ci",
   "tuna-os/iso-builder",
@@ -29,24 +27,22 @@ repos = [
   "tuna-os/escape-hatch",
 ]
 peer_configs = ["/var/home/james/.config/hive-lite/reef/hive.toml"]
-poll_interval_sec = 120          # opt-in labels: polls are ETag 304s, free
-# Reuses the school hive's GitHub App: work shows as its [bot].
+poll_interval_sec = 120
 app_id = 3942065
 installation_id = 137498420
 key_file = "/var/home/james/.config/hive-lite/school/gh-app-key.pem"
 
 [intake]
-actionable_label = "hive-lite/actionable"   # same as [labels] actionable: no second label to poll
+actionable_label = "hive-lite/actionable"
 
 [labels]
 actionable  = "hive-lite/actionable"
 hold        = "hive-lite/hold"
 needs_human = "hive-lite/needs-human"
-# the full school hive shares this App: its pause label keeps it off our PRs
 pr          = ["hive-pause/school"]
 
 [governor]
-autonomy_mode    = "auto-merge"     # prod A/B against the full hive (2026-12-16)
+autonomy_mode    = "auto-merge"
 max_open_prs     = 3
 max_parallel     = 2
 run_timeout_sec  = 1800
@@ -59,16 +55,13 @@ post_reviews     = "final"
 [roles]
 worker   = ["claude", "copilot-luna"]
 reviewer = ["claude", "copilot-luna"]
-# Rules on the maintainer's behalf wherever work would park for a human
-# (same model as the hive-decider session). A person gets it only after
-# max_decisions rulings, or when the decider itself escalates.
 decider  = ["opus"]
 
 [agents.claude]
 backend  = "claude"
 model    = "claude-sonnet-5-5"
 provider = "anthropic"
-price_in_mtok  = 3.0                # subscription token: an estimate, for the budget only
+price_in_mtok  = 3.0
 price_out_mtok = 15.0
 
 [agents.opus]
@@ -87,11 +80,6 @@ home_files = ["~/.config/hive-lite/copilot-token:.copilot-token",
               "~/.local/share/hive-lite/copilot-agent.sh:copilot-agent.sh"]
 fallback   = true
 
-# Optional Kiro lanes, one per paid Kiro seat, through Kiro's own CLI
-# (docs/kiro-seats.md). Leave commented out until each seat's API key is in
-# its file; then uncomment, and add kiro-seat-1 and kiro-seat-2 to worker and
-# reviewer in [roles].
-#
 # [agents.kiro-seat-1]
 # backend = "process"
 # family = "claude"
@@ -99,7 +87,7 @@ fallback   = true
 # env = { KIRO_MODEL = "claude-sonnet-5.5" }
 # max_parallel = 1
 # home_files = ["~/.config/hive-lite/kiro-seat-1:.kiro-seat", "~/.local/share/hive-lite/kiro-agent.sh:kiro-agent.sh"]
-#
+
 # [agents.kiro-seat-2]
 # backend = "process"
 # family = "claude"
@@ -110,27 +98,24 @@ fallback   = true
 
 [providers.anthropic]
 upstream = "https://api.anthropic.com"
-key_env  = "CLAUDE_CODE_OAUTH_TOKEN"   # the hives' existing token; daemon memory only
+key_env  = "CLAUDE_CODE_OAUTH_TOKEN"
 auth     = "anthropic-oauth"
 
 [sandbox]
 engine  = "podman"
-image   = "ghcr.io/tuna-os/hive-lite-runner@sha256:2d027d07a85b9172dd152924355ed2c3626656c4e4a4615ebcad2776d96502c8"   # deploy/IMAGES.md
+image   = "ghcr.io/tuna-os/hive-lite-runner@sha256:2d027d07a85b9172dd152924355ed2c3626656c4e4a4615ebcad2776d96502c8"
 network = "pasta:--map-host-loopback,169.254.1.2"
 memory_mb = 4096
-cpus      = 2   # tuna-os/hive#378: a session never takes more than 2 cores
+cpus      = 2
 
 [proxy]
 listen = "127.0.0.1:3108"
 
-# The full hive's contributor relays (README "Contributors (opt-in)"). Off by default.
 [contribute]
 enabled   = false
-listen    = "100.64.0.10:3111"   # karnataka's tailnet address; Spindle's proxy forwards school.tunaos.org/contribute here
+listen    = "100.64.0.10:3111"
 hive_name = "school"
 
-# Off until the E2E workflow's file name is confirmed in escape-hatch. Its gate must also
-# run on pull_request type `edited`, and the App needs to read Actions there.
 # [e2e_proof."tuna-os/escape-hatch"]
 # check    = "e2e-proof-gate"
 # workflow = "<E2E workflow file name in escape-hatch>"

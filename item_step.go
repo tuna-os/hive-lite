@@ -1,0 +1,642 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type itemStep struct {
+	g           *Governor
+	b           *Bead
+	issue       *Issue
+	pr          *PRState
+	load        string
+	proof       proofState
+	needsHuman  bool
+	reviewAgain bool
+	inQueue     func() bool
+	ci          CI
+}
+
+type outcome struct {
+	next candidate
+	act  bool
+}
+
+func rest() *outcome { return &outcome{} }
+
+func decided(next candidate, act bool) *outcome { return &outcome{next, act} }
+
+func (s *itemStep) send(role string, fb *Feedback) *outcome {
+	return decided(candidate{bead: s.b, issue: s.issue, pr: s.pr, role: role, fb: fb}, true)
+}
+
+func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, load string) (candidate, bool) {
+	s := &itemStep{g: g, b: b, issue: is, pr: pr, load: load}
+	s.inQueue = sync.OnceValue(func() bool { return g.inMergeQueue(ctx, b, pr) })
+	for _, phase := range []func(context.Context) *outcome{
+		s.leaveQueueUnproven,
+		s.leaveToRunOrLease,
+		s.readHumanLabels,
+		s.resumeAfterWait,
+		s.addMissingLabel,
+		s.holdForHuman,
+		s.sendTriageDecision,
+		s.parkStalled,
+		s.askDecider,
+		s.recheckParkedGate,
+		s.restartReleased,
+		s.restartReopened,
+		s.continueAfterMerge,
+		s.restWhenIdle,
+		s.workWithoutPR,
+		s.followHead,
+		s.leaveInMergeQueue,
+		s.awaitEditedChecks,
+		s.resolveConflict,
+		s.fixRefusedChecks,
+		s.followDirections,
+		s.readCI,
+		s.clearStuckChecks,
+		s.fixConflictBehindRedCI,
+		s.actOnCI,
+		s.supplyMissingNeeds,
+		s.review,
+		s.awaitMergeSignals,
+		s.markMergeReady,
+	} {
+		if o := phase(ctx); o != nil {
+			return o.next, o.act
+		}
+	}
+	return candidate{}, false
+}
+
+// leaveQueueUnproven comes first: the step may edit the description or wait while the queue merges the PR.
+func (s *itemStep) leaveQueueUnproven(ctx context.Context) *outcome {
+	if s.pr != nil && !s.g.keepUnprovenOut(ctx, s.b, s.pr) {
+		return rest()
+	}
+	return nil
+}
+
+func (s *itemStep) leaveToRunOrLease(ctx context.Context) *outcome {
+	g, b, is, pr := s.g, s.b, s.issue, s.pr
+	if pr != nil && !g.enforceSteps(ctx, b, pr.Number) {
+		return rest()
+	}
+	s.proof = proofNone
+	if b.Stage != StPROpen || pr == nil || b.editedAt(pr.Head.SHA) == nil {
+		s.proof = g.e2eProof(ctx, b, pr)
+	}
+	if s.proof == proofAdded {
+		return rest()
+	}
+	if b.Plumb != "" {
+		return decided(g.followRun(ctx, b, is, pr))
+	}
+	if g.contrib != nil && g.store.Leased(b.ID) {
+		return rest()
+	}
+	return nil
+}
+
+func (s *itemStep) readHumanLabels(ctx context.Context) *outcome {
+	g, b, is := s.g, s.b, s.issue
+	s.needsHuman = g.cfg.parkedFor(is.Labels)
+	if b.Stage == StMerged && b.Escalated && b.OwnerSteps == "" {
+		s.needsHuman = g.mergedWhileParked(ctx, b, is, s.needsHuman)
+	}
+	if !(b.Stage == StNeedsHuman && b.Escalated && s.needsHuman) {
+		b.MergeWait = ""
+	}
+	if s.pr != nil && b.stepWithdrawn() {
+		if !g.releaseWithdrawn(ctx, b, is) {
+			return rest()
+		}
+		s.needsHuman = false
+	}
+	return nil
+}
+
+func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
+	g, b := s.g, s.b
+	if b.Stage == StWaiting {
+		if issue, ok := mainBreakageWaitIssue(b.WaitThen); ok {
+			if s.needsHuman || time.Now().Unix() < b.WaitUntil {
+				return rest()
+			}
+			dependency, err := g.forge.GetIssue(ctx, b.Repo, issue)
+			if err != nil {
+				log.Printf("%s: check main-wide breakage issue #%d: %v", b.ID, issue, err)
+				b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
+				return rest()
+			}
+			if dependency.State != "closed" {
+				b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
+				return rest()
+			}
+			b.WaitUntil, b.WaitThen = 0, ""
+			b.Stage = StPROpen
+			b.LastError = fmt.Sprintf("main-wide breakage issue #%d closed; checking this item again", issue)
+			log.Printf("%s: main-wide breakage issue #%d closed: resuming", b.ID, issue)
+		} else {
+			if s.needsHuman || time.Now().Unix() < b.WaitUntil {
+				return rest()
+			}
+			why := fmt.Sprintf("the wait until %s ended; check what you noted:\n%s",
+				time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), b.WaitThen)
+			b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
+			log.Printf("%s: wait ended: back to the decider", b.ID)
+			if b.Decisions >= g.cfg.Governor.MaxDecisions || !g.deciderOn() {
+				g.escalate(ctx, b, why)
+				return rest()
+			}
+			b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, ""
+			return decided(g.askDecider(ctx, b, s.issue, s.pr))
+		}
+	}
+	return nil
+}
+
+func (s *itemStep) addMissingLabel(ctx context.Context) *outcome {
+	g, b := s.g, s.b
+	if g.addMissedLabel(ctx, b) {
+		return rest()
+	}
+	return nil
+}
+
+func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
+	g, b, is, pr := s.g, s.b, s.issue, s.pr
+	if b.Stage == StNeedsHuman && b.Escalated && s.needsHuman {
+		if !g.queued(b) {
+			if hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) && g.cfg.Governor.Maintainer != "" {
+				g.queue(ctx, b, whoOwner, true)
+			} else if hasLabel(is.Labels, g.cfg.Labels.Operator) && g.cfg.Governor.OperatorProject != "" {
+				g.queue(ctx, b, whoOperator, true)
+			}
+		}
+		g.fixProbeComment(ctx, b, is)
+		if c := g.maintainerAnswer(ctx, b, is); c != nil {
+			note, err := g.mergedNote(ctx, b, pr)
+			if err != nil {
+				log.Printf("%s: %s answered, but the item stays parked: %v", b.ID, c.User.Login, err)
+				g.forge.queue.unsee(b.ID)
+				return rest()
+			}
+			_ = g.unlabel(ctx, "", b, is)
+			g.queue(ctx, b, "", false)
+			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
+			_ = g.store.RestartStage(b.ID)
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
+			b.resetConflicts()
+			b.DirectedNoChangeSHA = ""
+			g.store.ForgetConflicts(b.ID)
+			if g.answersStep(c.User.Login) {
+				b.moveSteps(stepAsked, stepAnswered)
+			}
+			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); %srule on that answer:\n%s", c.User.Login, c.ID, b.answeredStepNote(), trunc(c.Body, 3000)) + b.dropMergedPR(note)
+			b.LastError = b.DecideWhy
+			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
+			if g.deciderOn() {
+				return s.send("decider", nil)
+			}
+			s.needsHuman = false
+			if pr != nil && b.answeredStepNote() != "" {
+				b.moveSteps(stepAnswered, stepSettled)
+				b.Stage, b.DecideWhy, b.LastError = StPROpen, "", ""
+			}
+		} else if strings.HasPrefix(b.DecideWhy, unansweredWhy) && g.deciderOn() {
+			if time.Now().Unix() < b.BackoffUntil {
+				return rest()
+			}
+			return decided(g.askDecider(ctx, b, s.issue, s.pr))
+		} else if why := g.probeReleased(ctx, b, is, pr); why != "" {
+			g.queue(ctx, b, "", false)
+			_ = g.store.RestartStage(b.ID)
+			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
+			b.ConflictRounds, b.ConflictUnproven = 0, 0
+			g.store.ForgetConflicts(b.ID)
+			b.DecideWhy, b.LastError = why, why
+			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
+			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
+			return s.send("decider", nil)
+		} else if g.operatorRetryDue(b, is) {
+			b.DecideWhy = unansweredWhy + "; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act. The earlier reason:\n" + trunc(b.LastError, 3000)
+			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0
+			b.ConflictRounds, b.ConflictUnproven = 0, 0
+			g.store.ForgetConflicts(b.ID)
+			return decided(g.askDecider(ctx, b, s.issue, s.pr))
+		} else if pr != nil && quorumParked(b.parkedWhy()) && g.unparkForQuorum(ctx, b, is, pr) {
+			s.needsHuman = false
+		} else if pr != nil && (b.MergeWait != "" || mergeOnly(b.LastError)) {
+			return decided(g.keepMergeable(ctx, b, is, pr))
+		} else if !gateParked(b.LastError) || pr == nil {
+			return rest()
+		}
+	}
+	return nil
+}
+
+func (s *itemStep) sendTriageDecision(ctx context.Context) *outcome {
+	g, b, is, pr := s.g, s.b, s.issue, s.pr
+	if b.Stage == StActionable && pr == nil && !s.needsHuman && b.Decisions == 0 && b.Direction == "" && b.DecideWhy == "" &&
+		g.deciderOn() && g.cfg.Intake.Decision != "" && hasLabel(is.Labels, g.cfg.Intake.Decision) {
+		b.Stage, b.DecideWhy = StNeedsHuman, triageDecision
+		if g.store.afterMergeStep(b.Repo, b.Issue) {
+			b.DecideWhy = afterMergeWhy
+		}
+	}
+	return nil
+}
+
+func (s *itemStep) parkStalled(ctx context.Context) *outcome {
+	g, b, is, pr := s.g, s.b, s.issue, s.pr
+	if (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady) && pr != nil && !g.running(b.ID) {
+		coolingWait := b.LastError == errLimit.Error() || strings.HasPrefix(b.LastError, errLimit.Error()+":")
+		if d := g.store.InStageFor(b.ID); d > stallAfter && !coolingWait {
+			why := fmt.Sprintf("stalled in %s for %s with no progress", b.Stage, d.Round(time.Minute))
+			if b.LastError != "" {
+				why += "; last error: " + b.LastError
+			}
+			log.Printf("%s: %s", b.ID, why)
+			return decided(g.park(ctx, b, is, pr, why))
+		}
+	}
+	return nil
+}
+
+func (s *itemStep) askDecider(ctx context.Context) *outcome {
+	g, b, pr := s.g, s.b, s.pr
+	if b.Stage == StNeedsHuman && b.Escalated && !s.needsHuman {
+		b.DirectedNoChangeSHA = ""
+	}
+	if b.Stage == StNeedsHuman && !s.needsHuman && pr != nil {
+		if n := neededAt(b, pr.Head.SHA); n != nil && (b.Escalated || strings.HasPrefix(b.DecideWhy, noPushHelps) && n.edited(pr)) {
+			dropBlocker(b, pr)
+			b.DecideWhy = ""
+			if !b.Escalated {
+				b.Stage, b.LastError = StPROpen, ""
+			}
+			s.reviewAgain = true
+		}
+	}
+	capRetry := b.Escalated && !s.needsHuman && strings.Contains(b.LastError, parkConflictCap)
+	if b.Stage == StNeedsHuman && b.DecideWhy == "" && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions && decidable(b) && !capRetry && !s.reviewAgain {
+		b.DecideWhy = "it was parked for a human: " + b.LastError
+	}
+	if b.Stage == StNeedsHuman && b.DecideWhy != "" && g.deciderOn() {
+		if time.Now().Unix() < b.BackoffUntil {
+			return rest()
+		}
+		return decided(g.askDecider(ctx, b, s.issue, s.pr))
+	}
+	return nil
+}
+
+func (s *itemStep) recheckParkedGate(ctx context.Context) *outcome {
+	g, b, is, pr := s.g, s.b, s.issue, s.pr
+	if b.Stage == StNeedsHuman && b.Escalated && s.needsHuman && pr != nil && gateParked(b.LastError) && time.Now().Unix() >= b.BackoffUntil {
+		b.BackoffUntil = time.Now().Add(gateRecheck).Unix()
+		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err == nil && ci.State == "success" && !g.proofKeepsPark(b, pr, ci) &&
+			!(strings.HasPrefix(b.LastError, parkStuck+" ") && g.stuckHolds(b, pr.Head.SHA, ci)) {
+			if err := g.unlabel(ctx, "", b, is); err == nil {
+				why, _, _ := strings.Cut(b.LastError, "\n")
+				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
+				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
+				b.Stage, s.needsHuman = StPROpen, false
+				dropBlocker(b, pr)
+				g.status(ctx, "", b, fmt.Sprintf(
+					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why), "")
+				g.queue(ctx, b, "", false)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *itemStep) restartReleased(ctx context.Context) *outcome {
+	g, b, is, pr := s.g, s.b, s.issue, s.pr
+	if b.Stage == StNeedsHuman && b.Escalated && !s.needsHuman {
+		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0
+		b.resetConflicts()
+		b.MergedOpenRounds = 0
+		b.moveSteps(stepAsked, "")
+		g.store.ForgetConflicts(b.ID)
+		b.Direction, b.DirectionPending = "", false
+		if assigned(is, g.cfg.Governor.Maintainer) {
+			g.queue(ctx, b, "", false)
+		}
+		b.Stage = StActionable
+		if pr != nil {
+			b.Stage = StPROpen
+		}
+	}
+	return nil
+}
+
+func (s *itemStep) restartReopened(ctx context.Context) *outcome {
+	g, b, pr := s.g, s.b, s.pr
+	if b.Stage == StClosed && !s.needsHuman && pr == nil && g.store.InStageFor(b.ID) > reopenGrace {
+		log.Printf("%s: reopened: starting again", b.ID)
+		totalRuns, steps := b.RunsTotal, b.carried()
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns}
+		b.setOwnerSteps(steps)
+	}
+	if b.Stage == StMerged && b.OwnerSteps != "" {
+		return rest()
+	}
+	return nil
+}
+
+func (s *itemStep) continueAfterMerge(ctx context.Context) *outcome {
+	g, b, is := s.g, s.b, s.issue
+	if b.Stage == StMerged && !s.needsHuman && b.PR != 0 {
+		if !strings.HasPrefix(b.LastError, mergedOpenMark) {
+			if err := g.closeAfterMerge(ctx, b); err != nil {
+				if !errors.Is(err, errPaused) {
+					log.Printf("%s: close the issue after PR #%d: %v", b.ID, b.PR, err)
+				}
+				return rest()
+			}
+			b.LastError = fmt.Sprintf("%s%d", mergedOpenMark, b.PR)
+			b.BackoffUntil = time.Now().Add(nextPartGrace).Unix()
+			return rest()
+		}
+		if time.Now().Unix() < b.BackoffUntil {
+			return rest()
+		}
+		if g.deciderOn() {
+			merged := b.PR
+			if b.MergedOpenRounds < maxMergedOpenRounds {
+				b.MergedOpenRounds++
+				b.Decisions, b.Retries = 0, 0
+			}
+			b.RunsUsed, b.RunsLastSpec = 0, ""
+			b.PR, b.HeadSHA = 0, ""
+			b.Direction, b.DirectionPending = "", false
+			return decided(g.park(ctx, b, is, nil, fmt.Sprintf("PR #%d merged and the issue is still open: is anything left to do (DIRECT), something to run or wait for, or is it done (CLOSE_ISSUE)?", merged)))
+		}
+		log.Printf("%s: PR #%d merged and the issue is still open: next part", b.ID, b.PR)
+		totalRuns := b.RunsTotal
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue,
+			Stage: StActionable, LastError: fmt.Sprintf("%s%d", nextPartMark, b.PR), RunsTotal: totalRuns}
+	}
+	return nil
+}
+
+func (s *itemStep) restWhenIdle(ctx context.Context) *outcome {
+	b := s.b
+	if s.needsHuman || b.Stage == StNeedsHuman || b.Stage == StWaiting || b.Stage == StMerged || b.Stage == StClosed {
+		return rest()
+	}
+	if time.Now().Unix() < b.BackoffUntil {
+		return rest()
+	}
+	return nil
+}
+
+func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
+	g, b, is, pr := s.g, s.b, s.issue, s.pr
+	if pr == nil {
+		if b.PR != 0 {
+			p, err := g.forge.GetPR(ctx, b.Repo, b.PR)
+			if err != nil && !isNotFound(err) {
+				log.Printf("%s: has PR #%d merged? %v", b.ID, b.PR, err)
+				return rest()
+			}
+			if err == nil && p.Merged {
+				if !g.stepsBeforeMerged(b) {
+					return rest()
+				}
+				b.Stage = StMerged
+
+				b.resetConflicts()
+				return rest()
+			}
+			if err == nil && p.State == "open" && b.Stage != StActionable && b.Stage != StClaimed {
+				log.Printf("%s: PR #%d is open, but not on the list of open PRs: checking again on the next tick", b.ID, b.PR)
+				return rest()
+			}
+		}
+		if b.Stage != StActionable && b.Stage != StClaimed {
+			b.Stage = StActionable
+			b.PR, b.HeadSHA = 0, ""
+			g.endPRSteps(b)
+		}
+		malformedReport := b.MalformedNoChange == 1
+		if b.Retries > 0 && baseMismatched(b) {
+			// Another run from the same base ends the same way. Only a ruling can change the base.
+			if b.Direction != "" || !g.deciderOn() {
+				g.escalate(ctx, b, b.LastError)
+				return rest()
+			}
+			return decided(g.park(ctx, b, is, pr, b.LastError))
+		}
+		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
+			return decided(g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports the issue is already satisfied on the default branch and made no change: "+b.LastError))
+		}
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
+			if b.Direction != "" {
+				g.escalate(ctx, b, "the worker made no change after the decider's ruling: "+b.LastError)
+				return rest()
+			}
+			if b.Decisions < g.cfg.Governor.MaxDecisions {
+				return decided(g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError))
+			}
+		}
+		if b.Retries >= g.cfg.Governor.MaxRetries && !malformedReport {
+			return decided(g.park(ctx, b, is, pr, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError))
+		}
+		if s.load == "drain" {
+			return rest()
+		}
+		return s.send("worker", nil)
+	}
+	return nil
+}
+
+func (s *itemStep) followHead(ctx context.Context) *outcome {
+	g, b, pr := s.g, s.b, s.pr
+	b.PR = pr.Number
+	if g.roles.headLags(b.ID, pr.Head.SHA) {
+		return rest()
+	}
+	if g.contrib != nil && g.store.ConflictPushed(b.ID, pr.Number, pr.Head.SHA) {
+		b.countConflict(true)
+	}
+	if pr.Head.SHA != b.HeadSHA {
+		b.HeadSHA = pr.Head.SHA
+		if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
+			b.LastError, b.MalformedNoChange = "", 0
+		}
+	}
+	if b.ConflictUnproven > 0 {
+		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.Head.SHA == pr.Head.SHA && p.mergesCleanly() {
+			b.proveConflicts()
+		}
+	}
+	if b.Stage == StActionable || b.Stage == StClaimed {
+		b.Stage = StPROpen
+	}
+	return nil
+}
+
+func (s *itemStep) leaveInMergeQueue(ctx context.Context) *outcome {
+	b, pr := s.b, s.pr
+	if b.Stage == StMergeReady && queued(b, pr.Head.SHA) && s.inQueue() {
+		return rest()
+	}
+	return nil
+}
+
+func (s *itemStep) awaitEditedChecks(ctx context.Context) *outcome {
+	g, b, pr := s.g, s.b, s.pr
+	w := b.editedAt(pr.Head.SHA)
+	if w == nil {
+		return nil
+	}
+	if s.inQueue() {
+		return rest()
+	}
+	b.Stage = StPROpen
+	if lost := g.awaitEdited(ctx, b, pr, w); lost != "" {
+		return decided(g.park(ctx, b, s.issue, pr, lost))
+	}
+	return rest()
+}
+
+// baseMergedCap says why no conflict round may run at the PR's head any more: max_retries
+// of them found the base already merged in, so another one cannot push either. Only a new
+// head or a base that moved since gives a round something to do; a release does not.
+// It asks git for the base's tip, as the rounds do: GitHub's compare can call a head behind
+// that already holds its base, and would then let the rounds repeat without end.
+func (g *Governor) baseMergedCap(ctx context.Context, b *Bead, pr *PRState) string {
+	n, merged := b.baseMergedRounds(pr.Head.SHA)
+	if n < g.cfg.Governor.MaxRetries {
+		return ""
+	}
+	if tip, err := g.roles.git.RemoteTip(ctx, b.Repo, pr.Base.Ref); err != nil {
+		log.Printf("%s: no more conflict rounds at %s: the tip of %s is unknown: %v", b.ID, short(pr.Head.SHA), pr.Base.Ref, err)
+	} else if tip != merged {
+		return ""
+	}
+	return fmt.Sprintf("%s (%d rounds at the unchanged head %s). Another round cannot push anything: the PR needs a new head, or GitHub has to compute its mergeability again", errBaseMerged, n, short(pr.Head.SHA))
+}
+
+func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead, pr *PRState) bool {
+	why := g.baseMergedCap(ctx, b, pr)
+	if why == "" {
+		return false
+	}
+	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
+		b.Stage, b.DecideWhy, b.LastError = StNeedsHuman, why, why
+		return true
+	}
+	g.escalate(ctx, b, why)
+	return true
+}
+
+const (
+	maxMergedOpenRounds = 8
+	mergedOpenMark      = "merged, issue still open: PR #"
+	nextPartMark        = "next part after PR #"
+)
+
+var nextPartGrace = 15 * time.Minute
+
+func nextPartAfter(b *Bead) int {
+	n, _ := strconv.Atoi(strings.TrimPrefix(b.LastError, nextPartMark))
+	if !strings.HasPrefix(b.LastError, nextPartMark) {
+		return 0
+	}
+	return n
+}
+
+func conflictMark(sha string) string { return "merge conflict @" + sha }
+
+const reviewFailMark = "review failed ("
+
+func reviewFails(lastErr string) int {
+	var n int
+	if _, err := fmt.Sscanf(lastErr, reviewFailMark+"%d):", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+func (g *Governor) markConflict(b *Bead, sha string) {
+	b.LastError = conflictMark(sha)
+}
+
+func (g *Governor) conflictCap(b *Bead, sha string) string {
+	why := ""
+	switch {
+	case g.conflictsSpent(b):
+		why = fmt.Sprintf("%d %s: that is the limit for one PR, counting only rounds that failed or whose head GitHub never reported mergeable (last head %s)", b.ConflictTotal, parkConflictCap, short(sha))
+	case g.conflictRunsSpent(b):
+		why = fmt.Sprintf("%d %s: the base keeps moving, and the PR conflicts again each time before it can merge, also after rounds that resolved the conflict (last head %s). Another round will not help: merge it sooner after a round, use a merge queue, or hold the other changes to the same files", b.ConflictRuns, parkConflictCap, short(sha))
+	case b.ConflictRounds >= g.cfg.Governor.MaxRetries:
+		why = fmt.Sprintf("%d %s: the PR keeps conflicting with its base (last head %s)", b.ConflictRounds, parkConflictCap, short(sha))
+	default:
+		return ""
+	}
+	if conflictNoChange(b, sha) {
+		why += "; the last round made no change: " + b.LastError
+	}
+	return why
+}
+
+func (g *Governor) conflictsSpent(b *Bead) bool {
+	return b.ConflictTotal >= conflictTotalFactor*g.cfg.Governor.MaxRetries
+}
+
+func (g *Governor) conflictRunsSpent(b *Bead) bool {
+	return b.ConflictRuns >= conflictRunsFactor*g.cfg.Governor.MaxRetries
+}
+
+func (g *Governor) conflictCapped(ctx context.Context, b *Bead, sha string) bool {
+	why := g.conflictCap(b, sha)
+	if why == "" {
+		return false
+	}
+	g.escalate(ctx, b, why)
+	return true
+}
+
+func conflicted(b *Bead, sha string) bool { return b.LastError == conflictMark(sha) }
+
+func conflictNoChange(b *Bead, sha string) bool {
+	return strings.HasPrefix(b.LastError, conflictMark(sha)+": ") && strings.Contains(b.LastError, errNoChange.Error())
+}
+
+const parkConflictCap = "conflict rounds did not converge"
+
+const conflictTotalFactor = 3
+
+// conflictRunsFactor bounds all conflict rounds of a PR, also those a mergeable head proved.
+const conflictRunsFactor = 10
+
+const stallAfter = 6 * time.Hour
+
+const reopenGrace = 10 * time.Minute
+
+func (g *Governor) gateConflict(ctx context.Context, b *Bead, pr *PRState) bool {
+	sha := pr.Head.SHA
+	if g.conflictCapped(ctx, b, sha) || g.baseMergedLoop(ctx, b, pr) {
+		return false
+	}
+	if !strings.HasPrefix(b.LastError, errBaseMerged) {
+		b.Retries = 0
+	}
+	b.Stage, b.BackoffUntil = StPROpen, 0
+	g.markConflict(b, sha)
+	return true
+}
