@@ -29,7 +29,10 @@ tuna-desktop.
 whoever wrote it: what its CI cost. It only reads.
   merged            PRs merged in the window
   merged_per_day    merged divided by the days in the window
-  sampled           PRs the columns below are measured on (see --sample)
+  sampled           PRs the columns below are measured on (see --sample). A PR
+                    whose head repository is gone (a deleted fork) is never one:
+                    its runs cannot be told from others on a same-named branch.
+                    With none sampled, the columns below have no value (None)
   no_ci             sampled PRs with no Actions run; they count as 0 below
   heads_per_pr      mean distinct PR head SHAs that got a pull_request,
                     pull_request_target or push run on the PR's branch, from
@@ -43,7 +46,8 @@ whoever wrote it: what its CI cost. It only reads.
                     as they were. A total over the sampled PRs
   stale_base_min    runner-minutes of the runs on those heads, a total
 Not counted: Tekton/PaC and every other CI outside GitHub Actions; skipped and
-unfinished jobs; runs made after the merge or by other events (comments,
+unfinished jobs; jobs that never got a runner, such as one cancelled while
+queued (their times are queue wait), though their run's head still counts; runs made after the merge or by other events (comments,
 workflow_run, schedules); billing multipliers and rounding. A base merge that
 was rebased, or pushed together with other commits, is not seen as stale-base.
 A merge-queue run of a group goes to the PR its branch names. GitHub lists at
@@ -192,7 +196,9 @@ def minutes(repo, run):
     jobs = pages(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all&per_page=100", "jobs")
     # A re-run of failed jobs lists the others again with their old times.
     spans = {(j["name"], j["started_at"], j["completed_at"]) for j in jobs
-             if j["conclusion"] != "skipped" and j["started_at"] and j["completed_at"]}
+             if j["conclusion"] != "skipped" and j["started_at"] and j["completed_at"]
+             # no runner and no steps: it never ran, and the span is its wait
+             and (j["runner_id"] or j["steps"])}
     return sum(max((ts(end) - ts(start)).total_seconds(), 0) for _, start, end in spans) / 60
 
 
@@ -219,11 +225,11 @@ def base_merge_only(repo, base_ref, previous, head):
 
 def pr_ci(repo, pr, queued):
     opened, merged = ts(pr["createdAt"]) - timedelta(minutes=1), ts(pr["mergedAt"]) + timedelta(minutes=1)
-    head_repo = (pr["headRepository"] or {}).get("nameWithOwner")
+    head_repo = pr["headRepository"]["nameWithOwner"]
     runs = pages(f"repos/{repo}/actions/runs?branch={quote(pr['headRefName'], safe='')}"
                  f"&created={stamp(opened)}..{stamp(merged)}&per_page=100", "workflow_runs")
     runs = sorted((r for r in runs if r["event"] in CI_EVENTS and opened <= ts(r["created_at"]) <= merged
-                   and (not head_repo or (r["head_repository"] or {}).get("full_name") == head_repo)),
+                   and (r["head_repository"] or {}).get("full_name") == head_repo),
                   key=lambda r: (ts(r["created_at"]), r["id"]))
     heads = {}
     for r in runs:
@@ -247,15 +253,22 @@ def ci_measure(since, until, sample):
     res = {}
     for repo, merged in sorted(repos.items()):
         merged.sort(key=lambda p: (ts(p["mergedAt"]), p["number"]))
-        n = min(sample, len(merged)) if sample else len(merged)
-        picked = [merged[i * len(merged) // n] for i in range(n)]
-        queued = queue_runs(repo, min(ts(p["createdAt"]) for p in picked), until)
+        # Runs are found by branch name: without the head repository, not by PR.
+        known = [p for p in merged if p["headRepository"]]
+        n = min(sample, len(known)) if sample else len(known)
+        picked = [known[i * len(known) // n] for i in range(n)]
+        queued = queue_runs(repo, min(ts(p["createdAt"]) for p in picked), until) if picked else []
         got = [pr_ci(repo, p, queued) for p in picked]
-        total = {k: sum(g[k] for g in got) for k in got[0]}
+        total = {k: sum(g[k] for g in got) for k in ("heads", "min", "queue", "stale", "stale_min")}
+
+        def mean(key, digits):
+            return round(total[key] / n, digits) if n else None
+
         res[repo] = {"merged": len(merged), "merged_per_day": round(len(merged) / days, 1), "sampled": n,
-                     "no_ci": sum(not g["heads"] for g in got), "heads_per_pr": round(total["heads"] / n, 2),
-                     "runner_min_per_pr": round(total["min"] / n, 1), "queue_min_per_pr": round(total["queue"] / n, 1),
-                     "stale_base_reruns": total["stale"], "stale_base_min": round(total["stale_min"], 1)}
+                     "no_ci": sum(not g["heads"] for g in got), "heads_per_pr": mean("heads", 2),
+                     "runner_min_per_pr": mean("min", 1), "queue_min_per_pr": mean("queue", 1),
+                     "stale_base_reruns": total["stale"] if n else None,
+                     "stale_base_min": round(total["stale_min"], 1) if n else None}
     return {"window": f"{since:%Y-%m-%dT%H:%MZ}..{until:%Y-%m-%dT%H:%MZ}", "days": round(days, 2), "repositories": res}
 
 
