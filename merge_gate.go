@@ -164,6 +164,13 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				}
 				headState = "success"
 			}
+			// The conflict round makes a new head, so nothing that still runs at this one can lead to a merge.
+			if headState == "pending" && p.MergeableState == "dirty" && !queued(b, p.Head.SHA) {
+				log.Printf("%s: PR #%d is approved and conflicts with its base while checks still run: conflict round", b.ID, b.PR)
+				g.gateConflict(ctx, b, p)
+				_ = g.store.Save(b)
+				continue
+			}
 			if ci.State != "success" || headState != "success" || (rerunTried(b, p.Head.SHA) && !ci.Idle) {
 				continue
 			}

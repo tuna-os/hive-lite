@@ -18,10 +18,17 @@ For each system and window it reports, over PRs the Apps authored:
                 several partial PRs where the full hive often used one
   reopened      of those, issues reopened after the merge (closed too early)
   human_touch   merged PRs a person committed to (rescued by hand)
+  linked_rate   share of merged PRs whose body closes or refs an issue, or that
+                GitHub lists as closing one
+  closing_rate  share of merged PRs GitHub lists as closing an issue
+  issue_to_merge_h_median  median hours from a closed issue opened to the merge
+                of the PR that closed it (PRs that only ref an issue not counted)
 
-Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--daily] [--backlog] [--ci [--sample N]] [--stages]
+Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--daily] [--weekly] [--backlog] [--ci [--sample N]] [--stages]
 --daily prints one row per day and system: the trend. Reopens falling and
 human touches staying near zero is hive-lite getting better.
+--weekly is the same in rows of 7 days counted from --since; the last row may
+be shorter.
 --split compares the full hive before it with hive-lite after it, the fair
 reading when one ran instead of the other. Without it, both systems are
 counted over the whole window.
@@ -95,9 +102,9 @@ APPS = ["hanthor-hive-agent", "tuna-reef-hive"]
 BANDS = [("0-50", 50), ("51-200", 200), ("201-500", 500), ("501+", float("inf"))]
 Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:50,after:$after){
  pageInfo{hasNextPage endCursor}
- nodes{... on PullRequest{number headRefName createdAt mergedAt closedAt merged additions deletions repository{nameWithOwner}
+ nodes{... on PullRequest{number headRefName body createdAt mergedAt closedAt merged additions deletions repository{nameWithOwner}
   commits(last:30){nodes{commit{author{user{login}} committer{user{login}}}}}
-  closingIssuesReferences(first:10){nodes{number repository{nameWithOwner}
+  closingIssuesReferences(first:10){nodes{number createdAt repository{nameWithOwner}
    timelineItems(last:20,itemTypes:[REOPENED_EVENT]){nodes{... on ReopenedEvent{createdAt}}}}}}}}}"""
 
 
@@ -143,6 +150,10 @@ def pct(xs, p):
     return round(xs[min(len(xs) - 1, int(len(xs) * p))], 2) if xs else None
 
 
+ISSUE_LINK = re.compile(r"\b(?:refs?|close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+"
+                        r"(?:(?:[\w.-]+/[\w.-]+)?#|https://github\.com/[\w.-]+/[\w.-]+/issues/)\d+", re.I)
+
+
 def size(pr):
     return pr["additions"] + pr["deletions"]
 
@@ -165,14 +176,19 @@ def measure(rows, start, end):
         hours = [cycle_h(p) for p in merged if low <= size(p) <= high]
         by_size[band] = {"merged": len(hours), "cycle_h_median": median(hours)}
         low = high + 1
-    closed = reopened = touched = 0
+    closed = reopened = touched = linked = closing = 0
+    to_merge = []
     for p in merged:
         logins = {c["commit"][k]["user"]["login"] for c in p["commits"]["nodes"] for k in ("author", "committer")
                   if c["commit"][k] and c["commit"][k]["user"]}
         if logins - {"web-flow"} - {a + "[bot]" for a in APPS} - set(APPS):
             touched += 1
-        for i in p["closingIssuesReferences"]["nodes"]:
+        issues = p["closingIssuesReferences"]["nodes"]
+        closing += bool(issues)
+        linked += bool(issues or ISSUE_LINK.search(p.get("body") or ""))
+        for i in issues:
             closed += 1
+            to_merge.append((ts(p["mergedAt"]) - ts(i["createdAt"])).total_seconds() / 3600)
             if any(ts(e["createdAt"]) > ts(p["mergedAt"]) for e in i["timelineItems"]["nodes"] if e):
                 reopened += 1
     return {"window": f"{start:%Y-%m-%dT%H:%MZ}..{end:%Y-%m-%dT%H:%MZ}", "days": round(days, 2),
@@ -180,7 +196,10 @@ def measure(rows, start, end):
             "cycle_h_median": median(cycle), "cycle_h_p90": pct(cycle, 0.9),
             "pr_size_median": median([size(p) for p in merged]), "by_size": by_size,
             "closed_unmerged": len(unmerged), "issues_closed": closed, "issues_closed_per_day": round(closed / days, 1),
-            "reopened": reopened, "reopen_rate": round(reopened / closed, 3) if closed else None, "human_touch": touched}
+            "reopened": reopened, "reopen_rate": round(reopened / closed, 3) if closed else None, "human_touch": touched,
+            "linked_rate": round(linked / len(merged), 3) if merged else None,
+            "closing_rate": round(closing / len(merged), 3) if merged else None,
+            "issue_to_merge_h_median": median(to_merge)}
 
 
 MERGED_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){
@@ -434,14 +453,15 @@ def main():
     ap.add_argument("--split")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--daily", action="store_true", help="one row per UTC day, per system: the trend (is quality improving?)")
+    ap.add_argument("--weekly", action="store_true", help="like --daily, in rows of 7 days from --since")
     ap.add_argument("--backlog", action="store_true", help="open issue and PR counts for tunaOS and tuna-desktop")
     ap.add_argument("--ci", action="store_true", help="per repository: heads and runner-minutes per merged PR, stale-base reruns")
     ap.add_argument("--sample", type=int, default=0, help="with --ci: measure at most N PRs per repository")
     ap.add_argument("--stages", action="store_true", help="per repository and week: median hours in each stage of a PR's life")
     a = ap.parse_args()
-    if a.stages and (a.split or a.daily or a.backlog or a.ci):
+    if a.stages and (a.split or a.daily or a.weekly or a.backlog or a.ci):
         ap.error("--stages combines only with --since, --until and --json")
-    if a.ci and (a.split or a.daily or a.backlog):
+    if a.ci and (a.split or a.daily or a.weekly or a.backlog):
         ap.error("--ci combines only with --since, --until, --json and --sample")
     if a.sample < 0 or (a.sample and not a.ci):
         ap.error("--sample takes a positive number and needs --ci")
@@ -491,12 +511,14 @@ def main():
                 if k not in seen:
                     seen.add(k)
                     rows.append(p)
-    if a.daily:
-        cols = ["merged", "issues_closed", "reopened", "reopen_rate", "closed_unmerged", "human_touch", "cycle_h_median"]
-        print("day         system     " + "  ".join(cols))
+    if a.daily or a.weekly:
+        cols = ["merged", "issues_closed", "reopened", "reopen_rate", "closed_unmerged", "human_touch", "cycle_h_median",
+                "linked_rate", "closing_rate", "issue_to_merge_h_median"]
+        print(f"{'week' if a.weekly else 'day':<10}  system     " + "  ".join(cols))
+        step = timedelta(days=7 if a.weekly else 1)
         day = since
         while day < until:
-            nxt = min(until, day + timedelta(days=1))
+            nxt = min(until, day + step)
             for name in ("hive", "hive-lite"):
                 m = measure([p for p in rows if system(p) == name], day, nxt)
                 if m["merged"] or m["closed_unmerged"]:
@@ -514,7 +536,8 @@ def main():
     if a.json:
         print(json.dumps(res, indent=1))
         return
-    cols = ["window", "days", "merged", "merged_per_day", "cycle_h_median", "cycle_h_p90", "pr_size_median", "closed_unmerged", "issues_closed", "issues_closed_per_day", "reopened", "reopen_rate", "human_touch"]
+    cols = ["window", "days", "merged", "merged_per_day", "cycle_h_median", "cycle_h_p90", "pr_size_median", "closed_unmerged", "issues_closed", "issues_closed_per_day", "reopened", "reopen_rate", "human_touch",
+            "linked_rate", "closing_rate", "issue_to_merge_h_median"]
     print("system     " + "  ".join(cols))
     for name, m in res.items():
         print(f"{name:<10} " + "  ".join(str(m[c]) for c in cols))
