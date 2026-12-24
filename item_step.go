@@ -425,6 +425,14 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 			g.endPRSteps(b)
 		}
 		malformedReport := b.MalformedNoChange == 1
+		if b.Retries > 0 && baseMismatched(b) {
+			// Another run from the same base ends the same way. Only a ruling can change the base.
+			if b.Direction != "" || !g.deciderOn() {
+				g.escalate(ctx, b, b.LastError)
+				return rest()
+			}
+			return decided(g.park(ctx, b, is, pr, b.LastError))
+		}
 		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
 			return decided(g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports the issue is already satisfied on the default branch and made no change: "+b.LastError))
 		}

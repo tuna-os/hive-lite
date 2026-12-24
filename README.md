@@ -62,6 +62,8 @@ branch, triage or a decider `DIRECT` ruling sets `"base": "<branch>"` in its ans
 
 - To ask for one, name the branch and the reason in the issue or a comment. The text alone does not set it.
 - Any existing branch of the same repository is accepted, except a `hive-lite/<issue number>` work branch.
+- A worker that finds the work belongs on another branch than its checkout makes no change and says so. The item
+  then goes to the decider once, or to a person, as a `base mismatch`; the branch the worker names is only shown.
 - A ruling cannot change it while the item has an open PR on another branch.
 - That branch's required checks gate the merge. Guarded paths and reviews apply as usual.
 - It stays set for the item's later PRs, and such an item is never bundled. Naming the default branch resets it.
