@@ -343,6 +343,9 @@ func openStore(path string) (*Store, error) {
 	if _, err := db.Exec(baseSchema); err != nil {
 		return nil, fmt.Errorf("store: item bases: %w", err)
 	}
+	if _, err := db.Exec(overLimitSchema); err != nil {
+		return nil, fmt.Errorf("store: artifacts over the limit: %w", err)
+	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
