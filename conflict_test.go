@@ -1740,3 +1740,189 @@ func TestMergeWaitAlreadyMergedRoundsHonourTheHeadsCap(t *testing.T) {
 		t.Fatalf("the note does not name the head: %s", b.LastError)
 	}
 }
+
+// overlapRig has PR b approved, green and in the merge queue, and PR c of the same file
+// dirty after another change landed on main. No tick has seen c as dirty yet.
+func overlapRig(t *testing.T) (r *rig, b, c *fakePR) {
+	t.Helper()
+	r = newRig(t, "auto-merge")
+	r.fk.mq = true
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.fk.issues[8] = &Issue{Number: 8, Title: "Add another line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	for _, pr := range r.fk.prs {
+		switch n, _ := issueOfBranch(pr.Head.Ref); n {
+		case 7:
+			b = pr
+		case 8:
+			c = pr
+		}
+	}
+	if b == nil || c == nil {
+		t.Fatalf("want two PRs: %v", r.fk.prs)
+	}
+	r.fk.syncHeads(t, r.remote, "")
+	r.fk.checks[b.Head.SHA] = "success"
+	r.fk.checks[c.Head.SHA] = "pending"
+	for i := 0; i < 4 && !r.fk.inQueue[b.Number]; i++ {
+		r.tick(t)
+	}
+	if !r.fk.inQueue[b.Number] {
+		t.Fatalf("B is not in the queue: %+v", r.bead(t, 7))
+	}
+	r.pushToMain(t, "README.md", "a line someone else landed")
+	delete(r.fk.checks, c.Head.SHA)
+	c.MergeableState = "dirty"
+	return r, b, c
+}
+
+func remoteHead(t *testing.T, r *rig, pr *fakePR) string {
+	t.Helper()
+	return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+}
+
+func noRoundCounted(t *testing.T, b *Bead) {
+	t.Helper()
+	if b.ConflictRounds != 0 || b.ConflictTotal != 0 || b.ConflictRuns != 0 || b.Retries != 0 || b.Escalated || b.Stage == StNeedsHuman {
+		t.Fatalf("a held round counted or parked: %+v", b)
+	}
+}
+
+func TestConflictRoundWaitsForAnOverlappingPRInTheQueue(t *testing.T) {
+	r, b, c := overlapRig(t)
+	var buf syncBuf
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	head, runs := c.Head.SHA, roleRuns(t, r, "worker")
+	// c has been in its stage for almost as long as parkStalled allows.
+	if err := r.a.store.setStageSince(beadID("o/r", 8), time.Now().Add(-stallAfter+time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		r.tick(t)
+	}
+	if remoteHead(t, r, c) != head || roleRuns(t, r, "worker") != runs {
+		t.Fatalf("a round started while B is in the queue:\n%s", buf.String())
+	}
+	noRoundCounted(t, r.bead(t, 8))
+	want := fmt.Sprintf("waits for PR #%d", b.Number)
+	if n := strings.Count(buf.String(), want); n != 1 {
+		t.Fatalf("%q logged %d times:\n%s", want, n, buf.String())
+	}
+	if d := r.a.store.InStageFor(beadID("o/r", 8)); d > time.Hour {
+		t.Fatalf("the hold leaves the item near parkStalled: in its stage for %s", d)
+	}
+
+	// B merges.
+	dir := filepath.Join(t.TempDir(), "merge")
+	sh(t, "", "git", "clone", "-q", r.remote, dir)
+	sh(t, dir, "sh", "-c", "git -c user.name=x -c user.email=x@x merge -q --no-ff -m B origin/"+b.Head.Ref+
+		" || { sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md && git add README.md && git -c user.name=x -c user.email=x@x commit -qm B; }")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	bLines := strings.Split(strings.TrimSpace(sh(t, r.remote, "git", "show", b.Head.SHA+":README.md")), "\n")
+	b.Merged, b.State, r.fk.inQueue[b.Number] = true, "closed", false
+
+	for i := 0; i < 4 && remoteHead(t, r, c) == head; i++ {
+		r.tick(t)
+	}
+	if remoteHead(t, r, c) == head {
+		t.Fatalf("no round after B merged:\n%s", buf.String())
+	}
+	readme := sh(t, r.remote, "git", "show", c.Head.Ref+":README.md")
+	if !strings.Contains(readme, bLines[len(bLines)-1]) {
+		t.Fatalf("C's new head lacks B's change:\n%s", readme)
+	}
+	if got := r.bead(t, 8); got.ConflictRuns != 1 {
+		t.Fatalf("conflict runs = %d, want 1", got.ConflictRuns)
+	}
+}
+
+func TestConflictRoundHoldEnds(t *testing.T) {
+	for name, release := range map[string]func(t *testing.T, r *rig, b *fakePR){
+		"B leaves the queue": func(t *testing.T, r *rig, b *fakePR) { r.fk.inQueue[b.Number] = false },
+		"B is parked": func(t *testing.T, r *rig, b *fakePR) {
+			bead := r.bead(t, 7)
+			bead.Stage, bead.Escalated, bead.LastError = StNeedsHuman, true, "parked"
+			if err := r.a.store.Save(bead); err != nil {
+				t.Fatal(err)
+			}
+			r.fk.issues[7].Labels = append(r.fk.issues[7].Labels, Label{r.a.cfg.Labels.NeedsHuman})
+		},
+		"B gets a hold label": func(t *testing.T, r *rig, b *fakePR) { b.Labels = append(b.Labels, Label{r.a.cfg.Labels.Hold}) },
+		"B is closed":         func(t *testing.T, r *rig, b *fakePR) { b.State, r.fk.inQueue[b.Number] = "closed", false },
+		"the time limit ends": func(t *testing.T, r *rig, b *fakePR) {
+			bead := r.bead(t, 8)
+			f := strings.Fields(bead.ConflictHold)
+			f[1] = fmt.Sprint(time.Now().Add(-conflictHoldMax).Unix())
+			bead.ConflictHold = strings.Join(f, " ")
+			if err := r.a.store.Save(bead); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, b, c := overlapRig(t)
+			head := c.Head.SHA
+			r.tick(t)
+			r.tick(t)
+			if remoteHead(t, r, c) != head {
+				t.Fatal("the round was not held")
+			}
+			release(t, r, b)
+			r.tick(t)
+			if remoteHead(t, r, c) == head {
+				t.Fatalf("no round: %+v", r.bead(t, 8))
+			}
+		})
+	}
+}
+
+func TestConflictRoundStartsAtOnce(t *testing.T) {
+	for name, setup := range map[string]func(r *rig, b, c *fakePR){
+		"no file in common":           func(r *rig, b, c *fakePR) { b.files = []string{"OTHER.md"} },
+		"the file list is unreadable": func(r *rig, b, c *fakePR) { r.fk.failPath = "/files" },
+		"the file list is cut off": func(r *rig, b, c *fakePR) {
+			b.files = []string{"README.md"}
+			for i := range 299 {
+				b.files = append(b.files, fmt.Sprintf("f%d", i))
+			}
+		},
+		"B is dirty too": func(r *rig, b, c *fakePR) { b.MergeableState = "dirty" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, b, c := overlapRig(t)
+			setup(r, b, c)
+			head := c.Head.SHA
+			r.tick(t)
+			if remoteHead(t, r, c) == head {
+				t.Fatalf("no round: %+v", r.bead(t, 8))
+			}
+		})
+	}
+}
+
+func TestMergeWaitConflictRoundWaitsForAnOverlappingPR(t *testing.T) {
+	r, b, c := overlapRig(t)
+	bead := r.bead(t, 8)
+	bead.Stage, bead.Escalated, bead.LastError = StNeedsHuman, true, ownerMerges
+	bead.ReviewSHA, bead.Verdict = c.Head.SHA, "APPROVE"
+	if err := r.a.store.Save(bead); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.issues[8].Labels = append(r.fk.issues[8].Labels, Label{r.a.cfg.Labels.NeedsHuman})
+	head := c.Head.SHA
+	r.tick(t)
+	if remoteHead(t, r, c) != head {
+		t.Fatalf("a round started while B is in the queue: %+v", r.bead(t, 8))
+	}
+	b.files = []string{"OTHER.md"}
+	bead = r.bead(t, 8)
+	bead.MergeWait = strings.Replace(bead.MergeWait, `"until":`, `"was_until":`, 1)
+	if err := r.a.store.Save(bead); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if remoteHead(t, r, c) == head {
+		t.Fatalf("no round: %+v", r.bead(t, 8))
+	}
+}

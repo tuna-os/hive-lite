@@ -75,6 +75,11 @@ func (s *itemStep) conflictRound(ctx context.Context, cause string) *outcome {
 	}
 	if !conflictNoChange(b, pr.Head.SHA) {
 		g.markConflict(b, pr.Head.SHA)
+		if g.holdConflict(ctx, b, pr) {
+			// Not merge-ready: it conflicts, and nothing may wait for it.
+			b.Stage = StPROpen
+			return rest()
+		}
 	}
 	return s.fix(ctx, &Feedback{Why: "conflict", Cause: cause})
 }

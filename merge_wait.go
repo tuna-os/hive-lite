@@ -192,6 +192,8 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return stuck(capped)
 		case mw.Tries >= 2*maxTries || (strings.HasPrefix(mw.Err, errBaseMerged) && mw.Tries >= maxTries):
 			return stuck("it conflicts with its base, and the conflict rounds failed: " + mw.Err)
+		case g.holdConflict(ctx, b, pr):
+			return wait(time.Minute)
 		}
 		g.noteMergeWait(ctx, b, mw, refreshing)
 		return run("worker", &Feedback{Why: "conflict", Cause: " while it waits for the owner's merge"})
