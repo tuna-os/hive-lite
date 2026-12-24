@@ -334,15 +334,29 @@ func (r *Roles) followBase(ctx context.Context, b *Bead, issue *Issue, pr *PRSta
 		if len(conflicts) > 0 {
 			resolved = true
 			if agent, step, err = r.resolveMoved(ctx, b, issue, pr, conflicts, wt); err != nil {
-				return nil, fmt.Errorf("%w: %w", errBaseMoved, err)
+				return nil, afterBaseMoved(err)
 			}
 		} else if err := r.verify(ctx, b.Repo, wt.Dir); err != nil {
-			return nil, fmt.Errorf("%w: %w", errBaseMoved, err)
+			return nil, afterBaseMoved(err)
 		}
 		if err := wt.CommitMerge(ctx, mergeMessage(b, pr, agent)); err != nil {
 			return nil, err
 		}
 	}
+}
+
+// afterBaseMoved says that err came up in the follow-up merge. The text of err
+// stays in front: parkStalled knows a wait for a usage limit by how it starts.
+func afterBaseMoved(err error) error { return fmt.Errorf("%w (%w)", err, errBaseMoved) }
+
+// unresolved is err without errNoChange. A worker that leaves the follow-up
+// merge as it was does not make a round without a change: the round's own work
+// is done, and the governor takes that text in a bead's LastError to a ruling.
+func unresolved(err error) error {
+	if !errors.Is(err, errNoChange) {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), ": "+errNoChange.Error(), ""))
 }
 
 // resolveMoved has a worker resolve the conflicts that MergeMoved left in wt,
@@ -382,7 +396,8 @@ func (r *Roles) resolveMoved(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			continue
 		}
 		if res.Err == nil {
-			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
+			_, err := wt.Accept(ctx, r.cfg.DenyPaths)
+			res.Err = unresolved(err)
 		}
 		if res.Err == nil && !spec.empty() {
 			res.Err = wt.copiedInput(ctx, r.cfg.inputsDir(wt.Dir))

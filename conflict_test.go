@@ -1261,6 +1261,66 @@ func TestRoundPushesNoHeadItCannotMergeWithTheMovedBase(t *testing.T) {
 	}
 }
 
+// secondRun makes a worker script that keeps both sides and adds FIX.md in the
+// round's first run, while main moves on the same lines, and runs what after it.
+func secondRun(t *testing.T, r *rig, what string) string {
+	t.Helper()
+	move, _ := baseMovesDuringRun(t, r, "README.md", "hello\nmoved line\n", 1)
+	return move + fmt.Sprintf("if [ ! -e FIX.md ]; then %s; echo fixed >> FIX.md; else %s; fi", keepBothSides, what)
+}
+
+// The worker did the round's work; only the follow-up merge failed. Nothing may
+// read that as a round without a change.
+func TestUnresolvedMovedBaseIsNoRoundWithoutAChange(t *testing.T) {
+	for _, why := range []string{"conflict", "review", "decision", "human"} {
+		for _, c := range []struct{ name, second, want string }{
+			{"markers untouched", ":", "conflict markers left in: README.md"},
+			{"merge undone", "git reset -q --hard", "merge was not resolved"},
+		} {
+			t.Run(why+" "+c.name, func(t *testing.T) {
+				r, pr, oldHead, out := movedBaseRound(t, why, func(r *rig) string {
+					withDecider(r)
+					return secondRun(t, r, c.second)
+				})
+				b := r.bead(t, 7)
+				if !strings.Contains(b.LastError, c.want) || !strings.Contains(b.LastError, errBaseMoved.Error()) || strings.Contains(b.LastError, errNoChange.Error()) {
+					t.Fatalf("last error %q, want %q after the base moved and no word of a round without a change\n%s", b.LastError, c.want, out)
+				}
+				if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != oldHead {
+					t.Fatalf("pushed %s:\n%s", now, out)
+				}
+				ran := roleRuns(t, r, "worker")
+				r.clearBackoff(t)
+				r.tick(t)
+				if b := r.bead(t, 7); b.DirectedNoChangeSHA != "" || b.Stage == StNeedsHuman || b.Decisions != 0 || roleRuns(t, r, "worker") == ran {
+					t.Fatalf("want the round to run again, not a ruling: %+v\n%s", b, out)
+				}
+			})
+		}
+	}
+}
+
+func TestUsageLimitAfterTheBaseMovedIsWaitedOut(t *testing.T) {
+	for _, why := range []string{"conflict", "review"} {
+		t.Run(why, func(t *testing.T) {
+			r, _, _, out := movedBaseRound(t, why, func(r *rig) string {
+				return secondRun(t, r, "echo 'usage limit reached. Resets in 16h26m44s.'; exit 1")
+			})
+			b := r.bead(t, 7)
+			if !strings.Contains(b.LastError, errBaseMoved.Error()) || time.Until(time.Unix(b.BackoffUntil, 0)) < 16*time.Hour {
+				t.Fatalf("want a wait for the limit's reset after the base moved: %+v\n%s", b, out)
+			}
+			if err := r.a.store.setStageSince(b.ID, time.Now().Add(-stallAfter-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			r.tick(t)
+			if b := r.bead(t, 7); b.Stage == StNeedsHuman {
+				t.Fatalf("parked while it waits for the limit: %+v\n%s", b, out)
+			}
+		})
+	}
+}
+
 func TestRoundEndsWhenTheBaseConflictsAgain(t *testing.T) {
 	r, pr, oldHead, out := movedBaseRound(t, "conflict", func(r *rig) string {
 		first, _ := baseMovesDuringRun(t, r, "README.md", "hello\nmoved line\n", 1)

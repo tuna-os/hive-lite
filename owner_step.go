@@ -48,17 +48,40 @@ func (s *ownerStep) holds() bool {
 }
 
 // joinSteps is the report of two runs that made one push. The second run does
-// not know what the first reported, so it cannot withdraw or replace it.
+// not know what the first reported, so it cannot withdraw or replace it. Both
+// texts share the room that cleanStep leaves, and a short one stays whole.
 func joinSteps(first, second *ownerStep) *ownerStep {
-	switch {
-	case second == nil:
-		return first
-	case first == nil || cleanStep(first.Step) == "":
-		return second
-	case cleanStep(second.Step) == "":
+	if second == nil {
 		return first
 	}
-	return &ownerStep{Step: first.Step + "\n\n" + second.Step, MainWorks: first.MainWorks && second.MainWorks}
+	if first == nil {
+		return second
+	}
+	a, b := cleanStep(first.Step), cleanStep(second.Step)
+	if a == "" {
+		return second
+	}
+	if b == "" {
+		return first
+	}
+	works := first.MainWorks && second.MainWorks
+	if strings.EqualFold(a, b) {
+		return &ownerStep{Step: a, MainWorks: works}
+	}
+	const sep = "\n\n"
+	room := maxStepLen - len(sep)
+	a = cutStep(a, max(room/2, room-len(b)))
+	b = cutStep(b, room-len(a))
+	return &ownerStep{Step: a + sep + b, MainWorks: works}
+}
+
+// cutStep cuts s to at most n bytes, the mark of the cut included.
+func cutStep(s string, n int) string {
+	const mark = "…"
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n-len(mark)], "") + mark
 }
 
 // What became of a step that holds its PR.
@@ -139,11 +162,14 @@ func (g *Governor) endPRSteps(b *Bead) {
 	}
 }
 
+// maxStepLen is how much of a reported step is kept, in bytes.
+const maxStepLen = 1500
+
 // cleanStep is a reported step as hive-lite stores and shows it: its text can
 // neither open an HTML comment (hive-lite's markers) nor close the <untrusted>
 // block of a prompt, also when it comes back in a comment or an issue.
 func cleanStep(step string) string {
-	return trunc(strings.TrimSpace(inUntrusted(strings.ReplaceAll(step, "<!--", "<\u200b!--"))), 1500)
+	return trunc(strings.TrimSpace(inUntrusted(strings.ReplaceAll(step, "<!--", "<\u200b!--"))), maxStepLen)
 }
 
 // declareStep records what by reported for head. No report (nil) changes
