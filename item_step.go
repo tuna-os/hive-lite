@@ -147,11 +147,16 @@ func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
 			b.LastError = fmt.Sprintf("main-wide breakage issue #%d closed; checking this item again", issue)
 			log.Printf("%s: main-wide breakage issue #%d closed: resuming", b.ID, issue)
 		} else {
-			if s.needsHuman || time.Now().Unix() < b.WaitUntil {
+			early := time.Now().Unix() < b.WaitUntil
+			if s.needsHuman || early && !g.waitOver(ctx, b) {
 				return rest()
 			}
-			why := fmt.Sprintf("the wait until %s ended; check what you noted:\n%s",
-				time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), b.WaitThen)
+			ended := "ended"
+			if early {
+				ended = "ended early, because every issue and PR that your note names is closed"
+			}
+			why := fmt.Sprintf("the wait until %s %s; check what you noted:\n%s",
+				time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), ended, b.WaitThen)
 			b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
 			log.Printf("%s: wait ended: back to the decider", b.ID)
 			if b.Decisions >= g.cfg.Governor.MaxDecisions || !g.deciderOn() {

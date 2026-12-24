@@ -28,6 +28,7 @@ type Governor struct {
 
 	triedLeft map[string]bool
 	covered   map[string]bool
+	waitRead  map[string]time.Time // when waitOver last read what a wait names
 
 	lastTick, tickTook time.Time
 	tickDur            time.Duration
@@ -46,7 +47,7 @@ type Job struct {
 
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
-		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{},
+		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{}, waitRead: map[string]time.Time{},
 		tune: newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
 	if g.tune != nil {
 		g.tuned = g.tune.limit
