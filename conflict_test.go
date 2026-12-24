@@ -1549,3 +1549,111 @@ func TestCleanConflictRoundFollowsABaseThatMovesDuringVerify(t *testing.T) {
 		t.Fatalf("parents %v, want main's tip %s; bead %+v", ps, tip, r.bead(t, 7))
 	}
 }
+
+// tromso#534: GitHub kept reporting a conflict at a head that already held its
+// base, and each release gave that head a fresh batch of conflict rounds.
+func TestAlreadyMergedRoundsAreBoundedPerHeadAcrossReleases(t *testing.T) {
+	escalates := `DECISION_JSON={"decision":"ESCALATE","rationale":"Needs a person.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`
+	merges := `DECISION_JSON={"decision":"MERGE","rationale":"The change is sound.","evidence":[{"kind":"file","ref":"README.md","claim":"the file it changes"}]}`
+	for name, c := range map[string]struct {
+		decision, ci string
+	}{
+		"merge gate, no decider":       {"", "success"},
+		"merge gate, decider ESCALATE": {escalates, "success"},
+		"merge gate, decider MERGE":    {merges, "success"},
+		"checks fail, no decider":      {"", "build-red"},
+		"checks fail, decider":         {escalates, "build-red"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf syncBuf
+			log.SetOutput(&buf)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			prompts := filepath.Join(t.TempDir(), "prompts")
+			r := newRig(t, "auto-merge", "PROMPT_LOG="+prompts)
+			if c.decision != "" {
+				r = withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+prompts, c.decision))
+			}
+			pr := approvedPR(t, r)
+			max := r.a.cfg.Governor.MaxRetries
+			remoteHead := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+			rounds := func() int { return strings.Count(buf.String(), "dispatch fix conflict") }
+			release := func() {
+				r.fk.mu.Lock()
+				r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+				r.fk.mu.Unlock()
+			}
+			untilParked := func() {
+				t.Helper()
+				for i := 0; i < 6*max+8; i++ {
+					r.clearBackoff(t)
+					r.tick(t)
+					if r.bead(t, 7).Escalated {
+						return
+					}
+				}
+				t.Fatalf("never parked, %d rounds: %+v", rounds(), r.bead(t, 7))
+			}
+
+			head := pr.Head.SHA
+			r.fk.conflict = true
+			r.fk.syncHeads(t, r.remote, c.ci)
+			for cycle := range 3 {
+				untilParked()
+				if n := rounds(); n != max {
+					t.Fatalf("%d conflict rounds at %s after %d releases, want %d", n, short(head), cycle, max)
+				}
+				said := r.bead(t, 7).LastError
+				if c.decision != "" {
+					asked, err := os.ReadFile(prompts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					said = string(asked)
+				}
+				if !strings.Contains(said, errBaseMerged) || !strings.Contains(said, "unchanged head "+short(head)) {
+					t.Errorf("the reason does not name the head and its state: %+v", r.bead(t, 7))
+				}
+				release()
+			}
+			if remoteHead() != head {
+				t.Fatal("the head moved, so the test proves nothing")
+			}
+
+			// The base moves on: now a round has something to merge, and its push gives a new head.
+			tip := r.pushToMain(t, "README.md", "a line someone else landed")
+			r.fk.behind = 1
+			for i := 0; i < 6 && remoteHead() == head; i++ {
+				release()
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != tip {
+				t.Fatalf("the moved base was not merged in: parents %v; %+v", ps, r.bead(t, 7))
+			}
+			r.fk.conflict, r.fk.behind, pr.MergeableState = false, 0, "clean"
+			r.fk.syncHeads(t, r.remote, "")
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.ConflictRounds != 0 || b.ConflictUnproven != 0 || b.baseMergedRounds(pr.Head.SHA) != 0 {
+				t.Fatalf("the round that merged and pushed spends a cap: %+v", b)
+			}
+		})
+	}
+}
+
+func TestMergeWaitAlreadyMergedRoundsHonourTheHeadsCap(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := approvedPR(t, r)
+	r.fk.conflict, pr.MergeableState = true, "dirty"
+	b := r.bead(t, 7)
+	b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, "it changes a guarded path: "+ownerMerges
+	for range r.a.cfg.Governor.MaxRetries {
+		b.countBaseMerged(pr.Head.SHA)
+	}
+	if c, ok := r.a.gov.keepMergeable(context.Background(), b, r.fk.issues[7], &pr.PRState); ok {
+		t.Fatalf("a %s round ran past the cap of its head", c.role)
+	}
+	if !strings.Contains(b.LastError, "unchanged head "+short(pr.Head.SHA)) {
+		t.Fatalf("the note does not name the head: %s", b.LastError)
+	}
+}
