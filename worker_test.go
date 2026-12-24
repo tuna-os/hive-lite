@@ -507,6 +507,7 @@ func TestWorkerRulesSplitIndependentChanges(t *testing.T) {
 		"over 200 changed lines (additions+deletions)",
 		"split it, or say in the summary why it cannot be split",
 		"Upstream syncs and generated files are exempt",
+		"Neither rule applies to a fix round of an open PR, or to a PR that takes on several issues together",
 	} {
 		if !strings.Contains(workerRules, want) {
 			t.Errorf("worker rules lack %q", want)

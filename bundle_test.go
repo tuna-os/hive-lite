@@ -138,6 +138,9 @@ func TestBundleOnePRClosesAll(t *testing.T) {
 	if !strings.Contains(string(data), `"not_done"`) || !strings.Contains(string(data), "Check each issue it says it closes") {
 		t.Error("the bundle's instructions are missing")
 	}
+	if !strings.Contains(bundleObjective, "Do not split this PR, for independent changes or for its size") || !strings.Contains(string(data), bundleObjective) {
+		t.Error("the bundle worker is not exempt from the split rules")
+	}
 }
 
 func TestBundleSplitsAfterRepeatedFailure(t *testing.T) {
