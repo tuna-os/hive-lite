@@ -123,11 +123,11 @@ no_training = true
 ```
 
 - `no_training = true` is your word that training on inputs is off for the account. It is not checked.
-- Agents: `claude` on `api.anthropic.com` or `codex` on `api.openai.com`. No `env`, `home_files` or other
-  harness, and no agent outside the list takes over.
+- Agents: `claude` on `api.anthropic.com` only; `codex` cannot run privately yet. No `env`, `home_files` or
+  other harness, and no agent outside the list takes over.
 - Engine `podman` only. The host needs `nsenter`, the runner image `bash`.
 - No way out of the sandbox: it has no network but a model endpoint served by the daemon. Lockfile
-  dependencies are downloaded before, without the report.
+  dependencies are downloaded before, without the report, and only their caches reach the agent.
 - The App needs `repository_advisories: write`, and `autonomy_mode` must not be `advisory`.
 - Three tries without a result, an hour apart, leave the advisory to you. `hive-lite status` lists the open
   ones; no reminder is sent.

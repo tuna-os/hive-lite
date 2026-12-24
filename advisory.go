@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
@@ -22,7 +23,7 @@ type AdvisoryConfig struct {
 	Agents []string `toml:"agents"`
 }
 
-var directVendors = map[string]string{"api.anthropic.com": "claude", "api.openai.com": "codex"}
+const directAPI = "api.anthropic.com"
 
 func (c *Config) validateAdvisories() error {
 	if len(c.Advisories.Agents) == 0 {
@@ -41,11 +42,11 @@ func (c *Config) validateAdvisories() error {
 			return fmt.Errorf("advisories.agents: %s has no provider: only a model reached through the proxy is allowed", n)
 		}
 		u, err := url.Parse(p.Upstream)
-		if err != nil || u.Scheme != "https" || u.User != nil || directVendors[u.Host] == "" {
-			return fmt.Errorf("advisories.agents: %s: providers.%s.upstream is not the vendor's own API (https://api.anthropic.com or https://api.openai.com)", n, a.Provider)
+		if err != nil || u.Scheme != "https" || u.User != nil || u.Host != directAPI {
+			return fmt.Errorf("advisories.agents: %s: providers.%s.upstream is not the vendor's own API (https://%s)", n, a.Provider, directAPI)
 		}
-		if want := directVendors[u.Host]; a.Backend != want {
-			return fmt.Errorf("advisories.agents: %s: backend %q: %s needs the vendor's own CLI, %q", n, a.Backend, u.Host, want)
+		if a.Backend != "claude" {
+			return fmt.Errorf("advisories.agents: %s: backend %q: only the vendor's own CLI, \"claude\", can run privately", n, a.Backend)
 		}
 		if len(a.Env) > 0 || len(a.HomeFiles) > 0 {
 			return fmt.Errorf("advisories.agents: %s has env or home_files, which can send its traffic elsewhere: list an agent without them", n)
@@ -629,18 +630,26 @@ func (s *Store) DropAdvisory(repo, ghsa string) error {
 	return err
 }
 
-func printAdvisories(cfg *Config) {
-	path := filepath.Join(cfg.DataDir, "hive.db")
-	if _, err := os.Stat(path); err != nil {
-		return
-	}
+func readAdvisories(path string) ([]AdvisoryState, error) {
 	st, err := openStore(path)
 	if err != nil {
-		return
+		return nil, err
 	}
 	defer st.Close()
-	all, err := st.advisories("")
-	if err != nil || len(all) == 0 {
+	return st.advisories("")
+}
+
+func printAdvisories(cfg *Config) {
+	path := filepath.Join(cfg.DataDir, "hive.db")
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	all, err := readAdvisories(path)
+	if err != nil {
+		fmt.Printf("\nsecurity advisories: cannot be listed: %v\n", err)
+		return
+	}
+	if len(all) == 0 {
 		return
 	}
 	what := map[string]string{

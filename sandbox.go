@@ -71,8 +71,10 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		}
 	}
 	home, runDir := filepath.Join(s.cfg.DataDir, "homes", runID), filepath.Join(s.cfg.DataDir, "runs", runID)
+	var base string
 	if m.private {
-		base, err := s.privateBase(runID)
+		var err error
+		base, err = s.privateBase(runID)
 		if err != nil {
 			return StepResult{Err: err}
 		}
@@ -134,8 +136,10 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	}
 	_ = s.own(filepath.Join(dir, ".crux"))
 	defer func() { _ = removeTree(filepath.Join(dir, ".crux")) }()
+	var deps []sandbox.Mount
 	if walled {
-		if err := s.fetch(ctx, runID, dir, home, env); err != nil {
+		var err error
+		if deps, err = s.fetch(ctx, runID, dir, base, home, env); err != nil {
 			return StepResult{Err: err}
 		}
 	}
@@ -171,7 +175,7 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	if walled && gate == nil {
 		return StepResult{Err: errors.New("a private run needs a provider: nothing but the proxy can be reached")}
 	}
-	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: m.readOnly, gate: gate}
+	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: m.readOnly, gate: gate, deps: deps}
 	host := agentstep.Host{
 		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
 		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,
@@ -251,6 +255,8 @@ type watchLauncher struct {
 	cache            string
 	readOnly         bool
 	gate             http.Handler
+	deps             []sandbox.Mount // downloaded dependencies, under home
+	crux             string          // replaces the workspace's .crux as the writable one
 	idleKill         atomic.Bool
 	idleKillInFlight atomic.Int64
 	notStarted       error
@@ -304,6 +310,7 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: l.home, Target: sandboxHome})
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: filepath.Join(l.home, ".tmp"), Target: "/tmp"})
 		}
+		spec.Mounts = append(spec.Mounts, l.deps...)
 		gd := gitCommonDir(spec.Workspace)
 		if gd != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: gd, Target: gd, ReadOnly: true, Shared: true})
@@ -324,6 +331,9 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		if l.readOnly {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: spec.Workspace, Target: sandbox.DefaultWorkspaceMount, ReadOnly: true})
 			spec = cruxDirOnly(spec)
+			if l.crux != "" {
+				spec.Workspace = l.crux
+			}
 		}
 		if l.gate != nil {
 			return l.private(ctx, spec)

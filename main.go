@@ -347,6 +347,8 @@ func cmdStatus(cfgPath string) error {
 	if err != nil {
 		return err
 	}
+	// Read from the database, never over the status API: they are private.
+	defer printAdvisories(cfg)
 	if resp, err := http.Get("http://" + strings.Replace(cfg.Listen, "0.0.0.0", "127.0.0.1", 1) + "/api/status"); err == nil {
 		defer resp.Body.Close()
 		var v statusView
@@ -355,7 +357,6 @@ func cmdStatus(cfgPath string) error {
 			return nil
 		}
 	}
-	defer printAdvisories(cfg)
 	a, err := open(cfgPath, false)
 	if err != nil {
 		return err

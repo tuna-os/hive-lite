@@ -29,7 +29,7 @@ run)
     case $1 in
     --name) name=$2;;
     *:/home/lite:Z) home=${1%%:*};;
-    *:/workspace/.crux:Z) ws=${1%%/.crux:*};;
+    *:/workspace/.crux:Z) crux=${1%%:*}; ws=${crux%/.crux};;
     esac
     shift
   done
@@ -38,7 +38,9 @@ run)
   *"${STUCK:-none}") sleep 30 & echo $! > "$FAKE_LOG/stuck"; wait;;
   esac
   case $name in
-  *-fetch) grep -rl -e hl-run- -e canary "$home" "$ws/.crux" > "$FAKE_LOG/early"; exit ${FETCH_EXIT:-0};;
+  *-fetch) grep -rl -e hl-run- -e canary "$home" "$crux" > "$FAKE_LOG/early"
+    [ -z "$PLANT" ] || (cd "$home" && CRUX=$crux bash -ec "$PLANT") || exit 9
+    exit ${FETCH_EXIT:-0};;
   esac
   cd "$ws" || exit 9
   export HIVE_LITE_HOME=$home CLAUDE_CONFIG_DIR=$home/.claude
@@ -133,7 +135,7 @@ cat "$FAKE_LOG/result"
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("FAKE_LOG", r.log)
 	old := podmanHostEnv
-	podmanHostEnv = append([]string{"FAKE_LOG", "FETCH_EXIT", "NO_UNSHARE", "AGENT_OPENS", "STUCK"}, old...)
+	podmanHostEnv = append([]string{"FAKE_LOG", "FETCH_EXIT", "NO_UNSHARE", "AGENT_OPENS", "STUCK", "PLANT", "HOST_DIR"}, old...)
 	t.Cleanup(func() { podmanHostEnv = old })
 	return r
 }
@@ -180,6 +182,78 @@ func TestPrivateRunHasNoWayOutButTheModel(t *testing.T) {
 	if len(r.upstream) != 1 || !strings.HasPrefix(r.upstream[0], "POST /v1/messages k-real ") ||
 		strings.Contains(r.upstream[0], "web_search") || !strings.Contains(r.upstream[0], `"Bash"`) {
 		t.Errorf("the vendor got %q", r.upstream)
+	}
+	r.contained(t)
+}
+
+func mountSources(t *testing.T, call string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	f := strings.Fields(call)
+	for i := 1; i < len(f); i++ {
+		if p := strings.Split(f[i], ":"); f[i-1] == "-v" {
+			out[p[1]] = p[0]
+		}
+	}
+	return out
+}
+
+func TestPrivateRunTrustsNothingTheFetchLeft(t *testing.T) {
+	r := newPrivateRig(t)
+	host := t.TempDir()
+	files := []string{"claude.json", "settings.json", "dot.json", "token"}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(host, f), []byte("untouched"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOST_DIR", host)
+	t.Setenv("PLANT", `mkdir -p .claude .cargo/git go/pkg/mod
+ln -sf "$HOST_DIR/claude.json" .claude.json
+ln -sf "$HOST_DIR/settings.json" .claude/settings.json
+ln -sf "$HOST_DIR/dot.json" .claude/.claude.json
+ln -sf "$HOST_DIR/token" hive-lite-token
+ln -s "$HOST_DIR" .npm
+ln -s "$HOST_DIR" .cargo/registry
+ln -s "$HOST_DIR" .rustup
+ln -s "$HOST_DIR" "$CRUX/steps"`)
+	r.t.Tick(context.Background())
+
+	for _, f := range files {
+		if b, err := os.ReadFile(filepath.Join(host, f)); err != nil || string(b) != "untouched" {
+			t.Errorf("the daemon wrote through a link to %s: %q %v", f, b, err)
+		}
+	}
+	if es, err := os.ReadDir(host); err != nil || len(es) != len(files) {
+		t.Errorf("the host directory has %v %v", es, err)
+	}
+	if len(r.patches) != 1 {
+		t.Fatalf("patches: %v\n%s", r.patches, r.logs)
+	}
+	var runs []map[string]string
+	for _, c := range strings.Split(r.read(t, "calls"), "\n") {
+		if strings.HasPrefix(c, "run ") {
+			runs = append(runs, mountSources(t, c))
+		}
+	}
+	if len(runs) != 2 {
+		t.Fatalf("want a fetch and an agent container: %v", runs)
+	}
+	fetch, agent := runs[0], runs[1]
+	for _, at := range []string{sandboxHome, "/tmp", "/workspace/.crux"} {
+		if fetch[at] == "" || fetch[at] == agent[at] {
+			t.Errorf("%s: the fetch got %q, the agent %q", at, fetch[at], agent[at])
+		}
+	}
+	for _, dir := range []string{"go/pkg/mod", ".cargo/git"} {
+		if got, want := agent[sandboxHome+"/"+dir], filepath.Join(fetch[sandboxHome], dir); got != want {
+			t.Errorf("%s: the agent got %q, want %q", dir, got, want)
+		}
+	}
+	for _, dir := range []string{".npm", ".cargo/registry", ".rustup"} {
+		if got := agent[sandboxHome+"/"+dir]; got != "" {
+			t.Errorf("%s is a link, but %q is mounted", dir, got)
+		}
 	}
 	r.contained(t)
 }
@@ -263,6 +337,7 @@ func TestPrivateRunRealPodman(t *testing.T) {
 		control := conns.Load()
 
 		r.a.cfg.Agents["allowed"].Env = map[string]string{"PROBE_ADDR": addr}
+		r.pushToMain(t, "go.mod", "module probe")
 		var inspected []string
 		r.during = func() {
 			name := r.containers(t)
@@ -293,6 +368,7 @@ func TestPrivateRunRealPodman(t *testing.T) {
 		var probe struct {
 			Prompt, Dev, Route []byte
 			Listener, Denied   string
+			Dep                string
 		}
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(r.upstream[0], call)), &probe); err != nil {
 			t.Fatalf("the stub's report: %v: %s", err, r.upstream[0])
@@ -314,6 +390,9 @@ func TestPrivateRunRealPodman(t *testing.T) {
 		}
 		if probe.Listener == "0" || probe.Listener == "" {
 			t.Errorf("curl to the host's listener exited %q", probe.Listener)
+		}
+		if probe.Dep != "fetched" {
+			t.Errorf("the agent's container lacks what the fetch downloaded: %q", probe.Dep)
 		}
 		if probe.Denied != "403" {
 			t.Errorf("a path that is not allowed returned %q", probe.Denied)
@@ -574,7 +653,7 @@ func TestPrivateRunRemovesAStuckContainer(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		quick(t, func() {
-			if err := r.a.roles.sb.fetch(ctx, "r1", t.TempDir(), t.TempDir(), nil); err == nil {
+			if _, err := r.a.roles.sb.fetch(ctx, "r1", t.TempDir(), t.TempDir(), t.TempDir(), nil); err == nil {
 				t.Error("no error")
 			}
 		})
@@ -705,13 +784,14 @@ func TestPrivateGateFiltersRequests(t *testing.T) {
 		"not JSON":           `secret`,
 		"more than one body": `{} {"input":[{"file_url":"https://x"}]}`,
 	} {
-		if code := send("POST", "/p/p/v1/responses", body); code != 403 && code != 400 || got != "" {
+		if code := send("POST", "/p/p/v1/messages", body); code != 403 && code != 400 || got != "" {
 			t.Errorf("%s: %d, forwarded %s", name, code, got)
 		}
 	}
 	for _, c := range [][]string{
 		{"POST", "/p/p/v1/messages/batches"}, {"POST", "/p/p/v1/files"}, {"GET", "/p/p/v1/messages"}, {"GET", "/p/p/v1/models/secret"},
 		{"SECRET", "/p/p/v1/messages"}, {"POST", "/p/other/v1/messages"}, {"POST", "/v1/messages"}, {"HEAD", "/"},
+		{"POST", "/p/p/v1/responses"}, {"POST", "/p/p/v1/chat/completions"},
 		{"POST", "/p/p/v1/messages", "Authorization", "Bearer other"}, {"POST", "/p/p/v1/messages", "Content-Encoding", "zstd"},
 		{"POST", "/p/p/v1/messages", "Upgrade", "websocket"},
 	} {

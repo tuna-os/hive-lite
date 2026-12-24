@@ -577,7 +577,6 @@ func TestAdvisoryAllowlist(t *testing.T) {
 	}
 	for name, edit := range map[string]func(*Config, *Agent, *Provider){
 		"claude": func(*Config, *Agent, *Provider) {},
-		"codex":  func(_ *Config, a *Agent, p *Provider) { a.Backend, p.Upstream = "codex", "https://api.openai.com" },
 		"empty":  func(c *Config, _ *Agent, _ *Provider) { c.Advisories.Agents, c.Sandbox.Engine = nil, "local" },
 	} {
 		if err := conf(edit); err != nil {
@@ -589,6 +588,7 @@ func TestAdvisoryAllowlist(t *testing.T) {
 		"reseller":         func(_ *Config, _ *Agent, p *Provider) { p.Upstream = "https://openrouter.ai/api" },
 		"lookalike host":   func(_ *Config, _ *Agent, p *Provider) { p.Upstream = "https://api.anthropic.com.evil.example" },
 		"other port":       func(_ *Config, _ *Agent, p *Provider) { p.Upstream = "https://api.anthropic.com:8443" },
+		"codex":            func(_ *Config, a *Agent, p *Provider) { a.Backend, p.Upstream = "codex", "https://api.openai.com" },
 		"user in the URL":  func(_ *Config, _ *Agent, p *Provider) { p.Upstream = "https://x@api.anthropic.com" },
 		"plain http":       func(_ *Config, _ *Agent, p *Provider) { p.Upstream = "http://api.anthropic.com" },
 		"training":         func(_ *Config, _ *Agent, p *Provider) { p.NoTraining = false },
@@ -625,17 +625,50 @@ func TestAdvisoryTriageLedgerKeepsNoError(t *testing.T) {
 func TestStatusCommandListsAdvisories(t *testing.T) {
 	r := newAdvisoryRig(t, answerAdvisory, "canary-agent")
 	r.t.Tick(context.Background())
-	old := os.Stdout
-	rd, wr, err := os.Pipe()
-	if err != nil {
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer daemon.Close()
+	down := httptest.NewServer(http.NotFoundHandler())
+	down.Close()
+	status := func(listen, data string) string {
+		t.Helper()
+		conf := filepath.Join(t.TempDir(), "hive.toml")
+		text := fmt.Sprintf("data_dir = %q\nlisten = %q\n[forge]\nrepos = [\"o/r\"]\ntoken_env = \"FAKE_TOKEN\"\n[sandbox]\nengine = \"local\"\n[roles]\nworker = [\"a\"]\n[agents.a]\nbackend = \"claude\"\n",
+			data, strings.TrimPrefix(listen, "http://"))
+		if err := os.WriteFile(conf, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := os.Stdout
+		rd, wr, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = wr
+		out := make(chan []byte)
+		go func() { b, _ := io.ReadAll(rd); out <- b }()
+		err = cmdStatus(conf)
+		os.Stdout = old
+		wr.Close()
+		if err != nil {
+			t.Error(err)
+		}
+		return string(<-out)
+	}
+	for name, listen := range map[string]string{"daemon up": daemon.URL, "daemon down": down.URL} {
+		s := status(listen, r.a.cfg.DataDir)
+		if !strings.Contains(s, "https://github.com/o/r/security/advisories/"+advGHSA) || !strings.Contains(s, "no result yet") || strings.Contains(s, "canary") {
+			t.Errorf("%s: %s", name, s)
+		}
+	}
+	if s := status(daemon.URL, t.TempDir()); strings.Contains(s, "advisories") {
+		t.Errorf("no database: %s", s)
+	}
+	broken := t.TempDir()
+	if err := os.Mkdir(filepath.Join(broken, "hive.db"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	os.Stdout = wr
-	printAdvisories(r.a.cfg)
-	os.Stdout = old
-	wr.Close()
-	b, _ := io.ReadAll(rd)
-	if !strings.Contains(string(b), "https://github.com/o/r/security/advisories/"+advGHSA) || !strings.Contains(string(b), "no result yet") || strings.Contains(string(b), "canary") {
-		t.Errorf("%s", b)
+	if s := status(daemon.URL, broken); !strings.Contains(s, "security advisories: cannot be listed") {
+		t.Errorf("an unreadable database says nothing: %s", s)
 	}
 }

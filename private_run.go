@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -59,11 +60,22 @@ func (s *Sandbox) privateAddr() string {
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
-func (s *Sandbox) fetch(ctx context.Context, runID, dir, home string, env map[string]string) error {
+var depDirs = []string{"go/pkg/mod", ".cargo/registry", ".cargo/git", ".rustup", ".npm"}
+
+// fetch downloads dependencies in a container that has a network. What it
+// writes is never trusted: it gets a HOME and a .crux of its own, and only
+// real directories of depDirs are handed on to the agent's container.
+func (s *Sandbox) fetch(ctx context.Context, runID, dir, base, home string, env map[string]string) ([]sandbox.Mount, error) {
+	deps, scratch := filepath.Join(base, "deps"), filepath.Join(base, "fetch-crux")
+	for _, d := range []string{deps, scratch} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			return nil, err
+		}
+	}
 	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
 	name := "crux-step-" + runID + "-fetch"
-	l := &watchLauncher{s: s, home: home, readOnly: true}
+	l := &watchLauncher{s: s, home: deps, crux: scratch, readOnly: true}
 	stopped := removeOnDone(fctx, name)
 	res, err := l.Run(fctx, sandbox.LaunchSpec{Image: s.cfg.Sandbox.Image, Name: name, Workspace: dir,
 		Command: []string{"bash", "-c", fetchScript}, NetworkMode: s.cfg.Sandbox.Network, EnvAllowlist: podmanHostEnv, Env: env})
@@ -72,9 +84,45 @@ func (s *Sandbox) fetch(ctx context.Context, runID, dir, home string, env map[st
 		log.Printf(advisoryLog+"dependencies were not all fetched: %v: %s", err, tail(res.Stderr, 300))
 	}
 	if err := removeContainer(ctx, name); err != nil {
-		return fmt.Errorf("the container that fetched dependencies may still run: %w", err)
+		return nil, fmt.Errorf("the container that fetched dependencies may still run: %w", err)
 	}
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return depMounts(deps, home)
+}
+
+// depMounts makes the mount points in home, which no container has seen yet.
+func depMounts(deps, home string) ([]sandbox.Mount, error) {
+	root, err := os.OpenRoot(deps)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	var out []sandbox.Mount
+	for _, rel := range depDirs {
+		if !realDir(root, rel) {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Join(home, rel), 0o700); err != nil {
+			return nil, err
+		}
+		out = append(out, sandbox.Mount{Source: filepath.Join(deps, rel), Target: path.Join(sandboxHome, rel)})
+	}
+	return out, nil
+}
+
+// realDir reports whether rel is a directory reached through no link: podman
+// would follow one on the host.
+func realDir(root *os.Root, rel string) bool {
+	at := ""
+	for _, part := range strings.Split(rel, "/") {
+		at = path.Join(at, part)
+		if fi, err := root.Lstat(at); err != nil || !fi.IsDir() {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Sandbox) privateBase(runID string) (string, error) {
@@ -287,7 +335,7 @@ func netnsListen(addr string) error {
 	return syscall.Sendmsg(0, []byte{0}, syscall.UnixRights(int(f.Fd())), nil, 0)
 }
 
-var gatePaths = []string{"POST /v1/messages", "POST /v1/messages/count_tokens", "POST /v1/responses", "POST /v1/chat/completions", "GET /v1/models"}
+var gatePaths = []string{"POST /v1/messages", "POST /v1/messages/count_tokens", "GET /v1/models"}
 
 func privateGate(next http.Handler, tok, prov string) http.Handler {
 	var told sync.Map
