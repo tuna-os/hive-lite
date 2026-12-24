@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS beads (
     moved_head TEXT NOT NULL DEFAULT '',            -- the last head whose fix round was redone free because the branch moved; a repeat there is charged
     conflict_runs INTEGER NOT NULL DEFAULT 0,       -- every conflict round, proven or not; only a merge or a person resets it
     edit_wait TEXT NOT NULL DEFAULT '',             -- the workflow runs that an edit of the PR's description starts (editWait), as JSON
-    base_merged TEXT NOT NULL DEFAULT ''            -- the last head whose conflict rounds found the base already merged in, and how many did (baseMergedRounds); no release resets it
+    base_merged TEXT NOT NULL DEFAULT ''            -- the last head whose conflict rounds found the base already merged in, how many did, and the base tip the last one saw (baseMergedRounds); no release resets it
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -286,16 +286,23 @@ func (b *Bead) resetConflicts() {
 	b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal, b.ConflictRuns = 0, 0, 0, 0
 }
 
-// baseMergedRounds says how many conflict rounds at sha found the base already merged in.
-func (b *Bead) baseMergedRounds(sha string) (n int) {
-	if at, count, ok := strings.Cut(b.BaseMerged, " "); ok && at == sha {
-		n, _ = strconv.Atoi(count)
+// baseMergedRounds says how many conflict rounds at sha found the base already merged in,
+// and the base's tip that the last of them saw. A record of an older version has no tip.
+func (b *Bead) baseMergedRounds(sha string) (n int, tip string) {
+	f := strings.Fields(b.BaseMerged)
+	if len(f) < 2 || f[0] != sha {
+		return 0, ""
 	}
-	return n
+	n, _ = strconv.Atoi(f[1])
+	if len(f) > 2 {
+		tip = f[2]
+	}
+	return n, tip
 }
 
-func (b *Bead) countBaseMerged(sha string) {
-	b.BaseMerged = fmt.Sprintf("%s %d", sha, b.baseMergedRounds(sha)+1)
+func (b *Bead) countBaseMerged(sha, tip string) {
+	n, _ := b.baseMergedRounds(sha)
+	b.BaseMerged = fmt.Sprintf("%s %d %s", sha, n+1, tip)
 }
 
 var storePragmas = "?_pragma=busy_timeout(5000)"

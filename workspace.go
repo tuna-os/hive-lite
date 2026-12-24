@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 type Git struct {
@@ -26,7 +27,7 @@ var errNoChange = errors.New("the agent made no change")
 
 func (g *Git) command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	pre := []string{"-c", "safe.directory=*", "-c", "user.name=" + g.cfg.Commit.Name, "-c", "user.email=" + g.cfg.Commit.Email}
-	if args[0] == "fetch" || args[0] == "push" || args[0] == "clone" {
+	if args[0] == "fetch" || args[0] == "push" || args[0] == "clone" || args[0] == "ls-remote" {
 		tok, err := g.gh.Token(ctx)
 		if err != nil {
 			return nil, err
@@ -139,6 +140,23 @@ func (g *Git) mirror(ctx context.Context, repo string) (string, error) {
 	return dir, err
 }
 
+// RemoteTip returns the commit that branch points to in repo now.
+func (g *Git) RemoteTip(ctx context.Context, repo, branch string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ref := "refs/heads/" + branch
+	out, err := g.run(ctx, g.cfg.DataDir, "ls-remote", g.remote(repo), ref)
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.Lines(out) {
+		if f := strings.Fields(line); len(f) == 2 && f[1] == ref {
+			return f[0], nil
+		}
+	}
+	return "", fmt.Errorf("%s has no branch %s", repo, branch)
+}
+
 type Worktree struct {
 	g           *Git
 	Dir, Base   string
@@ -147,6 +165,7 @@ type Worktree struct {
 	Target      string // the branch that a new PR from here merges into
 	Conflicts   []string
 	conflictSum string
+	mergedTip   string // the base's tip that MergeIn found already merged in
 }
 
 var errForgeDown = fmt.Errorf("%w: the forge is unreachable", errInfra)
@@ -230,6 +249,7 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	}
 	tip := strings.TrimSpace(sha)
 	if _, err := w.g.run(ctx, w.Dir, "merge-base", "--is-ancestor", tip, "HEAD"); err == nil {
+		w.mergedTip = tip
 		return nil, errAlreadyMerged
 	}
 	w.mergeParent = tip
