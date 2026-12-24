@@ -247,6 +247,18 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	return w.Conflicts, nil
 }
 
+// MergeMoved fetches branch again and merges it into the commit that the round
+// made. It returns errAlreadyMerged when that commit holds the branch's tip.
+func (w *Worktree) MergeMoved(ctx context.Context, repo, branch string) ([]string, error) {
+	ref := "refs/heads/" + branch
+	if _, err := w.g.runInMirror(ctx, w.mirror, "fetch", "--force", w.g.remote(repo), "+"+ref+":"+ref); err != nil {
+		return nil, fmt.Errorf("%w: fetch %s: %w", errForgeDown, ref, err)
+	}
+	w.Base, w.mergeParent, w.Conflicts = w.Head(ctx), "", nil
+	w.Reset(ctx) // what the agent and verify left behind is not part of the merge
+	return w.MergeIn(ctx, branch)
+}
+
 // CommitMerge records a merge that git resolved alone, and takes the result as
 // the worktree's new base.
 func (w *Worktree) CommitMerge(ctx context.Context, msg string) error {
