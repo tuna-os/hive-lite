@@ -177,6 +177,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			if _, err := r.forge.checkRulingBase(ctx, b, pr, &d); err != nil {
 				res.Err = err
 				infra = infra && errors.Is(err, errInfra)
+				prompt += rejectedNote(err.Error())
 			}
 		}
 		if res.Err == nil {

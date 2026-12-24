@@ -108,6 +108,14 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 }
 
 func continuePR(ctx context.Context, git *Git, forge *Forge, gh *GH, b *Bead, pr *PRState, login, why, keyword, toAuthor string) (*PRState, error) {
+	base, err := forge.BaseBranch(ctx, b)
+	if err != nil {
+		return nil, err
+	}
+	// Its commits go on unchanged: on another base the new PR would bring in that branch's own commits.
+	if pr.Base.Ref != base {
+		return nil, fmt.Errorf("%w: PR #%d targets %q, but the item's base branch is %q, so hive-lite does not carry its commits on", errBase, pr.Number, pr.Base.Ref, base)
+	}
 	mirror, err := git.mirror(ctx, b.Repo)
 	if err != nil {
 		return nil, err
@@ -123,10 +131,6 @@ func continuePR(ctx context.Context, git *Git, forge *Forge, gh *GH, b *Bead, pr
 		ID int64 `json:"id"`
 	}
 	_ = gh.Do(ctx, "GET", "/users/"+login, nil, &u)
-	base, err := forge.BaseBranch(ctx, b)
-	if err != nil {
-		return nil, err
-	}
 	body := fmt.Sprintf("Continues #%d by @%s: %s, so hive-lite carries it on from the same commits.\n\n%s #%d\n\nCo-authored-by: %s <%d+%s@users.noreply.github.com>",
 		pr.Number, login, why, keyword, b.Issue, login, u.ID, login)
 	np, err := forge.OpenPR(ctx, "", b.Repo, branch, base, pr.Title, body)

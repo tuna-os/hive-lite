@@ -11,7 +11,8 @@ import (
 )
 
 // An item's base is the branch its work starts from and its PR merges into.
-// Triage or a DIRECT ruling sets it; without one it is the default branch.
+// Triage sets one that a maintainer's own words name, and a DIRECT ruling may set
+// any; without one it is the default branch.
 
 const baseSchema = `
 CREATE TABLE IF NOT EXISTS item_bases (
@@ -46,6 +47,15 @@ func (s *Store) SetBase(id, branch string) error {
 
 var errBase = errors.New("base refused")
 
+// baseRefusal words an errBase for a park reason. It leaves out the text of errBase,
+// by which rejectedNote tells the decider that its own ruling was refused.
+func baseRefusal(err error) string {
+	return strings.Replace(err.Error(), errBase.Error()+": ", "", 1)
+}
+
+// errBaseChanged ends a first run whose item got another base while it worked.
+var errBaseChanged = errors.New("the item's base branch changed during the run")
+
 // checkBase accepts any branch that exists in repo, except one of hive-lite's
 // work branches (hive-lite/<issue>), which hive-lite pushes over. It returns "" for the default branch.
 func (f *Forge) checkBase(ctx context.Context, repo, name string) (string, error) {
@@ -68,7 +78,7 @@ func (f *Forge) checkBase(ctx context.Context, repo, name string) (string, error
 	}
 	// GitHub answers for a renamed branch with the new one.
 	if err != nil || br.Name != name {
-		return "", fmt.Errorf("%w: %q is not a branch of %s; name one that exists there, or leave base out for the default branch %q", errBase, name, repo, def)
+		return "", fmt.Errorf("%w: %q is not a branch of %s (a fork's branch does not count); name one that exists there, or leave base out for the default branch %q", errBase, name, repo, def)
 	}
 	return name, nil
 }
@@ -104,6 +114,110 @@ func (f *Forge) checkRulingBase(ctx context.Context, b *Bead, pr *PRState, d *De
 		return "", fmt.Errorf("%w: PR #%d is open against %q, and the base is set only while the item has no open PR", errBase, pr.Number, pr.Base.Ref)
 	}
 	return f.checkBase(ctx, b.Repo, d.Base)
+}
+
+// keepsBase fails with errBaseChanged when a new PR of b against base would no
+// longer be on the base of b, or of an issue bundled with it.
+func (r *Roles) keepsBase(ctx context.Context, b *Bead, others []int, base string) error {
+	now, err := r.forge.BaseBranch(ctx, b)
+	if err != nil {
+		return err
+	}
+	if now != base {
+		return fmt.Errorf("%w: the work started from `%s`, and the base is `%s` now, so nothing was pushed", errBaseChanged, base, now)
+	}
+	for _, n := range others {
+		// Only items without a base of their own are bundled.
+		if set, err := r.store.Base(beadID(b.Repo, n)); err != nil {
+			return err
+		} else if set != "" {
+			return fmt.Errorf("%w: #%d shares this PR, and its base is `%s` now, so nothing was pushed", errBaseChanged, n, set)
+		}
+	}
+	return nil
+}
+
+// maintainerNames reports whether a maintainer's own words on the issue name
+// the branch. Quotes, bots and agents that post from a maintainer's account do not count.
+// Before a ":" only a label ("base:") or this repository may stand: "alice:name" is a fork's branch.
+func maintainerNames(repo string, is *Issue, cs []Comment, branch string) bool {
+	own := regexp.QuoteMeta(repo)
+	re := regexp.MustCompile(`(?:(?:^|[^\w./:@#-])(?i:(?:(?:base|target)[ _-]?)?(?:base|branch|target):|` + own + `:)?(?:(?:(?:refs/)?remotes/)?origin/|refs/heads/)?` +
+		`|(?i:github\.com/` + own + `/tree/)(?:refs/heads/)?)` + regexp.QuoteMeta(branch) + `(?:$|\.?[^\w./-]|\.$)`)
+	says := func(u User, assoc, text string) bool {
+		if !writer(assoc) || strings.HasSuffix(u.Login, "[bot]") || agentSigRE.MatchString(text) {
+			return false
+		}
+		for _, line := range strings.Split(text, "\n") {
+			if line = strings.TrimSpace(line); !strings.HasPrefix(line, ">") && re.MatchString(line) {
+				return true
+			}
+		}
+		return false
+	}
+	if says(is.User, is.AuthorAssociation, is.Body) || !agentSigRE.MatchString(is.Body) && says(is.User, is.AuthorAssociation, is.Title) {
+		return true
+	}
+	for _, c := range cs {
+		if says(c.User, c.AuthorAssociation, c.Body) {
+			return true
+		}
+	}
+	return false
+}
+
+// settleBase checks the base that triage gives, before apply records it. One
+// that it refuses turns the issue into a question with the reason: work on the
+// default branch would be work in the wrong place.
+func (in *Intake) settleBase(ctx context.Context, repo string, is *Issue, set string, v *triageVerdict) error {
+	if v.Verdict != "ACTIONABLE" && v.Verdict != "NEEDS_DECISION" {
+		v.Base = ""
+	}
+	if v.Base == "" {
+		return nil
+	}
+	branch, err := in.forge.checkBase(ctx, repo, v.Base)
+	if err != nil && !errors.Is(err, errBase) {
+		return err
+	}
+	why := ""
+	if err != nil {
+		why = baseRefusal(err)
+	} else if v.Base != set { // the one on record was accepted before
+		cs, err := in.forge.IssueComments(ctx, repo, is.Number)
+		if err != nil {
+			return err
+		}
+		if !maintainerNames(repo, is, cs, v.Base) {
+			if branch == "" { // nothing to refuse, but only a maintainer or a ruling takes a record away
+				v.Base = ""
+				return nil
+			}
+			why = "no maintainer names it in their own words on this issue, and only a maintainer or a ruling can choose the base branch"
+		}
+	}
+	v.baseIsDefault = branch == ""
+	if why == "" {
+		return nil
+	}
+	log.Printf("%s: base %q refused: %s", beadID(repo, is.Number), v.Base, why)
+	shown := "`" + strings.NewReplacer("`", "", "\n", " ").Replace(trunc(v.Base, 200)) + "`"
+	refused := fmt.Sprintf("This issue seems to be for the base branch %s, which hive-lite refuses: %s.",
+		shown, strings.ReplaceAll(why, fmt.Sprintf("%q", v.Base), shown))
+	if v.Verdict == "ACTIONABLE" {
+		v.Question = refused + fmt.Sprintf(" A maintainer can name an existing branch of `%s` in a comment, or say that the work goes on the default branch.", repo)
+	} else {
+		v.Question = refused + "\n\n" + v.Question
+	}
+	v.Verdict, v.Base, v.DoneWhen, v.baseRefused = "NEEDS_DECISION", "", "", true
+	return nil
+}
+
+const deciderApproved = "✅ approved by hive-lite's decider on the maintainer's behalf: "
+
+// ruledMerge reports whether a MERGE ruling approved this head.
+func ruledMerge(b *Bead, sha string) bool {
+	return b.Verdict == "APPROVE" && b.ReviewSHA == sha && strings.HasPrefix(b.VerdictBody, deciderApproved)
 }
 
 // setTriagedBase records the base that triage chose, unless work on the item

@@ -535,6 +535,12 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			b.DirectionPending = false
 			g.park(ctx, b, c.issue, c.pr, "the worker did not start, because the files the ruling named are not usable: "+err.Error())
 			log.Printf("%s: back to the ruling step: %v", b.ID, err)
+		} else if errors.Is(err, errBase) && c.role == "worker" {
+			g.park(ctx, b, c.issue, c.pr, "the item has no base branch to work on: "+baseRefusal(err))
+			log.Printf("%s: back to the ruling step: %v", b.ID, err)
+		} else if errors.Is(err, errBaseChanged) {
+			b.Stage, b.LastError, b.BackoffUntil = StActionable, err.Error(), 0
+			log.Printf("%s: starts again from its new base: %v", b.ID, err)
 		} else if errors.Is(err, errForgeDown) {
 			b.LastError, b.BackoffUntil = err.Error(), time.Now().Add(2*time.Minute).Unix()
 			if b.Stage == StClaimed {

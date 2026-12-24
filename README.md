@@ -62,15 +62,19 @@ They use the decider's list of what only you can do (`ownerSteps` in `decider_pr
 
 ## Another base branch
 
-An item's work starts from the default branch and its PR merges there. For a port or a fix to a release
-branch, triage or a decider `DIRECT` ruling sets `"base": "<branch>"` in its answer:
+An item's work starts from the default branch and its PR merges there. For another branch, a maintainer
+says so in the issue or in a comment, in their own words and with the exact
+name: "This belongs on `release-2`" or `base:release-2`.
 
-- To ask for one, name the branch and the reason in the issue or a comment. The text alone does not set it.
-- Any existing branch of the same repository is accepted, except a `hive-lite/<issue number>` work branch.
+- Triage then sets it. A decider `DIRECT` ruling can also set one (`"base": "<branch>"`).
+- It must be an existing branch of the same repository, and not a `hive-lite/<issue number>` work branch.
+- A missing branch, a fork's branch, or a name that only someone else or an agent gives is refused. The
+  issue then needs a decision, and a comment says why.
 - A worker that finds the work belongs on another branch than its checkout makes no change and says so. The item
   then goes to the decider once, or to a person, as a `base mismatch`; the branch the worker names is only shown.
 - A ruling cannot change it while the item has an open PR on another branch.
-- That branch's required checks gate the merge. Guarded paths and reviews apply as usual.
+- That branch's required checks gate the merge. If it requires none, only a `MERGE` ruling (or a person) merges.
+  Guarded paths and reviews apply as usual.
 - It stays set for the item's later PRs, and such an item is never bundled. Naming the default branch resets it.
 - GitHub closes issues only for merges into the default branch, so hive-lite closes the issue after the merge,
   unless the PR says `Refs`.

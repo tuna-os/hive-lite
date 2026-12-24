@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"regexp"
@@ -9,6 +10,7 @@ import (
 
 type reqEntry struct {
 	names []string
+	other bool // the branch is not the default one
 	at    time.Time
 }
 
@@ -16,17 +18,23 @@ const reqTTL = 10 * time.Minute
 
 // RequiredChecks lists the checks that the rules of base require; "" is the default branch.
 func (f *Forge) RequiredChecks(ctx context.Context, repo, base string) ([]string, error) {
+	e, err := f.requiredOn(ctx, repo, base)
+	return e.names, err
+}
+
+func (f *Forge) requiredOn(ctx context.Context, repo, base string) (reqEntry, error) {
 	key := repo + "@" + base
 	f.reqMu.Lock()
 	if e, ok := f.req[key]; ok && time.Since(e.at) < reqTTL {
 		f.reqMu.Unlock()
-		return e.names, nil
+		return e, nil
 	}
 	f.reqMu.Unlock()
-	branch, err := f.orDefault(ctx, repo, base)
+	def, err := f.DefaultBranch(ctx, repo)
 	if err != nil {
-		return nil, err
+		return reqEntry{}, err
 	}
+	branch := cmp.Or(base, def)
 	seen := map[string]bool{}
 	var names []string
 	add := func(n string) {
@@ -44,7 +52,7 @@ func (f *Forge) RequiredChecks(ctx context.Context, repo, base string) ([]string
 		} `json:"parameters"`
 	}
 	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/rules/branches/%s", repo, urlPathEscape(branch)), nil, &rules); err != nil && !isNotFound(err) {
-		return nil, err
+		return reqEntry{}, err
 	}
 	for _, r := range rules {
 		if r.Type == "required_status_checks" {
@@ -64,7 +72,7 @@ func (f *Forge) RequiredChecks(ctx context.Context, repo, base string) ([]string
 		} `json:"protection"`
 	}
 	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/branches/%s", repo, urlPathEscape(branch)), nil, &br); err != nil && !isNotFound(err) {
-		return nil, err
+		return reqEntry{}, err
 	}
 	for _, c := range br.Protection.Required.Contexts {
 		add(c)
@@ -76,9 +84,10 @@ func (f *Forge) RequiredChecks(ctx context.Context, repo, base string) ([]string
 	if f.req == nil {
 		f.req = map[string]reqEntry{}
 	}
-	f.req[key] = reqEntry{names, time.Now()}
+	e := reqEntry{names, branch != def, time.Now()}
+	f.req[key] = e
 	f.reqMu.Unlock()
-	return names, nil
+	return e, nil
 }
 
 const maxCheckPages = 10
@@ -139,6 +148,7 @@ type CI struct {
 	HeadFailures []CheckRun
 	Idle         bool
 	Stuck        []CheckRun
+	Ungated      bool // the base is not the default branch and requires no checks
 }
 
 // CIState reads the checks of sha as the rules of base gate them; "" is the default branch.
@@ -159,12 +169,14 @@ func (f *Forge) CIState(ctx context.Context, repo, base, sha string) (CI, error)
 		return CI{}, err
 	}
 	ci := CI{State: "none"}
-	required, err := f.RequiredChecks(ctx, repo, base)
+	req, err := f.requiredOn(ctx, repo, base)
 	if err != nil {
 		// What reported is still known, and an E2E proof gate among it counts.
 		_, checks := allHeadCheckState(nil, runs.CheckRuns, st.Statuses)
 		return CI{State: "pending", HeadState: "pending", Checks: checks, HeadFailures: failedHeadChecks(checks)}, nil
 	}
+	required := req.names
+	ci.Ungated = req.other && len(required) == 0
 	headState, headChecks := allHeadCheckState(required, runs.CheckRuns, st.Statuses)
 	if len(required) > 0 {
 		ci := gateOnRequired(required, runs.CheckRuns, st.Statuses)

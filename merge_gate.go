@@ -180,6 +180,12 @@ func (g *Governor) mergeGate(ctx context.Context) {
 				_ = g.store.Save(b)
 				continue
 			}
+			// A quorum has its own ruling.
+			if ci.Ungated && !gs.quorum(n) && !ruledMerge(b, p.Head.SHA) && !queued(b, p.Head.SHA) {
+				g.park(ctx, b, nil, p, fmt.Sprintf(ungatedWhy, p.Number, p.Base.Ref))
+				_ = g.store.Save(b)
+				continue
+			}
 			if queued(b, p.Head.SHA) {
 				if g.inMergeQueue(ctx, b, p) {
 					continue
@@ -337,6 +343,8 @@ func (g *Governor) handleRefusedCheckNames(ctx context.Context, b *Bead, p *PRSt
 	}
 	return false
 }
+
+const ungatedWhy = "PR #%d is approved, but its base branch `%s` requires no checks, so nothing says which CI must be green there: rule whether to merge it"
 
 const parkNoCI = "the reviewer approved, but the repo reports no CI on this PR"
 

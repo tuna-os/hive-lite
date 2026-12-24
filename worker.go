@@ -600,6 +600,9 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		b.HeadSHA, b.Stage, b.LastError = wt.Head(ctx), StPROpen, ""
 		return nil
 	}
+	if err := r.keepsBase(ctx, b, others, wt.Target); err != nil {
+		return err
+	}
 	if err := wt.Push(ctx, b.Repo, branchFor(b.Issue), true); err != nil {
 		return err
 	}

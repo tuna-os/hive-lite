@@ -577,6 +577,10 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	if !ok || adopted || n != pr.Number {
 		return false
 	}
+	// An earlier round's refusal says nothing about this one: the author may be back.
+	if strings.HasPrefix(b.LastError, adoptRefused) {
+		b.LastError = ""
+	}
 	if h.store.Leased(b.ID) {
 		return true
 	}
@@ -598,6 +602,9 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		}
 		if err := h.adopt(ctx, b, pr, login); err != nil {
 			log.Printf("contribute: adopt %s PR #%d: %v", b.ID, n, err)
+			if errors.Is(err, errBase) {
+				b.LastError = adoptRefused + baseRefusal(err)
+			}
 		}
 		return true
 	}
@@ -650,6 +657,9 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	log.Printf("contribute: %s fix round (%s) on PR #%d to %s", b.ID, fb.Why, n, login)
 	return true
 }
+
+// adoptRefused starts the LastError of a contributor's PR that hive-lite cannot take over: that needs a ruling.
+const adoptRefused = "the PR's author is offline and hive-lite cannot take the PR over: "
 
 func (h *ContributeHub) adopt(ctx context.Context, b *Bead, pr *PRState, login string) error {
 	np, err := continuePR(ctx, h.git, h.forge, h.gh, b, pr, login, "its author went offline with changes requested", "Closes", "you went offline with changes requested")

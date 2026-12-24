@@ -323,14 +323,14 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
-	case len(seg) == 3 && seg[0] == "rules" && seg[1] == "branches":
+	case len(seg) >= 3 && seg[0] == "rules" && seg[1] == "branches":
 		if f.rulesErr {
 			http.Error(w, `{"message":"boom"}`, 500)
 			return
 		}
 		rules := []map[string]any{}
 		required := f.required
-		if on, ok := f.requiredOn[seg[2]]; ok {
+		if on, ok := f.requiredOn[strings.Join(seg[2:], "/")]; ok {
 			required = on
 		}
 		if len(required) > 0 {
