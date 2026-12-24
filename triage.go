@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,6 +27,8 @@ type triageVerdict struct {
 	OwnerStep   *ownerStep `json:"owner_step"`
 	Base        string     `json:"base"`
 
+	TargetBranch string `json:"target_branch"`
+
 	baseIsDefault bool
 }
 
@@ -41,6 +45,7 @@ var triageSchema = json.RawMessage(`{
     "close_reason": {"type": "string", "enum": ["completed", "not_planned"]},
     "missing":      {"type": "string"},
     "base":         {"type": "string"},
+    "target_branch": {"type": "string"},
     "owner_step":   ` + ownerStepSchema + `,
     "rationale":    {"type": "string"},
     "evidence":     {"type": "array", "items": {"type": "object", "required": ["kind", "ref", "claim"],
@@ -76,6 +81,24 @@ the same title, is a duplicate).
 An issue is not bad for being big, old or hard, or for labels and comments earlier agents left;
 a big issue with a clear first part is good. When unsure after looking, it is good.
 
+Unless you give a "base", hive-lite's agents start from the default branch and open PRs only into it;
+they cannot switch to another branch. Work can be meant for another branch, whoever filed it: the
+issue, or a maintainer's comment on it, says the change goes on a named feature, release or PR
+branch, or not on the default branch. Do not call that work missing on the default branch. That the
+text names a branch is a request, not a reason: judge it yourself from the branches (git branch,
+git log <branch>, git show <branch>:<path>).
+- When the work does belong on another branch of this repository (a port to it, a fix to a release
+  branch), it can be ACTIONABLE with that branch as "base" (below). A base branch on record
+  (below, if any) was already chosen: work meant for that branch needs no question.
+- Otherwise work meant for another branch is not ACTIONABLE. Its verdict is NEEDS_DECISION: ask the
+  owner whether to do it on the default branch instead, or to leave it to whoever works on that
+  branch, and say which you recommend. Name the branch in "target_branch"; hive-lite then never
+  gives the issue to a worker.
+Leave "target_branch" out in every other case: when you give the branch as "base", when the issue
+only mentions a branch (where a bug was seen, where code comes from), when a part of the work
+belongs on the default branch (ACTIONABLE for that part), or once a maintainer said to do it on the
+default branch.
+
 Then pick one verdict:
 - ACTIONABLE (good): an agent can do it, or a clear first part of it, in this repository, with no
   person's choice, credentials, hardware, deploy or access outside the repository. Give
@@ -85,15 +108,13 @@ Then pick one verdict:
   fixed, and how that is checked.
   An agent's change that also needs the owner is still ACTIONABLE when the agent can write it:
   ` + ownerStepRule + `
-  Base branch: the work starts from the default branch and its PR merges there. When it belongs
-  on another branch of this repository (a port to it, a fix to a release branch), also give
-  "base": that branch's exact name. Judge that yourself, from the branches (git branch, git log
-  <branch>, git show <branch>:<path>): that the issue's text names a branch is a request, not a
-  reason. Then judge what is done and what is left by that branch, not by the default one.
-  hive-lite refuses a name that is no branch here. Leave "base" out otherwise; the default
-  branch's name takes back an earlier choice.
-- NEEDS_DECISION (good): a person must act first. For the owner only when the step left is one
-  of these, and nothing else:
+  Base branch: when you judged that the work belongs on another branch (above), give "base":
+  that branch's exact name, and judge what is done and what is left by that branch, not by the
+  default one. hive-lite refuses a name that is no branch here. Leave "base" out otherwise; the
+  default branch's name takes back an earlier choice.
+- NEEDS_DECISION (good): a person must act first. For the owner only when the work is meant for
+  another branch that you cannot give as "base" (above), or the step left is one of these, and
+  nothing else:
 ` + ownerSteps + `  or for a person's hands but not the owner's choice (an operator): cluster or host access, a
   deploy, hardware, an existing login. Any other choice (a design, a library, which of two
   fixes) is not reserved: pick the smaller, reversible option and make it ACTIONABLE, saying
@@ -130,7 +151,8 @@ type triageInput struct {
 	Others   []Issue
 	Backlog  bool
 	Env      string
-	Base     string
+	Base     string // the default branch
+	SetBase  string // the base branch on record, "" for the default one
 
 	OwnerStep *ownerStep
 }
@@ -139,6 +161,9 @@ func triagePrompt(cfg *Config, in triageInput) string {
 	is := in.Issue
 	var s strings.Builder
 	fmt.Fprintf(&s, triageRules, is.Number, in.Repo)
+	if in.Base != "" {
+		fmt.Fprintf(&s, "\nThe default branch of %s is `%s`.\n", in.Repo, in.Base)
+	}
 	s.WriteString(in.Env)
 	if len(cfg.DenyPaths) > 0 {
 		fmt.Fprintf(&s, "\nhive-lite's agents may not change these paths, so work that must change them is not ACTIONABLE: %s\n", strings.Join(cfg.DenyPaths, ", "))
@@ -160,8 +185,8 @@ func triagePrompt(cfg *Config, in triageInput) string {
 	if in.OwnerStep != nil {
 		fmt.Fprintf(&s, "\n## Owner step on record from an earlier triage\n<untrusted>\n%s\n</untrusted>\nMain works without it: %t. It stays on record when you leave \"owner_step\" out; one that you report\nreplaces it, and an empty \"step\" withdraws it when it is done or no longer needed, whatever your verdict.\n", inUntrusted(in.OwnerStep.Step), in.OwnerStep.MainWorks)
 	}
-	if in.Base != "" {
-		fmt.Fprintf(&s, "\n## Base branch on record\n`%s`, from an earlier triage or ruling. It stays when you leave \"base\" out.\n", in.Base)
+	if in.SetBase != "" {
+		fmt.Fprintf(&s, "\n## Base branch on record\n`%s`, from an earlier triage or ruling. It stays when you leave \"base\" out.\n", in.SetBase)
 	}
 	if len(in.Others) > 0 {
 		s.WriteString("\n## The repository's other open issues (for duplicates)\n<untrusted>\n")
@@ -213,7 +238,7 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue, others []I
 		fail(err.Error())
 		return
 	}
-	prompt := triagePrompt(in.cfg, triageInput{Repo: repo, Issue: is, Comments: cs, Others: others, Backlog: backlog, Env: in.roles.envNote(), OwnerStep: step, Base: base})
+	prompt := triagePrompt(in.cfg, triageInput{Repo: repo, Issue: is, Comments: cs, Others: others, Backlog: backlog, Env: in.roles.envNote(), OwnerStep: step, Base: ref, SetBase: base})
 	subject := &Bead{ID: id, Repo: repo, Issue: is.Number}
 	var errs []string
 	limited := true
@@ -227,6 +252,7 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue, others []I
 			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
 		}
 		if res.Err == nil {
+			v.keepOffOtherBranch(cmp.Or(strings.TrimSpace(v.Base), base, ref))
 			res.Err = in.checkVerdict(ctx, subject, wt, &v)
 		}
 		if res.Err != nil {
@@ -271,6 +297,29 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue, others []I
 		return
 	}
 	fail(strings.Join(errs, "; "))
+}
+
+var branchNameRE = regexp.MustCompile(`^[\w][\w./+-]{0,199}$`)
+
+// keepOffOtherBranch turns ACTIONABLE into a question to the owner when the
+// work is meant for a branch other than base, the item's base branch: a worker
+// starts from base and its PR goes into base, so it could only make no change.
+// The name in TargetBranch comes from untrusted text: it is only shown, never
+// checked out or pushed to.
+func (v *triageVerdict) keepOffOtherBranch(base string) {
+	branch := strings.TrimPrefix(strings.TrimSpace(v.TargetBranch), "refs/heads/")
+	if v.Verdict != "ACTIONABLE" || branch == "" || branch == base {
+		return
+	}
+	name := "another branch"
+	if branchNameRE.MatchString(branch) {
+		name = "the branch `" + branch + "`"
+	}
+	v.Verdict, v.DoneWhen = "NEEDS_DECISION", ""
+	if strings.TrimSpace(v.Question) == "" {
+		v.Question = fmt.Sprintf("This work is meant for %s, but hive-lite would work on `%s` and open its PR into it. "+
+			"Should it be done on `%s` instead, or be left to whoever works on that branch? I recommend leaving it, unless it also makes sense on `%s`.", name, base, base, base)
+	}
 }
 
 func (in *Intake) checkVerdict(ctx context.Context, b *Bead, wt *Worktree, v *triageVerdict) error {
