@@ -197,6 +197,11 @@ func (f *Forge) resolveInputs(ctx context.Context, spec *InputSpec, lim inputLim
 			if err := pickArtifact(list, repo, name, s); err != nil {
 				return nil, err
 			}
+			if refused, err := f.store.OverLimit(s.zip); err != nil {
+				return nil, fmt.Errorf("%w: %w", errInfra, err)
+			} else if refused {
+				return nil, overAlone(s.from, lim)
+			}
 		}
 	}
 	for i := range spec.Releases {
@@ -236,6 +241,30 @@ func (f *Forge) resolveInputs(ctx context.Context, spec *InputSpec, lim inputLim
 		return nil, refuseInputs("at least %d files, with %d bytes of release assets, are over the limit of %d files and %d bytes in total: name fewer", files, size, lim.files, lim.bytes)
 	}
 	return out, nil
+}
+
+const overLimitSchema = `
+CREATE TABLE IF NOT EXISTS over_limit_artifacts (
+    zip TEXT PRIMARY KEY             -- the download path, which holds the artifact's ID
+);
+`
+
+// OverLimit reports whether a worker found the artifact over the unpacked limits by itself.
+func (s *Store) OverLimit(zip string) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM over_limit_artifacts WHERE zip = ?`, zip).Scan(&n)
+	return n > 0, err
+}
+
+func (s *Store) SetOverLimit(zip string) error {
+	if s == nil {
+		return nil
+	}
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO over_limit_artifacts (zip) VALUES (?)`, zip)
+	return err
 }
 
 type runArtifact struct {
@@ -374,12 +403,40 @@ func (f *Forge) fetchArtifact(ctx context.Context, s *inputSource, tmp string, l
 		return f.inputErr(err, s.from)
 	}
 	left.zipped -= zipped
+	before := *left
 	n, err := unzipInput(tmp, s.dir, lim, left)
+	if errors.As(err, &overUnpacked{}) {
+		alone, aloneErr := overLimitAlone(tmp, s.dir, before, lim)
+		if aloneErr != nil {
+			return aloneErr
+		}
+		if alone {
+			if err := f.store.SetOverLimit(s.zip); err != nil {
+				return fmt.Errorf("%w: %w", errInfra, err)
+			}
+			return overAlone(s.from, lim)
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("%w (%s)", err, s.from)
 	}
 	s.files = n
 	return nil
+}
+
+// overLimitAlone reports whether the archive is over the unpacked limits by itself,
+// not only together with what was unpacked before it. It replaces what is in dir,
+// which is this workspace's own and is deleted after the run.
+func overLimitAlone(src, dir string, before, lim inputLimits) (bool, error) {
+	if before.files == lim.files && before.dirs == lim.dirs && before.bytes == lim.bytes {
+		return true, nil
+	}
+	if err := removeTree(dir); err != nil {
+		return false, err
+	}
+	left := lim
+	_, err := unzipInput(src, dir, lim, &left)
+	return errors.As(err, &overUnpacked{}), nil
 }
 
 func (f *Forge) fetchAssets(ctx context.Context, s *inputSource, lim inputLimits, left *inputLimits) error {
@@ -399,12 +456,24 @@ func (f *Forge) fetchAssets(ctx context.Context, s *inputSource, lim inputLimits
 	return nil
 }
 
+// overUnpacked marks a refusal for what files take up once unpacked.
+type overUnpacked struct{ error }
+
+func (e overUnpacked) Unwrap() error { return e.error }
+
+const unusableArtifact = "it cannot be used at all"
+
+// An artifact is named whole, so naming fewer cannot help with one that is over the limit alone.
+func overAlone(from string, lim inputLimits) error {
+	return refuseInputs("%s alone is over the unpacked limit of %d files, %d directories and %d bytes: "+unusableArtifact+", so rule without it or pick another one", from, lim.files, lim.dirs, lim.bytes)
+}
+
 func overLimit(from string, lim inputLimits) error {
-	return refuseInputs("%s takes the input files over the limit of %d files and %d bytes in total: name fewer", from, lim.files, lim.bytes)
+	return overUnpacked{refuseInputs("%s takes the input files over the limit of %d files and %d bytes in total: name fewer", from, lim.files, lim.bytes)}
 }
 
 func overEntries(lim inputLimits) error {
-	return refuseInputs("the archive takes the input files over the limit of %d files and %d directories in total: name fewer", lim.files, lim.dirs)
+	return overUnpacked{refuseInputs("the archive takes the input files over the limit of %d files and %d directories in total: name fewer", lim.files, lim.dirs)}
 }
 
 func overZipped(from string, lim inputLimits) error {

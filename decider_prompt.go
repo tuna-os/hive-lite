@@ -151,7 +151,8 @@ Rule exactly one way:
   "run_id": 123456, "names": ["<artifact name>"]}], "releases": [{"repo": "owner/name",
   "tag": "<tag>", "patterns": ["*.png", "manifest.json"]}]}. Give either list or both, from managed
   repositories only, at most 20 artifacts and releases, 512 MiB, 5000 files and 5000 directories in total
-  once unpacked, and 576 MiB of compressed artifacts.
+  once unpacked, and 576 MiB of compressed artifacts. An artifact is named whole: one that is over
+  these limits by itself cannot be used at all, so rule without it or pick another one.
   hive-lite downloads them before each worker run and gives the worker their paths, read-only and
   outside the checkout: each artifact unpacked in its own directory, and the assets of a release
   as they are, in one directory. Say in "direction" what to do with them. They can never be
@@ -485,7 +486,11 @@ func rejectedNote(lastErr string) string {
 	}
 	if mark := errInputs.Error() + ": "; strings.Contains(lastErr, mark) {
 		_, why, _ := strings.Cut(lastErr, mark)
-		return "\nYour last ruling's input_files were refused: " + why + ". Name files that exist now, or rule without them.\n"
+		next := " Name files that exist now, or rule without them."
+		if strings.Contains(why, unusableArtifact) {
+			next = ""
+		}
+		return "\nYour last ruling's input_files were refused: " + why + "." + next + "\n"
 	}
 	if i := strings.Index(lastErr, "run refused: "); i >= 0 {
 		return "\nYour last ruling was a RUN that hive-lite refused: " + lastErr[i+len("run refused: "):] + ".\n"
