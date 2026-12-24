@@ -335,7 +335,7 @@ APPROVAL = "\u2705 **hive-lite review: APPROVE** (reviewer `x`)\n\nok"
 
 def stage_node(number, repo="tuna-os/a", created="01:00", merged="11:00", pushed="03:00",
                checks=(("03:30", "05:00"),), approved="06:00", queued="10:00", review=None,
-               more_suites=False, more_runs=False):
+               more_suites=False, more_runs=False, more_queued=False):
     runs = [{"startedAt": at(a), "completedAt": at(b), "conclusion": "SUCCESS"} for a, b in checks]
     suites = [] if pushed is None else [{
         "createdAt": at(pushed),
@@ -346,7 +346,8 @@ def stage_node(number, repo="tuna-os/a", created="01:00", merged="11:00", pushed
                     "author": {"__typename": "Bot"}, "commit": {"oid": "head"}, **(review or {})}]
     return {**node(number, repo=repo, created=at(created), merged=at(merged)),
             "reviews": {"nodes": reviews},
-            "timelineItems": {"nodes": [{"createdAt": at(queued)}] if queued else []},
+            "timelineItems": {"pageInfo": {"hasNextPage": more_queued},
+                              "nodes": [{"createdAt": at(queued)}] if queued else []},
             "commits": {"nodes": [{"commit": {"oid": "head", "checkSuites": {
                 "pageInfo": {"hasNextPage": more_suites}, "nodes": suites}}}]}}
 
@@ -389,7 +390,7 @@ class StageTests(unittest.TestCase):
         stages = res["rows"][0]["stages"]
         self.assertEqual({k: (v["available"], v["unavailable"]) for k, v in stages.items()}, {
             "fix_rounds": (2, 1), "ci_queue": (2, 1), "ci_run": (2, 1),
-            "review_after_ci": (1, 2), "ready_idle": (1, 2), "merge_queue": (3, 0)})
+            "review_after_ci": (1, 2), "ready_idle": (1, 2), "merge_queue": (2, 1)})
 
     def test_stage_with_no_data_has_no_median(self):
         got = self.one(pushed=None)
@@ -419,6 +420,46 @@ class StageTests(unittest.TestCase):
             self.assertIsNone(self.one(review=review)["review_after_ci"])
         formal = self.one(review={"state": "APPROVED", "body": "", "author": {"__typename": "User"}})
         self.assertEqual(formal["review_after_ci"], 1.0)
+
+    def test_review_quorum_approval_counts(self):
+        body = "\U0001f510 **hive-lite review quorum: APPROVE** \u2014 2 independent reviews approved this head"
+        got = self.one(review={"body": body})
+        self.assertEqual((got["review_after_ci"], got["ready_idle"]), (1.0, 4.0))
+        self.assertIsNone(self.one(review={"body": body, "author": {"__typename": "User"}})["review_after_ci"])
+
+    def test_workflow_security_review_decides_the_verdict(self):
+        def body(verdict, icon):
+            return f"{APPROVAL}\n\n---\n{icon} **hive-lite workflow security review: {verdict}** (reviewer `y`)"
+
+        got = self.one(review={"body": body("REQUEST_CHANGES", "\U0001f501")})
+        self.assertEqual((got["review_after_ci"], got["ready_idle"]), (None, None))
+        self.assertEqual(self.one(review={"body": body("APPROVE", "\u2705")})["review_after_ci"], 1.0)
+
+    def test_queue_event_of_an_unknown_head_is_not_measured(self):
+        # The event may be from a head before the last push.
+        for kwargs in ({"pushed": None}, {"more_suites": True}, {"pushed": "11:30"}):
+            self.assertIsNone(self.one(queued="02:00", **kwargs)["merge_queue"], kwargs)
+            self.assertEqual(self.one(queued=None, **kwargs)["merge_queue"], 0.0, kwargs)
+
+    def test_truncated_queue_timeline_is_unavailable(self):
+        # Where the queue starts also decides where the earlier stages are cut.
+        for queued in (None, "10:00"):
+            got = self.one(more_queued=True, queued=queued)
+            self.assertEqual(got, {"fix_rounds": 2.0, "ci_queue": None, "ci_run": None,
+                                   "review_after_ci": None, "ready_idle": None, "merge_queue": None})
+
+    def test_unfinished_check_run_leaves_ci_end_unknown(self):
+        got = self.one(checks=(("03:30", "05:00"), ("04:00", None)))
+        self.assertEqual(got["ci_queue"], 0.5)
+        self.assertEqual((got["ci_run"], got["review_after_ci"], got["ready_idle"]), (None, None, None))
+
+    def test_unreadable_check_runs_are_unavailable(self):
+        pr = stage_node(1)
+        pr["commits"]["nodes"][0]["commit"]["checkSuites"]["nodes"].append(
+            {"createdAt": at("03:00"), "checkRuns": None})
+        row, = json.loads(self.stages([pr], "--json"))["rows"]
+        got = {name: s["median_h"] for name, s in row["stages"].items()}
+        self.assertEqual((got["ci_queue"], got["ci_run"]), (None, None))
 
     def test_table_groups_by_repository_and_week(self):
         out = self.stages([stage_node(1, repo="tuna-os/b", approved=None), stage_node(2)])

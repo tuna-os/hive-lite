@@ -70,14 +70,19 @@ merged. The stages follow each other from PR opened to merged:
   ci_run           to the last check run on it completing
   review_after_ci  to the first approval of the final head; 0 when it came before
                    CI finished. An approval is a GitHub APPROVED review, or a
-                   bot's review that begins with hive-lite's APPROVE line
+                   bot's review that begins with hive-lite's APPROVE or review
+                   quorum line and whose workflow security review, if any, did
+                   not request changes. A decider's MERGE ruling is a comment,
+                   not a review, and is not seen
   ready_idle       CI finished and approved, until queued or merged
   merge_queue      first queued (on the final head) to merged; 0 if never queued
 A stage that ends after the PR was queued or merged is cut there. A boundary
-GitHub does not give (no check suite, no finished check run, no approval, a list
-too long to read whole) makes the stages that need it unavailable for that PR:
-they are left out of the median, never estimated, so compare the counts before
-comparing medians. Commit statuses are not check runs and are not seen. The
+GitHub does not give (no check suite, no finished check run or one still
+unfinished, no approval, a list too long to read whole) makes the stages that
+need it unavailable for that PR: they are left out of the median, never
+estimated, so compare the counts before comparing medians. When the queue time
+is not known (more queue events than were read, or a queue event and no known
+final push), only fix_rounds can be measured. Commit statuses are not check runs and are not seen. The
 "largest" wait is the stage with the highest median; the last line takes the
 medians over all PRs.
 """
@@ -320,12 +325,23 @@ STAGES_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:2
  issueCount pageInfo{hasNextPage endCursor}
  nodes{... on PullRequest{number createdAt mergedAt repository{nameWithOwner}
   reviews(first:100){nodes{state body submittedAt author{__typename} commit{oid}}}
-  timelineItems(first:50,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT]){nodes{... on AddedToMergeQueueEvent{createdAt}}}
+  timelineItems(first:50,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT]){pageInfo{hasNextPage} nodes{... on AddedToMergeQueueEvent{createdAt}}}
   commits(last:1){nodes{commit{oid checkSuites(first:50){pageInfo{hasNextPage}
    nodes{createdAt checkRuns(first:50,filterBy:{checkType:ALL}){pageInfo{hasNextPage}
     nodes{startedAt completedAt conclusion}}}}}}}}}}}"""
 STAGES = ("fix_rounds", "ci_queue", "ci_run", "review_after_ci", "ready_idle", "merge_queue")
-APPROVE_LINE = "\u2705 **hive-lite review: APPROVE**"
+# The first words of the reviews hive-lite posts (reviewer.go, quorum.go).
+APPROVE_LINES = ("\u2705 **hive-lite review: APPROVE**", "\U0001f510 **hive-lite review quorum: APPROVE**")
+# The security review's section, appended below an approving first review.
+SECURITY_REJECTED = "\n\n---\n\U0001f501 **hive-lite workflow security review: REQUEST_CHANGES**"
+
+
+def approves(review):
+    if review["state"] == "APPROVED":
+        return True
+    body = review["body"]
+    return ((review["author"] or {}).get("__typename") == "Bot" and body.startswith(APPROVE_LINES)
+            and SECURITY_REJECTED not in body)
 
 
 def stage_hours(pr):
@@ -339,20 +355,20 @@ def stage_hours(pr):
     if pushed and pushed > merged:
         pushed = None
     start = done = None
-    if pushed and not any(s["checkRuns"]["pageInfo"]["hasNextPage"] for s in suites if s["checkRuns"]):
-        runs = [r for s in suites if s["checkRuns"] for r in s["checkRuns"]["nodes"]
-                if r["conclusion"] != "SKIPPED" and r["startedAt"] and r["completedAt"]
-                and ts(r["startedAt"]) <= merged]
+    if pushed and all(s["checkRuns"] and not s["checkRuns"]["pageInfo"]["hasNextPage"] for s in suites):
+        runs = [r for s in suites for r in s["checkRuns"]["nodes"]
+                if r["conclusion"] != "SKIPPED" and r["startedAt"] and ts(r["startedAt"]) <= merged]
         start = min((ts(r["startedAt"]) for r in runs), default=None)
-        done = max((ts(r["completedAt"]) for r in runs), default=None)
+        if all(r["completedAt"] for r in runs):
+            done = max((ts(r["completedAt"]) for r in runs), default=None)
     approved = min((ts(r["submittedAt"]) for r in pr["reviews"]["nodes"]
                     if (r["commit"] or {}).get("oid") == head["oid"] and r["submittedAt"]
-                    and ts(r["submittedAt"]) <= merged
-                    and (r["state"] == "APPROVED" or (r["body"].startswith(APPROVE_LINE)
-                         and (r["author"] or {}).get("__typename") == "Bot"))), default=None)
+                    and ts(r["submittedAt"]) <= merged and approves(r)), default=None)
     ready = max(done, approved) if done and approved else None
-    queued = min((t for t in (ts(e["createdAt"]) for e in pr["timelineItems"]["nodes"])
-                  if t <= merged and (not pushed or t >= pushed)), default=None)
+    events = [t for t in (ts(e["createdAt"]) for e in pr["timelineItems"]["nodes"]) if t <= merged]
+    # Without the final push's time an event may belong to an earlier head.
+    queue_known = not pr["timelineItems"]["pageInfo"]["hasNextPage"] and bool(pushed or not events)
+    queued = min((t for t in events if pushed and t >= pushed), default=None)
     end = queued or merged
     # Each boundary lies between the one before it and the queue (or merge).
     points, last = [opened], opened
@@ -364,6 +380,8 @@ def stage_hours(pr):
     res = {name: (b - a).total_seconds() / 3600 if a and b else None
            for name, a, b in zip(STAGES, points, points[1:])}
     res["merge_queue"] = (merged - end).total_seconds() / 3600
+    if not queue_known:
+        res.update({name: None for name in STAGES if name != "fix_rounds"})
     return res
 
 
