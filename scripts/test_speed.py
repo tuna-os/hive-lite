@@ -285,5 +285,113 @@ class CITests(unittest.TestCase):
             self.assertIn(word, output.getvalue())
 
 
+def at(hhmm):
+    return None if hhmm is None else f"2026-12-20T{hhmm}:00Z"
+
+
+APPROVAL = "\u2705 **hive-lite review: APPROVE** (reviewer `x`)\n\nok"
+
+
+def stage_node(number, repo="tuna-os/a", created="01:00", merged="11:00", pushed="03:00",
+               checks=(("03:30", "05:00"),), approved="06:00", queued="10:00", review=None,
+               more_suites=False, more_runs=False):
+    runs = [{"startedAt": at(a), "completedAt": at(b), "conclusion": "SUCCESS"} for a, b in checks]
+    suites = [] if pushed is None else [{
+        "createdAt": at(pushed),
+        "checkRuns": {"pageInfo": {"hasNextPage": more_runs}, "nodes": runs}}]
+    reviews = []
+    if approved:
+        reviews = [{"state": "COMMENTED", "body": APPROVAL, "submittedAt": at(approved),
+                    "author": {"__typename": "Bot"}, "commit": {"oid": "head"}, **(review or {})}]
+    return {**node(number, repo=repo, created=at(created), merged=at(merged)),
+            "reviews": {"nodes": reviews},
+            "timelineItems": {"nodes": [{"createdAt": at(queued)}] if queued else []},
+            "commits": {"nodes": [{"commit": {"oid": "head", "checkSuites": {
+                "pageInfo": {"hasNextPage": more_suites}, "nodes": suites}}}]}}
+
+
+class StageTests(unittest.TestCase):
+    def stages(self, nodes, *args):
+        def gh(cmd, **_kwargs):
+            body = {"data": {"search": {"issueCount": len(nodes), "nodes": nodes,
+                                        "pageInfo": {"hasNextPage": False, "endCursor": None}}}}
+            return speed.subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")
+
+        output = io.StringIO()
+        argv = ["speed.py", "--stages", "--since", "2026-12-20", "--until", "2026-12-22", *args]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(speed.subprocess, "run", side_effect=gh),
+            contextlib.redirect_stdout(output),
+        ):
+            speed.main()
+        return output.getvalue()
+
+    def one(self, **kwargs):
+        row, = json.loads(self.stages([stage_node(1, **kwargs)], "--json"))["rows"]
+        return {name: s["median_h"] for name, s in row["stages"].items()}
+
+    def test_complete_history_is_split_into_stages(self):
+        res = json.loads(self.stages([stage_node(1)], "--json"))
+        row, = res["rows"]
+        self.assertEqual((row["repository"], row["week"], row["merged"], row["cycle_h_median"]),
+                         ("tuna-os/a", "2026-W51", 1, 10.0))
+        self.assertEqual({k: v["median_h"] for k, v in row["stages"].items()}, {
+            "fix_rounds": 2.0, "ci_queue": 0.5, "ci_run": 1.5,
+            "review_after_ci": 1.0, "ready_idle": 4.0, "merge_queue": 1.0})
+        self.assertEqual(row["largest"], "ready_idle")
+        self.assertEqual(res["largest"], "ready_idle")
+
+    def test_incomplete_history_is_flagged_not_invented(self):
+        res = json.loads(self.stages([stage_node(1), stage_node(2, approved=None),
+                                      stage_node(3, pushed=None)], "--json"))
+        stages = res["rows"][0]["stages"]
+        self.assertEqual({k: (v["available"], v["unavailable"]) for k, v in stages.items()}, {
+            "fix_rounds": (2, 1), "ci_queue": (2, 1), "ci_run": (2, 1),
+            "review_after_ci": (1, 2), "ready_idle": (1, 2), "merge_queue": (3, 0)})
+
+    def test_stage_with_no_data_has_no_median(self):
+        got = self.one(pushed=None)
+        self.assertIsNone(got["fix_rounds"])
+        self.assertIsNone(got["ready_idle"])
+
+    def test_truncated_check_lists_are_unavailable(self):
+        self.assertIsNone(self.one(more_suites=True)["fix_rounds"])
+        got = self.one(more_runs=True)
+        self.assertEqual(got["fix_rounds"], 2.0)
+        self.assertIsNone(got["ci_queue"])
+        self.assertIsNone(got["ci_run"])
+
+    def test_no_merge_queue_means_no_queue_wait(self):
+        got = self.one(queued=None)
+        self.assertEqual((got["ready_idle"], got["merge_queue"]), (5.0, 0.0))
+
+    def test_later_events_do_not_run_past_the_queue_or_the_merge(self):
+        got = self.one(checks=(("03:30", "05:00"), ("03:30", "12:00"), ("11:30", "11:45")))
+        self.assertEqual((got["ci_run"], got["review_after_ci"], got["ready_idle"], got["merge_queue"]),
+                         (6.5, 0.0, 0.0, 1.0))
+
+    def test_only_an_approval_of_the_final_head_counts(self):
+        stale = {"commit": {"oid": "old"}}
+        person = {"author": {"__typename": "User"}}
+        for review in (stale, person):
+            self.assertIsNone(self.one(review=review)["review_after_ci"])
+        formal = self.one(review={"state": "APPROVED", "body": "", "author": {"__typename": "User"}})
+        self.assertEqual(formal["review_after_ci"], 1.0)
+
+    def test_table_groups_by_repository_and_week(self):
+        out = self.stages([stage_node(1, repo="tuna-os/b", approved=None), stage_node(2)])
+        lines = out.splitlines()
+        self.assertEqual([line.split()[:2] for line in lines[2:4]],
+                         [["tuna-os/a", "2026-W51"], ["tuna-os/b", "2026-W51"]])
+        self.assertIn("-(0/1)", lines[3])
+        self.assertTrue(lines[-1].startswith("largest observed wait: "))
+
+    def test_stages_does_not_combine_with_other_reports(self):
+        for other in ("--ci", "--daily", "--backlog"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.stages([], other)
+
+
 if __name__ == "__main__":
     unittest.main()

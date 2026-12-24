@@ -16,7 +16,7 @@ For each system and window it reports, over PRs the Apps authored:
   reopened      of those, issues reopened after the merge (closed too early)
   human_touch   merged PRs a person committed to (rescued by hand)
 
-Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--daily] [--backlog] [--ci [--sample N]]
+Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--daily] [--backlog] [--ci [--sample N]] [--stages]
 --daily prints one row per day and system: the trend. Reopens falling and
 human touches staying near zero is hive-lite getting better.
 --split compares the full hive before it with hive-lite after it, the fair
@@ -56,6 +56,27 @@ most 300 files of a diff; changes past them are not compared.
 times (0, the default, measures all). merged and merged_per_day always count
 every PR. A full run costs one request per PR and one per run, against GitHub's
 limit of 5000 per hour.
+
+--stages prints where PR age accumulates: one row per tuna-os repository and ISO
+week (UTC, by merge time) for every PR merged in the window, whoever wrote it.
+Each cell is the median hours and, in brackets, the PRs measured out of the PRs
+merged. The stages follow each other from PR opened to merged:
+  fix_rounds       opened to the final head's push (its first check suite); 0
+                   when the PR was opened with its final head
+  ci_queue         to the first check run starting on the final head
+  ci_run           to the last check run on it completing
+  review_after_ci  to the first approval of the final head; 0 when it came before
+                   CI finished. An approval is a GitHub APPROVED review, or a
+                   bot's review that begins with hive-lite's APPROVE line
+  ready_idle       CI finished and approved, until queued or merged
+  merge_queue      first queued (on the final head) to merged; 0 if never queued
+A stage that ends after the PR was queued or merged is cut there. A boundary
+GitHub does not give (no check suite, no finished check run, no approval, a list
+too long to read whole) makes the stages that need it unavailable for that PR:
+they are left out of the median, never estimated, so compare the counts before
+comparing medians. Commit statuses are not check runs and are not seen. The
+"largest" wait is the stage with the highest median; the last line takes the
+medians over all PRs.
 """
 import argparse, json, re, statistics, subprocess, sys
 from datetime import datetime, timedelta, timezone
@@ -157,19 +178,19 @@ def api(args, missing_ok=False):
     sys.exit("gh api failed: " + r.stderr[:300])
 
 
-def merged_prs(since, until):
+def merged_prs(since, until, gql_query=MERGED_Q):
     """Every PR merged in [since, until), halving the window past search's 1000."""
     query = f"org:tuna-os is:pr is:merged merged:{stamp(since)}..{stamp(until)}"
     out, after = {}, None
     while True:
-        args = ["graphql", "-f", "query=" + MERGED_Q, "-f", "q=" + query]
+        args = ["graphql", "-f", "query=" + gql_query, "-f", "q=" + query]
         if after:
             args += ["-f", "after=" + after]
         s = api(args)["data"]["search"]
         if s["issueCount"] > 1000 and until - since > timedelta(minutes=1):
             mid = since + (until - since) / 2
             return list({(p["repository"]["nameWithOwner"], p["number"]): p
-                         for p in merged_prs(since, mid) + merged_prs(mid, until)}.values())
+                         for p in merged_prs(since, mid, gql_query) + merged_prs(mid, until, gql_query)}.values())
         for p in s["nodes"]:
             if p and since <= ts(p["mergedAt"]) < until:
                 out[(p["repository"]["nameWithOwner"], p["number"])] = p
@@ -272,6 +293,82 @@ def ci_measure(since, until, sample):
     return {"window": f"{since:%Y-%m-%dT%H:%MZ}..{until:%Y-%m-%dT%H:%MZ}", "days": round(days, 2), "repositories": res}
 
 
+STAGES_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:20,after:$after){
+ issueCount pageInfo{hasNextPage endCursor}
+ nodes{... on PullRequest{number createdAt mergedAt repository{nameWithOwner}
+  reviews(first:100){nodes{state body submittedAt author{__typename} commit{oid}}}
+  timelineItems(first:50,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT]){nodes{... on AddedToMergeQueueEvent{createdAt}}}
+  commits(last:1){nodes{commit{oid checkSuites(first:50){pageInfo{hasNextPage}
+   nodes{createdAt checkRuns(first:50,filterBy:{checkType:ALL}){pageInfo{hasNextPage}
+    nodes{startedAt completedAt conclusion}}}}}}}}}}}"""
+STAGES = ("fix_rounds", "ci_queue", "ci_run", "review_after_ci", "ready_idle", "merge_queue")
+APPROVE_LINE = "\u2705 **hive-lite review: APPROVE**"
+
+
+def stage_hours(pr):
+    """Hours the merged PR spent in each stage; None where GitHub does not say."""
+    opened, merged = ts(pr["createdAt"]), ts(pr["mergedAt"])
+    head = pr["commits"]["nodes"][-1]["commit"]
+    suites = head["checkSuites"]
+    all_suites = suites is not None and not suites["pageInfo"]["hasNextPage"]
+    suites = suites["nodes"] if suites else []
+    pushed = min((ts(s["createdAt"]) for s in suites), default=None) if all_suites else None
+    if pushed and pushed > merged:
+        pushed = None
+    start = done = None
+    if pushed and not any(s["checkRuns"]["pageInfo"]["hasNextPage"] for s in suites if s["checkRuns"]):
+        runs = [r for s in suites if s["checkRuns"] for r in s["checkRuns"]["nodes"]
+                if r["conclusion"] != "SKIPPED" and r["startedAt"] and r["completedAt"]
+                and ts(r["startedAt"]) <= merged]
+        start = min((ts(r["startedAt"]) for r in runs), default=None)
+        done = max((ts(r["completedAt"]) for r in runs), default=None)
+    approved = min((ts(r["submittedAt"]) for r in pr["reviews"]["nodes"]
+                    if (r["commit"] or {}).get("oid") == head["oid"] and r["submittedAt"]
+                    and ts(r["submittedAt"]) <= merged
+                    and (r["state"] == "APPROVED" or (r["body"].startswith(APPROVE_LINE)
+                         and (r["author"] or {}).get("__typename") == "Bot"))), default=None)
+    ready = max(done, approved) if done and approved else None
+    queued = min((t for t in (ts(e["createdAt"]) for e in pr["timelineItems"]["nodes"])
+                  if t <= merged and (not pushed or t >= pushed)), default=None)
+    end = queued or merged
+    # Each boundary lies between the one before it and the queue (or merge).
+    points, last = [opened], opened
+    for t in (pushed, start, done, ready):
+        if t:
+            t = last = min(max(t, last), end)
+        points.append(t)
+    points.append(end)
+    res = {name: (b - a).total_seconds() / 3600 if a and b else None
+           for name, a, b in zip(STAGES, points, points[1:])}
+    res["merge_queue"] = (merged - end).total_seconds() / 3600
+    return res
+
+
+def stage_summary(prs):
+    hours = [stage_hours(p) for p in prs]
+    stages = {}
+    for name in STAGES:
+        known = [h[name] for h in hours if h[name] is not None]
+        stages[name] = {"median_h": round(statistics.median(known), 2) if known else None,
+                        "available": len(known), "unavailable": len(hours) - len(known)}
+    seen = [n for n in STAGES if stages[n]["median_h"]]
+    cycle = [(ts(p["mergedAt"]) - ts(p["createdAt"])).total_seconds() / 3600 for p in prs]
+    return {"merged": len(prs), "cycle_h_median": round(statistics.median(cycle), 2) if cycle else None,
+            "stages": stages, "largest": max(seen, key=lambda n: stages[n]["median_h"]) if seen else None}
+
+
+def stages_measure(since, until):
+    merged = merged_prs(since, until, STAGES_Q)
+    groups = {}
+    for p in merged:
+        year, week, _ = ts(p["mergedAt"]).astimezone(timezone.utc).isocalendar()
+        groups.setdefault((p["repository"]["nameWithOwner"], f"{year}-W{week:02d}"), []).append(p)
+    return {"window": f"{since:%Y-%m-%dT%H:%MZ}..{until:%Y-%m-%dT%H:%MZ}",
+            "rows": [{"repository": repo, "week": week, **stage_summary(prs)}
+                     for (repo, week), prs in sorted(groups.items())],
+            "largest": stage_summary(merged)["largest"]}
+
+
 def open_backlog(repo):
     endpoint = f"repos/{repo}/issues?state=open&per_page=100"
     r = subprocess.run(
@@ -299,7 +396,10 @@ def main():
     ap.add_argument("--backlog", action="store_true", help="open issue and PR counts for tunaOS and tuna-desktop")
     ap.add_argument("--ci", action="store_true", help="per repository: heads and runner-minutes per merged PR, stale-base reruns")
     ap.add_argument("--sample", type=int, default=0, help="with --ci: measure at most N PRs per repository")
+    ap.add_argument("--stages", action="store_true", help="per repository and week: median hours in each stage of a PR's life")
     a = ap.parse_args()
+    if a.stages and (a.split or a.daily or a.backlog or a.ci):
+        ap.error("--stages combines only with --since, --until and --json")
     if a.ci and (a.split or a.daily or a.backlog):
         ap.error("--ci combines only with --since, --until, --json and --sample")
     if a.sample < 0 or (a.sample and not a.ci):
@@ -311,6 +411,23 @@ def main():
         for repo in ("tuna-os/tunaOS", "tuna-os/tuna-desktop"):
             issues, pull_requests = open_backlog(repo)
             print(f"{repo:<20} {issues:<12} {pull_requests}")
+        return
+    if a.stages:
+        res = stages_measure(since, until)
+        if a.json:
+            print(json.dumps(res, indent=1))
+            return
+        print(f"window {res['window']}, median hours (PRs measured/merged)")
+        width = max([len("repository"), *(len(r["repository"]) for r in res["rows"])])
+        cols = ["merged", "cycle_h_median", *STAGES]
+        print(f"{'repository':<{width}}  week      " + "  ".join(f"{c:>15}" for c in cols) + "  largest")
+        for r in res["rows"]:
+            cells = [r["merged"], r["cycle_h_median"]]
+            cells += [f"{'-' if s['median_h'] is None else s['median_h']}({s['available']}/{r['merged']})"
+                      for s in r["stages"].values()]
+            print(f"{r['repository']:<{width}}  {r['week']}  " + "  ".join(f"{c!s:>15}" for c in cells)
+                  + f"  {r['largest'] or '-'}")
+        print(f"largest observed wait: {res['largest'] or '-'}")
         return
     if a.ci:
         res = ci_measure(since, until, a.sample)
