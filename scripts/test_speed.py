@@ -80,8 +80,70 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(
             output.getvalue(),
             "day         system     merged  issues_closed  reopened  reopen_rate  "
-            "closed_unmerged  human_touch  cycle_h_median\n",
+            "closed_unmerged  human_touch  cycle_h_median  linked_rate  closing_rate  "
+            "issue_to_merge_h_median\n",
         )
+
+
+def lite_pr(number, body="", issues=(), merged="2026-12-20T10:00:00Z"):
+    return {"number": number, "headRefName": f"hive-lite/{number}", "body": body,
+            "createdAt": "2026-12-20T01:00:00Z", "mergedAt": merged, "closedAt": merged, "merged": True,
+            "repository": {"nameWithOwner": "tuna-os/a"}, "commits": {"nodes": []},
+            "closingIssuesReferences": {"nodes": [
+                {"number": number, "createdAt": at, "repository": {"nameWithOwner": "tuna-os/a"},
+                 "timelineItems": {"nodes": []}} for at in issues]}}
+
+
+class LinkageTests(unittest.TestCase):
+    def speed(self, rows, *args):
+        output = io.StringIO()
+        argv = ["speed.py", "--since", "2026-12-14", "--until", "2026-12-28", *args]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(speed, "prs", return_value=rows),
+            contextlib.redirect_stdout(output),
+        ):
+            speed.main()
+        return output.getvalue()
+
+    def row(self, rows):
+        return json.loads(self.speed(rows, "--json"))["hive-lite"]
+
+    def test_linked_rate_counts_bodies_that_close_or_ref_an_issue(self):
+        row = self.row([
+            lite_pr(1, "Closes #1", issues=["2026-12-20T00:00:00Z"]),
+            lite_pr(2, "Refs #2 (part of it: the issue stays open for the rest)"),
+            lite_pr(3, "Fixes: tuna-os/b#7"),
+            lite_pr(4, "Resolves https://github.com/tuna-os/a/issues/9"),
+            lite_pr(5, "see #5, a prefix #6"),
+            lite_pr(6, None),
+        ])
+        self.assertEqual(row["linked_rate"], 0.667)
+        self.assertEqual(row["closing_rate"], 0.167)
+
+    def test_issue_to_merge_is_the_median_hours_from_issue_opened_to_merge(self):
+        row = self.row([
+            lite_pr(1, issues=["2026-12-20T08:00:00Z"]),
+            lite_pr(2, issues=["2026-12-19T10:00:00Z", "2026-12-20T00:00:00Z"]),
+            lite_pr(3),
+        ])
+        self.assertEqual(row["issue_to_merge_h_median"], 10)
+
+    def test_no_merged_prs_have_no_rates(self):
+        row = self.row([])
+        for key in ("linked_rate", "closing_rate", "issue_to_merge_h_median"):
+            self.assertIsNone(row[key], key)
+
+    def test_daily_and_weekly_rows_carry_the_numbers(self):
+        rows = [lite_pr(1, "Closes #1", issues=["2026-12-20T00:00:00Z"]),
+                lite_pr(2, merged="2026-12-22T10:00:00Z")]
+        daily = [line.split() for line in self.speed(rows, "--daily").splitlines()[1:]]
+        self.assertEqual([(d[0], d[-3], d[-2], d[-1]) for d in daily],
+                         [("2026-12-20", "1.0", "1.0", "10.0"), ("2026-12-22", "0.0", "0.0", "None")])
+        weekly = [line.split() for line in self.speed(rows, "--weekly").splitlines()]
+        self.assertEqual(weekly[0][0], "week")
+        self.assertEqual([(w[0], w[-3], w[-2], w[-1]) for w in weekly[1:]],
+                         [("2026-12-14", "1.0", "1.0", "10.0"), ("2026-12-21", "0.0", "0.0", "None")])
 
 
 def node(number, repo="tuna-os/a", branch="feat", created="2026-12-20T01:00:00Z",
