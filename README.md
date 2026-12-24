@@ -32,6 +32,9 @@ Items labelled `needs_human` wait for you:
 - Merge the PR, if the item waits only for that. The decider then rules on what is left.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
 
+When you close an issue or take its actionable label off while its PR is open, the item is parked: no agent
+pushes to the PR, and hive-lite does not merge it. Reopen or label the issue again to go on.
+
 ## Input files
 
 A ruling can give the worker files from CI runs and releases of managed repositories (`input_files`).
@@ -47,12 +50,14 @@ The worker gets their paths, read-only and outside the checkout. It gets no toke
 
 ## Owner steps
 
-Triage, the worker and the reviewers report a step only you can do as `owner_step`.
+Triage, the worker and the reviewers report a step that a change needs and cannot do itself as `owner_step`.
+They use the decider's list of what only you can do (`ownerSteps` in `decider_prompt.go`).
 
 - `main` breaks without it: the PR is finished, reviewed and held. Only a comment by `governor.maintainer`
   answers; removing the label does not. A held PR is taken out of the merge queue, except in `advisory` mode.
   If GitHub refuses that, the PR is a draft until it is out.
-- `main` works without it: the PR merges, and the step gets its own issue.
+- `main` works without it: the PR merges, and the step gets its own issue. The decider rules on it before you are
+  mentioned: an agent does it, an operator does it, or it is yours. Without a decider the issue is yours at once.
 - An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
 
 ## Another base branch
@@ -64,6 +69,8 @@ says so in the issue or in a comment, in their own words and with the exact name
 - It must be an existing branch of the same repository, and not a `hive-lite/<issue number>` work branch.
 - A missing branch, a fork's branch, or a name that only someone else or an agent gives is refused. The
   issue then needs a decision, and a comment says why.
+- A worker that finds the work belongs on another branch than its checkout makes no change and says so. The item
+  then goes to the decider once, or to a person, as a `base mismatch`; the branch the worker names is only shown.
 - A ruling cannot change it while the item has an open PR on another branch.
 - That branch's required checks gate the merge. If it requires none, only a `MERGE` ruling (or a person) merges.
   Guarded paths and reviews apply as usual.

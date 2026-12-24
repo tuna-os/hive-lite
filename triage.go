@@ -118,9 +118,8 @@ Then pick one verdict:
   maintainer wrote. Leave "base" out otherwise; when a maintainer moved the work back, the default
   branch's name takes back an earlier choice.
 - NEEDS_DECISION (good): a person must act first. For the owner only when the work is meant for
-  another branch that you cannot give as "base" (above), or the step left is one of these, and
-  nothing else:
-` + ownerSteps + `  or for a person's hands but not the owner's choice (an operator): cluster or host access, a
+  another branch that you cannot give as "base" (above), or the step left is one of the owner's in
+  the list above, and nothing else; or for a person's hands but not the owner's choice (an operator): cluster or host access, a
   deploy, hardware, an existing login. Any other choice (a design, a library, which of two
   fixes) is not reserved: pick the smaller, reversible option and make it ACTIONABLE, saying
   which you picked. Give question: the decision or step, the options, and the one you recommend
@@ -311,20 +310,29 @@ func (in *Intake) triage(ctx context.Context, repo string, is *Issue, others []I
 
 var branchNameRE = regexp.MustCompile(`^[\w][\w./+-]{0,199}$`)
 
+func cleanBranch(name string) string {
+	return strings.TrimPrefix(strings.TrimSpace(name), "refs/heads/")
+}
+
+// showBranch words a branch name from untrusted text for a comment.
+func showBranch(name string) string {
+	if branchNameRE.MatchString(name) {
+		return "the branch `" + name + "`"
+	}
+	return "another branch"
+}
+
 // keepOffOtherBranch turns ACTIONABLE into a question to the owner when the
 // work is meant for a branch other than base, the item's base branch: a worker
 // starts from base and its PR goes into base, so it could only make no change.
 // The name in TargetBranch comes from untrusted text: it is only shown, never
 // checked out or pushed to.
 func (v *triageVerdict) keepOffOtherBranch(base string) {
-	branch := strings.TrimPrefix(strings.TrimSpace(v.TargetBranch), "refs/heads/")
+	branch := cleanBranch(v.TargetBranch)
 	if v.Verdict != "ACTIONABLE" || branch == "" || branch == base {
 		return
 	}
-	name := "another branch"
-	if branchNameRE.MatchString(branch) {
-		name = "the branch `" + branch + "`"
-	}
+	name := showBranch(branch)
 	v.Verdict, v.DoneWhen = "NEEDS_DECISION", ""
 	if strings.TrimSpace(v.Question) == "" {
 		v.Question = fmt.Sprintf("This work is meant for %s, but hive-lite would work on `%s` and open its PR into it. "+

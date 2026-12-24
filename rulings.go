@@ -69,7 +69,7 @@ func (g *Governor) deciderOn() bool {
 }
 
 func decidable(b *Bead) bool {
-	return b.LastError != "PR closed without merge" && b.LastError != "advisory proposal posted" && b.LastError != parkedByLabel
+	return b.LastError != "PR closed without merge" && b.LastError != "advisory proposal posted" && b.LastError != parkedByLabel && !unlistedPark(b)
 }
 
 func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, why string) (candidate, bool) {
@@ -152,7 +152,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 	}
-	if b.DecideWhy == triageDecision && d.Decision != "ESCALATE" {
+	if (b.DecideWhy == triageDecision || b.DecideWhy == afterMergeWhy) && d.Decision != "ESCALATE" {
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision)
 	}
 	if b.Decisions == 0 && b.ExtraRuling == extraDirected {

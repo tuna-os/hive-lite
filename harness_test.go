@@ -84,6 +84,7 @@ type fakeGH struct {
 	removeLabelFailures                        int
 	addLabelFailures, editFailures             int
 	prErr                                      int
+	compareFail                                bool
 	repoErr, runsErr                           bool
 	runErr                                     bool
 	noRuns                                     bool
@@ -96,6 +97,7 @@ type fakeGH struct {
 	tokenPerms                                 map[string]string
 	dirs                                       map[string]bool
 	issueListCode                              int
+	failPage                                   string // this page of the open issues and PRs fails
 	artifacts                                  map[int64][]map[string]any
 	releases                                   map[string][]map[string]any
 	blobs                                      map[string][]byte
@@ -407,13 +409,17 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case p == "/issues" && r.Method == "GET":
 		l := []Issue{}
 		want := r.URL.Query().Get("labels")
-		for _, n := range slices.Sorted(maps.Keys(f.issues)) {
+		if page := r.URL.Query().Get("page"); f.failPage != "" && page == f.failPage {
+			http.Error(w, `{"message":"boom"}`, 500)
+			return
+		}
+		for _, n := range slices.Backward(slices.Sorted(maps.Keys(f.issues))) {
 			is := f.issues[n]
 			if _, gone := f.closed[n]; !gone && (want == "" || hasLabel(is.Labels, want)) {
 				l = append(l, *is)
 			}
 		}
-		out(l)
+		out(paged(r.URL.Query(), l))
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "labels":
 		if f.addLabelFailures > 0 {
 			f.addLabelFailures--
@@ -533,7 +539,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		http.Error(w, `{"message":"Not Found"}`, 404)
 	case p == "/pulls" && r.Method == "GET":
-		if f.listPRsErr {
+		if f.listPRsErr || f.failPage != "" && r.URL.Query().Get("page") == f.failPage {
 			http.Error(w, `{"message":"boom"}`, 500)
 			return
 		}
@@ -542,12 +548,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		l := []PRState{}
-		for _, pr := range f.prs {
-			if pr.State == "open" {
+		for _, n := range slices.Backward(slices.Sorted(maps.Keys(f.prs))) {
+			if pr := f.prs[n]; pr.State == "open" {
 				l = append(l, pr.PRState)
 			}
 		}
-		out(l)
+		out(paged(r.URL.Query(), l))
 	case p == "/pulls" && r.Method == "POST":
 		if f.force422 {
 			http.Error(w, `{"message":"Validation Failed","errors":[{"message":"A pull request already exists for o:`+in["head"].(string)+`."}]}`, 422)
@@ -572,6 +578,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		w.WriteHeader(201)
 		out(pr.PRState)
 	case len(seg) == 2 && seg[0] == "compare" && r.Method == "GET":
+		if f.compareFail {
+			http.Error(w, `{"message":"bad gateway"}`, 502)
+			return
+		}
 		out(map[string]any{"behind_by": f.behind, "ahead_by": 1})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
 		if f.updateFail != nil {
@@ -956,6 +966,7 @@ case "$p" in
 *) [ -n "$WORKER_TIMEOUT_MARKER" ] && [ ! -e "$WORKER_TIMEOUT_MARKER" ] && { : > "$WORKER_TIMEOUT_MARKER"; sleep "$WORKER_TIMEOUT_SECONDS"; }
    [ -n "$WORKER_SLEEP" ] && sleep "$WORKER_SLEEP"
    [ -n "$WORKER_FAIL" ] && { echo "$WORKER_FAIL"; exit 1; }
+   [ -n "$WORKER_ANSWER" ] && { printf '%s\n' "$WORKER_ANSWER"; exit 0; }
    [ -n "$WORKER_ALREADY_DONE" ] && { echo '{"summary":"The change is already on main.","already_done":true}'; exit 0; }
    case "$p" in *"Maintainer's ruling"*) [ -n "$WORKER_NOCHANGE_ALWAYS" ] && { echo '{"summary":"already merged in #41"}'; exit 0; } ;; *) [ -n "$WORKER_NOCHANGE" ] && { echo '{"summary":"Unclear what is wanted: A or B?"}'; exit 0; } ;; esac
    echo "line $(date +%N)" >> README.md

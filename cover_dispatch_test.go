@@ -119,10 +119,10 @@ func TestCoveredIssueHoldsNoQueueSlot(t *testing.T) {
 				}
 			}
 			r.refer(20, "Closes #6", time.Hour)
-			r.queueBehind(7)
+			r.queueBehind(4)
 			r.tick(t)
-			if b := r.bead(t, 7); b.PR == 0 {
-				t.Fatalf("issue 7 was not worked: %+v", b)
+			if b := r.bead(t, 4); b.PR == 0 {
+				t.Fatalf("issue 4 was not worked: %+v", b)
 			}
 			if l := r.a.status().Load["o/r"]; strings.Contains(l, "queue slot") || !strings.Contains(l, "1 waiting for an open PR that covers it") {
 				t.Fatalf("load %q", l)
@@ -165,13 +165,13 @@ func TestCoveredIssueShowsWhileDraining(t *testing.T) {
 	r.fk.issues[6] = six
 	r.fk.mu.Unlock()
 	r.refer(20, "Closes #6", time.Hour)
-	r.queueBehind(7)
+	r.queueBehind(4)
 	r.tick(t)
 	l := r.a.status().Load["o/r"]
 	if !strings.HasPrefix(l, "drain") || strings.Contains(l, "queue slot") || !strings.Contains(l, "1 waiting for an open PR that covers it") {
 		t.Fatalf("load %q", l)
 	}
-	r.bead(t, 7)
+	r.bead(t, 4)
 }
 
 func TestLeasedIssueHoldsItsQueueSlot(t *testing.T) {

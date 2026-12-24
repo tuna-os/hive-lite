@@ -250,6 +250,9 @@ func (s *itemStep) sendTriageDecision(ctx context.Context) *outcome {
 	if b.Stage == StActionable && pr == nil && !s.needsHuman && b.Decisions == 0 && b.Direction == "" && b.DecideWhy == "" &&
 		g.deciderOn() && g.cfg.Intake.Decision != "" && hasLabel(is.Labels, g.cfg.Intake.Decision) {
 		b.Stage, b.DecideWhy = StNeedsHuman, triageDecision
+		if g.store.afterMergeStep(b.Repo, b.Issue) {
+			b.DecideWhy = afterMergeWhy
+		}
 	}
 	return nil
 }
@@ -418,6 +421,10 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 				b.resetConflicts()
 				return rest()
 			}
+			if err == nil && p.State == "open" && b.Stage != StActionable && b.Stage != StClaimed {
+				log.Printf("%s: PR #%d is open, but not on the list of open PRs: checking again on the next tick", b.ID, b.PR)
+				return rest()
+			}
 		}
 		if b.Stage != StActionable && b.Stage != StClaimed {
 			b.Stage = StActionable
@@ -425,6 +432,14 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 			g.endPRSteps(b)
 		}
 		malformedReport := b.MalformedNoChange == 1
+		if b.Retries > 0 && baseMismatched(b) {
+			// Another run from the same base ends the same way. Only a ruling can change the base.
+			if b.Direction != "" || !g.deciderOn() {
+				g.escalate(ctx, b, b.LastError)
+				return rest()
+			}
+			return decided(g.park(ctx, b, is, pr, b.LastError))
+		}
 		if b.Retries > 0 && alreadyDone(b) && g.deciderOn() {
 			return decided(g.park(ctx, b, is, pr, alreadyDoneWhy+"the worker reports the issue is already satisfied on the default branch and made no change: "+b.LastError))
 		}
