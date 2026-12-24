@@ -250,6 +250,9 @@ func (s *itemStep) sendTriageDecision(ctx context.Context) *outcome {
 	if b.Stage == StActionable && pr == nil && !s.needsHuman && b.Decisions == 0 && b.Direction == "" && b.DecideWhy == "" &&
 		g.deciderOn() && g.cfg.Intake.Decision != "" && hasLabel(is.Labels, g.cfg.Intake.Decision) {
 		b.Stage, b.DecideWhy = StNeedsHuman, triageDecision
+		if g.store.afterMergeStep(b.Repo, b.Issue) {
+			b.DecideWhy = afterMergeWhy
+		}
 	}
 	return nil
 }

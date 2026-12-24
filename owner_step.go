@@ -6,7 +6,8 @@ package main
 // was signed until he found out (hive-lite#312). So triage, the worker and the
 // reviewers report the step as data, and whether the default branch works
 // without it. A step it does not work without holds the finished PR until the
-// owner answers. Any other step becomes its own issue once the PR merges.
+// owner answers. Any other step becomes its own issue once the PR merges, and
+// the decider rules on whose it is before the owner hears of it (hive-lite#382).
 
 import (
 	"context"
@@ -15,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -26,12 +28,16 @@ const ownerStepSchema = `{"type": "object", "required": ["step"],
                  "properties": {"step": {"type": "string"}, "main_works_without": {"type": "boolean"}}}`
 
 // ownerStepRule tells an agent when to report a step, and in which field.
-const ownerStepRule = `a step only the owner can do that the merged change needs (create or move a secret, an
-  environment, a setting, an account) goes in the field "owner_step": {"step": "<what to do, and where>",
+const ownerStepRule = `a step only the owner can do that the merged change needs goes in the field "owner_step": {"step": "<what to do, and where>",
   "main_works_without": true | false}, not only in the summary. "main_works_without" is false when builds,
   signing, publishing or anything else that works on the default branch today would fail between the merge
   and the step, for example a workflow that starts to read a secret from an environment that has none.
-  hive-lite then asks the owner before it merges; otherwise it merges and files the step as an issue.
+  hive-lite then asks the owner before it merges; otherwise it merges, files the step as an issue and
+  rules there on who does it. Only these are the owner's:
+` + ownerSteps + `  When the change needs a step outside it that is not on this list, report it in the same field, but begin
+  "step" with who can do it: "Operator:" for a person's hands but not the owner's (cluster or host access, a
+  workflow run that publishes, an existing login), or "Agent, in owner/name:" for work in another repository
+  or on another branch. What the change itself can still do is not a step.
   Leave the field out when there is no such step.`
 
 // ownerStep is what an agent reports. An answer that leaves out whether the
@@ -204,9 +210,14 @@ func (b *Bead) declareStep(by, voice, head string, s *ownerStep) {
 	b.setOwnerSteps(out)
 }
 
-// openSteps lists the steps that want picks, each once and none that the owner
-// has settled.
+// openSteps is openStepList as one text.
 func (b *Bead) openSteps(want func(declaredStep) bool) string {
+	return strings.Join(b.openStepList(want), "\n\n")
+}
+
+// openStepList lists the steps that want picks, each once and none that the
+// owner has settled.
+func (b *Bead) openStepList(want func(declaredStep) bool) []string {
 	var out []string
 	seen := map[string]bool{}
 	ds := b.ownerSteps()
@@ -221,7 +232,7 @@ func (b *Bead) openSteps(want func(declaredStep) bool) string {
 			out = append(out, d.Step)
 		}
 	}
-	return strings.Join(out, "\n\n")
+	return out
 }
 
 // moveSteps sets the state of the holding steps that are in state from.
@@ -535,9 +546,84 @@ func (b *Bead) answeredStepNote() string {
 		"\nMERGE if the answer says that it is done or to merge without it, DIRECT if it asks for a change, else ESCALATE to the owner again; "
 }
 
+// afterMergeWhy tells the decider what an issue filed by fileOwnerSteps is.
+const afterMergeWhy = "a merged PR left this step: the issue names the PR and which agents (triage, the worker or a reviewer) reported it. " +
+	"The default branch works without it, and nobody has checked whose step it is: what the report calls it decides nothing. " +
+	"Rule on who does it: DIRECT what an agent can do in this repository, follow_ups for work in another managed repository, RUN a CI run that you may start, " +
+	"CLOSE_ISSUE when it is done or not needed, ESCALATE to \"operator\" when it needs a person's hands, and to \"owner\" only when it is one of (a)-(g)"
+
+// afterMergeFP starts the fingerprint of an issue whose step the decider rules on first.
+const afterMergeFP = "after-merge-step-"
+
+// afterMergeStep reports whether hive-lite filed the issue for such a step. It
+// goes by the store, as anyone can write the marker into an issue.
+func (s *Store) afterMergeStep(repo string, issue int) bool {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM follow_ups WHERE repo = ? AND issue = ? AND fp LIKE ? || '%'`,
+		strings.ToLower(repo), issue, afterMergeFP).Scan(&n); err != nil {
+		log.Printf("%s: is it a step after a merge? %v", beadID(repo, issue), err)
+	}
+	return n > 0
+}
+
+var mentionRE = regexp.MustCompile(`(^|[^\w])@(\w)`)
+
+// reporters names who reported step, for example "the worker and the reviewer".
+func (b *Bead) reporters(step string) string {
+	var out []string
+	for _, r := range [][2]string{{byTriage, "triage"}, {byWorker, "the worker"}, {byReviewer, "the reviewer"}} {
+		if slices.ContainsFunc(b.ownerSteps(), func(d declaredStep) bool { return d.By == r[0] && strings.EqualFold(d.Step, step) }) {
+			out = append(out, r[1])
+		}
+	}
+	return strings.Join(out, " and ")
+}
+
+// stepFollowUps are the issues to file for the steps still open when b's PR
+// merged. A step that the default branch needs goes straight to the owner; so
+// does every step when there is no decider. Any other step goes to the decider
+// first, without a mention or a park label: both intake labels together make it
+// rule before a worker starts (sendTriageDecision).
+func (g *Governor) stepFollowUps(b *Bead) []FollowUp {
+	ds := b.ownerSteps()
+	urgent := func(d declaredStep) bool {
+		return !g.deciderOn() || slices.ContainsFunc(ds, func(o declaredStep) bool { return o.holds() && strings.EqualFold(o.Step, d.Step) })
+	}
+	var out []FollowUp
+	if step := b.openSteps(urgent); step != "" {
+		works := "The default branch works without it."
+		if b.openSteps(declaredStep.holds) != "" {
+			works = "The default branch may not work until it is done."
+		}
+		body := fmt.Sprintf("PR #%d merged and leaves a step that only the owner can do:\n\n%s\n\n%s Close this issue when it is done.", b.PR, step, works)
+		if m := g.cfg.Governor.Maintainer; m != "" {
+			body = fmt.Sprintf("@%s 🙋 ", m) + body
+		}
+		out = append(out, FollowUp{Repo: b.Repo, Title: "Owner step: " + trunc(firstLine(step), 120), Body: body,
+			Fingerprint: fmt.Sprintf("%s-%d-owner-step-%d", b.Repo, b.Issue, b.PR), labels: []string{g.cfg.Labels.NeedsHuman}})
+	}
+	var parts []string
+	title := ""
+	for _, step := range b.openStepList(func(d declaredStep) bool { return !urgent(d) }) {
+		text := mentionRE.ReplaceAllString(step, "$1@\u200b$2")
+		if title == "" {
+			title = fmt.Sprintf("Step after PR #%d: %s", b.PR, trunc(firstLine(text), 120))
+		}
+		parts = append(parts, fmt.Sprintf("Reported by %s:\n\n%s", b.reporters(step), text))
+	}
+	if len(parts) > 0 {
+		out = append(out, FollowUp{Repo: b.Repo, Title: title, Actionable: true, labels: []string{g.cfg.Intake.Decision},
+			Body: fmt.Sprintf("PR #%d merged and leaves a step that the change did not do itself. The default branch works without it. "+
+				"hive-lite's decider rules first on who does it: an agent, an operator or the owner.\n\n%s\n\nClose this issue when it is done.", b.PR, strings.Join(parts, "\n\n")),
+			Fingerprint: fmt.Sprintf("%s%s-%d-%d", afterMergeFP, b.Repo, b.Issue, b.PR)})
+	}
+	return out
+}
+
 // fileOwnerSteps files the steps still open when their PR merged, whoever
-// merged it: one issue per PR, in the owner's hands. A failure is tried again
-// on the next tick, and the item starts nothing new before that (step).
+// merged it: at most one issue per PR for the owner and one for the decider. A
+// failure is tried again on the next tick, and the item starts nothing new
+// before that (step).
 func (g *Governor) fileOwnerSteps(ctx context.Context) {
 	for _, repo := range g.cfg.Forge.Repos {
 		merged, err := g.store.Beads("repo = ? AND stage = ? AND owner_steps != ''", repo, StMerged)
@@ -549,22 +635,13 @@ func (g *Governor) fileOwnerSteps(ctx context.Context) {
 			if g.running(b.ID) {
 				continue
 			}
-			if step := b.openSteps(func(declaredStep) bool { return true }); step != "" {
-				works := "The default branch works without it."
-				if b.openSteps(declaredStep.holds) != "" {
-					works = "The default branch may not work until it is done."
-				}
-				body := fmt.Sprintf("PR #%d merged and leaves a step that only the owner can do:\n\n%s\n\n%s Close this issue when it is done.", b.PR, step, works)
-				if m := g.cfg.Governor.Maintainer; m != "" {
-					body = fmt.Sprintf("@%s 🙋 ", m) + body
-				}
-				filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: []FollowUp{{Repo: repo, Title: "Owner step: " + trunc(firstLine(step), 120), Body: body,
-					Fingerprint: fmt.Sprintf("%s-%d-owner-step-%d", repo, b.Issue, b.PR), labels: []string{g.cfg.Labels.NeedsHuman}}}})
-				if err != nil {
-					log.Printf("%s: filing the owner step of PR #%d: %v", b.ID, b.PR, err)
-					continue
-				}
-				log.Printf("%s: filed the owner step of PR #%d as #%d", b.ID, b.PR, filed[0].Number)
+			filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: g.stepFollowUps(b)})
+			if err != nil {
+				log.Printf("%s: filing the steps left by PR #%d: %v", b.ID, b.PR, err)
+				continue
+			}
+			for _, f := range filed {
+				log.Printf("%s: filed a step left by PR #%d as #%d", b.ID, b.PR, f.Number)
 			}
 			// Triage's are done or filed now: the issue's next PR starts without them.
 			if err := g.store.clearTriageSteps(b); err != nil {

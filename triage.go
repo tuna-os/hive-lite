@@ -113,9 +113,8 @@ Then pick one verdict:
   default one. hive-lite refuses a name that is no branch here. Leave "base" out otherwise; the
   default branch's name takes back an earlier choice.
 - NEEDS_DECISION (good): a person must act first. For the owner only when the work is meant for
-  another branch that you cannot give as "base" (above), or the step left is one of these, and
-  nothing else:
-` + ownerSteps + `  or for a person's hands but not the owner's choice (an operator): cluster or host access, a
+  another branch that you cannot give as "base" (above), or the step left is one of the owner's in
+  the list above, and nothing else; or for a person's hands but not the owner's choice (an operator): cluster or host access, a
   deploy, hardware, an existing login. Any other choice (a design, a library, which of two
   fixes) is not reserved: pick the smaller, reversible option and make it ACTIONABLE, saying
   which you picked. Give question: the decision or step, the options, and the one you recommend
