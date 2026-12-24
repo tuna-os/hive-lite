@@ -147,3 +147,26 @@ func TestPlumberQuietAndRepeatingAreas(t *testing.T) {
 		})
 	}
 }
+
+// [roles] plumber names who diagnoses; without it the deciders do.
+func TestPlumberHasItsOwnAgents(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", `PLUMBER_JSON={"issue":false}`))
+	lg := filepath.Join(t.TempDir(), "spoke.log")
+	os.WriteFile(lg, []byte(time.Now().UTC().Add(-time.Hour).Format("2006/01/02 15:04:05")+" o/r#1: worker failed: timeout\n"), 0o644)
+	r.a.cfg.Plumber.Repo, r.a.cfg.Plumber.Logs = "o/r", []string{lg}
+	other := *r.a.cfg.Agents["fake"]
+	other.Name = "plumbing"
+	r.a.cfg.Agents["plumbing"] = &other
+	r.a.cfg.Roles.Plumber = []string{"plumbing"}
+	p := &Plumber{cfg: r.a.cfg, store: r.a.store, forge: r.a.forge, roles: r.a.roles}
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var agent string
+	if err := r.a.store.db.QueryRow(`SELECT agent_cli FROM runs ORDER BY rowid DESC LIMIT 1`).Scan(&agent); err != nil {
+		t.Fatal(err)
+	}
+	if agent != "plumbing" {
+		t.Fatalf("plumber ran on %q", agent)
+	}
+}

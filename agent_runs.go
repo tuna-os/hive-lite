@@ -113,7 +113,7 @@ type AgentState struct {
 func (r *Roles) Agents() []AgentState {
 	roles := map[string][]string{}
 	for role, names := range map[string][]string{"worker": r.cfg.Roles.Worker, "reviewer": r.cfg.Roles.Reviewer, "decider": r.cfg.Roles.Decider,
-		"triager": r.cfg.Roles.Triager, "scanner": r.cfg.Roles.Scanner, "security": r.cfg.Roles.Security} {
+		"triager": r.cfg.Roles.Triager, "scanner": r.cfg.Roles.Scanner, "security": r.cfg.Roles.Security, "plumber": r.cfg.Roles.Plumber} {
 		for _, n := range names {
 			roles[n] = append(roles[n], role)
 		}

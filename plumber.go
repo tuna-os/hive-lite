@@ -156,7 +156,11 @@ func (p *Plumber) Run(ctx context.Context) error {
 		Body        string `json:"body"`
 	}
 	ok := false
-	for _, name := range p.roles.order("plumber", append(append([]string{}, p.cfg.Roles.Decider...), p.cfg.Roles.Reviewer...)) {
+	pool := p.cfg.Roles.Plumber
+	if len(pool) == 0 {
+		pool = slices.Concat(p.cfg.Roles.Decider, p.cfg.Roles.Reviewer)
+	}
+	for _, name := range p.roles.order("plumber", pool) {
 		if p.roles.cooling(name) {
 			continue
 		}

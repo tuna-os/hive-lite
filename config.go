@@ -76,6 +76,8 @@ type Config struct {
 		Scanner  []string `toml:"scanner"`
 		Security []string `toml:"security"`
 		InOrder  []string `toml:"in_order"`
+		// Plumber diagnoses clogs; unset, the deciders and then the reviewers do.
+		Plumber []string `toml:"plumber"`
 	} `toml:"roles"`
 
 	Intake struct {
@@ -533,7 +535,7 @@ func (c *Config) validate() error {
 			return fmt.Errorf("agents.%s.max_parallel %d: must be >= 0 (0 means unlimited)", n, a.MaxParallel)
 		}
 	}
-	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner, c.Roles.Security) {
+	for _, n := range slices.Concat(c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider, c.Roles.Triager, c.Roles.Scanner, c.Roles.Security, c.Roles.Plumber) {
 		if err := c.validateAgent(n); err != nil {
 			return err
 		}
