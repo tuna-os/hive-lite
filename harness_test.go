@@ -94,6 +94,8 @@ type fakeGH struct {
 	addLabelFailures, editFailures             int
 	prErr                                      int
 	compareFail                                bool
+	baseFiles                                  []string
+	checkText                                  string
 	repoErr, runsErr                           bool
 	runErr                                     bool
 	noRuns                                     bool
@@ -628,7 +630,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		if _, head, ok := strings.Cut(seg[1], "..."); ok && f.onBase[head] {
 			ahead = 0
 		}
-		out(map[string]any{"behind_by": f.behind, "ahead_by": ahead})
+		changed := []map[string]string{}
+		for _, name := range f.baseFiles {
+			changed = append(changed, map[string]string{"filename": name})
+		}
+		out(map[string]any{"behind_by": f.behind, "ahead_by": ahead, "files": changed})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
 		if f.updateFail != nil {
 			http.Error(w, f.updateFail.Body, f.updateFail.Status)
@@ -792,7 +798,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			runs = append(runs, CheckRun{ID: 9, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "success"},
 				CheckRun{ID: 5, Name: "Pipelines as Code CI / tunaos-lint", Status: "completed", Conclusion: "failure"})
 		case "build-red":
-			runs = append(runs, CheckRun{ID: 1, Name: "build", Status: "completed", Conclusion: "failure"})
+			c := CheckRun{ID: 1, Name: "build", Status: "completed", Conclusion: "failure"}
+			c.Output.Text = f.checkText
+			runs = append(runs, c)
 		case "build-lint-red":
 			runs = append(runs, CheckRun{ID: 1, Name: "build", Status: "completed", Conclusion: "failure"},
 				CheckRun{ID: 2, Name: "Lint", Status: "completed", Conclusion: "failure"})
