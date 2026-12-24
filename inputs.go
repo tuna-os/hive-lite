@@ -412,7 +412,7 @@ func (f *Forge) fetchArtifact(ctx context.Context, s *inputSource, tmp string, l
 		}
 		if alone {
 			if err := f.store.SetOverLimit(s.zip); err != nil {
-				return err
+				return fmt.Errorf("%w: %w", errInfra, err)
 			}
 			return overAlone(s.from, lim)
 		}
@@ -425,22 +425,18 @@ func (f *Forge) fetchArtifact(ctx context.Context, s *inputSource, tmp string, l
 }
 
 // overLimitAlone reports whether the archive is over the unpacked limits by itself,
-// not only together with what was unpacked before it. It replaces what is in dir.
-func overLimitAlone(src, dir string, before, lim inputLimits) (alone bool, err error) {
+// not only together with what was unpacked before it. It replaces what is in dir,
+// which is this workspace's own and is deleted after the run.
+func overLimitAlone(src, dir string, before, lim inputLimits) (bool, error) {
 	if before.files == lim.files && before.dirs == lim.dirs && before.bytes == lim.bytes {
 		return true, nil
 	}
 	if err := removeTree(dir); err != nil {
 		return false, err
 	}
-	trial := filepath.Join(filepath.Dir(src), filepath.Base(dir)+".alone")
-	if err := removeTree(trial); err != nil {
-		return false, err
-	}
-	defer func() { err = errors.Join(err, removeTree(trial)) }()
 	left := lim
-	_, unzipErr := unzipInput(src, trial, lim, &left)
-	return errors.As(unzipErr, &overUnpacked{}), nil
+	_, err := unzipInput(src, dir, lim, &left)
+	return errors.As(err, &overUnpacked{}), nil
 }
 
 func (f *Forge) fetchAssets(ctx context.Context, s *inputSource, lim inputLimits, left *inputLimits) error {

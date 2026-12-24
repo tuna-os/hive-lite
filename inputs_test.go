@@ -356,13 +356,27 @@ func TestOnlyAnArtifactOverTheLimitAloneIsRemembered(t *testing.T) {
 				return &InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 43, Names: names}}}
 			}
 			dir := filepath.Join(t.TempDir(), "in")
+			// Another workspace's files beside this one, named after the same artifact.
+			other := filepath.Join(filepath.Dir(dir), "2-second.alone", "keep")
+			if err := os.MkdirAll(other, 0o755); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := r.a.forge.fetchInputs(context.Background(), spec("first", "second"), dir, lim); !errors.Is(err, errInputs) {
 				t.Fatalf("got %v", err)
 			}
-			if _, err := os.Stat(dir + ".alone"); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("the trial directory was left behind: %v", err)
+			if _, err := os.Stat(other); err != nil {
+				t.Errorf("another workspace's files are gone: %v", err)
 			}
-			_, err := r.a.forge.resolveInputs(context.Background(), spec("second"), lim)
+			beside, err := os.ReadDir(filepath.Dir(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range beside {
+				if e.Name() != "in" && e.Name() != "2-second.alone" {
+					t.Errorf("left behind beside the input files: %s", e.Name())
+				}
+			}
+			_, err = r.a.forge.resolveInputs(context.Background(), spec("second"), lim)
 			if tc.remembered && (!errors.Is(err, errInputs) || !strings.Contains(err.Error(), "alone is over")) || !tc.remembered && err != nil {
 				t.Errorf("the second artifact: %v", err)
 			}
@@ -370,6 +384,21 @@ func TestOnlyAnArtifactOverTheLimitAloneIsRemembered(t *testing.T) {
 				t.Errorf("the first artifact: %v", err)
 			}
 		})
+	}
+}
+
+func TestAFailedRecordOfAnOverLimitArtifactIsAnInfraError(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	serveInputs(t, r)
+	serveArtifacts(r.fk, 43, map[string][]byte{"big": manyFiles(t, 4)})
+	if _, err := r.a.store.db.Exec(`CREATE TRIGGER full BEFORE INSERT ON over_limit_artifacts BEGIN SELECT RAISE(ABORT, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	spec := &InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 43, Names: []string{"big"}}}}
+	lim := inputLimits{bytes: 10, files: 3, dirs: 3, zipped: 1 << 20}
+	_, err := r.a.forge.fetchInputs(context.Background(), spec, filepath.Join(t.TempDir(), "in"), lim)
+	if !errors.Is(err, errInfra) || errors.Is(err, errInputs) {
+		t.Fatalf("got %v", err)
 	}
 }
 
