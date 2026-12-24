@@ -100,6 +100,7 @@ func queuedRig(t *testing.T, issues ...int) (*rig, map[int]*fakePR) {
 	r.fk.behind = 1
 	r.fk.queueEventsBy = map[int][]map[string]any{}
 	r.fk.parents = map[string]string{}
+	r.fk.messages, r.fk.prCommits = map[string]string{}, map[int][]string{}
 	r.fk.onBase = map[string]bool{}
 	r.fk.checkRuns = map[string][]CheckRun{}
 	return r, prs
@@ -365,33 +366,90 @@ func TestAWaitForTheCommitAheadOutlastsTheQueuedMark(t *testing.T) {
 	}
 }
 
+// rebaseOnto makes parent the commit ahead of the PR's group as a queue that
+// rebases does: the PR's earlier commits lie between it and the group's head.
+func (r *rig) rebaseOnto(pr *fakePR, group, parent string) {
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	own := fmt.Sprintf("%040x", 0xf000+pr.Number)
+	r.fk.prCommits[pr.Number] = []string{"feat: first of " + pr.NodeID, "fix: second of " + pr.NodeID}
+	r.fk.messages[own] = r.fk.prCommits[pr.Number][0]
+	r.fk.messages[group] = r.fk.prCommits[pr.Number][1]
+	r.fk.parents[group], r.fk.parents[own] = own, parent
+}
+
 func TestOnlyTheFirstPROfABrokenQueueChainIsHeld(t *testing.T) {
-	r, prs := queuedRig(t, 7, 8, 9)
-	main := strings.Repeat("a", 40)
-	groups := []string{strings.Repeat("1", 40), strings.Repeat("2", 40), strings.Repeat("3", 40)}
-	r.fk.onBase[main] = true
-	r.fk.checkRuns[main] = queueRun("success")
-	ahead := main
-	for i, n := range []int{7, 8, 9} {
-		r.fk.checkRuns[groups[i]] = queueRun("failure")
-		r.rejectFromQueue(prs[n], groups[i], ahead)
-		ahead = groups[i]
+	for _, method := range []string{"squash", "rebase"} {
+		t.Run(method, func(t *testing.T) {
+			r, prs := queuedRig(t, 7, 8, 9)
+			main := strings.Repeat("a", 40)
+			groups := []string{strings.Repeat("1", 40), strings.Repeat("2", 40), strings.Repeat("3", 40)}
+			r.fk.onBase[main] = true
+			r.fk.checkRuns[main] = queueRun("success")
+			ahead := main
+			for i, n := range []int{7, 8, 9} {
+				r.fk.checkRuns[groups[i]] = queueRun("failure")
+				r.rejectFromQueue(prs[n], groups[i], ahead)
+				if method == "rebase" {
+					r.rebaseOnto(prs[n], groups[i], ahead)
+				}
+				ahead = groups[i]
+			}
+			r.ticks(t, 4)
+			if !slices.Equal(r.fk.branchUpdates, []int{prs[7].Number}) {
+				t.Fatalf("want one update of PR #%d: %v", prs[7].Number, r.fk.branchUpdates)
+			}
+			count := map[string]int{}
+			for _, q := range r.fk.queued {
+				id, _, _ := strings.Cut(q, "@")
+				count[id]++
+			}
+			for n, want := range map[int]int{7: 1, 8: 2, 9: 2} {
+				if got := count[prs[n].NodeID]; got != want {
+					t.Fatalf("issue #%d enqueued %d times, want %d: %v", n, got, want, r.fk.queued)
+				}
+			}
+		})
 	}
-	for range 4 {
-		r.tick(t)
-		r.clearBackoff(t)
-	}
-	if !slices.Equal(r.fk.branchUpdates, []int{prs[7].Number}) {
-		t.Fatalf("want one update of PR #%d: %v", prs[7].Number, r.fk.branchUpdates)
-	}
-	count := map[string]int{}
-	for _, q := range r.fk.queued {
-		id, _, _ := strings.Cut(q, "@")
-		count[id]++
-	}
-	for n, want := range map[int]int{7: 1, 8: 2, 9: 2} {
-		if got := count[prs[n].NodeID]; got != want {
-			t.Fatalf("issue #%d enqueued %d times, want %d: %v", n, got, want, r.fk.queued)
-		}
+}
+
+// Nothing was compared when a request failed, however long ago the removal was.
+func TestAFailedReadOfTheCommitAheadIsNotEvidence(t *testing.T) {
+	group, parent := strings.Repeat("c", 40), strings.Repeat("a", 40)
+	own := func(pr *fakePR) string { return fmt.Sprintf("%040x", 0xf000+pr.Number) }
+	for name, path := range map[string]func(*fakePR) string{
+		"checks of the group":       func(*fakePR) string { return group + "/check-runs" },
+		"the group's commit":        func(*fakePR) string { return "/commits/" + group },
+		"checks of the parent":      func(*fakePR) string { return parent + "/check-runs" },
+		"checks of an own commit":   func(pr *fakePR) string { return own(pr) + "/check-runs" },
+		"an own commit":             func(pr *fakePR) string { return "/commits/" + own(pr) },
+		"the PR's commits":          func(pr *fakePR) string { return fmt.Sprintf("/pulls/%d/commits", pr.Number) },
+		"is the parent on the base": func(*fakePR) string { return "..." + parent },
+	} {
+		t.Run(name, func(t *testing.T) {
+			expireQueueCauseWait(t)
+			r, prs := queuedRig(t, 7)
+			pr := prs[7]
+			r.fk.checkRuns[group] = queueRun("failure")
+			if name != "is the parent on the base" { // the base is asked only about a check that is not there
+				r.fk.checkRuns[parent] = queueRun("failure")
+			}
+			r.rejectFromQueue(pr, group, parent)
+			r.rebaseOnto(pr, group, parent)
+			r.fk.failPath = path(pr)
+			r.ticks(t, 3)
+			if len(r.fk.queued) != 1 || len(r.fk.branchUpdates) != 0 {
+				t.Fatalf("want it held: queued %v, updates %v: %+v", r.fk.queued, r.fk.branchUpdates, r.bead(t, 7))
+			}
+			r.fk.failPath = ""
+			r.ticks(t, 2)
+			if name == "is the parent on the base" {
+				if len(r.fk.branchUpdates) != 1 {
+					t.Fatalf("want the update: queued %v: %+v", r.fk.queued, r.bead(t, 7))
+				}
+			} else if len(r.fk.queued) != 2 || len(r.fk.branchUpdates) != 0 {
+				t.Fatalf("want it queued again: queued %v, updates %v: %+v", r.fk.queued, r.fk.branchUpdates, r.bead(t, 7))
+			}
+		})
 	}
 }

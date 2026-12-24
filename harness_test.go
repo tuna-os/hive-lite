@@ -62,6 +62,9 @@ type fakeGH struct {
 	branchUpdates                              []int
 	queueEvents                                []map[string]any
 	queueEventsErr                             bool
+	failPath                                   string            // GETs of paths ending so answer 502
+	messages                                   map[string]string // commit messages by SHA
+	prCommits                                  map[int][]string  // the messages of each PR's commits
 	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
 	timeline                                   map[int]string
@@ -219,6 +222,14 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		http.Error(w, `{"message":"no"}`, f.dispatchCode)
 	case f.checksErr && len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
 		http.Error(w, `{"message":"bad gateway"}`, 502)
+	case f.failPath != "" && r.Method == "GET" && strings.HasSuffix(p, f.failPath):
+		http.Error(w, `{"message":"bad gateway"}`, 502)
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "commits" && r.Method == "GET":
+		list := []any{}
+		for _, m := range f.prCommits[num(1)] {
+			list = append(list, map[string]any{"commit": fakeCommit(m, nil)})
+		}
+		out(list)
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
 		f.runs = append([]WorkflowRun{{ID: int64(500 + len(f.runs)), Status: "in_progress", Event: "workflow_dispatch",
 			HTMLURL: "https://example/run", CreatedAt: time.Now().UTC().Format(time.RFC3339)}}, f.runs...)
@@ -693,7 +704,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		if p := f.parents[seg[1]]; p != "" {
 			parents[0]["sha"] = p
 		}
-		out(map[string]any{"sha": seg[1], "parents": parents, "commit": map[string]any{"message": msg, "committer": map[string]any{"date": f.commitAt[seg[1]]}}})
+		out(map[string]any{"sha": seg[1], "parents": parents, "commit": fakeCommit(cmp.Or(f.messages[seg[1]], msg), f.commitAt[seg[1]])})
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
 		if runs, ok := f.checkRuns[seg[1]]; ok {
 			out(map[string]any{"total_count": len(runs), "check_runs": runs})
@@ -938,6 +949,13 @@ func (f *fakeGH) syncHeads(t *testing.T, remote string, state string) {
 			f.checks[pr.Head.SHA] = state
 		}
 	}
+}
+
+// fakeCommit is the git commit of the REST API. A rebase keeps its message and
+// author, and changes its committer.
+func fakeCommit(message string, committed any) map[string]any {
+	return map[string]any{"message": message, "author": map[string]any{"email": "a@example.com", "date": "2026-01-01T00:00:00Z"},
+		"committer": map[string]any{"date": committed}}
 }
 
 // commitEvent is a PullRequestCommit item of a PR's timeline.

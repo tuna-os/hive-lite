@@ -121,9 +121,9 @@ const (
 )
 
 // queueCause says whether the PR is the likely cause of the failed merge group
-// at commit, by the same checks on its first parent: the group or base commit
-// just ahead.
-func (f *Forge) queueCause(ctx context.Context, repo, base, commit string) (queueBlame, error) {
+// at commit, by the same checks on the group or base commit just ahead. With an
+// error nothing was compared, so it says nothing about the PR.
+func (f *Forge) queueCause(ctx context.Context, repo, base string, pr int, commit string) (queueBlame, error) {
 	runs, err := f.CheckRuns(ctx, repo, commit)
 	if err != nil {
 		return blameUnknown, err
@@ -132,11 +132,8 @@ func (f *Forge) queueCause(ctx context.Context, repo, base, commit string) (queu
 	if len(failed) == 0 {
 		return blameOthers, nil // nothing to compare
 	}
-	parent, err := f.firstParent(ctx, repo, commit)
+	parent, runs, err := f.commitAhead(ctx, repo, pr, commit)
 	if err != nil {
-		return blameUnknown, err
-	}
-	if runs, err = f.CheckRuns(ctx, repo, parent); err != nil {
 		return blameUnknown, err
 	}
 	// A name can belong to several apps: one failed run of it is a failure, and
@@ -184,19 +181,73 @@ func (f *Forge) queueCause(ctx context.Context, repo, base, commit string) (queu
 	return blameOthers, nil // cancelled in the group ahead: nothing to compare
 }
 
-func (f *Forge) firstParent(ctx context.Context, repo, sha string) (string, error) {
-	var c struct {
-		Parents []struct {
-			SHA string `json:"sha"`
-		} `json:"parents"`
+// commitAhead is the commit just ahead of the merge group at commit, with its
+// check runs. That is the first parent, except in a queue that rebases: there the
+// PR's own earlier commits come first. Unlike a group's head they have no check
+// runs, and they keep the message and author of the PR's commits.
+func (f *Forge) commitAhead(ctx context.Context, repo string, pr int, commit string) (string, []CheckRun, error) {
+	c, err := f.gitCommit(ctx, repo, commit)
+	if err != nil {
+		return "", nil, err
 	}
-	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s", repo, urlPathEscape(sha)), nil, &c); err != nil {
-		return "", err
+	var own map[commitIdentity]bool
+	for {
+		if len(c.Parents) == 0 {
+			return "", nil, fmt.Errorf("commit %s has no parent", commit)
+		}
+		commit = c.Parents[0].SHA
+		runs, err := f.CheckRuns(ctx, repo, commit)
+		if err != nil || len(runs) > 0 {
+			return commit, runs, err
+		}
+		if c, err = f.gitCommit(ctx, repo, commit); err != nil {
+			return "", nil, err
+		}
+		if own == nil {
+			if own, err = f.commitIdentities(ctx, repo, pr); err != nil {
+				return "", nil, err
+			}
+		}
+		if !own[c.Commit] {
+			return commit, nil, nil
+		}
+		delete(own, c.Commit) // each is rebased once
 	}
-	if len(c.Parents) == 0 {
-		return "", fmt.Errorf("commit %s has no parent", sha)
+}
+
+// commitIdentity is what a rebase keeps of a commit.
+type commitIdentity struct {
+	Message string `json:"message"`
+	Author  struct {
+		Email string `json:"email"`
+		Date  string `json:"date"`
+	} `json:"author"`
+}
+
+type gitCommit struct {
+	Commit  commitIdentity `json:"commit"`
+	Parents []struct {
+		SHA string `json:"sha"`
+	} `json:"parents"`
+}
+
+func (f *Forge) gitCommit(ctx context.Context, repo, sha string) (c gitCommit, err error) {
+	err = f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s", repo, urlPathEscape(sha)), nil, &c)
+	return c, err
+}
+
+// commitIdentities are those of the PR's commits. GitHub rebases at most 100, so
+// one page holds all that a queue can rebase.
+func (f *Forge) commitIdentities(ctx context.Context, repo string, pr int) (map[commitIdentity]bool, error) {
+	var cs []gitCommit
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d/commits?per_page=100", repo, pr), nil, &cs); err != nil {
+		return nil, err
 	}
-	return c.Parents[0].SHA, nil
+	out := map[commitIdentity]bool{}
+	for _, c := range cs {
+		out[c.Commit] = true
+	}
+	return out, nil
 }
 
 // onBranch says whether branch holds the commit sha.
@@ -297,9 +348,9 @@ func (g *Governor) leftQueue(ctx context.Context, b *Bead, p *PRState) (hold, ag
 		return false, false
 	}
 	if n < maxQueueFailures {
-		blame, err := g.forge.queueCause(ctx, b.Repo, p.Base.Ref, commit)
-		if err != nil {
-			log.Printf("%s: did PR #%d break the merge queue: %v", b.ID, p.Number, err)
+		blame, err := g.forge.queueCause(ctx, b.Repo, p.Base.Ref, p.Number, commit)
+		if err != nil { // the wait is for a check, not for a request that failed
+			return retryQueueCause(b, p, err)
 		}
 		if blame == blameUnknown && time.Since(at) < queueCauseWait {
 			return true, false
