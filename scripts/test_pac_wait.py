@@ -30,7 +30,10 @@ def call(items, *args, text=None):
     stdin = io.StringIO(json.dumps({"items": items}) if text is None else text)
     with (patch.object(pac_wait.sys, "stdin", stdin),
           contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
-        code = pac_wait.main(["--now", NOW, *args])
+        try:
+            code = pac_wait.main(["--now", NOW, *args])
+        except SystemExit as e:  # argparse rejecting an argument
+            code = e.code
     return code, out.getvalue(), err.getvalue()
 
 
@@ -97,6 +100,30 @@ class PacWaitTests(unittest.TestCase):
             code, out, err = call([], text=text)
             self.assertEqual(code, 2, text)
             self.assertTrue(err, text)
+
+    def assert_usage_error(self, message, *args):
+        # a pending run: its age is what subtracts --now from a creation time
+        for items in ([run("a", "11:50")], [run("a", "10:00", "10:01", "True")]):
+            code, out, err = call(items, *args)
+            self.assertEqual((code, out), (2, ""), args)
+            self.assertIn(message, err, args)
+
+    def test_unparseable_now_is_a_usage_error(self):
+        for value in ("yesterday", ""):
+            self.assert_usage_error("argument --now", "--now", value)
+
+    def test_now_without_a_zone_is_a_usage_error(self):
+        for value in ("2026-12-24T12:00:00", "2026-12-24"):
+            self.assert_usage_error("argument --now", "--now", value)
+
+    def test_now_before_a_run_was_created_is_not_a_pass(self):
+        code, out, err = call([run("a", "11:50")], "--now", "2025-12-24T12:00:00Z")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--now is before", err)
+
+    def test_threshold_that_cannot_be_compared_is_a_usage_error(self):
+        for value in ("nan", "inf", "-1", "soon"):
+            self.assert_usage_error("argument --threshold-minutes", "--threshold-minutes", value)
 
 
 if __name__ == "__main__":

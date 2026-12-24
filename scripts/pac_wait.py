@@ -11,9 +11,10 @@ The window is the oldest to the newest creation time among the runs still in
 the cluster: pruned runs are not seen.
 
 Exit status: 0 all clear, 1 a repository's p90 wait or oldest pending run is
-over the threshold, 2 nothing to measure (no runs, or unreadable input).
+over the threshold, 2 nothing to measure (no runs, unreadable input, or a bad
+argument).
 """
-import argparse, json, statistics, sys
+import argparse, json, math, statistics, sys
 from datetime import datetime, timezone
 
 from speed import pct, ts
@@ -23,6 +24,26 @@ LABEL = "pipelinesascode.tekton.dev/url-"
 
 def minutes(start, end):
     return (end - start).total_seconds() / 60
+
+
+def zoned_time(value):
+    try:
+        t = ts(value)
+    except ValueError:
+        t = None
+    if t is None or t.tzinfo is None:
+        raise argparse.ArgumentTypeError(f"not a time with a zone, like 2026-12-24T12:00:00Z: {value!r}")
+    return t
+
+
+def threshold_minutes(value):
+    try:
+        n = float(value)
+    except ValueError:
+        n = math.nan
+    if not (math.isfinite(n) and n >= 0):
+        raise argparse.ArgumentTypeError(f"not a number of minutes, 0 or more: {value!r}")
+    return n
 
 
 def window(times):
@@ -64,11 +85,11 @@ def report(items, now, threshold):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("file", nargs="?", help="kubectl's JSON output; stdin when left out")
-    ap.add_argument("--threshold-minutes", type=float, default=15)
-    ap.add_argument("--now", help="the time pending runs are aged to, e.g. 2026-12-24T12:00:00Z")
+    ap.add_argument("--threshold-minutes", type=threshold_minutes, default=15)
+    ap.add_argument("--now", type=zoned_time, help="the time pending runs are aged to, e.g. 2026-12-24T12:00:00Z")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    now = ts(a.now) if a.now else datetime.now(timezone.utc)
+    now = a.now or datetime.now(timezone.utc)
     try:
         if a.file:
             with open(a.file) as f:
@@ -77,6 +98,9 @@ def main(argv=None):
             items = json.load(sys.stdin)["items"]
         if not items:
             print("pac_wait: no PipelineRuns, nothing measured", file=sys.stderr)
+            return 2
+        if a.now and any(ts(r["metadata"]["creationTimestamp"]) > a.now for r in items):
+            print("pac_wait: --now is before a run was created; give the time the file was saved", file=sys.stderr)
             return 2
         res = report(items, now, a.threshold_minutes)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
