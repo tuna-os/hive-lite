@@ -456,6 +456,7 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 			return decided(g.park(ctx, b, is, pr, "the worker failed "+fmt.Sprint(b.Retries)+" times: "+b.LastError))
 		}
 		if s.load == "drain" {
+			b.heldByPRCap = true
 			return rest()
 		}
 		return s.send("worker", nil)

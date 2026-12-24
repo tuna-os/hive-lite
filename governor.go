@@ -33,6 +33,10 @@ type Governor struct {
 	tickDur            time.Duration
 	load               map[string]string
 	tickErr            string
+
+	// What this tick and the last saw of each repo's limits (caps.go).
+	seeing, capSeen map[string]*capSeen
+	capAt           time.Time
 }
 
 const movedHeadWait = 30 * time.Second
@@ -101,6 +105,9 @@ func (g *Governor) Tick(ctx context.Context) {
 	results := make([]result, len(g.cfg.Forge.Repos))
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
+	g.mu.Lock()
+	g.seeing = map[string]*capSeen{}
+	g.mu.Unlock()
 	for i, repo := range g.cfg.Forge.Repos {
 		wg.Add(1)
 		go func() {
@@ -144,10 +151,15 @@ func (g *Governor) Tick(ctx context.Context) {
 		if overBudget {
 			break
 		}
+		refused := g.unslotted
 		if g.dispatch(ctx, c, cands...) {
 			dispatched++
 		}
+		if s := g.seeing[c.bead.Repo]; s != nil {
+			s.slots += g.unslotted - refused
+		}
 	}
+	g.recordCaps(start, g.seeing)
 	if g.tuneCI != nil {
 		g.tuneCI.run(ctx, g.forge, time.Now())
 	}
@@ -283,6 +295,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		named = namedByPRs(all)
 	}
 	stepped := map[string]bool{}
+	seen := &capSeen{}
 	for i := range issues {
 		is := &issues[i]
 		if follows[is.Number] {
@@ -291,9 +304,11 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		if hasLabel(is.Labels, g.cfg.Labels.Hold) {
 			continue
 		}
-		if known, err := g.store.Bead(beadID(repo, is.Number)); err != nil {
+		known, err := g.store.Bead(beadID(repo, is.Number))
+		if err != nil {
 			return out, err
-		} else if known == nil {
+		}
+		if known == nil {
 			if g.cfg.parkedFor(is.Labels) {
 				continue
 			}
@@ -309,10 +324,13 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		if err != nil {
 			return out, err
 		}
+		pr := prs[is.Number]
+		if known == nil && pr == nil {
+			g.store.addQueued(b.ID)
+		}
 		if g.running(b.ID) {
 			continue
 		}
-		pr := prs[is.Number]
 		if issue, ok := mainBreakages[is.Number]; ok {
 			g.parkForMainBreakage(ctx, b, is, issue)
 			if err := g.store.Save(b); err != nil {
@@ -332,10 +350,14 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 				out = append(out, c)
 			}
 		}
+		if b.heldByPRCap {
+			seen.openPRs++
+		}
 		if err := g.store.Save(b); err != nil {
 			return out, err
 		}
 	}
+	seen.queue = waiting
 	show := load
 	if parked > 0 {
 		show += fmt.Sprintf(" · %d PRs wait on a person (no slot held)", parked)
@@ -351,6 +373,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	g.mu.Lock()
 	g.load[repo] = show
+	if g.seeing != nil {
+		g.seeing[repo] = seen
+	}
 	g.mu.Unlock()
 
 	open, err := g.store.Beads("repo = ? AND stage IN (?, ?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman, StWaiting)

@@ -23,6 +23,24 @@ go build -o hive-lite .
 
 `init` writes `hive.toml`. `./hive-lite` lists every command.
 
+## Which limit holds work back
+
+`hive-lite caps [-config hive.toml] [-window 168h]` prints one line for each repo, for the chosen window (30 days are kept):
+
+| Column | Meaning |
+|---|---|
+| `PR CAP`, `QUEUE CAP` | The configured limits. `[tune] open_prs` can hold the first one lower. |
+| `WATCHED H` | Hours the daemon watched the repo. |
+| `OPEN-PR CAP H` | Hours in which the open-PR cap held back new work. |
+| `QUEUE CAP H` | Hours in which the queue cap kept issues out. |
+| `SLOTS H` | Hours in which `max_parallel` refused a run of the repo. It is one limit for all repos. |
+| `WAITING` | Mean number of items held back by these three. |
+| `MERGED/DAY` | Items merged per day of the window. A bundle counts once for each issue. |
+| `QUEUE WAIT`, `ITEMS` | Median time from queued to the first worker run, and the number of items it is from. It does not include the time the queue cap kept an issue out. |
+| `BOUND BY` | The limit with the most hours, or `-`. |
+
+The hours of two limits can overlap. Before you raise a cap, check that CI and review can take more.
+
 ## Your queue
 
 Items labelled `needs_human` wait for you:
