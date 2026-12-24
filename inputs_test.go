@@ -287,6 +287,92 @@ func TestRefusedInputsGoBackToTheRuling(t *testing.T) {
 	}
 }
 
+func manyFiles(t *testing.T, n int) []byte {
+	t.Helper()
+	entries := make([]zipEntry, n)
+	for i := range entries {
+		entries[i] = zipEntry{name: fmt.Sprintf("f/%d", i)}
+	}
+	return makeZip(t, entries...)
+}
+
+func serveArtifacts(f *fakeGH, run int64, zips map[string][]byte) {
+	for name, z := range zips {
+		id := 100 + len(f.artifacts[run])
+		f.artifacts[run] = append(f.artifacts[run], map[string]any{"id": id, "name": name, "size_in_bytes": len(z), "expired": false})
+		f.blobs[fmt.Sprintf("/actions/artifacts/%d/zip", id)] = z
+	}
+}
+
+func TestArtifactOverTheUnpackedLimitIsNotRuledAgain(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log,
+		"DECISION_JSON="+directWith(`{"artifacts":[{"repo":"o/r","run_id":43,"names":["e2e"]}]}`)))
+	serveInputs(t, r)
+	serveArtifacts(r.fk, 43, map[string][]byte{"e2e": manyFiles(t, defaultInputLimits.files+1)})
+	inputWorker(t, r, "echo x >> README.md")
+	for range 8 {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	b := r.bead(t, 7)
+	if b.Decisions != 1 {
+		t.Fatalf("%d rulings named the artifact and were accepted: %+v", b.Decisions, b)
+	}
+	if n := roleRuns(t, r, "worker"); n != 1 {
+		t.Fatalf("%d worker runs: %+v", n, b)
+	}
+	p := read(t, log)
+	last := p[strings.LastIndex(p, "You decide on behalf"):]
+	for _, want := range []string{"input_files were refused", `"e2e" of run 43`, "alone is over", "rule without it or pick another one"} {
+		if !strings.Contains(last, want) {
+			t.Errorf("the next ruling lacks %q", want)
+		}
+	}
+	if strings.Contains(last, "Name files that exist now") {
+		t.Error("the next ruling is told that the file is missing")
+	}
+}
+
+func TestOnlyAnArtifactOverTheLimitAloneIsRemembered(t *testing.T) {
+	lim := inputLimits{bytes: 10, files: 3, dirs: 3, zipped: 1 << 20}
+	two := []zipEntry{{name: "a", body: "1"}, {name: "b", body: "2"}}
+	for name, tc := range map[string]struct {
+		second     []zipEntry
+		remembered bool
+	}{
+		"only with the first": {two, false},
+		"too many files":      {[]zipEntry{{name: "a"}, {name: "b"}, {name: "c"}, {name: "d"}}, true},
+		"too many bytes":      {[]zipEntry{{name: "a", body: "12345678901"}}, true},
+		"too many dirs":       {[]zipEntry{{name: "a/b/c/d/e"}}, true},
+		"too many entries":    {[]zipEntry{{name: "a/"}, {name: "b/"}, {name: "c/"}, {name: "d/"}, {name: "e/"}, {name: "f/"}, {name: "g/"}}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			serveInputs(t, r)
+			serveArtifacts(r.fk, 43, map[string][]byte{"first": makeZip(t, two...)})
+			serveArtifacts(r.fk, 43, map[string][]byte{"second": makeZip(t, tc.second...)})
+			spec := func(names ...string) *InputSpec {
+				return &InputSpec{Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 43, Names: names}}}
+			}
+			dir := filepath.Join(t.TempDir(), "in")
+			if _, err := r.a.forge.fetchInputs(context.Background(), spec("first", "second"), dir, lim); !errors.Is(err, errInputs) {
+				t.Fatalf("got %v", err)
+			}
+			if _, err := os.Stat(dir + ".alone"); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the trial directory was left behind: %v", err)
+			}
+			_, err := r.a.forge.resolveInputs(context.Background(), spec("second"), lim)
+			if tc.remembered && (!errors.Is(err, errInputs) || !strings.Contains(err.Error(), "alone is over")) || !tc.remembered && err != nil {
+				t.Errorf("the second artifact: %v", err)
+			}
+			if _, err := r.a.forge.resolveInputs(context.Background(), spec("first"), lim); err != nil {
+				t.Errorf("the first artifact: %v", err)
+			}
+		})
+	}
+}
+
 func TestInputsThatExpireAfterTheRulingGoBackToIt(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
 	serveInputs(t, r)
