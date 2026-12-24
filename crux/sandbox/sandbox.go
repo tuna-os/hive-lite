@@ -42,7 +42,10 @@ type LaunchSpec struct {
 	EnvAllowlist   []string
 	NetworkMode    string
 	NetworkNone    bool
-	ReadOnly       bool
+	// LogDriver is podman --log-driver; empty leaves the host's default, which
+	// may keep all the command prints in the journal.
+	LogDriver string
+	ReadOnly  bool
 	// PidsLimit caps processes in the container; zero means DefaultPidsLimit.
 	PidsLimit int
 	// MemoryLimit is podman --memory in bytes; zero passes no memory limit.
@@ -229,6 +232,9 @@ func PodmanArgs(spec LaunchSpec) ([]string, error) {
 	}
 	if networkMode != "" {
 		args = append(args, "--network="+networkMode)
+	}
+	if spec.LogDriver != "" {
+		args = append(args, "--log-driver="+spec.LogDriver)
 	}
 	if spec.ReadOnly {
 		args = append(args, "--read-only")

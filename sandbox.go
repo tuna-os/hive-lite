@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -45,27 +46,45 @@ type StepResult struct {
 	Idle       bool
 	Footprint  Footprint
 	NotStarted bool
+	Limited    bool
 	Err        error
 }
 
 const watchdogMark = "watchdog: "
 
 func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int) StepResult {
-	return s.run(ctx, runID, repo, a, dir, prompt, schema, retries, false)
+	return s.run(ctx, runID, repo, a, dir, prompt, schema, retries, runMode{})
 }
 
-func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int, readOnly bool) StepResult {
-	if readOnly {
+type runMode struct {
+	readOnly bool
+	private  bool
+}
+
+func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int, m runMode) StepResult {
+	if m.private && s.cfg.Sandbox.Engine == "kube" {
+		return StepResult{Err: errors.New("a private run needs engine podman: a pod's log and network are the cluster's")}
+	}
+	if m.readOnly {
 		if fi, err := os.Lstat(filepath.Join(dir, ".crux")); err == nil && !fi.IsDir() {
 			return StepResult{Err: errors.New("the repository's .crux is not a directory")}
 		}
 	}
-	home := filepath.Join(s.cfg.DataDir, "homes", runID)
+	home, runDir := filepath.Join(s.cfg.DataDir, "homes", runID), filepath.Join(s.cfg.DataDir, "runs", runID)
+	var base string
+	if m.private {
+		var err error
+		base, err = s.privateBase(runID)
+		if err != nil {
+			return StepResult{Err: err}
+		}
+		home, runDir = filepath.Join(base, "home"), filepath.Join(base, "run")
+		defer func() { _ = removeTree(base) }()
+	}
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
 		return StepResult{Err: err}
 	}
 	defer os.RemoveAll(home)
-	runDir := filepath.Join(s.cfg.DataDir, "runs", runID)
 	if err := os.MkdirAll(runDir, 0o700); err != nil {
 		return StepResult{Err: err}
 	}
@@ -90,27 +109,60 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		delete(env, "PATH")
 		delete(env, "TMPDIR")
 	}
-	cache, err := s.cacheEnv(repo, env)
-	if err != nil {
-		return StepResult{Err: err}
+	var cache string
+	if !m.private {
+		var err error
+		if cache, err = s.cacheEnv(repo, env); err != nil {
+			return StepResult{Err: err}
+		}
 	}
 	for k, v := range a.Env {
 		env[k] = v
 	}
+	env["HIVE_LITE_HOME"] = homeIn
+	walled := m.private && s.cfg.Sandbox.Engine == "podman"
+	if walled {
+		if err := emptyDir(filepath.Join(dir, ".crux")); err != nil {
+			return StepResult{Err: err}
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".crux", "steps"), 0o755); err != nil {
+		return StepResult{Err: err}
+	}
+	if m.private {
+		if err := os.Chmod(filepath.Join(dir, ".crux"), 0o700); err != nil {
+			return StepResult{Err: err}
+		}
+	}
+	_ = s.own(filepath.Join(dir, ".crux"))
+	defer func() { _ = removeTree(filepath.Join(dir, ".crux")) }()
+	var deps []sandbox.Mount
+	if walled {
+		var err error
+		if deps, err = s.fetch(ctx, runID, dir, base, home, env); err != nil {
+			return StepResult{Err: err}
+		}
+	}
 	var g *grant
+	var gate http.Handler
 	if a.Provider != "" {
 		prov := s.cfg.Providers[a.Provider]
 		tok, gr, revoke := s.proxy.Grant(runID, repo, prov)
 		defer revoke()
 		g = gr
-		if err := s.credentials(a, prov, home, tok, env); err != nil {
+		g.private = m.private
+		base := s.proxy.BaseURL(prov)
+		if walled {
+			base = "http://" + s.privateAddr() + "/p/" + prov.Name
+			gate = privateGate(s.proxy, tok, prov.Name)
+		}
+		if err := s.credentials(a, base, home, tok, env); err != nil {
 			return StepResult{Err: err}
 		}
 	}
 	if err := copyHomeFiles(a, home); err != nil {
 		return StepResult{Err: err}
 	}
-	env["HIVE_LITE_HOME"] = homeIn
 	if a.Backend == "process" && len(schema) > 0 {
 		if err := writeSchema(home, schema); err != nil {
 			return StepResult{Err: err}
@@ -120,13 +172,10 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	if err := s.own(home); err != nil {
 		return StepResult{Err: err}
 	}
-	if err := os.MkdirAll(filepath.Join(dir, ".crux", "steps"), 0o755); err != nil {
-		return StepResult{Err: err}
+	if walled && gate == nil {
+		return StepResult{Err: errors.New("a private run needs a provider: nothing but the proxy can be reached")}
 	}
-	_ = s.own(filepath.Join(dir, ".crux"))
-	defer os.RemoveAll(filepath.Join(dir, ".crux"))
-
-	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: readOnly}
+	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: m.readOnly, gate: gate, deps: deps}
 	host := agentstep.Host{
 		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
 		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,
@@ -140,6 +189,7 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	step, err := agentstep.Run(ctx, host, req)
 	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load(), NotStarted: l.notStarted != nil}
 	res.Usage, res.Footprint = step.Usage, l.foot
+	res.Limited = g != nil && g.limited.Load()
 	res.Cost = step.Usage.CostUSD
 	if res.Cost == 0 {
 		u := step.Usage
@@ -160,8 +210,7 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	return res
 }
 
-func (s *Sandbox) credentials(a *Agent, prov *Provider, home, tok string, env map[string]string) error {
-	base := s.proxy.BaseURL(prov)
+func (s *Sandbox) credentials(a *Agent, base, home, tok string, env map[string]string) error {
 	switch a.Backend {
 	case "claude":
 		env["ANTHROPIC_BASE_URL"] = base
@@ -205,6 +254,9 @@ type watchLauncher struct {
 	home             string
 	cache            string
 	readOnly         bool
+	gate             http.Handler
+	deps             []sandbox.Mount // downloaded dependencies, under home
+	crux             string          // replaces the workspace's .crux as the writable one
 	idleKill         atomic.Bool
 	idleKillInFlight atomic.Int64
 	notStarted       error
@@ -241,6 +293,10 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 			}
 		}()
 	}
+	if l.gate != nil {
+		addr := strings.Replace(l.s.privateAddr(), ":", "/", 1)
+		spec.Command = append([]string{"bash", "-c", privateScript, "hive-lite-private", addr}, spec.Command...)
+	}
 	if l.sampled(spec.Command) {
 		command, done := l.sample(spec.Command)
 		defer done()
@@ -252,24 +308,35 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		spec.CPUs = l.s.cfg.Sandbox.CPUs
 		if l.home != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: l.home, Target: sandboxHome})
-			tmp := filepath.Join(l.home, ".tmp")
-			if err := os.MkdirAll(tmp, 0o700); err != nil {
-				return sandbox.Result{}, err
-			}
-			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: tmp, Target: "/tmp"})
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: filepath.Join(l.home, ".tmp"), Target: "/tmp"})
 		}
-		if gd := gitCommonDir(spec.Workspace); gd != "" {
+		spec.Mounts = append(spec.Mounts, l.deps...)
+		gd := gitCommonDir(spec.Workspace)
+		if gd != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: gd, Target: gd, ReadOnly: true, Shared: true})
 		}
-		if in, err := l.s.cfg.mountedInputs(spec.Workspace); err != nil {
+		in, err := l.s.cfg.mountedInputs(spec.Workspace)
+		if err != nil {
 			return sandbox.Result{}, err
-		} else if in != "" {
+		}
+		if in != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: in, Target: in, ReadOnly: true})
+		}
+		if l.home != "" {
+			if err := makeTmp(l.home, gd, in, l.cache); err != nil {
+				return sandbox.Result{}, err
+			}
 		}
 		spec.VenvEntryDir = l.cache
 		if l.readOnly {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: spec.Workspace, Target: sandbox.DefaultWorkspaceMount, ReadOnly: true})
 			spec = cruxDirOnly(spec)
+			if l.crux != "" {
+				spec.Workspace = l.crux
+			}
+		}
+		if l.gate != nil {
+			return l.private(ctx, spec)
 		}
 		return sandbox.PodmanLauncher{Binary: "podman"}.Run(ctx, spec)
 	}
@@ -294,6 +361,32 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		return res, err
 	}
 	return l.local(ctx, spec)
+}
+
+func makeTmp(home string, dirs ...string) error {
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Mkdir(".tmp", 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if fi, err := root.Lstat(".tmp"); err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return errors.New("the run's .tmp is not a directory")
+	}
+	for _, d := range dirs {
+		for in, at := range map[string]string{"/tmp/": ".tmp", sandboxHome + "/": "."} {
+			if rel, ok := strings.CutPrefix(d, in); ok {
+				if err := root.MkdirAll(filepath.Join(at, rel), 0o700); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func cruxDirOnly(spec sandbox.LaunchSpec) sandbox.LaunchSpec {
