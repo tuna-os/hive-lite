@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"time"
 )
 
@@ -310,6 +311,49 @@ func (f *Forge) notOnBase(ctx context.Context, repo, base string, failed []Check
 		}
 	}
 	return out
+}
+
+// behindGate is the head's red checks that gating leaves out and that are not
+// red on base too. When a required check only collects other jobs' results, the
+// log that says why it failed is one of these. They never decide CI.State.
+func (f *Forge) behindGate(ctx context.Context, repo, base string, gating, head []CheckRun) []CheckRun {
+	var red []CheckRun
+	for _, c := range head {
+		switch c.Conclusion {
+		case "failure", "timed_out", "error":
+			if !slices.ContainsFunc(gating, func(g CheckRun) bool { return g.Name == c.Name }) {
+				red = append(red, c)
+			}
+		}
+	}
+	if len(red) == 0 {
+		return nil
+	}
+	red = f.notOnBase(ctx, repo, base, red)
+	base, err := f.orDefault(ctx, repo, base)
+	if err != nil || base == "" {
+		return red
+	}
+	statuses, err := f.CommitStatuses(ctx, repo, base)
+	if err != nil {
+		return red
+	}
+	return slices.DeleteFunc(red, func(c CheckRun) bool {
+		return slices.ContainsFunc(statuses, func(s commitStatus) bool {
+			return s.Context == c.Name && (s.State == "failure" || s.State == "error")
+		})
+	})
+}
+
+// maxBehindLogs bounds how many of the checks behindGate finds bring their log
+// to the fix worker; maxBehindNames bounds how many more it names.
+const maxBehindLogs, maxBehindNames = 3, 20
+
+// gateLast orders failures for failLogs: the jobs behind the gate come before
+// the gating checks, and at least one gating check stays within failLogChecks.
+func gateLast(behind, gating []CheckRun) []CheckRun {
+	n := min(len(behind), max(1, failLogChecks-len(gating)))
+	return slices.Concat(behind[:n], gating, behind[n:])
 }
 
 func (f *Forge) splitOnBase(ctx context.Context, repo, base string, failed []CheckRun) (own, onBase []CheckRun) {

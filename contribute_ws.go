@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -612,7 +613,7 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	conflictHead := ""
 	switch fb.Why {
 	case "ci":
-		for _, c := range fb.Checks {
+		for _, c := range slices.Concat(fb.Behind[:min(len(fb.Behind), maxBehindLogs)], fb.Checks) {
 			fp.FailingChecks = append(fp.FailingChecks, c.Name)
 		}
 		b.CIHandledSHA = pr.Head.SHA

@@ -78,6 +78,7 @@ type fakeGH struct {
 	repos                                      map[string]*fakeGH
 	jobs                                       map[int64][]map[string]any
 	jobMade                                    map[int64]string
+	jobLogs                                    map[int64]string
 	cancel409                                  bool
 	jobCode                                    int
 	suites                                     map[int64]map[string]any
@@ -284,7 +285,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		out(f.suites[id])
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "jobs" && seg[3] == "logs":
-		_, _ = w.Write([]byte("step 3: assertion failed: wanted green"))
+		id, _ := strconv.ParseInt(seg[2], 10, 64)
+		_, _ = w.Write([]byte(cmp.Or(f.jobLogs[id], "step 3: assertion failed: wanted green")))
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "runs" && seg[3] == "rerun-failed-jobs":
 		if f.rerun403 {
 			w.Header().Set("X-RateLimit-Remaining", "4000")

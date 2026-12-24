@@ -82,6 +82,7 @@ func (s *itemStep) conflictRound(ctx context.Context, cause string) *outcome {
 func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	p := g.cfg.proofGate(b.Repo, failed)
+	gating := failed
 	failed, proofRed := p.split(failed)
 	own, onBase := g.forge.splitOnBase(ctx, b.Repo, pr.Base.Ref, failed)
 	proofOnly := proofRed && len(own) == 0
@@ -106,5 +107,7 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	if proofOnly {
 		return decided(g.park(ctx, b, is, pr, g.proofNeeds(ctx, p, b.Repo, pr)))
 	}
-	return s.fix(ctx, &Feedback{Why: "ci", Checks: failed})
+	head, _ := p.split(s.ci.HeadFailures)
+	behind := g.forge.behindGate(ctx, b.Repo, pr.Base.Ref, gating, head)
+	return s.fix(ctx, &Feedback{Why: "ci", Checks: failed, Behind: behind})
 }
