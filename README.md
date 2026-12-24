@@ -47,12 +47,14 @@ The worker gets their paths, read-only and outside the checkout. It gets no toke
 
 ## Owner steps
 
-Triage, the worker and the reviewers report a step only you can do as `owner_step`.
+Triage, the worker and the reviewers report a step that a change needs and cannot do itself as `owner_step`.
+They use the decider's list of what only you can do (`ownerSteps` in `decider_prompt.go`).
 
 - `main` breaks without it: the PR is finished, reviewed and held. Only a comment by `governor.maintainer`
   answers; removing the label does not. A held PR is taken out of the merge queue, except in `advisory` mode.
   If GitHub refuses that, the PR is a draft until it is out.
-- `main` works without it: the PR merges, and the step gets its own issue.
+- `main` works without it: the PR merges, and the step gets its own issue. The decider rules on it before you are
+  mentioned: an agent does it, an operator does it, or it is yours. Without a decider the issue is yours at once.
 - An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
 
 ## Security scan

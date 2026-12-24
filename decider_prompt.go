@@ -52,6 +52,8 @@ var deciderSchema = json.RawMessage(`{
   }
 }`)
 
+// ownerSteps is the one list of what only the owner can do. Whoever reports a
+// step (ownerStepRule) and the decider, who rules on it, go by the same list.
 const ownerSteps = `  (a) a legal or personal attestation: DCO sign-off, license, CLA;
   (b) credentials, secrets, payment or accounts: his personal accounts or consoles, an OAuth app,
       a signing or release key, a secret only he holds, paid services. A NEW internal service
@@ -62,7 +64,7 @@ const ownerSteps = `  (a) a legal or personal attestation: DCO sign-off, license
   (e) irreversible data loss, or deleting the owner's things;
   (f) a product or taste call he explicitly reserved, a security policy (who reviews, what
       blocks a release), or merging a PR that changes an owner-only path (hive-lite says when
-      one does; a guarded path that a review quorum approved is yours to rule on);
+      one does; a guarded path that a review quorum approved is not his);
   (g) a physical or attended action only he can do, on a named device he holds.
 `
 

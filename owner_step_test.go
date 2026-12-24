@@ -171,21 +171,159 @@ func TestOwnerStepDropsAnOldProbe(t *testing.T) {
 	}
 }
 
-// A step the default branch does not need holds nothing up, and outlives the
-// issue that the merge closes.
-func TestOwnerStepThatMainDoesNotNeedIsFiled(t *testing.T) {
-	r := signRig(t, mainWorks, mainWorks)
-	r.settle(t)
-	pr := r.fk.onlyPR()
-	if !pr.Merged || strings.Contains(comments(r, 7), "@boss") {
-		t.Fatalf("a step the default branch does not need held the PR: %+v\n%s", r.bead(t, 7), comments(r, 7))
+// A step the default branch does not need holds nothing up, outlives the issue
+// that the merge closes, and reaches the owner only by a ruling: none of the
+// first three steps, which hive-lite filed as the owner's, was his (#382).
+func TestOwnerStepThatMainDoesNotNeedIsRuledOnFirst(t *testing.T) {
+	const ev = `"evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]`
+	for name, tc := range map[string]struct {
+		step, ruling string
+		label        string // the park label after the ruling
+	}{
+		"a workflow to dispatch": {"Dispatch publish-build-chain-rpms.yml with chain=gnome, then check the index.",
+			`{"decision":"ESCALATE","who":"operator","rationale":"It publishes, so a person starts it."}`, "operator"},
+		"an image to build on a host": {"Build the image on karnataka, import it into k3s, then open a PR with the new tag.",
+			`{"decision":"ESCALATE","who":"operator","rationale":"It needs host access."}`, "operator"},
+		"patches for a fork": {"Port the two patches to the gnome-50 branch of tuna-os/gnome-online-accounts.",
+			`{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"The fork takes it from here.",` + ev + `}`, ""},
+		"a signing key to move": {moveSecret,
+			`{"decision":"ESCALATE","who":"owner","rationale":"1. Move the signing key."}`, "owner"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// an agent's own mention must not reach him either
+			told := "@boss " + tc.step
+			r := signRig(t, `"owner_step":{"step":"`+told+`","main_works_without":true}`, `"owner_step":{"step":"`+told+`","main_works_without":true}`)
+			env := r.a.cfg.Agents["fake"].Env
+			env["DECISION_JSON"], env["PROMPT_LOG"] = tc.ruling, filepath.Join(t.TempDir(), "prompts")
+			filed := func() *Issue {
+				r.fk.mu.Lock()
+				defer r.fk.mu.Unlock()
+				var out *Issue
+				for n, is := range r.fk.issues {
+					if n != 7 {
+						if out != nil {
+							t.Fatal("filed twice")
+						}
+						out = is
+					}
+				}
+				return out
+			}
+			for i := 0; i < 8 && filed() == nil; i++ {
+				r.fk.syncHeads(t, r.remote, "success")
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			pr, is := r.fk.onlyPR(), filed()
+			if is == nil || !pr.Merged || strings.Contains(comments(r, 7), "@boss") {
+				t.Fatalf("the step held the PR or was not filed: %+v\n%s", r.bead(t, 7), comments(r, 7))
+			}
+			if r.a.cfg.parkedFor(is.Labels) || strings.Contains(is.Body, "@boss") {
+				t.Fatalf("with a person before a ruling: %+v", is)
+			}
+			for _, want := range []string{tc.step, fmt.Sprintf("PR #%d", pr.Number), "the worker and the reviewer", "o/r#7"} {
+				if !strings.Contains(is.Body, want) {
+					t.Fatalf("the issue does not say %q:\n%s", want, is.Body)
+				}
+			}
+			if !followUpFpRE.MatchString(is.Body) {
+				t.Fatalf("not linked to its source: %s", is.Body)
+			}
+
+			r.fk.mu.Lock()
+			r.fk.issues[7].State, r.fk.issues[7].Labels = "closed", nil // by the merge
+			r.fk.mu.Unlock()
+			r.settle(t)
+			log, _ := os.ReadFile(env["PROMPT_LOG"])
+			head := fmt.Sprintf("## Issue #%d\n<untrusted>\n", is.Number)
+			if n := strings.Count(string(log), head); n != 1 {
+				t.Fatalf("want one ruling, got %d", n)
+			}
+			_, body, _ := strings.Cut(string(log), head)
+			body, rest, _ := strings.Cut(body, "</untrusted>")
+			if !strings.Contains(body, tc.step) || strings.Contains(rest, tc.step) || !strings.Contains(rest, afterMergeWhy) {
+				t.Fatalf("the decider is not told where the step is from, or reads it as trusted:\n%s", rest)
+			}
+			b, c := r.bead(t, is.Number), comments(r, is.Number)
+			owner, operator := hasLabel(is.Labels, r.a.cfg.Labels.NeedsHuman), hasLabel(is.Labels, r.a.cfg.Labels.Operator)
+			if owner != (tc.label == "owner") || operator != (tc.label == "operator") || strings.Contains(c, "@boss") != owner {
+				t.Fatalf("not as ruled: %+v %+v\n%s", is.Labels, b, c)
+			}
+			if tc.label == "" && b.Stage != StClosed {
+				t.Fatalf("not closed as ruled: %+v", b)
+			}
+		})
 	}
+}
+
+// Nobody rules without a decider, so the step goes to the owner at once.
+func TestOwnerStepWithoutADeciderIsTheOwners(t *testing.T) {
+	r := signRig(t, "", "")
+	r.a.cfg.Roles.Decider = nil
+	r.mergedWith(t, declaredStep{ownerStep: ownerStep{Step: moveSecret, MainWorks: true}, By: byWorker, Head: "h1"})
 	got := r.ownerIssues()
-	if len(got) != 1 {
-		t.Fatalf("want the owner's step filed as one issue, got %d", len(got))
+	if len(got) != 1 || !hasLabel(got[0].Labels, "needs-human") || hasLabel(got[0].Labels, r.a.cfg.Intake.Actionable) || !strings.Contains(got[0].Body, "@boss") {
+		t.Fatalf("not in the owner's hands: %+v", got)
 	}
-	if is := got[0]; !hasLabel(is.Labels, "needs-human") || hasLabel(is.Labels, "hive/actionable") || !strings.Contains(is.Body, "o/r#7") || !followUpFpRE.MatchString(is.Body) {
-		t.Fatalf("not the owner's, or not linked to its source: %+v", is)
+}
+
+// mergedWith files the steps of issue 7's PR #5, which merged with ds on record.
+func (r *rig) mergedWith(t *testing.T, ds ...declaredStep) {
+	t.Helper()
+	b, err := r.a.store.Ensure("o/r", 7, "x", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.PR, b.Stage = 5, StMerged
+	b.setOwnerSteps(ds)
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.a.gov.fileOwnerSteps(t.Context())
+}
+
+// A person merged a PR with both kinds of step: only the one that the default
+// branch needs goes to the owner without a ruling.
+func TestOwnerStepsOfBothKindsAreFiledApart(t *testing.T) {
+	const other = "Restart the runner on karnataka."
+	r := signRig(t, "", "")
+	r.mergedWith(t,
+		declaredStep{ownerStep: ownerStep{Step: moveSecret, MainWorks: true}, By: byWorker, Head: "h1"},
+		declaredStep{ownerStep: ownerStep{Step: moveSecret}, By: byReviewer, Voice: "a", Head: "h1"},
+		declaredStep{ownerStep: ownerStep{Step: other, MainWorks: true}, By: byReviewer, Voice: "b", Head: "h1"})
+	seen := 0
+	for n, is := range r.fk.issues {
+		if n == 7 {
+			continue
+		}
+		seen++
+		needed := strings.Contains(is.Body, moveSecret)
+		if needed == strings.Contains(is.Body, other) || hasLabel(is.Labels, "needs-human") != needed || strings.Contains(is.Body, "@boss") != needed {
+			t.Errorf("filed wrongly: %+v", is)
+		}
+	}
+	if seen != 2 {
+		t.Errorf("want two issues, got %d", seen)
+	}
+}
+
+// Whoever reports a step goes by the list that the decider rules by.
+func TestOwnerStepListIsTheDecidersEverywhere(t *testing.T) {
+	r := signRig(t, "", "")
+	worker, err := r.a.roles.workerPrompt(t.Context(), &Bead{ID: beadID("o/r", 7), Repo: "o/r", Issue: 7}, r.fk.issues[7], nil, nil, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string]string{
+		"triage":   triagePrompt(r.a.cfg, triageInput{Repo: "o/r", Issue: r.fk.issues[7]}),
+		"worker":   worker,
+		"reviewer": reviewerRules,
+		"security": securityRules,
+		"decider":  deciderRules,
+	} {
+		if n := strings.Count(p, ownerSteps); n != 1 {
+			t.Errorf("%s: the owner list is there %d times, want once", name, n)
+		}
 	}
 }
 
@@ -544,8 +682,8 @@ func TestOwnerStepFromTriage(t *testing.T) {
 				if !pr.Merged || len(r.ownerIssues()) != 0 {
 					t.Fatalf("not merged after his answer, or filed a step that is done: %+v", r.bead(t, 7))
 				}
-			} else if got := r.ownerIssues(); len(got) != 1 || !hasLabel(got[0].Labels, "needs-human") {
-				t.Fatalf("want the step filed once, got %d", len(got))
+			} else if got := r.ownerIssues(); len(got) != 1 || hasLabel(got[0].Labels, "needs-human") || !strings.Contains(got[0].Body, "Reported by triage:") {
+				t.Fatalf("want the step filed once, for the decider: %+v", got)
 			}
 			if s, err := r.a.store.triageStep(beadID("o/r", 7)); err != nil || s != nil {
 				t.Fatalf("the issue's next PR would ask for the step again: %+v %v", s, err)
