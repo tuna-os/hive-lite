@@ -230,7 +230,7 @@ func (p *Plumber) ownerBead() (*Bead, error) {
 
 var (
 	clogRE  = regexp.MustCompile(`failed:|made no change|evidence does not check out|refused|escalated|needs a human|did not converge|watchdog|timeout|closed without merge|conflict`)
-	quietRE = regexp.MustCompile(`usage limit|cooling until|^\S+ \S+ (?:[\w.-]+/[\w.-]+: )?security scan\b`)
+	quietRE = regexp.MustCompile(`usage limit|cooling until|^\S+ \S+ (?:` + advisoryLog + `|(?:[\w.-]+/[\w.-]+: )?security scan\b)`)
 	normRE  = regexp.MustCompile(`[0-9a-f]{7,40}|\d+`)
 )
 

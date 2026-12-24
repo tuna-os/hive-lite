@@ -223,39 +223,54 @@ func (r *Roles) reviewStep(ctx context.Context, b *Bead, a *Agent, dir, prompt s
 		return StepResult{Err: err}, ""
 	}
 	defer release()
-	return r.record(ctx, b, "reviewer", a, dir, prompt, schema, true)
+	return r.record(ctx, b, "reviewer", a, dir, prompt, schema, runMode{readOnly: true})
 }
 
 func (r *Roles) runStep(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage) (StepResult, string) {
-	return r.record(ctx, b, role, a, dir, prompt, schema, false)
+	return r.record(ctx, b, role, a, dir, prompt, schema, runMode{})
 }
 
-func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage, readOnly bool) (StepResult, string) {
+func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir, prompt string, schema json.RawMessage, m runMode) (StepResult, string) {
 	retries := 0
 	if role != "worker" {
 		retries = 1
 	}
-	run := &Run{ID: newRunID(), Bead: b.ID, Role: role, Agent: a.Name}
-	r.noteUsed(a.Name)
+	run := &Run{ID: newRunID(), Bead: b.ID, Role: role, Agent: a.Name, Private: m.private}
+	// A private run tells of an undisclosed report, so nothing that the status
+	// pages read may show it: not the agent's last use, not a footprint.
+	if !m.private {
+		r.noteUsed(a.Name)
+	}
 	if err := r.store.StartRun(run); err != nil {
 		return StepResult{Err: err}, run.ID
 	}
-	defer r.noteUsed(a.Name)
-	res := r.sb.run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries, readOnly)
+	if !m.private {
+		defer r.noteUsed(a.Name)
+	}
+	res := r.sb.run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries, m)
 	run.Cost, run.Status = res.Cost, res.Status
 	run.TokIn, run.TokOut = res.Usage.InputTokens, res.Usage.OutputTokens
 	run.TokCacheR, run.TokCacheW = res.Usage.CacheReadTokens, res.Usage.CacheCreationTokens
 	if res.Err != nil {
 		run.Exit, run.Detail = 1, res.Err.Error()
-		if !readOnly {
+		if m.private {
+			run.Detail = dash(res.Status)
+		} else if !m.readOnly {
 			run.Detail += " | " + tail(res.Out, 1200)
 		}
-		if out := tail(res.Out, 4000) + " " + res.Err.Error(); !res.NotStarted && quotaRE.MatchString(out) {
+		out := tail(res.Out, 4000) + " " + res.Err.Error()
+		limited := quotaRE.MatchString(out)
+		if m.private {
+			out, limited = "", res.Limited
+		}
+		if !res.NotStarted && limited {
 			until := r.limitHit(a.Name, limitReset(out, time.Now()), time.Now())
 			r.store.SetCooling(a.Name, until)
 			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))
 			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
-		} else if !res.NotStarted && (res.Status == api.StepBackendError || res.Status == api.StepTimeout) {
+		} else if !m.private && !res.NotStarted && (res.Status == api.StepBackendError || res.Status == api.StepTimeout) {
+			// A private run can fail for what is its own, such as its model
+			// endpoint: that must not rest the agent for its other roles.
 			r.noteBroken(a.Name, true)
 		}
 	} else {
@@ -263,6 +278,9 @@ func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir,
 		r.limitOver(a.Name)
 	}
 	_ = r.store.FinishRun(run)
+	if m.private {
+		return res, run.ID
+	}
 	if err := r.store.SaveFootprint(run.ID, res.Footprint); err != nil {
 		log.Printf("run %s: footprint: %v", run.ID, err)
 	}

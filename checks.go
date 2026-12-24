@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -252,7 +254,9 @@ func allHeadCheckState(required []string, runs []CheckRun, statuses []commitStat
 	}
 	for _, s := range statuses {
 		present[s.Context] = true
-		checks = append(checks, CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State, DetailsURL: s.TargetURL})
+		c := CheckRun{Name: s.Context, Status: "completed", Conclusion: s.State, DetailsURL: s.TargetURL}
+		c.Output.Summary = s.Description
+		checks = append(checks, c)
 		switch s.State {
 		case "pending":
 			pending = true
@@ -310,6 +314,87 @@ func (f *Forge) notOnBase(ctx context.Context, repo, base string, failed []Check
 		}
 	}
 	return out
+}
+
+// behindGate is the head's red checks that gating leaves out and that are not
+// red on base too. When a required check only collects other jobs' results, the
+// log that says why it failed is one of these. Those most likely to say why come
+// first, so that the bounds on logs do not cut them. They never decide CI.State.
+func (f *Forge) behindGate(ctx context.Context, repo, base string, gating, head []CheckRun) []CheckRun {
+	var red []CheckRun
+	for _, c := range head {
+		switch c.Conclusion {
+		case "failure", "timed_out", "error":
+			if !slices.ContainsFunc(gating, func(g CheckRun) bool { return g.Name == c.Name }) {
+				red = append(red, c)
+			}
+		}
+	}
+	if len(red) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(red, func(a, b CheckRun) int { return f.logRank(a) - f.logRank(b) })
+	red = f.notOnBase(ctx, repo, base, red)
+	base, err := f.orDefault(ctx, repo, base)
+	if err != nil || base == "" {
+		return red
+	}
+	statuses, err := f.CommitStatuses(ctx, repo, base)
+	if err != nil {
+		return red
+	}
+	return slices.DeleteFunc(red, func(c CheckRun) bool {
+		return slices.ContainsFunc(statuses, func(s commitStatus) bool {
+			return s.Context == c.Name && (s.State == "failure" || s.State == "error")
+		})
+	})
+}
+
+// logRank orders checks by what they can show: a job or PipelineRun log, then
+// the check's own text, then only a title or description, then nothing.
+func (f *Forge) logRank(c CheckRun) int {
+	switch {
+	case hasFetchedLog(c, f.cfg.PaC()):
+		return 0
+	case c.Output.Text != "":
+		return 1
+	case c.Output.Title != "" || c.Output.Summary != "":
+		return 2
+	}
+	return 3
+}
+
+func hasFetchedLog(c CheckRun, pac pacConf) bool {
+	return c.App != nil && c.App.Slug == "github-actions" && c.ID != 0 || isPaCCheck(c, "", pac)
+}
+
+// withDescriptions gives failLogs, which reads logs only, the title and summary
+// of a check that has nothing else to show.
+func withDescriptions(checks []CheckRun, pac pacConf) []CheckRun {
+	out := slices.Clone(checks)
+	for i := range out {
+		if c := &out[i]; c.Output.Text == "" && !hasFetchedLog(*c, pac) {
+			c.Output.Text = strings.TrimSpace(c.Output.Title + "\n" + c.Output.Summary)
+		}
+	}
+	return out
+}
+
+// checkName makes a check's name, which a PR's own workflow can choose, one
+// bounded line that cannot close an <untrusted> block.
+func checkName(name string) string {
+	return inUntrusted(trunc(strings.Join(strings.Fields(name), " "), 200))
+}
+
+// maxBehindLogs bounds how many of the checks behindGate finds bring their log
+// to the fix worker; maxBehindNames bounds how many more it names.
+const maxBehindLogs, maxBehindNames = 3, 20
+
+// gateLast orders failures for failLogs: the jobs behind the gate come before
+// the gating checks, and at least one gating check stays within failLogChecks.
+func gateLast(behind, gating []CheckRun) []CheckRun {
+	n := min(len(behind), max(1, failLogChecks-len(gating)))
+	return slices.Concat(behind[:n], gating, behind[n:])
 }
 
 func (f *Forge) splitOnBase(ctx context.Context, repo, base string, failed []CheckRun) (own, onBase []CheckRun) {

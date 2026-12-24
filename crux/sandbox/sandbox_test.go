@@ -188,3 +188,17 @@ func TestRelayPreflightChecksContainment(t *testing.T) {
 		}
 	}
 }
+
+func TestPodmanArgsLogDriver(t *testing.T) {
+	spec := LaunchSpec{Image: "agent:latest", Workspace: "/workspace-src", Command: []string{"true"}}
+	for driver, want := range map[string]bool{"": false, "none": true} {
+		spec.LogDriver = driver
+		args, err := PodmanArgs(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(strings.Join(args, " "), "--log-driver"); got != want {
+			t.Errorf("driver %q: %q", driver, args)
+		}
+	}
+}
