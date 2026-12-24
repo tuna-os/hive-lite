@@ -235,12 +235,18 @@ func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir,
 	if role != "worker" {
 		retries = 1
 	}
-	run := &Run{ID: newRunID(), Bead: b.ID, Role: role, Agent: a.Name}
-	r.noteUsed(a.Name)
+	run := &Run{ID: newRunID(), Bead: b.ID, Role: role, Agent: a.Name, Private: m.private}
+	// A private run tells of an undisclosed report, so nothing that the status
+	// pages read may show it: not the agent's last use, not a footprint.
+	if !m.private {
+		r.noteUsed(a.Name)
+	}
 	if err := r.store.StartRun(run); err != nil {
 		return StepResult{Err: err}, run.ID
 	}
-	defer r.noteUsed(a.Name)
+	if !m.private {
+		defer r.noteUsed(a.Name)
+	}
 	res := r.sb.run(ctx, run.ID, b.Repo, a, dir, prompt, schema, retries, m)
 	run.Cost, run.Status = res.Cost, res.Status
 	run.TokIn, run.TokOut = res.Usage.InputTokens, res.Usage.OutputTokens
@@ -272,6 +278,9 @@ func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir,
 		r.limitOver(a.Name)
 	}
 	_ = r.store.FinishRun(run)
+	if m.private {
+		return res, run.ID
+	}
 	if err := r.store.SaveFootprint(run.ID, res.Footprint); err != nil {
 		log.Printf("run %s: footprint: %v", run.ID, err)
 	}

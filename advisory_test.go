@@ -101,6 +101,28 @@ func (r *advisoryRig) state(t *testing.T) AdvisoryState {
 
 func (r *advisoryRig) ran() bool { _, err := os.Stat(r.prompts); return err == nil }
 
+// ledger reads every run, the private ones that Store.Runs leaves out too.
+func (r *advisoryRig) ledger(t *testing.T) []Run {
+	t.Helper()
+	rows, err := r.a.store.db.Query(`SELECT id, agent_cli, status, detail FROM runs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []Run
+	for rows.Next() {
+		var run Run
+		if err := rows.Scan(&run.ID, &run.Agent, &run.Status, &run.Detail); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, run)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 func (r *advisoryRig) contained(t *testing.T) {
 	t.Helper()
 	leak := func(where, s string) {
@@ -123,6 +145,19 @@ func (r *advisoryRig) contained(t *testing.T) {
 	leak("the log", r.logs.String())
 	if strings.Contains(r.logs.String(), advGHSA) {
 		t.Error("the log names the advisory")
+	}
+	intake := beadID("o/r", intakeIssue)
+	if runs, err := r.a.store.ItemRuns(intake); err != nil || len(runs) != 0 {
+		t.Errorf("the item page lists private runs: %+v %v", runs, err)
+	}
+	runs, err := r.a.store.Runs(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range runs {
+		if run.Bead == intake {
+			t.Errorf("the run list shows a private run: %+v", run)
+		}
 	}
 	status, _ := json.Marshal(r.a.status())
 	leak("the status", string(status))
@@ -374,7 +409,7 @@ func TestAdvisoryTriageOnlyByAllowedAgents(t *testing.T) {
 	r.a.roles.cool = map[string]time.Time{"allowed": time.Now().Add(time.Hour)}
 	r.t.Tick(context.Background())
 	r.t.Tick(context.Background())
-	if runs, _ := r.a.store.Runs(5); len(runs) != 0 || r.ran() || len(r.patches) != 0 {
+	if runs := r.ledger(t); len(runs) != 0 || r.ran() || len(r.patches) != 0 {
 		t.Errorf("an agent ran: %+v", runs)
 	}
 	if st := r.state(t); st.State != advWaiting || strings.Count(r.logs.String(), "an advisory waits") != 1 {
@@ -722,9 +757,8 @@ func TestAdvisoryTriageLedgerKeepsNoError(t *testing.T) {
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	r.a.cfg.Agents["allowed"] = &Agent{Name: "allowed", Backend: "claude", Model: "sonnet"}
 	r.t.Tick(context.Background())
-	runs, err := r.a.store.Runs(5)
-	if err != nil || len(runs) != 1 || runs[0].Detail != runs[0].Status || runs[0].Status == "" {
-		t.Errorf("%+v %v", runs, err)
+	if runs := r.ledger(t); len(runs) != 1 || runs[0].Detail != runs[0].Status || runs[0].Status == "" {
+		t.Errorf("%+v", runs)
 	}
 	r.contained(t)
 }
@@ -797,4 +831,65 @@ func TestStatusCommandListsAdvisories(t *testing.T) {
 	if s := status(daemon.URL, broken); !strings.Contains(s, "security advisories: cannot be listed") {
 		t.Errorf("an unreadable database says nothing: %s", s)
 	}
+}
+
+func TestPrivateAdvisoryRunStaysOffThePages(t *testing.T) {
+	r := newPrivateRig(t)
+	const agent = "advisory-only-agent"
+	a := r.a.cfg.Agents["allowed"]
+	a.Name = agent
+	r.a.cfg.Agents = map[string]*Agent{agent: a}
+	r.a.cfg.Advisories.Agents = []string{agent}
+	// The run is sampled, so without its privacy it would have a footprint.
+	r.a.cfg.Sandbox.NoFootprint = false
+	t.Setenv("FOOTPRINT", "1")
+	result, err := json.Marshal(map[string]any{"type": "result", "subtype": "success", "result": advReproduced, "total_cost_usd": 0.25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.log, "result"), result, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !r.a.forge.Public(context.Background(), "o/r") {
+		t.Fatal("o/r is not public")
+	}
+
+	r.t.Tick(context.Background())
+
+	runs := r.ledger(t)
+	if len(r.patches) != 1 || len(runs) != 1 || runs[0].Agent != agent {
+		t.Fatalf("patches %v, runs %+v\n%s", r.patches, runs, r.logs)
+	}
+	public := http.NewServeMux()
+	r.a.publicPages(public)
+	get := func(h http.Handler, path string) (int, string) {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		return w.Code, w.Body.String()
+	}
+	if code, body := get(public, "/items/o/r/0"); code != http.StatusNotFound {
+		t.Errorf("/items/o/r/0: %d %s", code, body)
+	}
+	for path, h := range map[string]http.Handler{"/footprint": public, "/api/status": r.a.routes(), "/": r.a.routes()} {
+		code, body := get(h, path)
+		if code != http.StatusOK {
+			t.Errorf("%s: %d", path, code)
+		}
+		for _, s := range []string{runs[0].ID, agent, beadID("o/r", intakeIssue)} {
+			if strings.Contains(body, s) {
+				t.Errorf("%s shows %q:\n%s", path, s, body)
+			}
+		}
+	}
+	if spent, err := r.a.store.SpendSince(startOfDayUTC(time.Now())); err != nil || spent != 0.25 {
+		t.Errorf("spent %v %v, want the private run's 0.25", spent, err)
+	}
+	var n int
+	if err := r.a.store.db.QueryRow(`SELECT COUNT(*) FROM run_footprints`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d footprints of a private run: %v", n, err)
+	}
+	if at := r.a.roles.used[agent]; !at.IsZero() {
+		t.Errorf("the agent's last use tells of the run: %v", at)
+	}
+	r.contained(t)
 }

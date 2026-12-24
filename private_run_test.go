@@ -123,6 +123,7 @@ call "$ANTHROPIC_BASE_URL/v1/files" -d 'canary-agent'
 call "$ANTHROPIC_BASE_URL/v1/models/canary-agent"
 tok=none; call "$ANTHROPIC_BASE_URL/canary-agent"
 cat > "$FAKE_LOG/prompt"
+[ -z "$FOOTPRINT" ] || printf '100 2048 1000\n105 4096 2000\n' > "$HIVE_LITE_HOME/.hive-lite-footprint"
 cat "$FAKE_LOG/result"
 `} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(text), 0o755); err != nil {
@@ -135,7 +136,7 @@ cat "$FAKE_LOG/result"
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("FAKE_LOG", r.log)
 	old := podmanHostEnv
-	podmanHostEnv = append([]string{"FAKE_LOG", "FETCH_EXIT", "NO_UNSHARE", "AGENT_OPENS", "STUCK", "PLANT", "HOST_DIR"}, old...)
+	podmanHostEnv = append([]string{"FAKE_LOG", "FETCH_EXIT", "NO_UNSHARE", "AGENT_OPENS", "STUCK", "PLANT", "HOST_DIR", "FOOTPRINT"}, old...)
 	t.Cleanup(func() { podmanHostEnv = old })
 	return r
 }
@@ -268,9 +269,9 @@ func realPodman(t *testing.T, image string) *privateRig {
 
 func (r *privateRig) containers(t *testing.T) string {
 	t.Helper()
-	runs, err := r.a.store.Runs(10)
-	if err != nil || len(runs) == 0 {
-		t.Errorf("no run is recorded: %v", err)
+	runs := r.ledger(t)
+	if len(runs) == 0 {
+		t.Error("no run is recorded")
 	}
 	var names []string
 	for _, run := range runs {

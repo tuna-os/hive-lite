@@ -605,6 +605,12 @@ func (a *app) itemPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "store", http.StatusInternalServerError)
 		return
 	}
+	// A private run may have created the intake bead, so an empty page of it
+	// would tell that there was one.
+	if n == intakeIssue && len(runs) == 0 {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = itemTmpl.Execute(w, map[string]any{"B": b, "Runs": runs})
 }
