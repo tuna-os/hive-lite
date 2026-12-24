@@ -108,6 +108,9 @@ Off by default. hive-lite triages the advisories in triage or draft state of the
 it reproduces the report, then writes the result into the advisory only. It changes no code and never
 accepts, closes or publishes an advisory.
 
+The result goes above the report in the advisory's description, with the agent's text shown as code. Anyone
+who can read the advisory, an outside reporter too, sees it before a maintainer has checked it.
+
 ```toml
 [advisories]
 agents = ["claude-private"]

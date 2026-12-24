@@ -262,7 +262,9 @@ func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir,
 			r.store.SetCooling(a.Name, until)
 			log.Printf("agent %s: usage limit, cooling until %s", a.Name, until.UTC().Format(time.RFC3339))
 			res.Err = fmt.Errorf("%w: %w", errLimit, res.Err)
-		} else if !res.NotStarted && (res.Status == api.StepBackendError || res.Status == api.StepTimeout) {
+		} else if !m.private && !res.NotStarted && (res.Status == api.StepBackendError || res.Status == api.StepTimeout) {
+			// A private run can fail for what is its own, such as its model
+			// endpoint: that must not rest the agent for its other roles.
 			r.noteBroken(a.Name, true)
 		}
 	} else {

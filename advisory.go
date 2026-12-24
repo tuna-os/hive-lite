@@ -480,7 +480,7 @@ func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisory
 	}
 	in := map[string]any{}
 	var s strings.Builder
-	fmt.Fprintf(&s, "\n\n---\n\n"+advisoryNote+"%s (result %s)\n\nAn agent (%s, model %s) checked this report at commit %s. A person must confirm it.\n",
+	fmt.Fprintf(&s, advisoryNote+"%s (result %s)\n\nAn agent (%s, model %s) checked this report at commit %s. A person must confirm it.\n",
 		v.Result, mark, ag.Name, dash(agentModel(ag)), sha)
 	if v.Result == "reproduced" {
 		vulns := make([]advisoryVuln, 0, len(v.Vulns))
@@ -498,26 +498,71 @@ func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisory
 		in["cvss_vector_string"], in["vulnerabilities"] = v.Vector, vulns
 		fmt.Fprintf(&s, "\n- **Severity:** %s (CVSS v3.1 score %.1f, `%s`)\n", cvssSeverity(v.score), v.score, v.Vector)
 		for _, x := range v.Vulns {
-			fmt.Fprintf(&s, "- **Affected:** %s %s, %s; patched: %s\n", x.Ecosystem, inertLine(x.Package, 200), inertLine(x.Range, 200), dash(inertLine(x.Patched, 200)))
+			fmt.Fprintf(&s, "- **Affected:** %s %s, %s; patched: %s\n", x.Ecosystem, codeSpan(x.Package), codeSpan(x.Range), codeSpan(x.Patched))
 		}
-		fmt.Fprintf(&s, "- **Before this triage:** severity %s, vector %s\n", dash(now.Severity), dash(inertLine(now.vector(), 200)))
+		fmt.Fprintf(&s, "- **Before this triage:** severity %s, vector %s\n", codeSpan(now.Severity), codeSpan(now.vector()))
 		for _, o := range now.Vulnerabilities {
 			patched := ""
 			if o.Patched != nil {
 				patched = *o.Patched
 			}
-			fmt.Fprintf(&s, "  - %s %s, %s; patched: %s\n", o.Package.Ecosystem, inertLine(o.Package.Name, 200), dash(inertLine(o.Range, 200)), dash(inertLine(patched, 200)))
+			fmt.Fprintf(&s, "  - %s %s, %s; patched: %s\n", codeSpan(o.Package.Ecosystem), codeSpan(o.Package.Name), codeSpan(o.Range), codeSpan(patched))
 		}
 	} else {
 		s.WriteString("\nSeverity and affected versions are unchanged.\n")
 	}
 	s.WriteString("\n#### Evidence\n\n")
-	room := 65000 - len([]rune(now.Description)) - len([]rune(s.String()))
+	// The note goes first: whatever the report leaves open (a comment, a fence,
+	// HTML) would hide or swallow what follows it.
+	const filed = "\n\nThe report as filed follows this line. A triage heading below it is not from this run.\n\n---\n\n"
+	room := 65000 - len([]rune(now.Description)) - len([]rune(s.String())) - len([]rune(filed))
 	if room < 200 {
 		return errors.New("the advisory's description has no room for the result")
 	}
-	in["description"] = now.Description + s.String() + cutRunes(inertText(v.Evidence), room, "\n\n(cut here)")
+	in["description"] = s.String() + codeBlock(v.Evidence, room) + filed + now.Description
 	return t.put(ctx, repo, now, mark, in)
+}
+
+// What an agent or a reporter wrote goes into the note as code only, so that
+// rendering it loads no image, runs no HTML and mentions nobody: the sandbox
+// has no network, and the reader's page must not be its way out.
+
+func codeSpan(s string) string {
+	s = cutRunes(noControls(strings.Join(strings.Fields(s), " ")), 200, "…")
+	if s == "" {
+		return "-"
+	}
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
+		s = " " + s + " "
+	}
+	ticks := backticks(s, 1)
+	return ticks + s + ticks
+}
+
+// codeBlock is s in a fence that s cannot close, at most room runes long.
+func codeBlock(s string, room int) string {
+	s = noControls(s)
+	for n := room; ; n = n * 3 / 4 {
+		body := cutRunes(s, n, "\n\n(cut here)")
+		fence := backticks(body, 3)
+		if out := fence + "\n" + body + "\n" + fence; len([]rune(out)) <= room || n == 0 {
+			return out
+		}
+	}
+}
+
+// backticks is a run of at least least backticks, longer than any in s.
+func backticks(s string, least int) string {
+	n, run := least, 0
+	for _, r := range s {
+		if r != '`' {
+			run = 0
+			continue
+		}
+		run++
+		n = max(n, run+1)
+	}
+	return strings.Repeat("`", n)
 }
 
 func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryReport, mark string, in map[string]any) error {
