@@ -577,6 +577,10 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	if !ok || adopted || n != pr.Number {
 		return false
 	}
+	// An earlier round's refusal says nothing about this one: the author may be back.
+	if strings.HasPrefix(b.LastError, adoptRefused) {
+		b.LastError = ""
+	}
 	if h.store.Leased(b.ID) {
 		return true
 	}
@@ -599,7 +603,7 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		if err := h.adopt(ctx, b, pr, login); err != nil {
 			log.Printf("contribute: adopt %s PR #%d: %v", b.ID, n, err)
 			if errors.Is(err, errBase) {
-				b.LastError = adoptRefused + err.Error()
+				b.LastError = adoptRefused + baseRefusal(err)
 			}
 		}
 		return true

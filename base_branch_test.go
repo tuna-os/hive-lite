@@ -305,7 +305,7 @@ func TestBaseThatIsGone(t *testing.T) {
 	r.intake(t)
 	r.fk.branches = nil
 	r.tick(t)
-	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !strings.Contains(b.DecideWhy, `base refused: "bluefin"`) || r.fk.onlyPR() != nil {
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !strings.Contains(b.DecideWhy, `no base branch to work on: "bluefin" is not a branch`) || r.fk.onlyPR() != nil {
 		t.Fatalf("not sent to the ruling step at once with the reason: %+v", b)
 	}
 	for i := 0; i < 6 && r.bead(t, 7).Decisions == 0; i++ {
@@ -314,6 +314,9 @@ func TestBaseThatIsGone(t *testing.T) {
 	}
 	if b := r.bead(t, 7); b.Decisions != 1 || !strings.Contains(readLog(t, plog), "its base branch `bluefin` no longer exists") {
 		t.Fatalf("the decider was not asked about it: %+v", b)
+	}
+	if strings.Contains(readLog(t, plog), "Your last ruling's base was refused") {
+		t.Error("the decider is told that a ruling of its own was refused, but it gave none")
 	}
 }
 
@@ -456,6 +459,11 @@ func TestBaseRefusedAtTriage(t *testing.T) {
 		"a fork's branch":             {boss("Work on alice:fix."), nil, "alice:fix", "a fork's branch does not count"},
 		"a fork's branch by its name": {boss("Work on alice:bluefin"), nil, "bluefin", "no maintainer"},
 		"a fork's branch by its URL":  {boss("https://github.com/alice/r/tree/bluefin"), nil, "bluefin", "no maintainer"},
+		"a fork's branch by its ref":  {boss("Work on alice:refs/heads/bluefin"), nil, "bluefin", "no maintainer"},
+		"a fork's remote branch":      {boss("Work on alice:origin/bluefin"), nil, "bluefin", "no maintainer"},
+		"a fork's ref by its URL":     {boss("https://github.com/alice/r/tree/refs/heads/bluefin"), nil, "bluefin", "no maintainer"},
+		"a fork's branch, labelled":   {boss("base:alice:bluefin"), nil, "bluefin", "no maintainer"},
+		"an owner that ends in base":  {boss("Work on codebase:bluefin and data-base:bluefin"), nil, "bluefin", "no maintainer"},
 		"issue by someone else":       {&Issue{Title: "Fix it", Body: "Work on `bluefin`.", User: User{"mallory"}, AuthorAssociation: "CONTRIBUTOR"}, nil, "bluefin", "no maintainer"},
 		"comment by someone else":     {boss("Fix it."), []Comment{outsider}, "bluefin", "no maintainer"},
 		"quoted by a maintainer": {boss("Fix it."), []Comment{outsider,
@@ -482,7 +490,9 @@ func TestBaseRefusedAtTriage(t *testing.T) {
 }
 
 func TestBaseNamedInAMaintainersComment(t *testing.T) {
-	for _, text := range []string{"The PR must target bluefin.", "https://github.com/o/r/tree/bluefin", "Use origin/bluefin, please"} {
+	for _, text := range []string{"The PR must target bluefin.", "https://github.com/o/r/tree/bluefin", "Use origin/bluefin, please",
+		"base:bluefin", "Branch:bluefin", "**Base branch:**bluefin", "target_branch:bluefin", "base-branch:`bluefin`", "base:origin/bluefin",
+		"o/r:bluefin", "refs/heads/bluefin", "remotes/origin/bluefin", "https://github.com/o/r/tree/refs/heads/bluefin"} {
 		r := triagedAs(t, "bluefin", &Issue{Title: "Fix it", User: User{"mallory"}, AuthorAssociation: "NONE"},
 			Comment{ID: 901, Body: text, User: User{"boss"}, AuthorAssociation: "MEMBER"})
 		r.tick(t)
@@ -728,16 +738,15 @@ func TestBaseOfALeftPR(t *testing.T) {
 	}
 }
 
-// A PR of an offline contributor that is on another base cannot be taken over: a ruling decides.
-func TestBaseOfAnOfflineContributorsPR(t *testing.T) {
+// refusedTakeOver has ann, offline, with a PR into bluefin that needs a fix round, and
+// steps the item until the refused take-over is at the ruling step.
+func refusedTakeOver(t *testing.T) (*contribRig, *fakePR) {
+	t.Helper()
 	cr := newContribRig(t)
 	withDecider(cr.rig)
 	withBluefin(t, cr.rig)
-	c := cr.contributor(t, "ann", "contributor", "tok-a")
-	c.LastActive = time.Now().Add(-offlineAdopt - time.Minute).Unix()
-	if err := cr.a.store.SaveContributor(c); err != nil {
-		t.Fatal(err)
-	}
+	cr.contributor(t, "ann", "contributor", "tok-a")
+	annLastActive(t, cr, offlineAdopt+time.Minute)
 	b := cr.ready(t, 7)
 	if _, err := cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_ann','ann',55)`); err != nil {
 		t.Fatal(err)
@@ -750,17 +759,82 @@ func TestBaseOfAnOfflineContributorsPR(t *testing.T) {
 		t.Fatal(err)
 	}
 	cr.fk.checks[pr.Head.SHA] = "success"
-	for i := 0; i < 3 && cr.bead(t, 7).DecideWhy == ""; i++ {
-		cr.a.gov.Tick(context.Background())
-		if len(cr.a.gov.Jobs()) > 0 {
-			break
-		}
-	}
+	stepTakeOver(cr)
 	b = cr.bead(t, 7)
 	if len(cr.fk.prs) != 1 || pr.State != "open" || !strings.HasPrefix(b.DecideWhy, adoptRefused) || !strings.Contains(b.DecideWhy, `targets "bluefin"`) {
 		t.Fatalf("%d PRs; not at the ruling step with the reason: %+v", len(cr.fk.prs), b)
 	}
+	if note := rejectedNote(b.LastError); note != "" {
+		t.Errorf("the decider is told that a ruling of its own was refused, but it gave none: %s", note)
+	}
+	return cr, pr
+}
+
+// stepTakeOver steps the item to a job, without waiting for that job.
+func stepTakeOver(cr *contribRig) {
+	for i := 0; i < 3 && len(cr.a.gov.Jobs()) == 0; i++ {
+		cr.a.gov.Tick(context.Background())
+	}
+}
+
+func annLastActive(t *testing.T, cr *contribRig, ago time.Duration) {
+	t.Helper()
+	if _, err := cr.a.store.db.Exec(`UPDATE contributors SET last_active = ? WHERE id = 'c_ann'`, time.Now().Add(-ago).Unix()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A PR of an offline contributor that is on another base cannot be taken over: a ruling decides.
+func TestBaseOfAnOfflineContributorsPR(t *testing.T) {
+	cr, _ := refusedTakeOver(t)
 	cr.tick(t)
+}
+
+// The refusal of an earlier round is no reason to park the PR once its author is back.
+func TestBaseRefusedTakeOverIsForgottenWhenTheAuthorIsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		connected, away bool
+	}{{"connected", true, false}, {"active lately", false, false}, {"still offline", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr, pr := refusedTakeOver(t)
+			cr.tick(t) // ends the decider's job
+			b := cr.bead(t, 7)
+			b.Stage, b.Decisions, b.Escalated, b.BackoffUntil = StNeedsHuman, 0, false, 0
+			b.DecideWhy = adoptRefused + "x"
+			b.LastError = b.DecideWhy
+			cr.fk.checks[pr.Head.SHA] = "pending"
+			d := &Decision{Decision: "MERGE", Rationale: "Sound."}
+			if err := cr.a.gov.applyDecision(context.Background(), b, cr.fk.issues[7], &pr.PRState, d); err != nil {
+				t.Fatal(err)
+			}
+			if b.Stage != StPROpen {
+				t.Fatalf("fixture: not open again: %+v", b)
+			}
+			if err := cr.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.away {
+				annLastActive(t, cr, 0)
+			}
+			if tc.connected {
+				dial(t, cr.url, "tok-a")
+			}
+			cr.fk.checks[pr.Head.SHA] = "failure"
+			stepTakeOver(cr)
+			b = cr.bead(t, 7)
+			if tc.away {
+				if b.Stage != StNeedsHuman || !strings.Contains(b.DecideWhy, `targets "bluefin"`) {
+					t.Fatalf("the new refusal is not at the ruling step: %+v", b)
+				}
+				cr.tick(t)
+				return
+			}
+			if b.Stage != StPROpen || b.DecideWhy != "" || b.LastError != "" || cr.a.store.Leased(b.ID) != tc.connected {
+				t.Fatalf("leased %t; parked for the old refusal: %+v", cr.a.store.Leased(b.ID), b)
+			}
+		})
+	}
 }
 
 // Work meant for the base on record is a worker's; work meant for a third branch is not.

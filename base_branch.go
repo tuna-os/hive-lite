@@ -47,6 +47,12 @@ func (s *Store) SetBase(id, branch string) error {
 
 var errBase = errors.New("base refused")
 
+// baseRefusal words an errBase for a park reason. It leaves out the text of errBase,
+// by which rejectedNote tells the decider that its own ruling was refused.
+func baseRefusal(err error) string {
+	return strings.Replace(err.Error(), errBase.Error()+": ", "", 1)
+}
+
 // errBaseChanged ends a first run whose item got another base while it worked.
 var errBaseChanged = errors.New("the item's base branch changed during the run")
 
@@ -133,9 +139,11 @@ func (r *Roles) keepsBase(ctx context.Context, b *Bead, others []int, base strin
 
 // maintainerNames reports whether a maintainer's own words on the issue name
 // the branch. Quotes, bots and agents that post from a maintainer's account do not count.
+// Before a ":" only a label ("base:") or this repository may stand: "alice:name" is a fork's branch.
 func maintainerNames(repo string, is *Issue, cs []Comment, branch string) bool {
-	re := regexp.MustCompile(`(?:^|[^\w./:@#-]|\b(?:origin|refs/heads)/|(?i:github\.com/` + regexp.QuoteMeta(repo) + `/tree/))` +
-		regexp.QuoteMeta(branch) + `(?:$|\.?[^\w./-]|\.$)`)
+	own := regexp.QuoteMeta(repo)
+	re := regexp.MustCompile(`(?:(?:^|[^\w./:@#-])(?i:(?:(?:base|target)[ _-]?)?(?:base|branch|target):|` + own + `:)?(?:(?:(?:refs/)?remotes/)?origin/|refs/heads/)?` +
+		`|(?i:github\.com/` + own + `/tree/)(?:refs/heads/)?)` + regexp.QuoteMeta(branch) + `(?:$|\.?[^\w./-]|\.$)`)
 	says := func(u User, assoc, text string) bool {
 		if !writer(assoc) || strings.HasSuffix(u.Login, "[bot]") || agentSigRE.MatchString(text) {
 			return false
@@ -174,7 +182,7 @@ func (in *Intake) settleBase(ctx context.Context, repo string, is *Issue, set st
 	}
 	why := ""
 	if err != nil {
-		why = strings.TrimPrefix(err.Error(), errBase.Error()+": ")
+		why = baseRefusal(err)
 	} else if v.Base != set { // the one on record was accepted before
 		cs, err := in.forge.IssueComments(ctx, repo, is.Number)
 		if err != nil {

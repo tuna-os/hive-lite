@@ -63,7 +63,8 @@ They use the decider's list of what only you can do (`ownerSteps` in `decider_pr
 ## Another base branch
 
 An item's work starts from the default branch and its PR merges there. For another branch, a maintainer
-says so in the issue or in a comment, in their own words and with the exact name: "This belongs on `release-2`".
+says so in the issue or in a comment, in their own words and with the exact
+name: "This belongs on `release-2`" or `base:release-2`.
 
 - Triage then sets it. A decider `DIRECT` ruling can also set one (`"base": "<branch>"`).
 - It must be an existing branch of the same repository, and not a `hive-lite/<issue number>` work branch.
