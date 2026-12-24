@@ -56,7 +56,15 @@ type fakeGH struct {
 	queued                                     []string
 	inQueue                                    map[int]bool
 	dequeued                                   int
+	parents                                    map[string]string
+	onBase                                     map[string]bool
+	queueEventsBy                              map[int][]map[string]any
+	branchUpdates                              []int
 	queueEvents                                []map[string]any
+	queueEventsErr                             bool
+	failPath                                   string            // GETs of paths ending so answer 502
+	messages                                   map[string]string // commit messages by SHA
+	prCommits                                  map[int][]string  // the messages of each PR's commits
 	dequeueErr, draftErr, readyErr             bool
 	queueErr                                   bool
 	timeline                                   map[int]string
@@ -214,6 +222,14 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		http.Error(w, `{"message":"no"}`, f.dispatchCode)
 	case f.checksErr && len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
 		http.Error(w, `{"message":"bad gateway"}`, 502)
+	case f.failPath != "" && r.Method == "GET" && strings.HasSuffix(p, f.failPath):
+		http.Error(w, `{"message":"bad gateway"}`, 502)
+	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "commits" && r.Method == "GET":
+		list := []any{}
+		for _, m := range f.prCommits[num(1)] {
+			list = append(list, map[string]any{"commit": fakeCommit(m, nil)})
+		}
+		out(list)
 	case len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
 		f.runs = append([]WorkflowRun{{ID: int64(500 + len(f.runs)), Status: "in_progress", Event: "workflow_dispatch",
 			HTMLURL: "https://example/run", CreatedAt: time.Now().UTC().Format(time.RFC3339)}}, f.runs...)
@@ -587,7 +603,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			http.Error(w, `{"message":"bad gateway"}`, 502)
 			return
 		}
-		out(map[string]any{"behind_by": f.behind, "ahead_by": 1})
+		ahead := 1
+		if _, head, ok := strings.Cut(seg[1], "..."); ok && f.onBase[head] {
+			ahead = 0
+		}
+		out(map[string]any{"behind_by": f.behind, "ahead_by": ahead})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
 		if f.updateFail != nil {
 			http.Error(w, f.updateFail.Body, f.updateFail.Status)
@@ -596,6 +616,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		if f.updateRefuse {
 			http.Error(w, `{"message":"merge conflict between base and head"}`, 422)
 			return
+		}
+		f.branchUpdates = append(f.branchUpdates, num(1))
+		if f.queueEventsBy != nil {
+			f.queueEventsBy[num(1)] = append(f.queueEventsBy[num(1)], commitEvent("Merge branch 'main' into "+f.prs[num(1)].Head.Ref, 2))
 		}
 		w.WriteHeader(http.StatusAccepted)
 		out(map[string]any{"message": "Updating pull request branch."})
@@ -677,7 +701,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		if f.updated[seg[1]] {
 			parents, msg = append(parents, map[string]string{"sha": "b"}), "Merge branch 'main' into hive-lite/8"
 		}
-		out(map[string]any{"sha": seg[1], "parents": parents, "commit": map[string]any{"message": msg, "committer": map[string]any{"date": f.commitAt[seg[1]]}}})
+		if p := f.parents[seg[1]]; p != "" {
+			parents[0]["sha"] = p
+		}
+		out(map[string]any{"sha": seg[1], "parents": parents, "commit": fakeCommit(cmp.Or(f.messages[seg[1]], msg), f.commitAt[seg[1]])})
 	case len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
 		if runs, ok := f.checkRuns[seg[1]]; ok {
 			out(map[string]any{"total_count": len(runs), "check_runs": runs})
@@ -792,8 +819,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "REMOVED_FROM_MERGE_QUEUE_EVENT") {
+			if f.queueEventsErr {
+				http.Error(w, `{"message":"bad gateway"}`, 502)
+				return
+			}
 			out(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{
-				"timelineItems": map[string]any{"nodes": append([]map[string]any{}, f.queueEvents...)}}}}})
+				"timelineItems": map[string]any{"nodes": append(append([]map[string]any{}, f.queueEvents...), f.queueEventsBy[int(in["variables"].(map[string]any)["number"].(float64))]...)}}}}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "isInMergeQueue") {
@@ -918,6 +949,18 @@ func (f *fakeGH) syncHeads(t *testing.T, remote string, state string) {
 			f.checks[pr.Head.SHA] = state
 		}
 	}
+}
+
+// fakeCommit is the git commit of the REST API. A rebase keeps its message and
+// author, and changes its committer.
+func fakeCommit(message string, committed any) map[string]any {
+	return map[string]any{"message": message, "author": map[string]any{"email": "a@example.com", "date": "2026-01-01T00:00:00Z"},
+		"committer": map[string]any{"date": committed}}
+}
+
+// commitEvent is a PullRequestCommit item of a PR's timeline.
+func commitEvent(message string, parents int) map[string]any {
+	return map[string]any{"__typename": "PullRequestCommit", "commit": map[string]any{"message": message, "parents": map[string]any{"totalCount": parents}}}
 }
 
 func (f *fakeGH) runQueue() {

@@ -196,14 +196,14 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					_ = g.store.Save(b)
 					continue
 				}
-				parked, again := g.leftQueue(ctx, b, p)
-				if parked {
+				hold, again := g.leftQueue(ctx, b, p)
+				if hold {
 					_ = g.store.Save(b)
 				}
 				if !again || g.unproven(repo, ci) {
 					continue
 				}
-			} else if parked, _ := g.leftQueue(ctx, b, p); parked {
+			} else if hold, _ := g.leftQueue(ctx, b, p); hold {
 				_ = g.store.Save(b)
 				continue
 			}
