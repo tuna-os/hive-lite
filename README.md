@@ -29,17 +29,17 @@ go build -o hive-lite .
 
 | Column | Meaning |
 |---|---|
-| `PR CAP`, `QUEUE CAP` | The configured limits. `[tune] open_prs` can hold the first one lower. |
+| `PR CAP`, `QUEUE CAP` | The configured limits. When `[tune] open_prs` holds the first one lower, it shows as `10 (now 7)`. |
 | `WATCHED H` | Hours the daemon watched the repo. |
 | `OPEN-PR CAP H` | Hours in which the open-PR cap held back new work. |
 | `QUEUE CAP H` | Hours in which the queue cap kept issues out. |
-| `SLOTS H` | Hours in which `max_parallel` refused a run of the repo. It is one limit for all repos. |
-| `WAITING` | Mean number of items held back by these three. |
-| `MERGED/DAY` | Items merged per day of the window. A bundle counts once for each issue. |
-| `QUEUE WAIT`, `ITEMS` | Median time from queued to the first worker run, and the number of items it is from. It does not include the time the queue cap kept an issue out. |
+| `SLOTS H` | Hours in which the limit on agents at once refused a run of the repo. It is one limit for all repos: `[governor] max_parallel`, or, with `[tune] enabled`, the limit the tuner holds. The first line of the report says which. |
+| `WAITING` | Mean number of items held back by these three. An item that an open PR covers, or any item while the daily budget is spent, is not counted: a higher cap would not run it. |
+| `MERGED/DAY` | Merges seen per day, over the part of the window since recording began. Each part of an issue counts, and a bundle counts once for each issue. |
+| `QUEUE WAIT`, `ITEMS` | Median time from queued to the first worker run, and the number of items it is from. It does not include the time the queue cap kept an issue out, or the time an open PR covered it. |
 | `BOUND BY` | The limit with the most hours, or `-`. |
 
-The hours of two limits can overlap. Before you raise a cap, check that CI and review can take more.
+The hours of two limits can overlap. Whether an open PR covers an issue that the queue cap keeps out is asked once an hour, for up to 10 new issues of a repo in each tick, so `QUEUE CAP H` and `WAITING` can read low just after a restart. Before you raise a cap, check that CI and review can take more.
 
 ## Your queue
 

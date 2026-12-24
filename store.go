@@ -355,6 +355,9 @@ func openStore(path string) (*Store, error) {
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
+	if _, err := db.Exec(mergeSeenSchema); err != nil {
+		return nil, fmt.Errorf("store: merges: %w", err)
+	}
 	for _, c := range [][3]string{
 		{"triage", "category", `TEXT NOT NULL DEFAULT ''`},
 		{"triage", "owner_step", `TEXT NOT NULL DEFAULT ''`},

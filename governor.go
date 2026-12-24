@@ -37,6 +37,7 @@ type Governor struct {
 	// What this tick and the last saw of each repo's limits (caps.go).
 	seeing, capSeen map[string]*capSeen
 	capAt           time.Time
+	roomCovers      map[string]roomCover
 }
 
 const movedHeadWait = 30 * time.Second
@@ -51,7 +52,8 @@ type Job struct {
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
 		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{},
-		tune: newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
+		roomCovers: map[string]roomCover{},
+		tune:       newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
 	if g.tune != nil {
 		g.tuned = g.tune.limit
 	}
@@ -143,6 +145,12 @@ func (g *Governor) Tick(ctx context.Context) {
 	rank(cands, since, g.cfg.Labels.First)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
 	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
+	if overBudget {
+		// Nothing runs, whatever the caps.
+		for _, s := range g.seeing {
+			*s = capSeen{}
+		}
+	}
 	g.mu.Lock()
 	g.unslotted = 0
 	g.mu.Unlock()
@@ -296,6 +304,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	stepped := map[string]bool{}
 	seen := &capSeen{}
+	asks := 0
 	for i := range issues {
 		is := &issues[i]
 		if follows[is.Number] {
@@ -314,6 +323,10 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			}
 			if room <= 0 {
 				waiting++
+				// An issue with its own PR waits for the room to be looked after.
+				if mainBreakages[is.Number] == 0 && (prs[is.Number] != nil || g.waitsForRoom(ctx, repo, is.Number, &asks)) {
+					seen.queue++
+				}
 				continue
 			}
 			if prs[is.Number] != nil || !cover.freesSlot(ctx, is.Number) {
@@ -345,19 +358,27 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			if c.role == "worker" && c.pr == nil {
 				byPR, err := cover.ask(ctx, is.Number)
 				wait = byPR || err != nil
+				if byPR {
+					g.store.restartQueued(b.ID)
+				}
 			}
 			if !wait {
 				out = append(out, c)
 			}
 		}
 		if b.heldByPRCap {
-			seen.openPRs++
+			// Only what the cover check would let run waits for the cap.
+			switch byPR, err := cover.ask(ctx, is.Number); {
+			case byPR:
+				g.store.restartQueued(b.ID)
+			case err == nil:
+				seen.openPRs++
+			}
 		}
 		if err := g.store.Save(b); err != nil {
 			return out, err
 		}
 	}
-	seen.queue = waiting
 	show := load
 	if parked > 0 {
 		show += fmt.Sprintf(" · %d PRs wait on a person (no slot held)", parked)
