@@ -162,13 +162,28 @@ func TestLongestWaitingGoesFirst(t *testing.T) {
 		{bead: b("old"), role: "worker"},
 		{bead: b("fix"), role: "worker", fb: &Feedback{Why: "ci"}},
 	}
-	rank(cands, map[string]int64{"new": 200, "old": 100, "fix": 300})
+	rank(cands, map[string]int64{"new": 200, "old": 100, "fix": 300}, "first")
 	var got []string
 	for _, c := range cands {
 		got = append(got, c.bead.ID)
 	}
 	if strings.Join(got, ",") != "fix,old,new" {
 		t.Fatalf("order %v, want fix,old,new", got)
+	}
+}
+
+func TestALabelledIssueGoesFirstAmongItsKind(t *testing.T) {
+	c := func(id string, labels ...Label) candidate {
+		return candidate{bead: &Bead{ID: id}, issue: &Issue{Labels: labels}, role: "worker"}
+	}
+	cands := []candidate{c("old"), c("first", Label{"hive-lite/first"}), {bead: &Bead{ID: "review"}, role: "reviewer"}}
+	rank(cands, map[string]int64{"old": 100, "first": 200, "review": 300}, "hive-lite/first")
+	var got []string
+	for _, c := range cands {
+		got = append(got, c.bead.ID)
+	}
+	if strings.Join(got, ",") != "review,first,old" {
+		t.Fatalf("order %v, want review,first,old", got)
 	}
 }
 

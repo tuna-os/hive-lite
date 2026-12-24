@@ -34,6 +34,7 @@ type Config struct {
 		Hold       string   `toml:"hold"`
 		NeedsHuman string   `toml:"needs_human"`
 		Operator   string   `toml:"operator"`
+		First      string   `toml:"first"`
 		PR         []string `toml:"pr"`
 	} `toml:"labels"`
 
@@ -298,6 +299,9 @@ func (c *Config) defaults() {
 	}
 	if l.Operator == "" {
 		l.Operator = "hive-lite/needs-operator"
+	}
+	if l.First == "" {
+		l.First = "hive-lite/first"
 	}
 	g := &c.Governor
 	if g.AutonomyMode == "" {
