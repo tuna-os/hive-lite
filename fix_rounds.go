@@ -74,9 +74,56 @@ func (s *itemStep) conflictRound(ctx context.Context, cause string) *outcome {
 		return decided(g.park(ctx, b, is, pr, why))
 	}
 	if !conflictNoChange(b, pr.Head.SHA) {
+		if hold := g.conflictHold(ctx, b, pr); hold != nil {
+			switch fb, now := s.pendingWork(ctx); {
+			case fb != nil:
+				// Before the mark, which would hide how the last such round ended.
+				return s.fix(ctx, fb)
+			case !now:
+				hold()
+				g.markConflict(b, pr.Head.SHA)
+				// Not merge-ready: it conflicts, and nothing may wait for it.
+				b.Stage = StPROpen
+				return rest()
+			}
+		}
 		g.markConflict(b, pr.Head.SHA)
 	}
 	return s.fix(ctx, &Feedback{Why: "conflict", Cause: cause})
+}
+
+// pendingWork is what a hold of the conflict round must not delay. fb is a fix round that
+// merges the base itself, so it runs in its place. now says that the conflict round runs
+// after all: what waits needs a new head, or a round that leaves the conflict in place.
+// Feedback that cannot be read counts as waiting.
+func (s *itemStep) pendingWork(ctx context.Context) (fb *Feedback, now bool) {
+	g, b, pr := s.g, s.b, s.pr
+	if b.DirectionPending {
+		return &Feedback{Why: "decision", Verdict: b.Direction}, false
+	}
+	hr, err := g.forge.HumanChangesRequest(ctx, b.Repo, pr.Number)
+	if err != nil {
+		return nil, true
+	}
+	if hr != nil && hr.ID != b.HumanReviewID {
+		return &Feedback{Why: "human", Human: hr}, false
+	}
+	// A CI round does not merge the base in.
+	if b.CIHandledSHA != pr.Head.SHA {
+		if len(refusedChecks(b, pr.Head.SHA)) > 0 {
+			return nil, true
+		}
+		if ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err != nil || ci.State == "failure" {
+			return nil, true
+		}
+	}
+	switch {
+	case b.ReviewSHA != pr.Head.SHA || b.Verdict != "REQUEST_CHANGES":
+		return nil, false
+	case neededAt(b, pr.Head.SHA) != nil:
+		return nil, true
+	}
+	return &Feedback{Why: "review", Verdict: b.VerdictBody}, false
 }
 
 func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {

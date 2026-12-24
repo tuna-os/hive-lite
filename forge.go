@@ -131,18 +131,41 @@ func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map
 	return out, all, nil
 }
 
+type prFile struct {
+	Filename string `json:"filename"`
+	Previous string `json:"previous_filename"` // of a renamed file
+}
+
 func (f *Forge) PRFiles(ctx context.Context, repo string, n int) ([]string, error) {
+	fs, err := f.prFiles(ctx, repo, n)
 	var out []string
-	for page := 1; page <= 3; page++ {
-		var fs []struct {
-			Filename string `json:"filename"`
+	for _, x := range fs {
+		out = append(out, x.Filename)
+	}
+	return out, err
+}
+
+// prPaths is every path that the PR touches, also a renamed file's old one, and how many
+// files GitHub listed.
+func (f *Forge) prPaths(ctx context.Context, repo string, n int) (paths []string, files int, err error) {
+	fs, err := f.prFiles(ctx, repo, n)
+	for _, x := range fs {
+		paths = append(paths, x.Filename)
+		if x.Previous != "" {
+			paths = append(paths, x.Previous)
 		}
+	}
+	return paths, len(fs), err
+}
+
+func (f *Forge) prFiles(ctx context.Context, repo string, n int) ([]prFile, error) {
+	var out []prFile
+	for page := 1; page <= 3; page++ {
+		var fs []prFile
 		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d/files?per_page=100&page=%d", repo, n, page), nil, &fs); err != nil {
 			return nil, err
 		}
-		for _, x := range fs {
-			out = append(out, x.Filename)
-		}
+		out = append(out, fs...)
 		if len(fs) < 100 {
 			break
 		}

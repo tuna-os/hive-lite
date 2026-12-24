@@ -28,6 +28,7 @@ type fakePR struct {
 	PRState
 	reviews []Review
 	files   []string
+	renamed map[string]string // a file's previous name
 }
 
 type fakeGH struct {
@@ -652,12 +653,16 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		out(map[string]any{"message": "Updating pull request branch."})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "files" && r.Method == "GET":
 		files := []string{"README.md"}
-		if fp := f.prs[num(1)]; fp != nil && fp.files != nil {
-			files = fp.files
+		var renamed map[string]string
+		if fp := f.prs[num(1)]; fp != nil {
+			renamed = fp.renamed
+			if fp.files != nil {
+				files = fp.files
+			}
 		}
 		l := []map[string]string{}
 		for _, name := range files {
-			l = append(l, map[string]string{"filename": name})
+			l = append(l, map[string]string{"filename": name, "previous_filename": renamed[name]})
 		}
 		out(l)
 	case len(seg) == 2 && seg[0] == "pulls" && r.Method == "GET" && f.prErr != 0 && num(1) == f.prErr:
@@ -1225,12 +1230,12 @@ func migratesFrom(t *testing.T, last string) {
 	if err != nil || b == nil || b.MergedOpenRounds != 2 || b.MalformedNoChange != 0 {
 		t.Fatalf("bead after the migration: %+v %v", b, err)
 	}
-	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.DirectionInputs, b.MovedHead, b.ConflictRuns, b.EditWait, b.BaseMerged = "x", "y", "z", "w", "v", "u", 4, "t", "s"
+	b.ReviewNeeds, b.StuckMark, b.DoneProbe, b.ExtraRuling, b.DirectionInputs, b.MovedHead, b.ConflictRuns, b.EditWait, b.BaseMerged, b.ConflictHold = "x", "y", "z", "w", "v", "u", 4, "t", "s", "r"
 	if err := st.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.DirectionInputs != "v" || b.MovedHead != "u" || b.ConflictRuns != 4 || b.EditWait != "t" || b.BaseMerged != "s" {
-		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling, direction_inputs, moved_head, conflict_runs, edit_wait or base_merged not kept: %+v %v", b, err)
+	if b, err = st.Bead(b.ID); err != nil || b.ReviewNeeds != "x" || b.StuckMark != "y" || b.DoneProbe != "z" || b.ExtraRuling != "w" || b.DirectionInputs != "v" || b.MovedHead != "u" || b.ConflictRuns != 4 || b.EditWait != "t" || b.BaseMerged != "s" || b.ConflictHold != "r" {
+		t.Fatalf("review_needs, stuck_mark, done_probe, extra_ruling, direction_inputs, moved_head, conflict_runs, edit_wait, base_merged or conflict_hold not kept: %+v %v", b, err)
 	}
 }
 
