@@ -133,7 +133,7 @@ func (g *Governor) Tick(ctx context.Context) {
 	}
 	go g.roles.probeCooled(ctx)
 	since, _ := g.store.StageSince()
-	rank(cands, since)
+	rank(cands, since, g.cfg.Labels.First)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
 	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
 	g.mu.Lock()
@@ -643,11 +643,17 @@ func sortStable[T any](s []T, less func(a, b T) bool) {
 	}
 }
 
-func rank(cands []candidate, since map[string]int64) {
+// rank orders the work by kind, then items labelled first (an issue that
+// unblocks others), then the longest waiting.
+func rank(cands []candidate, since map[string]int64, first string) {
 	order := map[string]int{"decider": 0, "fix": 1, "reviewer": 2, "worker": 3}
 	sortStable(cands, func(a, b candidate) bool {
 		if ka, kb := order[a.kind()], order[b.kind()]; ka != kb {
 			return ka < kb
+		}
+		fa, fb := a.issue != nil && hasLabel(a.issue.Labels, first), b.issue != nil && hasLabel(b.issue.Labels, first)
+		if fa != fb {
+			return fa
 		}
 		return since[a.bead.ID] < since[b.bead.ID]
 	})

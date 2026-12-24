@@ -669,6 +669,7 @@ actionable  = "hive/actionable"
 hold        = "hive/hold"
 needs_human = "needs-human"
 operator    = "hive-lite/needs-operator" # work a person other than the owner can do
+first       = "hive-lite/first" # goes before other work of its kind, for an issue that unblocks others
 
 [governor]
 autonomy_mode    = "advisory"     # advisory (comments only, but a PR without its E2E proof still leaves the merge queue) | pr-hold | auto-merge
