@@ -340,6 +340,7 @@ type Issue struct {
 	UpdatedAt         string    `json:"updated_at"`
 	State             string    `json:"state"`
 	StateReason       string    `json:"state_reason"`
+	ClosedAt          string    `json:"closed_at"`
 	Assignees         []User    `json:"assignees"`
 	AuthorAssociation string    `json:"author_association"`
 }
