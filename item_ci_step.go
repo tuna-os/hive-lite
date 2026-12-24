@@ -187,12 +187,34 @@ func (s *itemStep) supplyMissingNeeds(ctx context.Context) *outcome {
 	return nil
 }
 
+// conflictsBeforeReview takes GitHub's "dirty" for stale when the head already holds its base's
+// tip: a round could merge nothing, so it would only delay the review. In advisory mode a round
+// could push nothing.
+func (s *itemStep) conflictsBeforeReview(ctx context.Context) bool {
+	g, b, pr := s.g, s.b, s.pr
+	if g.cfg.mode() == "advisory" {
+		return false
+	}
+	p, err := g.forge.GetPR(ctx, b.Repo, pr.Number)
+	if err != nil || p.Head.SHA != pr.Head.SHA || p.MergeableState != "dirty" {
+		return false
+	}
+	behind, err := g.forge.BehindBy(ctx, b.Repo, p.Base.Ref, p.Head.SHA)
+	return err == nil && behind > 0
+}
+
 func (s *itemStep) review(ctx context.Context) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	if b.ReviewSHA != pr.Head.SHA {
 		b.Stage = StPROpen
 		if n := reviewFails(b.LastError); n >= g.cfg.Governor.MaxRetries {
 			return decided(g.park(ctx, b, is, pr, "the review did not complete: "+b.LastError))
+		}
+		if s.conflictsBeforeReview(ctx) {
+			if strings.HasPrefix(b.LastError, errBaseMerged) {
+				b.LastError = "" // the base has moved since, so conflictRound must not park for it
+			}
+			return s.conflictRound(ctx, " before its review")
 		}
 		return s.send("reviewer", nil)
 	}

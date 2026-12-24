@@ -84,6 +84,7 @@ type fakeGH struct {
 	removeLabelFailures                        int
 	addLabelFailures, editFailures             int
 	prErr                                      int
+	compareFail                                bool
 	repoErr, runsErr                           bool
 	runErr                                     bool
 	noRuns                                     bool
@@ -577,6 +578,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		w.WriteHeader(201)
 		out(pr.PRState)
 	case len(seg) == 2 && seg[0] == "compare" && r.Method == "GET":
+		if f.compareFail {
+			http.Error(w, `{"message":"bad gateway"}`, 502)
+			return
+		}
 		out(map[string]any{"behind_by": f.behind, "ahead_by": 1})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
 		if f.updateFail != nil {
