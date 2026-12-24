@@ -14,24 +14,20 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
-// Git runs as the daemon, never as an agent. A cached bare mirror per repo
-// plus a fresh worktree per run keeps starts fast. Credentials are passed per
-// invocation with -c, so they are never written into a repo's config where a
-// sandbox could read them.
 type Git struct {
 	cfg *Config
 	gh  *GH
-	mu  sync.Map // repo -> *sync.Mutex
+	mu  sync.Map
 }
 
 var errNoChange = errors.New("the agent made no change")
 
-// command is git with args, ready to start in dir.
 func (g *Git) command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	pre := []string{"-c", "safe.directory=*", "-c", "user.name=" + g.cfg.Commit.Name, "-c", "user.email=" + g.cfg.Commit.Email}
-	if args[0] == "fetch" || args[0] == "push" || args[0] == "clone" {
+	if args[0] == "fetch" || args[0] == "push" || args[0] == "clone" || args[0] == "ls-remote" {
 		tok, err := g.gh.Token(ctx)
 		if err != nil {
 			return nil, err
@@ -60,17 +56,10 @@ func (g *Git) run(ctx context.Context, dir string, args ...string) (string, erro
 	return string(b), nil
 }
 
-// Git loads both sides of a file to compare them, however little of the diff is
-// read. Of a file above this size runHead's git only says that it differs.
 const headFileSize = "8m"
 
-// emptyTree is the tree without files, which every repository has.
 const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-// runHead is run for output of any size, of a local command: it returns the
-// first limit bytes of what git prints, and never holds more. cut tells that
-// there was more; git is stopped there. The repository's .gitattributes do not
-// count: they could lift headFileSize, or hide a file's change.
 func (g *Git) runHead(ctx context.Context, dir string, limit int, args ...string) (out string, cut bool, err error) {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -93,7 +82,7 @@ func (g *Git) runHead(ctx context.Context, dir string, limit int, args ...string
 		stop()
 	}
 	err = cmd.Wait()
-	if cut { // Wait's error is that git was stopped
+	if cut {
 		return string(b[:limit]), true, nil
 	}
 	if err = errors.Join(readErr, err); err != nil {
@@ -102,15 +91,14 @@ func (g *Git) runHead(ctx context.Context, dir string, limit int, args ...string
 	return string(b), false, nil
 }
 
-// netDownRE: git could not reach the forge at all.
 var netDownRE = regexp.MustCompile(`unable to access .*(Connection timed out|Could not resolve host|Failed to connect|Connection refused|Operation timed out)`)
 
-// pushQueuedRE: GitHub refuses a push to the branch of a PR in the merge queue.
 var pushQueuedRE = regexp.MustCompile(`(?i)added to a merge queue|queued for merging cannot be updated`)
 
-// pushErr marks a git network failure as the forge being down: no agent's
-// work was wrong, so it costs no try (tuna-os/ci#28's pushes timed out). It
-// marks a push refused because the PR is in the merge queue with errQueued.
+var pushMovedRE = regexp.MustCompile(`(?m)^\s*! \[rejected\].*\((non-fast-forward|fetch first)\)`)
+
+var errHeadMoved = errors.New("the branch moved during the run")
+
 func pushErr(err error, out string) error {
 	if err != nil && netDownRE.MatchString(out) {
 		return fmt.Errorf("%w: %w", errForgeDown, err)
@@ -118,16 +106,28 @@ func pushErr(err error, out string) error {
 	if err != nil && pushQueuedRE.MatchString(out) {
 		return fmt.Errorf("%w: %w", errQueued, err)
 	}
+	if err != nil && pushMovedRE.MatchString(out) {
+		return fmt.Errorf("%w: %w", errHeadMoved, err)
+	}
 	return err
 }
 
 func (g *Git) remote(repo string) string { return g.cfg.Forge.GitURL + "/" + repo + ".git" }
 
-func (g *Git) mirror(ctx context.Context, repo string) (string, error) {
-	m, _ := g.mu.LoadOrStore(repo, &sync.Mutex{})
+func (g *Git) lockMirror(dir string) (unlock func()) {
+	m, _ := g.mu.LoadOrStore(dir, &sync.Mutex{})
 	m.(*sync.Mutex).Lock()
-	defer m.(*sync.Mutex).Unlock()
+	return m.(*sync.Mutex).Unlock
+}
+
+func (g *Git) runInMirror(ctx context.Context, dir string, args ...string) (string, error) {
+	defer g.lockMirror(dir)()
+	return g.run(ctx, dir, args...)
+}
+
+func (g *Git) mirror(ctx context.Context, repo string) (string, error) {
 	dir := filepath.Join(g.cfg.DataDir, "mirrors", repo+".git")
+	defer g.lockMirror(dir)()
 	if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 			return "", err
@@ -140,22 +140,34 @@ func (g *Git) mirror(ctx context.Context, repo string) (string, error) {
 	return dir, err
 }
 
-// Worktree is one run's checkout.
-type Worktree struct {
-	g         *Git
-	Dir, Base string // Base: the sha the run started from
-	mirror    string
-	// mergeParent is set while the worktree holds an unfinished merge of the
-	// base branch (a conflict round): Commit then writes a two-parent merge
-	// commit instead of squashing onto Base.
-	mergeParent string
-	Conflicts   []string // files left conflicted by MergeIn
-	conflictSum string   // their content as MergeIn left it
+// RemoteTip returns the commit that branch points to in repo now.
+func (g *Git) RemoteTip(ctx context.Context, repo, branch string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ref := "refs/heads/" + branch
+	out, err := g.run(ctx, g.cfg.DataDir, "ls-remote", g.remote(repo), ref)
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.Lines(out) {
+		if f := strings.Fields(line); len(f) == 2 && f[1] == ref {
+			return f[0], nil
+		}
+	}
+	return "", fmt.Errorf("%s has no branch %s", repo, branch)
 }
 
-// Checkout makes a fresh worktree of ref (a branch in the mirror).
-// errForgeDown: the forge could not be reached for a checkout. No agent ran,
-// so it costs the item no try (GitHub was unreachable 2026-12-18 19:56-20:09).
+type Worktree struct {
+	g           *Git
+	Dir, Base   string
+	mirror      string
+	mergeParent string
+	Target      string // the branch that a new PR from here merges into
+	Conflicts   []string
+	conflictSum string
+	mergedTip   string // the base's tip that MergeIn found already merged in
+}
+
 var errForgeDown = fmt.Errorf("%w: the forge is unreachable", errInfra)
 
 func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, error) {
@@ -167,14 +179,9 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	if err := removeTree(dir); err != nil {
 		return nil, fmt.Errorf("clear the old worktree: %w", err)
 	}
-	// a checkout killed mid-way leaves its worktree locked, and prune
-	// skips locked ones: unlock it first
-	_, _ = g.run(ctx, mirror, "worktree", "unlock", dir)
-	_, _ = g.run(ctx, mirror, "worktree", "prune")
-	// Detached, not on a local branch: the mirror's fetch --prune of
-	// refs/heads/* deletes any local branch the remote lacks, so a run
-	// refreshing the mirror would orphan another run's HEAD mid-flight.
-	if _, err := g.run(ctx, mirror, "worktree", "add", "--force", "--detach", dir, ref); err != nil {
+	_, _ = g.runInMirror(ctx, mirror, "worktree", "unlock", dir)
+	_, _ = g.runInMirror(ctx, mirror, "worktree", "prune")
+	if _, err := g.runInMirror(ctx, mirror, "worktree", "add", "--force", "--detach", dir, ref); err != nil {
 		return nil, err
 	}
 	w := &Worktree{g: g, Dir: dir, mirror: mirror}
@@ -183,15 +190,13 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 	return w, err
 }
 
-// CheckoutCommit is Checkout of one commit by its full SHA, on a branch or
-// not: a commit no branch holds is fetched by name.
 func (g *Git) CheckoutCommit(ctx context.Context, repo, sha, name string) (*Worktree, error) {
 	mirror, err := g.mirror(ctx, repo)
 	if err != nil {
 		return nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
 	if _, err := g.run(ctx, mirror, "cat-file", "-e", sha+"^{commit}"); err != nil {
-		if _, err := g.run(ctx, mirror, "fetch", g.remote(repo), sha); err != nil {
+		if _, err := g.runInMirror(ctx, mirror, "fetch", g.remote(repo), sha); err != nil {
 			return nil, fmt.Errorf("commit %s is not in %s: %w", sha, repo, err)
 		}
 	}
@@ -199,16 +204,13 @@ func (g *Git) CheckoutCommit(ctx context.Context, repo, sha, name string) (*Work
 	if err != nil {
 		return nil, err
 	}
-	if w.Base != sha { // the SHA of a tag, say
+	if w.Base != sha {
 		w.Remove()
 		return nil, fmt.Errorf("%s in %s is not a commit (it leads to %s)", sha, repo, w.Base)
 	}
 	return w, nil
 }
 
-// PRRef names a ref to check out a PR's head: its branch, or for a PR from
-// a fork (a contributor's) GitHub's refs/pull/N/head, fetched into the
-// mirror outside refs/heads so the mirror's prune leaves it alone.
 func (g *Git) PRRef(ctx context.Context, repo string, pr *PRState) (string, error) {
 	if pr.Head.Repo == nil || strings.EqualFold(pr.Head.Repo.FullName, repo) {
 		return pr.Head.Ref, nil
@@ -218,30 +220,26 @@ func (g *Git) PRRef(ctx context.Context, repo string, pr *PRState) (string, erro
 		return "", fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
 	ref := fmt.Sprintf("refs/pull/%d/head", pr.Number)
-	if _, err := g.run(ctx, mirror, "fetch", "--force", g.remote(repo), "+"+ref+":"+ref); err != nil {
+	if _, err := g.runInMirror(ctx, mirror, "fetch", "--force", g.remote(repo), "+"+ref+":"+ref); err != nil {
 		return "", fmt.Errorf("%w: fetch %s: %w", errForgeDown, ref, err)
 	}
 	return ref, nil
 }
 
 func (w *Worktree) Remove() {
-	_, _ = w.g.run(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
+	_, _ = w.g.runInMirror(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
 	_ = removeTree(w.Dir)
 }
 
 func (w *Worktree) Reset(ctx context.Context) {
 	_, _ = w.g.run(ctx, w.Dir, "reset", "-q", "--hard", w.Base)
 	_, _ = w.g.run(ctx, w.Dir, "clean", "-qfdx")
-	if w.mergeParent != "" { // the next agent starts from the same half-done merge
+	if w.mergeParent != "" {
 		_, _ = w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
 		w.mergeWords(ctx)
 	}
 }
 
-// MergeIn starts merging branch (the PR's base) into the worktree without
-// committing. It reports the files left with conflicts; none means the merge
-// is clean and Commit can finish it as is.
-// errAlreadyMerged: the base is already in the branch, so there is nothing to merge.
 var errAlreadyMerged = errors.New("the base branch is already merged in")
 
 func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error) {
@@ -251,8 +249,7 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	}
 	tip := strings.TrimSpace(sha)
 	if _, err := w.g.run(ctx, w.Dir, "merge-base", "--is-ancestor", tip, "HEAD"); err == nil {
-		// GitHub can still report a conflict for a moment after the last
-		// round pushed; a merge commit now would only add an empty one.
+		w.mergedTip = tip
 		return nil, errAlreadyMerged
 	}
 	w.mergeParent = tip
@@ -270,7 +267,28 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	return w.Conflicts, nil
 }
 
-// sumConflicts hashes the content of the conflicted files.
+// MergeMoved fetches branch again and merges it into the commit that the round
+// made. It returns errAlreadyMerged when that commit holds the branch's tip.
+func (w *Worktree) MergeMoved(ctx context.Context, repo, branch string) ([]string, error) {
+	ref := "refs/heads/" + branch
+	if _, err := w.g.runInMirror(ctx, w.mirror, "fetch", "--force", w.g.remote(repo), "+"+ref+":"+ref); err != nil {
+		return nil, fmt.Errorf("%w: fetch %s: %w", errForgeDown, ref, err)
+	}
+	w.Base, w.mergeParent, w.Conflicts = w.Head(ctx), "", nil
+	w.Reset(ctx) // what the agent and verify left behind is not part of the merge
+	return w.MergeIn(ctx, branch)
+}
+
+// CommitMerge records a merge that git resolved alone, and takes the result as
+// the worktree's new base.
+func (w *Worktree) CommitMerge(ctx context.Context, msg string) error {
+	if err := w.Commit(ctx, msg); err != nil {
+		return err
+	}
+	w.Base, w.mergeParent = w.Head(ctx), ""
+	return nil
+}
+
 func (w *Worktree) sumConflicts() string {
 	h := sha256.New()
 	for _, f := range w.Conflicts {
@@ -281,11 +299,6 @@ func (w *Worktree) sumConflicts() string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-// mergeWords retries each conflicted Markdown file word by word and stages the
-// ones that then merge cleanly. Git merges by line, and a table row is one
-// line: two PRs that add evidence to the same row of tuna-desktop's parity
-// ledger always conflicted, though they changed different sentences. Where
-// both sides changed the same words, the file keeps its conflict.
 func (w *Worktree) mergeWords(ctx context.Context) (resolved int) {
 	out, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U")
 	if err != nil {
@@ -305,11 +318,11 @@ func (w *Worktree) mergeFileWords(ctx context.Context, file string) bool {
 		return false
 	}
 	defer os.RemoveAll(tmp)
-	var sides []string // ours, base, theirs
+	var sides []string
 	for _, stage := range []string{"2", "1", "3"} {
 		text, err := w.g.run(ctx, w.Dir, "show", ":"+stage+":"+file)
 		if err != nil || strings.Contains(text, wordsEOL) {
-			return false // a side added or deleted the file
+			return false
 		}
 		p := filepath.Join(tmp, stage)
 		if err := os.WriteFile(p, []byte(splitWords(text)), 0o600); err != nil {
@@ -317,7 +330,6 @@ func (w *Worktree) mergeFileWords(ctx context.Context, file string) bool {
 		}
 		sides = append(sides, p)
 	}
-	// exits with the number of conflicts, and writes the result to ours
 	if _, err := w.g.run(ctx, tmp, append([]string{"merge-file", "-q"}, sides...)...); err != nil {
 		return false
 	}
@@ -336,7 +348,6 @@ func (w *Worktree) mergeFileWords(ctx context.Context, file string) bool {
 	return err == nil
 }
 
-// wordsEOL stands for a line's end in a file split into one word per line.
 const wordsEOL = "\x01"
 
 func splitWords(s string) string {
@@ -349,13 +360,12 @@ func joinWords(s string) string {
 	return strings.ReplaceAll(s, " "+wordsEOL+" ", "\n")
 }
 
-// conflictMarkers lists the given files that still hold conflict markers.
 func (w *Worktree) conflictMarkers(ctx context.Context, files []string) []string {
 	var left []string
 	for _, f := range files {
 		b, err := os.ReadFile(filepath.Join(w.Dir, f))
 		if err != nil {
-			continue // deleted while resolving: fine
+			continue
 		}
 		for _, l := range strings.Split(string(b), "\n") {
 			if strings.HasPrefix(l, "<<<<<<< ") || strings.HasPrefix(l, ">>>>>>> ") {
@@ -367,49 +377,55 @@ func (w *Worktree) conflictMarkers(ctx context.Context, files []string) []string
 	return left
 }
 
-// Accept stages the agent's change and enforces the path policy.
 func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, err error) {
 	if err := w.stage(ctx); err != nil {
 		return nil, err
 	}
-	// --no-renames: a rename lists both paths, so moving a file out of a
-	// denied path is caught (with renames on, only the new name shows)
 	names, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", w.Base)
 	if err != nil {
 		return nil, err
 	}
 	files = strings.Fields(names)
-	if len(files) == 0 {
-		if w.mergeParent == "" {
-			return nil, errNoChange
-		}
+	if len(files) == 0 && w.mergeParent == "" {
+		return nil, errNoChange
+	}
+	if w.mergeParent != "" {
 		mergeHead, err := w.g.run(ctx, w.Dir, "rev-parse", "-q", "--verify", "MERGE_HEAD")
 		if err != nil || strings.TrimSpace(mergeHead) != w.mergeParent {
-			return nil, fmt.Errorf("merge was not resolved: %w", errNoChange)
+			if len(files) == 0 {
+				return nil, fmt.Errorf("merge was not resolved: %w", errNoChange)
+			}
+			// Commit would record the base as merged while its changes are gone.
+			if _, err := w.g.run(ctx, w.Dir, "merge-base", "--is-ancestor", w.mergeParent, "HEAD"); err != nil {
+				return files, errors.New("merge was not resolved: the agent ended it")
+			}
 		}
 	}
 	check := files
 	if w.mergeParent != "" {
-		// A merge brings in everything that landed on the base. Only files
-		// that now differ from both parents are the agent's own resolution.
 		fromBase, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", w.mergeParent)
 		if err != nil {
 			return nil, err
 		}
-		both := map[string]bool{}
-		for _, f := range strings.Fields(fromBase) {
-			both[f] = true
+		// A base change that the agent took out equals the PR's head, so files lacks it.
+		theirs, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--no-renames", w.Base+"..."+w.mergeParent)
+		if err != nil {
+			return nil, err
+		}
+		changed := map[string]bool{}
+		for _, f := range append(strings.Fields(theirs), files...) {
+			changed[f] = true
 		}
 		check = nil
-		for _, f := range files {
-			if both[f] {
+		for _, f := range strings.Fields(fromBase) {
+			if changed[f] {
 				check = append(check, f)
 			}
 		}
 		if left := w.conflictMarkers(ctx, w.Conflicts); len(left) > 0 {
 			err := fmt.Errorf("conflict markers left in: %s", strings.Join(left, ", "))
 			if w.sumConflicts() == w.conflictSum {
-				err = fmt.Errorf("%w: %w", err, errNoChange) // no conflict was touched
+				err = fmt.Errorf("%w: %w", err, errNoChange)
 			}
 			return files, err
 		}
@@ -424,21 +440,18 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 	return files, nil
 }
 
-// Diff is the staged change against the run's base, for advisory comments.
 func (w *Worktree) Diff(ctx context.Context) string {
 	d, _ := w.g.run(ctx, w.Dir, "diff", "--cached", w.Base)
 	return d
 }
 
-// RangeDiff is base...head for the reviewer.
 func (w *Worktree) RangeDiff(ctx context.Context, base string) (diff, log string) {
+	base = "refs/heads/" + base // a tag may have the same name
 	diff, _ = w.g.run(ctx, w.Dir, "diff", base+"...HEAD")
 	log, _ = w.g.run(ctx, w.Dir, "log", "--format=%h %s", base+"..HEAD")
 	return diff, log
 }
 
-// Commit squashes anything the agent committed plus the staged change into
-// one commit on Base.
 func (w *Worktree) Commit(ctx context.Context, msg string) error {
 	if w.mergeParent != "" {
 		if err := w.stage(ctx); err != nil {
@@ -452,8 +465,6 @@ func (w *Worktree) Commit(ctx context.Context, msg string) error {
 		if err != nil {
 			return err
 		}
-		// the index already matches the tree: end the merge state, then point
-		// the branch at the merge commit
 		if _, err := w.g.run(ctx, w.Dir, "merge", "--quit"); err != nil {
 			return err
 		}
@@ -481,10 +492,6 @@ func (w *Worktree) Head(ctx context.Context) string {
 	return strings.TrimSpace(s)
 }
 
-// state is the worktree's commit and a hash of the path, mode and content of
-// everything in it, .crux (hive-lite's prompt files) aside. Two equal states:
-// nothing changed. It does not ask git status, which trusts the index and the
-// config: an agent on engine local can write both, and so hide an edit.
 func (w *Worktree) state(ctx context.Context) (string, error) {
 	h := sha256.New()
 	err := filepath.WalkDir(w.Dir, func(p string, d fs.DirEntry, err error) error {
@@ -512,7 +519,7 @@ func (w *Worktree) state(ctx context.Context) (string, error) {
 		switch {
 		case fi.Mode()&fs.ModeSymlink != 0:
 			content, err = os.Readlink(p)
-		case fi.Mode().IsRegular(): // opening a pipe would wait for a writer
+		case fi.Mode().IsRegular():
 			content, err = fileHash(p)
 		}
 		fmt.Fprintf(h, "%q %v %q\n", rel, fi.Mode(), content)
@@ -532,10 +539,6 @@ func fileHash(path string) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), err
 }
 
-// stage adds the agent's change. An agent's own state (pip --user under
-// .local, muse's session store, tool caches) is never part of it: files new
-// to the repo there are dropped, while a change to what the repo already
-// tracks there counts.
 func (w *Worktree) stage(ctx context.Context) error {
 	if _, err := w.g.run(ctx, w.Dir, "add", "-A"); err != nil {
 		return err
@@ -552,8 +555,6 @@ func (w *Worktree) stage(ctx context.Context) error {
 	return nil
 }
 
-// makeReadOnly takes the write bits off everything in dir but .crux, where
-// the prompt and answer files go. removeTree still deletes it.
 func makeReadOnly(dir string) error {
 	crux := filepath.Join(dir, ".crux")
 	if err := os.Mkdir(crux, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -570,7 +571,7 @@ func makeReadOnly(dir string) error {
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
-			return nil // chmod would follow it out of the tree
+			return nil
 		}
 		fi, err := d.Info()
 		if err != nil {
@@ -580,9 +581,6 @@ func makeReadOnly(dir string) error {
 	})
 }
 
-// removeTree deletes dir even when a tool left read-only directories in it
-// (Go's module cache is 0555): os.RemoveAll alone fails on those. It opens
-// nothing to other users: what it deletes may hold an undisclosed report.
 func removeTree(dir string) error {
 	if err := os.RemoveAll(dir); err == nil {
 		return nil

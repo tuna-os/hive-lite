@@ -1,20 +1,4 @@
 #!/bin/sh
-# hive-lite process agent for Kiro's own CLI (copied into each run's HOME via
-# home_files, like copilot-agent.sh). Prompt on stdin; final message on stdout.
-# One lane per Kiro seat: each seat has its own API key file on the host.
-# Setup, and why this and not pi-kiro-api: docs/kiro-seats.md.
-#
-# .kiro-seat is the seat's API key. crux never passes *KEY*/*TOKEN* env names
-# into the sandbox, so the login travels as a home file and is exported here.
-# It stays in HOME for the length of the run: when an answer does not match the
-# schema, the whole command is rerun in the same HOME and reads it again. Like
-# any home_files login, the agent can read it (mode 0600), and it is deleted
-# with HOME when the run ends.
-#
-# kiro-cli prints its tool calls and a credits line around the answer, so the
-# agent writes the answer to a file and only that file goes to stdout. With no
-# such file the run failed: kiro-cli's output goes to stderr, where hive-lite
-# reads usage limits.
 set -e
 export HOME="$HIVE_LITE_HOME"
 answer="$HOME/kiro-answer"

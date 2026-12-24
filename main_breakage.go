@@ -30,20 +30,16 @@ type mainBreakageKey struct {
 	signature string
 }
 
-// mainBreakageWaitIssue returns the main-breakage issue a bead waits for.
 func mainBreakageWaitIssue(then string) (int, bool) {
 	n, err := strconv.Atoi(strings.TrimPrefix(then, mainBreakageWaitMark))
 	return n, strings.HasPrefix(then, mainBreakageWaitMark) && err == nil && n > 0
 }
 
-// groupMainBreakages finds independent actionable items with the same
-// required-check failure as the default branch and files/reuses one issue for
-// each shared failure signature.
 func (g *Governor) groupMainBreakages(ctx context.Context, repo string, issues []Issue, prs map[int]*PRState) (map[int]int, error) {
 	if g.cfg.mode() == "advisory" || len(issues) == 0 || len(prs) == 0 {
 		return nil, nil
 	}
-	required, err := g.forge.RequiredChecks(ctx, repo)
+	required, err := g.forge.RequiredChecks(ctx, repo, "")
 	if err != nil {
 		return nil, fmt.Errorf("main-wide failure: required checks: %w", err)
 	}

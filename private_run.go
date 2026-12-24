@@ -1,11 +1,5 @@
 package main
 
-// The walls around a private run (advisory.go): a container that holds an
-// undisclosed report has no network. The one thing it reaches is a model
-// endpoint on its own loopback, which the daemon serves and which passes on
-// nothing that makes the vendor contact others. What a build needs is fetched
-// before, by a container that never has the report.
-
 import (
 	"bytes"
 	"context"
@@ -32,15 +26,12 @@ import (
 )
 
 const (
-	netnsListenCmd  = "netns-listen" // hidden subcommand, see netnsListen
+	netnsListenCmd  = "netns-listen"
 	fetchTimeout    = 10 * time.Minute
-	endpointTimeout = 2 * time.Minute // for the container to start
+	endpointTimeout = 2 * time.Minute
 	gateMaxBody     = 64 << 20
 )
 
-// fetchScript downloads what the checkout's lockfiles name into the run's
-// HOME. It runs no code of the repository: no build and no install script.
-// What it cannot get, the agent reports as missing.
 const fetchScript = `export HOME="$HIVE_LITE_HOME"
 each() { find . -name "$1" -not -path '*/node_modules/*' -not -path './.git/*' -not -path './.crux/*' -exec dirname {} \; ; }
 each go.mod | while read -r d; do (cd "$d" && go mod download) </dev/null; done
@@ -53,8 +44,6 @@ each package-lock.json | while read -r d; do
 done
 exit 0`
 
-// privateScript waits for the model endpoint ($1, as host/port), then becomes
-// the agent. A crash must not leave its memory with the host's core dumps.
 const privateScript = `ulimit -c 0
 export HOME="$HIVE_LITE_HOME" CARGO_NET_OFFLINE=true npm_config_offline=true
 endpoint=$1; shift
@@ -65,19 +54,15 @@ done
 echo "hive-lite: no model endpoint" >&2
 exit 78`
 
-// privateAddr is the model endpoint inside a private run's container.
 func (s *Sandbox) privateAddr() string {
 	_, port, _ := net.SplitHostPort(s.cfg.Proxy.Listen)
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
-// fetch fills home for a build without network. Its container is gone when it
-// returns nil: one that ran on would share HOME, and so a way out, with the
-// agent.
 func (s *Sandbox) fetch(ctx context.Context, runID, dir, home string, env map[string]string) error {
 	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
-	name := "crux-step-" + runID + "-fetch" // Reap finds it by the prefix
+	name := "crux-step-" + runID + "-fetch"
 	l := &watchLauncher{s: s, home: home, readOnly: true}
 	stopped := removeOnDone(fctx, name)
 	res, err := l.Run(fctx, sandbox.LaunchSpec{Image: s.cfg.Sandbox.Image, Name: name, Workspace: dir,
@@ -92,8 +77,6 @@ func (s *Sandbox) fetch(ctx context.Context, runID, dir, home string, env map[st
 	return ctx.Err()
 }
 
-// privateBase makes the directory for all that a private run writes. It must be
-// new: one that is there, even empty, may be another user's, or a link.
 func (s *Sandbox) privateBase(runID string) (string, error) {
 	if err := closeDataDir(s.cfg); err != nil {
 		return "", err
@@ -106,12 +89,8 @@ func (s *Sandbox) privateBase(runID string) (string, error) {
 	return base, os.Mkdir(base, 0o700)
 }
 
-// closeDataDir closes data_dir to other users, who could read there which
-// advisories exist, or put a directory of theirs in the place of a private one,
-// and closes work, which has the checkouts. The order counts: once data_dir is
-// closed, nobody else can change what is in it.
 func closeDataDir(c *Config) error {
-	data, err := filepath.EvalSymlinks(c.DataDir) // the operator may use a link
+	data, err := filepath.EvalSymlinks(c.DataDir)
 	if err != nil {
 		return err
 	}
@@ -121,9 +100,6 @@ func closeDataDir(c *Config) error {
 	return closeDir(filepath.Join(data, "work"))
 }
 
-// closeDir makes dir unless it is there, and takes all permissions on it from
-// other users. It refuses a link, and a directory of another user, who could
-// open it again.
 func closeDir(dir string) error {
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
@@ -146,8 +122,6 @@ func closeDir(dir string) error {
 	return f.Chmod(fi.Mode() &^ 0o077)
 }
 
-// emptyDir deletes all in dir and closes dir to other users. It does not
-// delete dir: its parent may be read-only.
 func emptyDir(dir string) error {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -168,8 +142,6 @@ func podman(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// removeContainer stops and removes a container, if there is one: ending the
-// podman command that started it does not.
 func removeContainer(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
@@ -180,15 +152,11 @@ func removeContainer(ctx context.Context, name string) error {
 	return nil
 }
 
-// removeOnDone removes a container when ctx ends, until the function it returns
-// is called. A killed podman command passes on SIGTERM alone, which the first
-// process of a container ignores, and its output stays open: whoever started it
-// would wait until the container is over.
 func removeOnDone(ctx context.Context, name string) func() {
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(done)
-		_ = removeContainer(ctx, name) // the caller removes it again, and looks
+		_ = removeContainer(ctx, name)
 	})
 	return func() {
 		if !stop() {
@@ -197,8 +165,6 @@ func removeOnDone(ctx context.Context, name string) func() {
 	}
 }
 
-// private runs an agent's container without network or container log, and
-// serves gate on its loopback. Without that endpoint the run fails.
 func (l *watchLauncher) private(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
 	addr := l.s.privateAddr()
 	spec.NetworkMode, spec.LogDriver = sandbox.NetworkModeNone, "none"
@@ -229,17 +195,14 @@ func (l *watchLauncher) private(ctx context.Context, spec sandbox.LaunchSpec) (s
 	return res, err
 }
 
-// serve answers on addr inside the named container until ctx ends. It returns
-// an error only when it could not start while the container was to run.
 func (l *watchLauncher) serve(ctx context.Context, name, addr string) error {
 	ln, err := containerListener(ctx, name, addr)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil // the container is over
+			return nil
 		}
 		return err
 	}
-	// what a client sends wrong must not be quoted in the log
 	srv := &http.Server{Handler: l.gate, ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 	defer context.AfterFunc(ctx, func() { _ = srv.Close() })()
 	if err := srv.Serve(ln); ctx.Err() == nil {
@@ -248,9 +211,6 @@ func (l *watchLauncher) serve(ctx context.Context, name, addr string) error {
 	return nil
 }
 
-// containerListener listens on addr in the network namespace of a running
-// container. The socket is made there by a short-lived copy of hive-lite,
-// which hands it over; the container gets nothing but a port to connect to.
 func containerListener(ctx context.Context, name, addr string) (net.Listener, error) {
 	pid, err := containerPID(ctx, name)
 	if err != nil {
@@ -260,9 +220,9 @@ func containerListener(ctx context.Context, name, addr string) (net.Listener, er
 	if err != nil {
 		return nil, err
 	}
-	self = strings.TrimSuffix(self, " (deleted)") // a deploy replaced it
+	self = strings.TrimSuffix(self, " (deleted)")
 	args := []string{"nsenter", "--net=/proc/" + pid + "/ns/net", "--", self, netnsListenCmd, addr}
-	if os.Geteuid() != 0 { // rootless: the namespace belongs to podman's user namespace
+	if os.Geteuid() != 0 {
 		args = append([]string{"podman", "unshare"}, args...)
 	}
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
@@ -295,11 +255,10 @@ func containerListener(ctx context.Context, name, addr string) (net.Listener, er
 		return nil, errors.New("receiving the container's socket: none came")
 	}
 	f := os.NewFile(uintptr(got[0]), "listener")
-	defer f.Close() // FileListener has its own copy
+	defer f.Close()
 	return net.FileListener(f)
 }
 
-// containerPID waits until a container runs, and gives its first process.
 func containerPID(ctx context.Context, name string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, endpointTimeout)
 	defer cancel()
@@ -316,8 +275,6 @@ func containerPID(ctx context.Context, name string) (string, error) {
 	}
 }
 
-// netnsListen is the hidden subcommand containerListener starts: it listens on
-// addr and sends the socket over its standard input.
 func netnsListen(addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -330,18 +287,12 @@ func netnsListen(addr string) error {
 	return syscall.Sendmsg(0, []byte{0}, syscall.UnixRights(int(f.Fd())), nil, 0)
 }
 
-// gatePaths are the only requests a private run makes. They are whole paths:
-// the audit log keeps the path, so the agent must not choose any of it.
 var gatePaths = []string{"POST /v1/messages", "POST /v1/messages/count_tokens", "POST /v1/responses", "POST /v1/chat/completions", "GET /v1/models"}
 
-// privateGate is all a private run can reach: provider prov behind next, the
-// proxy, with the run's token. The vendor may read the report, but it must not
-// carry it on: it gets no request to search, to fetch a URL or to call an MCP
-// server.
 func privateGate(next http.Handler, tok, prov string) http.Handler {
 	var told sync.Map
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		deny := func(why string) { // never what was asked: the agent wrote it
+		deny := func(why string) {
 			if _, again := told.LoadOrStore(why, true); !again {
 				log.Print(advisoryLog + "refused a request of a private run: " + why)
 			}
@@ -367,8 +318,6 @@ func privateGate(next http.Handler, tok, prov string) http.Handler {
 				return
 			}
 		}
-		// what is sent on is what was checked, not what came: of the URL the
-		// path alone, and the one query that claude sends
 		u := &url.URL{Path: r.URL.Path}
 		if r.URL.Query().Get("beta") == "true" {
 			u.RawQuery = "beta=true"
@@ -380,8 +329,6 @@ func privateGate(next http.Handler, tok, prov string) http.Handler {
 	})
 }
 
-// gateBody is a request's JSON without what makes the vendor contact others,
-// or why it is refused.
 func gateBody(r io.Reader) ([]byte, string) {
 	d := json.NewDecoder(r)
 	d.UseNumber()
@@ -409,8 +356,6 @@ func gateBody(r io.Reader) ([]byte, string) {
 	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), ""
 }
 
-// localTool: the CLI runs it, in the sandbox. Any other type, and one this
-// list does not know, may run at the vendor.
 func localTool(v any) bool {
 	t, ok := v.(map[string]any)
 	if !ok {
@@ -418,22 +363,19 @@ func localTool(v any) bool {
 	}
 	typ, has := t["type"]
 	if !has {
-		return true // Anthropic's custom tool
+		return true
 	}
 	s, _ := typ.(string)
 	return s == "function" || s == "custom" || s == "local_shell" || s == "apply_patch" ||
 		strings.HasPrefix(s, "bash_") || strings.HasPrefix(s, "text_editor_")
 }
 
-// keepLocalTools drops all but local tools from m's list, if it has one.
 func keepLocalTools(m map[string]any) {
 	if tools, ok := m["tools"].([]any); ok {
 		m["tools"] = slices.DeleteFunc(tools, func(v any) bool { return !localTool(v) })
 	}
 }
 
-// namesURL says whether v has content that the vendor fetches from a URL. On
-// the way it drops tools that are not local from lists inside v.
 func namesURL(v any) bool {
 	switch v := v.(type) {
 	case []any:
@@ -452,7 +394,7 @@ func namesURL(v any) bool {
 		}
 		for k, x := range v {
 			if k == "input" && v["type"] == "tool_use" {
-				continue // an earlier call to a local tool: any JSON
+				continue
 			}
 			if namesURL(x) {
 				return true

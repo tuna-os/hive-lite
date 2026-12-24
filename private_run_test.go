@@ -21,9 +21,6 @@ import (
 	"time"
 )
 
-// fakePrivatePodman stands in for podman: it keeps every command line, runs the
-// container's command on the host with the run's HOME and checkout, and enters
-// no namespace. What podman and the kernel do with --network=none is theirs.
 const fakePrivatePodman = `#!/bin/bash
 printf '%s\n' "$*" >> "$FAKE_LOG/calls"
 case $1 in
@@ -52,16 +49,14 @@ unshare) [ -z "$NO_UNSHARE" ] || { echo "no user namespace" >&2; exit 1; }; shif
 esac
 `
 
-// privateRig is an advisory rig on engine podman, whose allowed agent is
-// claude behind a provider that upstream plays.
 type privateRig struct {
 	*advisoryRig
-	log      string // what the fakes wrote
+	log      string
 	mu       sync.Mutex
 	upstream []string
-	during   func() // called while the agent runs
-	code     int    // the vendor's answer, if not 200
-	answer   string // the body of the vendor's answer
+	during   func()
+	code     int
+	answer   string
 }
 
 func (r *privateRig) read(t *testing.T, name string) string {
@@ -73,14 +68,11 @@ func (r *privateRig) read(t *testing.T, name string) string {
 	return string(b)
 }
 
-// privateResult is what the claude CLI prints when it has reproduced the report.
 func privateResult() string {
 	b, _ := json.Marshal(map[string]any{"type": "result", "subtype": "success", "result": advReproduced})
 	return string(b)
 }
 
-// newPrivateBase is the rig without a podman: the forge, the staged advisory
-// and the vendor are fakes, and the caller says which podman and image run.
 func newPrivateBase(t *testing.T) *privateRig {
 	t.Helper()
 	r := &privateRig{advisoryRig: newAdvisoryRig(t, "", ""), log: t.TempDir()}
@@ -103,7 +95,7 @@ func newPrivateBase(t *testing.T) *privateRig {
 		t.Fatal(err)
 	}
 	c := r.a.cfg
-	c.Proxy.Listen = ln.Addr().String() // a free port for the one inside
+	c.Proxy.Listen = ln.Addr().String()
 	ln.Close()
 	c.Sandbox.Engine, c.Sandbox.Image, c.Sandbox.Network, c.Sandbox.NoFootprint = "podman", "runner:x", "pasta", true
 	c.Providers = map[string]*Provider{"p": {Name: "p", Upstream: up.URL, KeyEnv: "REAL_KEY", Auth: "x-api-key", Allow: []string{"* /"}}}
@@ -112,7 +104,6 @@ func newPrivateBase(t *testing.T) *privateRig {
 	return r
 }
 
-// newPrivateRig is newPrivateBase with fakes for podman, nsenter and claude.
 func newPrivateRig(t *testing.T) *privateRig {
 	t.Helper()
 	r := newPrivateBase(t)
@@ -141,16 +132,12 @@ cat "$FAKE_LOG/result"
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("FAKE_LOG", r.log)
-	// podman gets few of the daemon's variables; the fakes need these
 	old := podmanHostEnv
 	podmanHostEnv = append([]string{"FAKE_LOG", "FETCH_EXIT", "NO_UNSHARE", "AGENT_OPENS", "STUCK"}, old...)
 	t.Cleanup(func() { podmanHostEnv = old })
 	return r
 }
 
-// The container that holds an undisclosed report has no network and no
-// container log. Only a filtered model endpoint is on its loopback, and what a
-// build needs is fetched before the report is there.
 func TestPrivateRunHasNoWayOutButTheModel(t *testing.T) {
 	r := newPrivateRig(t)
 	r.t.Tick(context.Background())
@@ -194,22 +181,17 @@ func TestPrivateRunHasNoWayOutButTheModel(t *testing.T) {
 		strings.Contains(r.upstream[0], "web_search") || !strings.Contains(r.upstream[0], `"Bash"`) {
 		t.Errorf("the vendor got %q", r.upstream)
 	}
-	r.contained(t) // the audit log too: no path the agent chose
+	r.contained(t)
 }
 
-// realPodman is newPrivateBase on the host's own podman and nsenter, with the
-// image of testdata/private-podman.
 func realPodman(t *testing.T, image string) *privateRig {
 	t.Helper()
 	r := newPrivateBase(t)
 	r.answer = privateResult()
-	// Not pasta: it gives a container the host's own address, so the positive
-	// control below would reach the container itself.
 	r.a.cfg.Sandbox.Image, r.a.cfg.Sandbox.Network = image, "slirp4netns"
 	return r
 }
 
-// containers names the containers of the rig's runs that podman still has.
 func (r *privateRig) containers(t *testing.T) string {
 	t.Helper()
 	runs, err := r.a.store.Runs(10)
@@ -227,8 +209,6 @@ func (r *privateRig) containers(t *testing.T) string {
 	return strings.Join(names, " ")
 }
 
-// noneLeft fails if a container or a file of the rig's runs stays. podman may
-// still be removing a container (--rm) when the run returns.
 func (r *privateRig) noneLeft(t *testing.T) {
 	t.Helper()
 	if es, err := os.ReadDir(filepath.Join(r.a.cfg.DataDir, advisoryRunsDir)); err != nil || len(es) != 0 {
@@ -244,12 +224,6 @@ func (r *privateRig) noneLeft(t *testing.T) {
 	t.Errorf("containers are left: %s", left)
 }
 
-// A staged triage with the real podman, nsenter and kernel, which the fakes
-// above replace. The agent is a stub, so it needs no model credential. Opt-in;
-// CI's private-run-podman job runs it:
-//
-//	podman build -t localhost/private-stub testdata/private-podman
-//	LITE_PRIVATE_PODMAN_IMAGE=localhost/private-stub go test -run TestPrivateRunRealPodman .
 func TestPrivateRunRealPodman(t *testing.T) {
 	image := os.Getenv("LITE_PRIVATE_PODMAN_IMAGE")
 	if image == "" {
@@ -258,8 +232,6 @@ func TestPrivateRunRealPodman(t *testing.T) {
 	t.Run("triage", func(t *testing.T) {
 		r := realPodman(t, image)
 
-		// a listener on the host's own address; the dial only picks the
-		// address, UDP sends nothing
 		c, err := net.Dial("udp", "192.0.2.1:9")
 		if err != nil {
 			t.Fatal(err)
@@ -283,7 +255,6 @@ func TestPrivateRunRealPodman(t *testing.T) {
 		t.Cleanup(func() { srv.Close() })
 		addr := ln.Addr().String()
 
-		// the positive control: with a network, the same image gets there
 		out, err := podman(context.Background(), "run", "--rm", "--network="+r.a.cfg.Sandbox.Network, image,
 			"curl", "-sS", "--noproxy", "*", "--max-time", "10", "-o", "/dev/null", "http://"+addr+"/").CombinedOutput()
 		if err != nil || conns.Load() == 0 {
@@ -315,13 +286,12 @@ func TestPrivateRunRealPodman(t *testing.T) {
 		if n := conns.Load(); n != control {
 			t.Errorf("the agent's container reached the host: %d connections", n-control)
 		}
-		// One call: the denied one did not get here. The key is the real one.
 		const call = "POST /v1/messages k-real "
 		if len(r.upstream) != 1 || !strings.HasPrefix(r.upstream[0], call) {
 			t.Fatalf("the vendor got %q", r.upstream)
 		}
 		var probe struct {
-			Prompt, Dev, Route []byte // base64
+			Prompt, Dev, Route []byte
 			Listener, Denied   string
 		}
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(r.upstream[0], call)), &probe); err != nil {
@@ -332,7 +302,7 @@ func TestPrivateRunRealPodman(t *testing.T) {
 		}
 		var ifaces []string
 		for _, l := range strings.Split(string(probe.Dev), "\n") {
-			if name, _, ok := strings.Cut(l, ":"); ok { // the two heading lines have none
+			if name, _, ok := strings.Cut(l, ":"); ok {
 				ifaces = append(ifaces, strings.TrimSpace(name))
 			}
 		}
@@ -367,7 +337,6 @@ func TestPrivateRunRealPodman(t *testing.T) {
 		}
 		t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 		r.t.Tick(context.Background())
-		// the log shows that the container ran and only the endpoint failed
 		if st := r.state(t); st.State != advRetry || len(r.patches) != 0 || !strings.Contains(r.logs.String(), "unshare broken by the test") {
 			t.Errorf("%+v, %d results written\n%s", st, len(r.patches), r.logs)
 		}
@@ -379,8 +348,6 @@ func TestPrivateRunRealPodman(t *testing.T) {
 	})
 }
 
-// While an agent works on a report, no other user of the host can read it, even
-// with a data_dir that was made open before and an agent that opens its files.
 func TestPrivateRunIsClosedToOtherUsers(t *testing.T) {
 	for name, opens := range map[string]string{"as written": "", "the agent opens it": "1"} {
 		t.Run(name, func(t *testing.T) {
@@ -399,8 +366,6 @@ func TestPrivateRunIsClosedToOtherUsers(t *testing.T) {
 			}
 			found := 0
 			r.during = func() {
-				// nor read the ids in hive.db, nor put a directory of theirs in
-				// the place of one of these
 				for _, d := range []string{data, filepath.Join(data, "work"), filepath.Join(data, advisoryRunsDir)} {
 					if m := modeOf(t, d); m != 0o700 {
 						t.Errorf("%s has mode %v", d, m)
@@ -416,7 +381,7 @@ func TestPrivateRunIsClosedToOtherUsers(t *testing.T) {
 						p := filepath.Join(dir, e.Name())
 						fi, err := e.Info()
 						if err != nil {
-							continue // a temporary file of the database
+							continue
 						}
 						if opens == "" && e.Name() == ".crux" && fi.Mode().Perm()&0o077 != 0 {
 							t.Errorf("%s has mode %v", p, fi.Mode())
@@ -450,9 +415,6 @@ func modeOf(t *testing.T, path string) os.FileMode {
 	return fi.Mode().Perm()
 }
 
-// hive.db has the ids of undisclosed advisories, also while triage is off and
-// nothing closes data_dir: no other user can read it or its side files, whether
-// this build made them or an earlier one left them open.
 func TestStoreIsClosedToOtherUsers(t *testing.T) {
 	old := syscall.Umask(0o022)
 	t.Cleanup(func() { syscall.Umask(old) })
@@ -491,14 +453,14 @@ func TestStoreIsClosedToOtherUsers(t *testing.T) {
 	for name, linked := range map[string]bool{"left open": false, "left open, behind a link": true} {
 		t.Run(name, func(t *testing.T) {
 			db := filepath.Join(dir(t), "hive.db")
-			use(t, db) // stays in use, and so keeps its side files
+			use(t, db)
 			for _, f := range files(db) {
 				if err := os.Chmod(f, 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
 			at := db
-			if linked { // SQLite keeps the side files with the link's target
+			if linked {
 				at = filepath.Join(dir(t), "hive.db")
 				if err := os.Symlink(db, at); err != nil {
 					t.Fatal(err)
@@ -510,8 +472,6 @@ func TestStoreIsClosedToOtherUsers(t *testing.T) {
 	}
 }
 
-// While data_dir is open, another user can make a private run's directories
-// first, or a link in their place. The run writes nothing there.
 func TestPrivateRunTrustsNoDirectoryItFinds(t *testing.T) {
 	run := func(r *privateRig) StepResult {
 		return r.a.roles.sb.run(context.Background(), "r1", "o/r", r.a.cfg.Agents["allowed"], t.TempDir(), canaryReport, advisorySchema, 0, runMode{readOnly: true, private: true})
@@ -525,7 +485,7 @@ func TestPrivateRunTrustsNoDirectoryItFinds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Run("none", func(t *testing.T) { // the control
+	t.Run("none", func(t *testing.T) {
 		r := newPrivateRig(t)
 		if res := run(r); res.Err != nil {
 			t.Errorf("%v\n%s", res.Err, r.logs)
@@ -553,7 +513,7 @@ func TestPrivateRunTrustsNoDirectoryItFinds(t *testing.T) {
 			t.Errorf("ran behind a link: %+v", res)
 		}
 	})
-	t.Run("work is a link", func(t *testing.T) { // the checkout, with the prompt
+	t.Run("work is a link", func(t *testing.T) {
 		r := newPrivateRig(t)
 		if err := os.Symlink(t.TempDir(), filepath.Join(r.a.cfg.DataDir, "work")); err != nil {
 			t.Fatal(err)
@@ -575,9 +535,6 @@ func TestPrivateRunTrustsNoDirectoryItFinds(t *testing.T) {
 	})
 }
 
-// podman makes a mount point that is missing in a mounted directory as the
-// container's root: the daemon could not delete it, nor what holds it. So the
-// daemon makes it first. (The rig's data_dir is under /tmp, a mount of the run.)
 func TestPodmanMountPointsAreTheDaemons(t *testing.T) {
 	r := newPrivateRig(t)
 	seen := ""
@@ -602,9 +559,6 @@ func TestPodmanMountPointsAreTheDaemons(t *testing.T) {
 	}
 }
 
-// Killing the podman command does not stop its container, whose first process
-// ignores the signal podman passes on. The container is removed then, or the
-// run would wait for it.
 func TestPrivateRunRemovesAStuckContainer(t *testing.T) {
 	quick := func(t *testing.T, run func()) {
 		t.Helper()
@@ -639,8 +593,6 @@ func TestPrivateRunRemovesAStuckContainer(t *testing.T) {
 	})
 }
 
-// Without the endpoint, or with a fetch container that may still run, nothing
-// is tried with another network.
 func TestPrivateRunFailsClosed(t *testing.T) {
 	t.Run("no endpoint", func(t *testing.T) {
 		r := newPrivateRig(t)
@@ -669,7 +621,7 @@ func TestPrivateRunFailsClosed(t *testing.T) {
 			t.Errorf("%+v", res)
 		}
 	})
-	t.Run("fetch fails", func(t *testing.T) { // the agent says what is missing
+	t.Run("fetch fails", func(t *testing.T) {
 		r := newPrivateRig(t)
 		t.Setenv("FETCH_EXIT", "1")
 		r.t.Tick(context.Background())
@@ -679,9 +631,6 @@ func TestPrivateRunFailsClosed(t *testing.T) {
 	})
 }
 
-// Only the vendor's own answer says that a private run hit a usage limit. An
-// agent that fails while it quotes a report about, say, a rate limit has used up
-// a try: else that report would run for ever, and rest the agent for all work.
 func TestPrivateRunLimitIsTheVendorsWord(t *testing.T) {
 	const quoted = `{"type":"result","subtype":"error","is_error":true,"result":"canary-report: the rate limit can be bypassed, usage limit reached, resets in 5d"}`
 	for name, tc := range map[string]struct {
@@ -712,8 +661,6 @@ func TestPrivateRunLimitIsTheVendorsWord(t *testing.T) {
 	}
 }
 
-// A model vendor also searches, fetches URLs and calls MCP servers when asked:
-// a private run gets none of it.
 func TestPrivateGateFiltersRequests(t *testing.T) {
 	var got string
 	h := privateGate(http.HandlerFunc(func(_ http.ResponseWriter, q *http.Request) {
@@ -777,8 +724,6 @@ func TestPrivateGateFiltersRequests(t *testing.T) {
 	}
 }
 
-// What the agent chose in a request, and what the vendor answered, stays out of
-// the host's log and the audit log, when the vendor cannot be reached too.
 func TestPrivateRunFailureLeaksNothing(t *testing.T) {
 	for name, answer := range map[string]string{"closes": "", "not HTTP": "HTTP/1.1 canary-agent\r\n\r\n", "cut short": "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nx"} {
 		t.Run(name, func(t *testing.T) {
@@ -811,11 +756,11 @@ func TestPrivateRunFailureLeaksNothing(t *testing.T) {
 			t.Setenv("REAL_KEY", "k-real")
 			prov := &Provider{Name: "p", Upstream: "http://" + ln.Addr().String(), KeyEnv: "REAL_KEY", Auth: "x-api-key", Allow: []string{"* /"}}
 			p := newProxy(r.a.cfg, r.a.store)
-			tok, g, revoke := p.Grant("", "o/r", prov) // the ledger refuses a run it does not know
+			tok, g, revoke := p.Grant("", "o/r", prov)
 			defer revoke()
 			g.private = true
 			srv := httptest.NewUnstartedServer(privateGate(p, tok, "p"))
-			srv.Config.ErrorLog = log.New(io.Discard, "", 0) // as serve does
+			srv.Config.ErrorLog = log.New(io.Discard, "", 0)
 			srv.Start()
 			defer srv.Close()
 			for _, target := range []string{"/p/p/v1/messages?canary-agent=canary-agent", "/p/p/v1/messages?beta=canary-agent", "/p/p/v1/messages?beta=true&x=canary-agent",
@@ -848,8 +793,6 @@ func TestPrivateRunFailureLeaksNothing(t *testing.T) {
 	}
 }
 
-// What an agent left in the checkout, read-only or not, is gone before the
-// next agent's fetch container, which has a network, mounts it.
 func TestPrivateRunsShareNoFiles(t *testing.T) {
 	dir := t.TempDir()
 	crux := filepath.Join(dir, ".crux")
@@ -879,8 +822,6 @@ func TestPrivateRunsShareNoFiles(t *testing.T) {
 	}
 }
 
-// The fetch goes to every lockfile's directory, and one that fails stops
-// neither the others nor the run.
 func TestFetchScript(t *testing.T) {
 	dir, bin, home := t.TempDir(), t.TempDir(), t.TempDir()
 	for _, f := range []string{"a b/go.mod", "crate/Cargo.lock", "web/package.json", "web/package-lock.json", "web/node_modules/x/package-lock.json", ".crux/go.mod"} {

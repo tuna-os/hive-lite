@@ -32,8 +32,6 @@ const goodReview = `{"summary":"One hole.","approval":"approved","checklist":[
  "findings":[{"title":"Unpaired peer can inject input","cvss_vector":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
   "enforcement_point":"pairing check","location":"src/input.rs:12","target_milestone":"v0.1","description":"No check before inject()."}]}`
 
-// reviewRig is a rig with a gate checklist on main and one process agent
-// per "name:family", each running script (which may use $PROMPT_LOG).
 func reviewRig(t *testing.T, script string, agents ...string) (r *rig, sha, promptLog string) {
 	t.Helper()
 	r = newRig(t, "auto-merge")
@@ -61,7 +59,7 @@ func reviewReq(sha string, exclude ...string) CommitReviewRequest {
 
 func TestCommitReviewByAnIndependentFamily(t *testing.T) {
 	r, sha, prompts := reviewRig(t, `git rev-parse HEAD >> "$PROMPT_LOG"`+"\n"+answerReview, "agy:gemini", "luna:openai")
-	r.pushToMain(t, "later.txt", "after the gate commit") // the branch moves on; the review does not
+	r.pushToMain(t, "later.txt", "after the gate commit")
 	rep, err := r.a.roles.ReviewCommit(context.Background(), reviewReq(sha, "Claude", "google"))
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +78,6 @@ func TestCommitReviewByAnIndependentFamily(t *testing.T) {
 		f.EnforcementPoint != "pairing check" || f.Location != "src/input.rs:12" || f.TargetMilestone != "v0.1" || f.Title == "" {
 		t.Errorf("finding: %+v", f)
 	}
-	// every item of the file has a result, in the file's words, even one the agent left out
 	want := []ChecklistResult{
 		{ID: "C1", Item: "Input injection needs a paired peer", Result: "fail", Notes: "see finding"},
 		{ID: "C2", Item: "Secrets never reach the log", Result: "pass", Notes: "src/log.rs redacts"},
@@ -98,7 +95,6 @@ func TestCommitReviewByAnIndependentFamily(t *testing.T) {
 			t.Errorf("the reviewer did not see %q", s)
 		}
 	}
-	// kept for a later step, readable by the daemon's user only
 	fi, err := os.Stat(filepath.Join(r.a.cfg.DataDir, "reviews", rep.RunID+".json"))
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Errorf("saved report: %v %v", fi, err)
@@ -137,9 +133,6 @@ func TestCommitReviewWithoutAnIndependentAgent(t *testing.T) {
 	}
 }
 
-// The family an operator wrote, or the one an agent's name suggests, does not
-// count against a model setting that says otherwise: such an agent could be
-// the author's own family.
 func TestCommitReviewRefusesAContradictedFamily(t *testing.T) {
 	script := []string{"sh", "-c", "cat >/dev/null; " + answerReview}
 	for name, c := range map[string]struct {
@@ -179,7 +172,6 @@ func TestCommitReviewRefusesAContradictedFamily(t *testing.T) {
 	}
 }
 
-// The agents the shipped configs and docs describe still have one family.
 func TestReviewerFamilies(t *testing.T) {
 	for want, agents := range map[string][]Agent{
 		"[claude]": {
@@ -234,8 +226,6 @@ func TestCommitReviewRequestIsChecked(t *testing.T) {
 	}
 }
 
-// A commit no branch holds any more (a rewritten or deleted branch) is
-// fetched by its SHA.
 func TestCommitReviewOfACommitOffEveryBranch(t *testing.T) {
 	r, sha, _ := reviewRig(t, answerReview, "luna:openai")
 	sh(t, r.remote, "git", "update-ref", "refs/heads/main", sha+"~1")
@@ -260,16 +250,12 @@ rm -f gate.md 2>/dev/null && echo "WROTE gate.md" >> "$PROMPT_LOG"
 	}
 }
 
-// An agent that gets round the read-only modes (engine local shares the
-// daemon's user) did not review the commit: its answer does not count, and no
-// other agent reviews the changed tree.
 func TestCommitReviewOfAChangedTreeIsRefused(t *testing.T) {
 	for name, change := range map[string]string{
-		"edit": "chmod u+w README.md; echo x >> README.md\n",
-		"new":  "chmod u+w .; echo x > new.txt\n",
-		"mode": "chmod u+w README.md\n",
-		"link": "chmod u+w . README.md; mv README.md .crux/x; ln -s .crux/x README.md\n",
-		// the agent can write the index and the config git status trusts
+		"edit":                       "chmod u+w README.md; echo x >> README.md\n",
+		"new":                        "chmod u+w .; echo x > new.txt\n",
+		"mode":                       "chmod u+w README.md\n",
+		"link":                       "chmod u+w . README.md; mv README.md .crux/x; ln -s .crux/x README.md\n",
 		"assume unchanged":           "git update-index --assume-unchanged README.md; chmod u+w README.md; echo x >> README.md\n",
 		"skip worktree":              "git update-index --skip-worktree README.md; chmod u+w README.md; echo x >> README.md\n",
 		"hidden, and the run failed": "git update-index --assume-unchanged README.md; chmod u+w README.md; echo x >> README.md; exit 3\n",
@@ -293,8 +279,6 @@ func TestCommitReviewTriesTheNextIndependentAgent(t *testing.T) {
 	if err != nil || rep.Agent != "muse" || rep.Family != "meta" {
 		t.Fatalf("%+v %v", rep, err)
 	}
-	// the ledger's detail reaches the status page and the plumber, so a
-	// failed security review leaves none of its output there
 	runs, _ := r.a.store.Runs(5)
 	for _, run := range runs {
 		if strings.Contains(run.Detail, "SECRET-HOLE") {
@@ -303,8 +287,6 @@ func TestCommitReviewTriesTheNextIndependentAgent(t *testing.T) {
 	}
 }
 
-// A fallback agent waits for the others, but a failed run of theirs does not
-// end the review while it qualifies.
 func TestCommitReviewTriesFallbackAgentsLast(t *testing.T) {
 	r, sha, _ := reviewRig(t, `[ "$AGENT" = muse ] && exit 3`+"\n"+answerReview, "luna:openai", "muse:meta")
 	r.a.cfg.Agents["luna"].Fallback = true
@@ -368,27 +350,22 @@ func TestParseCommitReview(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	// a checklist without task boxes: the reviewer's own numbering stands
 	rep, err := parseCommitReview(json.RawMessage(goodReview), nil)
 	if err != nil || len(rep.Checklist) != 2 || rep.Checklist[1].Item != "reworded by the agent" {
 		t.Errorf("%+v %v", rep, err)
 	}
-	// a score or severity the agent adds beside the vector, of whatever type,
-	// neither counts nor costs the review
 	for _, extra := range []string{`"cvss":9.8`, `"cvss":{"score":1,"vector":"x"}`, `"cvss":"9.8"`, `"severity":1`, `"severity":"low"`} {
 		rep, err = parseCommitReview(json.RawMessage(edit(`"title"`, extra+`,"title"`)), items)
 		if err != nil || rep.Findings[0].Severity != "critical" || rep.Findings[0].CVSS.Score != 9.8 || !strings.HasPrefix(rep.Findings[0].CVSS.Vector, "CVSS:3.1/") {
 			t.Errorf("%s: %+v %v", extra, rep, err)
 		}
 	}
-	// no findings is a result, and serialises as a list
 	rep, err = parseCommitReview(json.RawMessage(`{"summary":"clean","checklist":[{"id":"C1","item":"x","result":"pass","notes":"y"}],"findings":[]}`), items)
 	if b, _ := json.Marshal(rep); err != nil || !strings.Contains(string(b), `"findings":[]`) {
 		t.Errorf("%s %v", b, err)
 	}
 }
 
-// Scores from the CVSS v3.1 specification's formulas (FIRST's calculator).
 func TestCVSS31(t *testing.T) {
 	for v, want := range map[string]struct {
 		score float64
@@ -412,8 +389,6 @@ func TestCVSS31(t *testing.T) {
 	}
 }
 
-// In a container the checkout is a read-only mount, whatever the file modes
-// say; only .crux, where the prompt and answer files go, is writable.
 func TestReadOnlySessionMounts(t *testing.T) {
 	bin, data := t.TempDir(), t.TempDir()
 	args := filepath.Join(bin, "args")
@@ -455,8 +430,6 @@ func TestReadOnlySessionMounts(t *testing.T) {
 	}
 }
 
-// A commit whose .crux is a symlink must not get the link's target mounted
-// writable into the sandbox.
 func TestReadOnlySessionRefusesLinkedCrux(t *testing.T) {
 	r, _, prompts := reviewRig(t, answerReview, "luna:openai")
 	target := t.TempDir()
@@ -480,8 +453,6 @@ func TestReadOnlySessionRefusesLinkedCrux(t *testing.T) {
 	}
 }
 
-// `hive-lite review` runs beside the daemon: the daemon holds the proxy's
-// port, and the command still serves its own run's model traffic.
 func TestCmdReviewBesideTheDaemon(t *testing.T) {
 	r, sha, prompts := reviewRig(t, `curl -sS -H "Authorization: Bearer $(cat "$HIVE_LITE_HOME/hive-lite-token")" "$HIVE_LITE_BASE_URL/v1/models" >> "$PROMPT_LOG"`+"\n"+answerReview, "luna:openai")
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
@@ -508,8 +479,6 @@ func TestCmdReviewBesideTheDaemon(t *testing.T) {
 	}
 }
 
-// A finished review whose copy cannot be saved is still printed, and the
-// command still fails.
 func TestCmdReviewPrintsAReportItCannotSave(t *testing.T) {
 	r, sha, prompts := reviewRig(t, answerReview, "luna:openai")
 	t.Setenv("REVIEW_KEY", "real-key")
@@ -517,7 +486,7 @@ func TestCmdReviewPrintsAReportItCannotSave(t *testing.T) {
 	if err := os.MkdirAll(data, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(data, "reviews"), nil, 0o600); err != nil { // a file where the directory goes
+	if err := os.WriteFile(filepath.Join(data, "reviews"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -531,8 +500,6 @@ func TestCmdReviewPrintsAReportItCannotSave(t *testing.T) {
 	}
 }
 
-// reviewConfig writes a config for cmdReview: r's forge, a claude agent, and
-// r's agent luna behind the provider at upstream.
 func reviewConfig(t *testing.T, r *rig, prompts, data, upstream, listen string) string {
 	t.Helper()
 	cfg := fmt.Sprintf(`
@@ -583,7 +550,7 @@ func TestAgentModel(t *testing.T) {
 		if got := agentModel(&a); got != want {
 			t.Errorf("agentModel(%+v) = %q, want %q", a, got, want)
 		}
-	} // settings that disagree do not tell which model runs
+	}
 	for _, a := range []Agent{
 		{Env: map[string]string{"COPILOT_MODEL": "real", "FAST_MODEL": "small"}},
 		{Env: map[string]string{"COPILOT_MODEL": "real"}, Cmd: []string{"x", "--model", "other"}},

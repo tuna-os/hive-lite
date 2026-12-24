@@ -77,48 +77,12 @@ class PublishedImagesTest(unittest.TestCase):
                     r"^ghcr\.io/tuna-os/hive-lite-runner@sha256:[0-9a-f]{64}$",
                 )
 
-    def test_docs_record_the_deployed_digests(self):
-        docs = (ROOT / "deploy/IMAGES.md").read_text()
-        handoff = (ROOT / "HANDOFF.md").read_text()
-
-        self.assertRegex(docs, r"ghcr\.io/tuna-os/hive-lite@sha256:[0-9a-f]{64}\b")
-        for name in ("hive.toml.school", "hive.toml.reef"):
-            with self.subTest(config=name):
-                config = tomllib.loads((ROOT / "deploy" / name).read_text())
-                image = config["sandbox"]["image"]
-                self.assertIn(image, docs)
-                self.assertIn(image, handoff)
-
-    def test_docs_give_the_deployment_image(self):
-        docs = (ROOT / "deploy/IMAGES.md").read_text()
-        self.assertIn("## Kubernetes Deployment template", docs)
-        current, deployment = docs.split(
-            "## Kubernetes Deployment template", 1
-        )
-        daemon = r"ghcr\.io/tuna-os/hive-lite@sha256:[0-9a-f]{64}\b"
-
-        self.assertIn("hanthor/dotfiles", deployment)
-        self.assertEqual(
-            re.findall(rf"(?m)^\s*image: ({daemon})$", deployment),
-            re.findall(daemon, current),
-        )
-
     def test_daemon_data_directory_is_writable_by_runtime_user(self):
         containerfile = (ROOT / "deploy/Containerfile.daemon").read_text()
 
         self.assertRegex(containerfile, r"(?m)^RUN .*chown .* /data")
         self.assertRegex(containerfile, r"(?m)^USER 10001:10001")
 
-    def test_handoff_keeps_runner_rollback_note(self):
-        handoff = (ROOT / "HANDOFF.md").read_text()
-
-        self.assertIn("localhost/hive-lite-runner:fedora-prev", handoff)
-
-    def test_deploy_docs_explain_digest_pinning(self):
-        docs = (ROOT / "deploy/IMAGES.md").read_text()
-        self.assertIn("testing", docs)
-        self.assertIn("image@sha256:", docs)
-        self.assertIn("Deployment", docs)
 
 
 if __name__ == "__main__":

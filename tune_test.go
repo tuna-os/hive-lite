@@ -32,9 +32,6 @@ func testTuner(t *testing.T, start, lo, hi int) *tuner {
 
 var tuneT0 = time.Unix(1_800_000_000, 0)
 
-// The whole loop against a host whose output stops growing at 10 agents, with
-// the noise of counting about 40 runs an hour: it must spend the second week
-// near the knee, from either side.
 func TestTuneFindsTheKnee(t *testing.T) {
 	for _, start := range []int{4, 18} {
 		inside, all := 0, 0
@@ -98,15 +95,15 @@ func TestTuneCutsUnderPressureAndRecovers(t *testing.T) {
 	if tu.limit != 4 {
 		t.Fatalf("limit %d under lasting pressure, want the floor 4", tu.limit)
 	}
-	disk = 50 // below the threshold, not calm
+	disk = 50
 	step(time.Hour)
 	if tu.limit != 4 {
 		t.Fatalf("raised to %d without a calm host", tu.limit)
 	}
 	disk = 10
-	step(17 * time.Minute)
+	step(7 * time.Minute)
 	if tu.limit != 6 {
-		t.Fatalf("limit %d after 15 calm minutes, want one step up to 6", tu.limit)
+		t.Fatalf("limit %d after 5 calm minutes, want one step up to 6", tu.limit)
 	}
 	step(2 * time.Hour)
 	if tu.limit != 12 {
@@ -145,7 +142,7 @@ func TestTuneKeepsItsChoiceOverARestart(t *testing.T) {
 	if again := newTuner(c, tu.store); again.target != 10 || again.limit != 10 {
 		t.Fatalf("restarted at %d/%d, want 10", again.limit, again.target)
 	}
-	c.Tune.Max = 8 // a lower ceiling wins over what was stored
+	c.Tune.Max = 8
 	if again := newTuner(c, tu.store); again.limit != 8 {
 		t.Fatalf("restarted at %d, want the ceiling 8", again.limit)
 	}
@@ -211,7 +208,6 @@ func TestTuneOutputCountsTheWindow(t *testing.T) {
 	}
 }
 
-// The governor obeys the tuner's limit and counts what waited.
 func TestGovernorCountsWorkWithoutASlot(t *testing.T) {
 	r := newRig(t, "pr-hold")
 	g := r.a.gov

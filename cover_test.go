@@ -10,8 +10,6 @@ import (
 	"time"
 )
 
-// coverRig is a repo whose issue 6 is marked covered by a PR, with
-// [intake] covered_stale_days = 3 and a triager that says ACTIONABLE.
 func coverRig(t *testing.T) *rig {
 	t.Helper()
 	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"go test ./...","rationale":"r"}`)
@@ -23,8 +21,6 @@ func coverRig(t *testing.T) *rig {
 	return r
 }
 
-// refer opens PR n, whose head commit is age old, and puts its reference to
-// issue 6 on the issue's timeline.
 func (r *rig) refer(n int, body string, age time.Duration) *fakePR {
 	pr := &fakePR{}
 	pr.Number, pr.Body, pr.State = n, body, "open"
@@ -41,8 +37,6 @@ func (r *rig) refer(n int, body string, age time.Duration) *fakePR {
 
 const day = 24 * time.Hour
 
-// With covered_stale_days above 0, only a live PR that closes the issue, or
-// hive-lite's own PR for it, keeps the issue parked.
 func TestStalePRReleasesCoveredIssue(t *testing.T) {
 	person, bot := User{"ann"}, User{"renovate[bot]"}
 	for name, c := range map[string]struct {
@@ -115,8 +109,6 @@ func TestStalePRReleasesCoveredIssue(t *testing.T) {
 	}
 }
 
-// GitHub computes a PR's mergeability on demand: until it says, the issue is
-// neither released nor parked for a day, and the next tick looks again.
 func TestCoverWaitsForMergeability(t *testing.T) {
 	r := coverRig(t)
 	pr := r.refer(20, "Closes #6", time.Hour)
@@ -132,8 +124,6 @@ func TestCoverWaitsForMergeability(t *testing.T) {
 	}
 }
 
-// covered_stale_days = -1 opts out: any open PR that refers to the issue
-// covers it.
 func TestStaleCoverOptOut(t *testing.T) {
 	r := coverRig(t)
 	r.a.cfg.Intake.CoveredStaleDays = -1
@@ -144,7 +134,6 @@ func TestStaleCoverOptOut(t *testing.T) {
 	}
 }
 
-// The live-PR rule is on by default, at 3 days.
 func TestCoveredStaleDaysDefault(t *testing.T) {
 	for set, want := range map[int]int{0: 3, -1: -1, 7: 7} {
 		var c Config
@@ -156,7 +145,6 @@ func TestCoveredStaleDaysDefault(t *testing.T) {
 	}
 }
 
-// statusText is what `hive-lite status` prints.
 func statusText(t *testing.T, a *app) string {
 	t.Helper()
 	pr, pw, err := os.Pipe()
@@ -176,10 +164,6 @@ func statusText(t *testing.T, a *app) string {
 	return <-got
 }
 
-// Status counts the issues marked covered by a PR over the repos, and says
-// how many of them no live PR is known to work: supply that is otherwise
-// hidden. It reads what intake already listed, so the counts outlive a triage
-// dropping the cached list, and status itself asks GitHub nothing.
 func TestStatusCountsCoveredIssues(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Forge.Repos = []string{"o/r", "o/two"}
@@ -213,20 +197,20 @@ func TestStatusCountsCoveredIssues(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	covered(r.fk, 2) // a live PR
+	covered(r.fk, 2)
 	verdict("o/r", 2, "COVERED", time.Hour)
-	covered(r.fk, 3) // a live PR, too long ago to still trust
+	covered(r.fk, 3)
 	verdict("o/r", 3, "COVERED", 25*time.Hour)
-	covered(r.fk, 4) // a tracker
+	covered(r.fk, 4)
 	verdict("o/r", 4, "SKIP", 10*day)
-	covered(r.fk, 5, r.a.cfg.Labels.Hold)      // held
-	covered(r.fk, 6, "blocked")                // a skip label
-	covered(r.fk, 7)                           // never looked at
-	covered(r.fk, 8, "stage/010-actionable")   // the backlog's
-	covered(two, 2)                            // the same number in another repo
-	covered(two, 9, r.a.cfg.Labels.NeedsHuman) // escalated
-	verdict("o/two", 9, "FAILED", time.Hour)   // held, whatever triage said
-	verdict("o/gone", 2, "COVERED", time.Hour) // not a repo of this spoke
+	covered(r.fk, 5, r.a.cfg.Labels.Hold)
+	covered(r.fk, 6, "blocked")
+	covered(r.fk, 7)
+	covered(r.fk, 8, "stage/010-actionable")
+	covered(two, 2)
+	covered(two, 9, r.a.cfg.Labels.NeedsHuman)
+	verdict("o/two", 9, "FAILED", time.Hour)
+	verdict("o/gone", 2, "COVERED", time.Hour)
 	r.a.intake.forget("o/r")
 	r.a.intake.forget("o/two")
 	list()
@@ -251,7 +235,7 @@ func TestStatusCountsCoveredIssues(t *testing.T) {
 		t.Fatalf("status made %d GitHub requests", n)
 	}
 
-	r.a.intake = nil // status read from the database, with no daemon
+	r.a.intake = nil
 	if s := statusText(t, r.a); strings.Contains(s, "covered by a PR") {
 		t.Fatalf("a count without intake's lists:\n%s", s)
 	}

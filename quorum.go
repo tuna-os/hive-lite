@@ -1,23 +1,5 @@
 package main
 
-// Review quorum for guarded PRs (James, 2026-12-20: "These guarded merges
-// should totally be hive-mergeable with enough reviews"). A PR that changes
-// a guarded path (governor.guarded_paths), or that the workflow safety check
-// flags (workflows.go), used to wait for a person. It now merges once all of
-// these hold on its exact head:
-//
-//   - CI is green;
-//   - governor.guarded_reviews independent reviews approve it, each told what is guarded and why, and asked to check for weakened
-//     guardrails, exposed secrets and new permissions (and, for a workflow
-//     change, to weigh each of the safety check's findings);
-//   - the decider rules MERGE.
-//
-// Paths in governor.guarded_paths_owner_only still wait for a person.
-// Reviews need not come from distinct model families (James, 2026-12-21:
-// "we dont need 2 model family reviews just 2 review it can be repeat
-// models. since llms are non deterministic"): a new family is preferred while
-// one is free, and a repeat run of the same model fills the rest.
-
 import (
 	"context"
 	"encoding/json"
@@ -29,15 +11,10 @@ import (
 	"time"
 )
 
-// quorumN is how many approvals a guarded PR needs, or 0
-// when the quorum is off (a person merges guarded PRs).
 func (c *Config) quorumN() int {
 	return max(c.Governor.GuardedReviews, 0)
 }
 
-// agentFamily is the agent's model family: its family setting, else a guess
-// from its name, model, command and provider. "" when it cannot be told:
-// such an agent does not count toward a quorum.
 func agentFamily(a *Agent) string {
 	if a == nil {
 		return ""
@@ -70,7 +47,6 @@ func agentFamily(a *Agent) string {
 	return ""
 }
 
-// pathsFor are the path prefixes of "owner/repo:path" entries for repo.
 func pathsFor(entries []string, repo string) []string {
 	var out []string
 	for _, e := range entries {
@@ -81,21 +57,17 @@ func pathsFor(entries []string, repo string) []string {
 	return out
 }
 
-// gateState is what a PR's head needs before hive-lite may merge it.
 type gateState struct {
-	hit       string   // the first guarded file it changes, or ""
-	ownerOnly bool     // hit is an owner-only path: only a person merges
-	touched   bool     // it changes workflow files
-	findings  []string // the workflow safety check's findings
+	hit       string
+	ownerOnly bool
+	touched   bool
+	findings  []string
 }
 
-// quorum: the PR merges only by review quorum (n > 0) or by a person.
 func (s gateState) quorum(n int) bool {
 	return n > 0 && !s.ownerOnly && (s.hit != "" || len(s.findings) > 0)
 }
 
-// guardedHit names the first guarded file a PR changes (an owner-only one
-// before any other), or "".
 func guardedHit(ctx context.Context, cfg *Config, forge *Forge, repo string, pr *PRState) (hit string, ownerOnly bool, err error) {
 	owner := pathsFor(cfg.Governor.GuardedPathsOwnerOnly, repo)
 	guarded := pathsFor(cfg.Governor.GuardedPaths, repo)
@@ -123,8 +95,6 @@ func guardedHit(ctx context.Context, cfg *Config, forge *Forge, repo string, pr 
 	return "", false, nil
 }
 
-// gate reads both merge gates for a PR's head: guarded paths and the
-// workflow safety check.
 func (r *Roles) gate(ctx context.Context, repo string, pr *PRState) (gateState, error) {
 	var s gateState
 	var err error
@@ -135,8 +105,6 @@ func (r *Roles) gate(ctx context.Context, repo string, pr *PRState) (gateState, 
 	return s, err
 }
 
-// quorumBrief tells a quorum reviewer what is guarded, why, and what to
-// check for.
 func quorumBrief(repo string, s gateState, n int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "\n## This PR needs a review quorum: you are one of %d reviewers\n", n)
@@ -170,11 +138,6 @@ func quorumBrief(repo string, s gateState, n int) string {
 	return b.String()
 }
 
-// quorumReview runs independent reviews of a guarded PR's head until n
-// approve it or one asks for changes, preferring a family that has not
-// reviewed it yet and otherwise repeating a model (each run is its own
-// approval). Approvals are kept per head, so a run cut short resumes where
-// it stopped. With no reviewer free, it waits (errLimit).
 func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, prompt string, n int) error {
 	sha := pr.Head.SHA
 	have, err := r.store.Approvals(b.ID, sha)
@@ -206,7 +169,7 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		usable := func(c string) bool {
 			return c != b.AuthorAgent && !failed[c] && agentFamily(r.cfg.Agents[c]) != "" && !r.cooling(c) && runs[c] < n
 		}
-		for _, c := range pool { // a family that has not reviewed this head first
+		for _, c := range pool {
 			if usable(c) && !fams[agentFamily(r.cfg.Agents[c])] {
 				name = c
 				break
@@ -232,11 +195,17 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
+		key := name
+		if runs[name] > 0 {
+			key = fmt.Sprintf("%s#%d", name, runs[name]+1)
+		}
+		if err := r.reportStep(ctx, b, byReviewer, key, pr, v.OwnerStep); err != nil {
+			return err
+		}
 		needs := v.settle(pr)
 		body := formatVerdict(v, name)
 		log.Printf("%s: quorum reviewer %s (%s): %s", b.ID, name, fam, v.Verdict)
 		if v.Verdict != "APPROVE" {
-			// the quorum starts over on this head: n fresh approvals or none
 			_ = r.store.ClearApprovals(b.ID, sha)
 			b.ReviewSHA, b.Verdict, b.VerdictBody, b.ReviewNeeds = sha, v.Verdict, body, needs
 			if r.cfg.Governor.PostReviews == "all" {
@@ -245,10 +214,6 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 				}
 			}
 			return nil
-		}
-		key := name
-		if runs[name] > 0 {
-			key = fmt.Sprintf("%s#%d", name, runs[name]+1)
 		}
 		if err := r.store.AddApproval(b.ID, sha, key, fam); err != nil {
 			return err
@@ -295,7 +260,6 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 	return nil
 }
 
-// quorumMet: n reviews approved sha (a repeated model counts once per run).
 func quorumMet(st *Store, b *Bead, sha string, n int) bool {
 	as, err := st.Approvals(b.ID, sha)
 	if err != nil || n <= 0 {
@@ -310,17 +274,13 @@ func quorumMet(st *Store, b *Bead, sha string, n int) bool {
 	return got >= n
 }
 
-// approvalAgent is the agent behind an approvals row: a repeat run of one
-// model is stored as "name#2", "name#3", ...
 func approvalAgent(row string) string {
 	name, _, _ := strings.Cut(row, "#")
 	return name
 }
 
-// deciderAgent is the approvals row of a decider's MERGE ruling.
 const deciderAgent = "decider"
 
-// deciderMerged: the decider ruled MERGE on sha.
 func deciderMerged(st *Store, b *Bead, sha string) bool {
 	as, _ := st.Approvals(b.ID, sha)
 	for _, a := range as {
@@ -331,7 +291,6 @@ func deciderMerged(st *Store, b *Bead, sha string) bool {
 	return false
 }
 
-// quorumWhy is what the decider is asked about a guarded PR the quorum approved.
 func quorumWhy(pr *PRState, s gateState, n int) string {
 	what := "is flagged by the workflow safety check: " + strings.Join(s.findings, "; ")
 	if s.hit != "" {
@@ -346,15 +305,10 @@ func quorumWhy(pr *PRState, s gateState, n int) string {
 		pr.Number, what, n, short(pr.Head.SHA))
 }
 
-// quorumParked: an escalation that only a guarded path or the workflow
-// safety check caused, from before the quorum or with it off.
 func quorumParked(lastErr string) bool {
 	return strings.Contains(lastErr, "changes the guarded path") || strings.Contains(lastErr, "MERGE refused: workflow safety check")
 }
 
-// unparkForQuorum puts a PR parked by quorumParked back into the pipeline
-// when a review quorum can merge it now: not an owner-only path, and the
-// quorum on. It checks at most every gateRecheck.
 func (g *Governor) unparkForQuorum(ctx context.Context, b *Bead, is *Issue, pr *PRState) bool {
 	n := g.cfg.quorumN()
 	if n == 0 || time.Now().Unix() < b.BackoffUntil {

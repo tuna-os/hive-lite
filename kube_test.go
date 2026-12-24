@@ -13,11 +13,6 @@ import (
 	"github.com/hivecommons/hive/crux/sandbox"
 )
 
-// engine = "kube" runs a session as a Kubernetes Job (tuna-os/hive#378):
-// the paths the podman engine bind-mounts become subPath mounts of the
-// spoke's data and cache claims, at the same absolute paths, and the
-// session gets the CPU and memory limits, with small requests, on a pinned
-// node.
 func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 	data, cache := t.TempDir(), "/home/me/.cache/hive-lite/build"
 	var c Config
@@ -65,7 +60,6 @@ func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 	if err := o.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	// a path on neither claim is refused, not silently left out
 	l.cache = "/elsewhere/cache"
 	if _, err := l.kubeLauncher(sandbox.LaunchSpec{Workspace: filepath.Join(data, "work", "x")}); err == nil {
 		t.Fatal("a mount outside both claims was accepted")

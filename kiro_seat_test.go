@@ -12,7 +12,6 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// runKiroAgent runs deploy/kiro-agent.sh with a stub kiro-cli.
 func runKiroAgent(t *testing.T, home, stub, prompt string) (stdout, stderr string, err error) {
 	t.Helper()
 	bin := t.TempDir()
@@ -37,8 +36,6 @@ func kiroHome(t *testing.T) string {
 	return home
 }
 
-// Only the answer reaches stdout, on a schema rerun in the same HOME too, and
-// the seat's key goes to kiro-cli in its environment, never in its arguments.
 func TestKiroAgentPrintsOnlyTheAnswer(t *testing.T) {
 	home := kiroHome(t)
 	stub := `#!/bin/sh
@@ -75,7 +72,6 @@ echo "Credits: 0.39"
 	}
 }
 
-// A run without an answer fails, and hive-lite can read the limit in its output.
 func TestKiroAgentFailsWithoutAnAnswer(t *testing.T) {
 	for name, tc := range map[string]struct {
 		stub string
@@ -100,8 +96,6 @@ func TestKiroAgentFailsWithoutAnAnswer(t *testing.T) {
 	}
 }
 
-// The seat lanes ship commented out, and uncommented they load as two lanes,
-// one key file each, that are skipped until that file exists.
 func TestDeployConfigsKiroSeatsAreOptIn(t *testing.T) {
 	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
 		t.Run(f, func(t *testing.T) {

@@ -25,21 +25,12 @@ import (
 	"github.com/hivecommons/hive/crux/sandbox"
 )
 
-// Sandbox runs one agent step (spec §5.1, §7.3, §7.5) through Crux's
-// agentstep service, off the shelf: crux owns the per-CLI flags, the prompt
-// file, result parsing, the schema-checked answer with a corrective retry,
-// output scrubbing, the wall-clock deadline and the transcript. With engine
-// podman the launcher is crux's PodmanLauncher (--cap-drop=all,
-// no-new-privileges, keep-id userns, pids limit, credential env names never
-// passed) with a read-only rootfs and the worktree as the only writable
-// mount besides a per-run HOME. hive-lite adds the proxy grant and the idle
-// watchdog.
 type Sandbox struct {
 	cfg   *Config
 	proxy *Proxy
 
-	tuneKube func(*kubejob.Launcher) // tests point the launcher at a fake API server
-	idlePoll time.Duration           // how often the idle watchdog looks; 0 is 5s
+	tuneKube func(*kubejob.Launcher)
+	idlePoll time.Duration
 }
 
 const sandboxHome = "/home/lite"
@@ -47,57 +38,34 @@ const sandboxHome = "/home/lite"
 var podmanHostEnv = []string{"PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS", "CONTAINER_HOST", "CONTAINERS_CONF", "CONTAINERS_STORAGE_CONF"}
 
 type StepResult struct {
-	Status string          // crux step status
-	Answer json.RawMessage // schema-valid answer (status succeeded)
-	Out    string          // transcript tail, scrubbed by crux
-	Cost   float64
-	Usage  api.StepUsage
-	Idle   bool // killed by the idle watchdog
-	// Footprint: the memory and CPU the run used (footprint.go); Samples is 0
-	// when none was recorded.
-	Footprint Footprint
-	// NotStarted: the cluster never started the session's container
-	// (waiting_for_node, job_never_started, job_start_stalled), so the run
-	// says nothing about the agent.
+	Status     string
+	Answer     json.RawMessage
+	Out        string
+	Cost       float64
+	Usage      api.StepUsage
+	Idle       bool
+	Footprint  Footprint
 	NotStarted bool
-	// Limited: the vendor's last answer to the run, through the proxy, was a
-	// 429. Unlike the transcript, no text the agent read can feign it.
-	Limited bool
-	Err     error
+	Limited    bool
+	Err        error
 }
 
-// watchdogMark starts the error, and so the stored detail, of a run the idle
-// watchdog killed: its status is any backend failure's, backend_error.
 const watchdogMark = "watchdog: "
 
-// retries is crux's RetryOnMismatch: a corrective attempt reruns the whole
-// agent, so the worker passes 0 (its product is the worktree, the JSON is
-// only the PR text) and the reviewer 1 (its product is the verdict).
 func (s *Sandbox) Run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int) StepResult {
 	return s.run(ctx, runID, repo, a, dir, prompt, schema, retries, runMode{})
 }
 
-// runMode is how a run differs from a worker's.
 type runMode struct {
-	readOnly bool // the checkout is mounted read-only
-	// private: the prompt is undisclosed. What the run writes goes to a
-	// directory of its own that is deleted with it, transcript included, and
-	// the shared build cache, which other models' runs read, is not mounted.
-	// Under podman it has no network but the model (private_run.go); on kube
-	// it is refused, and engine local, which only tests use for it, has no
-	// walls at all.
-	private bool
+	readOnly bool
+	private  bool
 }
 
-// run is Run; m.readOnly mounts dir read-only in a container, all but .crux,
-// where crux puts the prompt and answer files.
 func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, prompt string, schema json.RawMessage, retries int, m runMode) StepResult {
 	if m.private && s.cfg.Sandbox.Engine == "kube" {
 		return StepResult{Err: errors.New("a private run needs engine podman: a pod's log and network are the cluster's")}
 	}
 	if m.readOnly {
-		// .crux is mounted writable: a link the repository put there would
-		// mount its target
 		if fi, err := os.Lstat(filepath.Join(dir, ".crux")); err == nil && !fi.IsDir() {
 			return StepResult{Err: errors.New("the repository's .crux is not a directory")}
 		}
@@ -109,7 +77,7 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 			return StepResult{Err: err}
 		}
 		home, runDir = filepath.Join(base, "home"), filepath.Join(base, "run")
-		defer func() { _ = removeTree(base) }() // a module cache in HOME is read-only
+		defer func() { _ = removeTree(base) }()
 	}
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o700); err != nil {
 		return StepResult{Err: err}
@@ -128,21 +96,14 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		"PATH": os.Getenv("PATH"),
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 		"DISABLE_AUTOUPDATER":                      "1",
-		// the worktree's objects belong to the daemon; let the agent read them
-		"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
+		"GIT_CONFIG_COUNT":                         "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
 	}
 	if s.cfg.Sandbox.Engine == "podman" {
-		// crux hands env to podman by name (--env K), so podman itself runs
-		// with these values: anything podman reads (PATH, HOME, XDG_*,
-		// TMPDIR, CONTAINERS_*) must not be set here. The agent finds its
-		// per-run config through CLAUDE_CONFIG_DIR instead.
 		for _, k := range []string{"PATH", "HOME", "TMPDIR"} {
 			delete(env, k)
 		}
 	}
 	if s.cfg.Sandbox.Engine == "kube" {
-		// a Job's env is literal: the daemon's PATH and TMPDIR would replace
-		// the image's
 		delete(env, "PATH")
 		delete(env, "TMPDIR")
 	}
@@ -156,28 +117,24 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	for k, v := range a.Env {
 		env[k] = v
 	}
-	// a CLI that finds its login under HOME (agy) is told where HOME is: under
-	// podman, HOME itself cannot be passed (podman would read it)
 	env["HIVE_LITE_HOME"] = homeIn
 	walled := m.private && s.cfg.Sandbox.Engine == "podman"
-	if walled { // the agent before may have left the report there, read-only
+	if walled {
 		if err := emptyDir(filepath.Join(dir, ".crux")); err != nil {
 			return StepResult{Err: err}
 		}
 	}
-	// crux writes the prompt under <workspace>/.crux; it must be readable by
-	// the agent and must never be committed.
 	if err := os.MkdirAll(filepath.Join(dir, ".crux", "steps"), 0o755); err != nil {
 		return StepResult{Err: err}
 	}
-	if m.private { // crux makes the files in it group-readable
+	if m.private {
 		if err := os.Chmod(filepath.Join(dir, ".crux"), 0o700); err != nil {
 			return StepResult{Err: err}
 		}
 	}
 	_ = s.own(filepath.Join(dir, ".crux"))
 	defer func() { _ = removeTree(filepath.Join(dir, ".crux")) }()
-	if walled { // before the run's token and the prompt exist
+	if walled {
 		if err := s.fetch(ctx, runID, dir, home, env); err != nil {
 			return StepResult{Err: err}
 		}
@@ -218,8 +175,6 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	host := agentstep.Host{
 		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
 		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,
-		// host vars podman itself needs; crux gives them to the podman
-		// process only, never to the container
 		EnvAllowlist: podmanHostEnv,
 		Launcher:     l, Timeout: s.cfg.runTimeout(),
 	}
@@ -231,9 +186,6 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	res := StepResult{Status: step.Status, Answer: step.Answer, Out: transcriptTail(runDir, step), Idle: l.idleKill.Load(), NotStarted: l.notStarted != nil}
 	res.Usage, res.Footprint = step.Usage, l.foot
 	res.Limited = g != nil && g.limited.Load()
-	// Prefer the backend's own cost figure (claude reports it, cache
-	// included); else estimate from the price table, cache reads at 10%
-	// and cache writes at 125% of the input price.
 	res.Cost = step.Usage.CostUSD
 	if res.Cost == 0 {
 		u := step.Usage
@@ -246,7 +198,6 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	case res.Idle:
 		res.Err = fmt.Errorf(watchdogMark+"no model traffic for %ds (in-flight requests: %d)", s.cfg.Governor.IdleTimeoutSec, l.idleKillInFlight.Load())
 	case res.NotStarted:
-		// crux's step has only "command exited -1" for it
 		res.Err = l.notStarted
 	case step.Status == api.StepSucceeded || step.Status == api.StepSchemaMismatch:
 	default:
@@ -255,11 +206,6 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	return res
 }
 
-// credentials wires a run token into the agent. claude reads it through an
-// apiKeyHelper in the per-run HOME (crux never passes *TOKEN*/*KEY* env names
-// into a container, and that is the point). Other backends get the base URL
-// through the env names their provider expects. base is where the agent finds
-// the proxy.
 func (s *Sandbox) credentials(a *Agent, base, home, tok string, env map[string]string) error {
 	switch a.Backend {
 	case "claude":
@@ -274,7 +220,6 @@ func (s *Sandbox) credentials(a *Agent, base, home, tok string, env map[string]s
 		if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), b, 0o600); err != nil {
 			return err
 		}
-		// skip first-run onboarding (both the legacy and config-dir locations)
 		ob := []byte(`{"hasCompletedOnboarding":true}`)
 		_ = os.WriteFile(filepath.Join(home, ".claude.json"), ob, 0o600)
 		return os.WriteFile(filepath.Join(home, ".claude", ".claude.json"), ob, 0o600)
@@ -287,7 +232,6 @@ func (s *Sandbox) credentials(a *Agent, base, home, tok string, env map[string]s
 	}
 }
 
-// own hands a path to the local-engine agent uid (podman keep-id needs nothing).
 func (s *Sandbox) own(path string) error {
 	if s.cfg.Sandbox.Engine != "local" || s.cfg.Sandbox.UID == 0 {
 		return nil
@@ -300,21 +244,16 @@ func (s *Sandbox) own(path string) error {
 	})
 }
 
-// watchLauncher adapts crux's launch to the configured engine and runs the
-// idle watchdog: polled every 5s, it kills a run whose model traffic (seen
-// by the proxy) has been silent for idle_timeout_sec. On the kube engine the
-// silence counts from the start of the agent's container, not of the Job:
-// until then kubejob's schedule timeout and start grace bound the wait.
 type watchLauncher struct {
 	s                *Sandbox
 	g                *grant
 	home             string
-	cache            string       // shared build cache, mounted at the same path
-	readOnly         bool         // the workspace is mounted read-only
-	gate             http.Handler // a private podman run: all it can reach
+	cache            string
+	readOnly         bool
+	gate             http.Handler
 	idleKill         atomic.Bool
 	idleKillInFlight atomic.Int64
-	notStarted       error // why the last launch's container never started
+	notStarted       error
 	foot             Footprint
 }
 
@@ -363,30 +302,24 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		spec.CPUs = l.s.cfg.Sandbox.CPUs
 		if l.home != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: l.home, Target: sandboxHome})
-			// podman puts a tmpfs on a read-only container's /tmp, and what a
-			// build writes there counts against memory_mb: 11 of 12 GB when
-			// claude was OOM-killed (2026-12-21). Keep it on disk, in the
-			// run's HOME, which is deleted with the run.
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: filepath.Join(l.home, ".tmp"), Target: "/tmp"})
 		}
-		// A worktree's .git names its metadata in the repo's mirror by host
-		// path; without the mirror git fails in the run ("not a git
-		// repository") and the agent cannot log, diff or run checks. The
-		// mirror goes in read-only at the same path: the agent reads history,
-		// the daemon alone commits. Concurrent runs share it (:z).
 		gd := gitCommonDir(spec.Workspace)
 		if gd != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: gd, Target: gd, ReadOnly: true, Shared: true})
 		}
+		in, err := l.s.cfg.mountedInputs(spec.Workspace)
+		if err != nil {
+			return sandbox.Result{}, err
+		}
+		if in != "" {
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: in, Target: in, ReadOnly: true})
+		}
 		if l.home != "" {
-			if err := makeTmp(l.home, gd, l.cache); err != nil {
+			if err := makeTmp(l.home, gd, in, l.cache); err != nil {
 				return sandbox.Result{}, err
 			}
 		}
-		// crux mounts VenvEntryDir read-write at the same path with the
-		// shared SELinux label (:z), which is what a cache used by
-		// concurrent runs needs; a plain Mount gets :Z, private to the
-		// newest container, and would lock the others out mid-build.
 		spec.VenvEntryDir = l.cache
 		if l.readOnly {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: spec.Workspace, Target: sandbox.DefaultWorkspaceMount, ReadOnly: true})
@@ -409,7 +342,7 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 			lr.Options.OnAgentStarted = l.g.started
 		}
 		if l.readOnly {
-			spec = cruxDirOnly(spec) // kubeLauncher added the read-only checkout
+			spec = cruxDirOnly(spec)
 		}
 		res, err := lr.Run(ctx, spec)
 		if fe := (*sandbox.FailError)(nil); errors.As(err, &fe) {
@@ -420,11 +353,6 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 	return l.local(ctx, spec)
 }
 
-// makeTmp makes a run's /tmp, .tmp in its HOME, and in these two the mount
-// points of the given directories, which are mounted at their own paths.
-// podman would make a missing one as the container's root, and the daemon could
-// not delete it with the run. An agent may have had this HOME before (a
-// corrective retry): a link it left is not followed out of HOME.
 func makeTmp(home string, dirs ...string) error {
 	root, err := os.OpenRoot(home)
 	if err != nil {
@@ -451,9 +379,6 @@ func makeTmp(home string, dirs ...string) error {
 	return nil
 }
 
-// cruxDirOnly narrows a launch's writable workspace to its .crux directory;
-// the caller mounts the whole workspace read-only around it. The container
-// runtime sorts mounts by path, so the inner one is mounted last.
 func cruxDirOnly(spec sandbox.LaunchSpec) sandbox.LaunchSpec {
 	spec.Workspace = filepath.Join(spec.Workspace, ".crux")
 	spec.WorkspaceMount = sandbox.DefaultWorkspaceMount + "/.crux"
@@ -461,11 +386,6 @@ func cruxDirOnly(spec sandbox.LaunchSpec) sandbox.LaunchSpec {
 	return spec
 }
 
-// kubeLauncher is crux's Job launcher for one run. Every path the podman
-// engine bind-mounts (the run's HOME, the repo's mirror, the build cache)
-// lies on the spoke's data or cache claim, so each becomes a subPath mount
-// of that claim at the same absolute path: the worktree's .git keeps
-// naming its mirror, and caches keep their places.
 func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher, error) {
 	c := l.s.cfg
 	k := c.Sandbox.Kube
@@ -481,8 +401,6 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 		PodLabels:           map[string]string{"app.kubernetes.io/part-of": "hive-lite", "app.kubernetes.io/component": "session"},
 		Resources:           kubejob.Resources{Requests: map[string]string{"cpu": "500m", "memory": "1Gi"}, Limits: map[string]string{}},
 	}
-	// cpus and memory_mb are ceilings a build may reach, not what a session
-	// holds: reserving them let one 12Gi session fill a 16Gi quota.
 	if c.Sandbox.CPUs > 0 {
 		o.Resources.Limits["cpu"] = strconv.FormatFloat(c.Sandbox.CPUs, 'f', -1, 64)
 		if c.Sandbox.CPUs < 0.5 {
@@ -514,14 +432,11 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 		return fmt.Errorf("%s is on neither sandbox.kube claim", path)
 	}
 	if l.home != "" {
-		// HOME is a per-run directory; the agent sees it at sandboxHome
 		rel, err := filepath.Rel(c.DataDir, l.home)
 		if err != nil || strings.HasPrefix(rel, "..") {
 			return nil, fmt.Errorf("the run's HOME %s is not under data_dir", l.home)
 		}
 		o.ExtraVolumes = append(o.ExtraVolumes, kubejob.VolumeMount{Claim: k.Claim, MountPath: sandboxHome, SubPath: rel})
-		// Its own /tmp beside it, as with podman: agents build there, and 34 GB
-		// per session went into the container layer on the node's system disk.
 		if err := os.MkdirAll(filepath.Join(l.home, ".tmp"), 0o700); err != nil {
 			return nil, err
 		}
@@ -536,6 +451,13 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 	}
 	if gd := gitCommonDir(spec.Workspace); gd != "" {
 		if err := mount(gd, true); err != nil {
+			return nil, err
+		}
+	}
+	if in, err := c.mountedInputs(spec.Workspace); err != nil {
+		return nil, err
+	} else if in != "" {
+		if err := mount(in, true); err != nil {
 			return nil, err
 		}
 	}
@@ -571,7 +493,7 @@ func (l *watchLauncher) local(ctx context.Context, spec sandbox.LaunchSpec) (san
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ctx.Err() == nil {
-		err = nil // a non-zero exit is the backend's outcome, not a launch failure
+		err = nil
 	}
 	return res, err
 }
@@ -587,7 +509,6 @@ func transcriptTail(runDir string, step api.Step) string {
 	return tail(string(b), 8000)
 }
 
-// pruneRuns drops run transcripts older than a week.
 func pruneRuns(dataDir string) {
 	dir := filepath.Join(dataDir, "runs")
 	es, _ := os.ReadDir(dir)
@@ -598,8 +519,6 @@ func pruneRuns(dataDir string) {
 	}
 }
 
-// facts reads .hive/facts.md from the worktree: at most max_items bullets,
-// injected verbatim (spec §8).
 func facts(cfg *Config, dir string) string {
 	b, err := os.ReadFile(filepath.Join(dir, cfg.Facts.Path))
 	if err != nil {
@@ -618,13 +537,6 @@ func facts(cfg *Config, dir string) string {
 	return strings.Join(out, "\n")
 }
 
-// Prewarm starts the runner image once so the first real run does not pay
-// podman's keep-id layer remap (~26 s for a multi-GB image on first use).
-// Reap removes hive-lite sandboxes older than any run can be: twice the
-// run timeout plus 10 minutes. Stopping hive-lite (a deploy, a restart)
-// does not stop the podman containers it started, and an agent left behind
-// can spin for a day: 52 of them held ~27 of 32 cores on 2026-12-19
-// (tuna-os/hive#378). Both spokes reaping is harmless.
 func (s *Sandbox) Reap(ctx context.Context) {
 	if s.cfg.Sandbox.Engine == "kube" {
 		s.reapKube(ctx, &kubejob.Launcher{})
@@ -667,7 +579,6 @@ func (s *Sandbox) reapKube(ctx context.Context, launcher *kubejob.Launcher) {
 	}
 }
 
-// ReapLoop reaps at start and every 10 minutes.
 func (s *Sandbox) ReapLoop(ctx context.Context) {
 	t := time.NewTicker(10 * time.Minute)
 	defer t.Stop()
@@ -695,11 +606,6 @@ func (s *Sandbox) Prewarm(ctx context.Context) {
 	log.Printf("sandbox prewarm: %s ready in %s", s.cfg.Sandbox.Image, time.Since(start).Round(time.Millisecond))
 }
 
-// cacheEnv points the build tools at the shared cache: one rustup and cargo
-// home for every run (a toolchain pin or a crate downloads once) and a target
-// dir per repo (later runs build incrementally). Cargo and rustup take their
-// own file locks, so concurrent runs are safe. It returns the directory to
-// mount, or "" without a cache_dir.
 func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
 	dir := s.cfg.Sandbox.CacheDir
 	if dir == "" {
@@ -714,19 +620,13 @@ func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
 	env["RUSTUP_HOME"] = filepath.Join(dir, "rustup")
 	env["CARGO_HOME"] = filepath.Join(dir, "cargo")
 	env["CARGO_TARGET_DIR"] = target
-	// Go's caches too: shared, out of the worktree, and writable so they
-	// can be cleaned (a module cache left in a worktree blocked its removal)
 	env["GOMODCACHE"] = filepath.Join(dir, "gomod")
 	env["GOCACHE"] = filepath.Join(dir, "gobuild")
 	env["GOFLAGS"] = "-modcacherw"
-	// and GOPATH, or $HOME/go (the worktree, under podman) gets pkg/sumdb
 	env["GOPATH"] = filepath.Join(dir, "gopath")
 	return dir, nil
 }
 
-// copyHomeFiles puts an agent's own login files into the run's HOME, 0600.
-// The copy dies with the run; a CLI's token refresh in the sandbox does not
-// reach the host's copy, which the host CLI keeps fresh.
 func copyHomeFiles(a *Agent, home string) error {
 	for _, hf := range a.HomeFiles {
 		src, dst, _ := strings.Cut(hf, ":")
@@ -745,17 +645,12 @@ func copyHomeFiles(a *Agent, home string) error {
 	return nil
 }
 
-// schemaFile is where a process agent finds the answer's JSON schema under
-// its private HOME (HIVE_LITE_SCHEMA): a CLI that can enforce a schema
-// (codex exec --output-schema) answers with the right keys, not its own.
 const schemaFile = "answer-schema.json"
 
 func writeSchema(home string, schema json.RawMessage) error {
 	return os.WriteFile(filepath.Join(home, schemaFile), schema, 0o644)
 }
 
-// gitCommonDir is the repository a linked worktree at dir belongs to (the
-// mirror), read from its .git file; "" when dir is not a linked worktree.
 func gitCommonDir(dir string) string {
 	b, err := os.ReadFile(filepath.Join(dir, ".git"))
 	if err != nil {
@@ -765,7 +660,6 @@ func gitCommonDir(dir string) string {
 	if !ok || !filepath.IsAbs(gd) {
 		return ""
 	}
-	// <common>/worktrees/<name>
 	if wt := filepath.Dir(gd); filepath.Base(wt) == "worktrees" {
 		return filepath.Dir(wt)
 	}

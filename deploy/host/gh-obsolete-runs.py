@@ -4,7 +4,6 @@ def gh(*a):
     p = subprocess.run(["gh", *a], capture_output=True, text=True); return p.stdout
 repos = [r.strip() for r in open("/home/james/.local/share/hive-lite/gh-repos.txt") if r.strip() and "ghsa" not in r]
 total = 0
-# Head commits the merge queue is waiting for, or None when they are unknown.
 def queue_heads(repo):
     q = '{repository(owner:"tuna-os",name:"%s"){mergeQueue(branch:"main"){entries(first:100){nodes{headCommit{oid}}}}}}' % repo
     try:
@@ -18,8 +17,6 @@ for repo in repos:
     for st in ("queued", "pending", "waiting"):
         out = gh("api", "--paginate", f"repos/tuna-os/{repo}/actions/runs?status={st}&per_page=100", "--jq", ".workflow_runs[]|@json")
         runs += [json.loads(l) for l in out.splitlines() if l.strip()]
-    # When the queue rebuilds a group, the old group's run goes on, holding
-    # machines for a result that nothing reads (tunaOS, 2026-12-22).
     out = gh("api", f"repos/tuna-os/{repo}/actions/runs?status=in_progress&event=merge_group&per_page=100", "--jq", ".workflow_runs[]|@json")
     runs += [json.loads(l) for l in out.splitlines() if l.strip()]
     if not runs: continue
@@ -40,14 +37,9 @@ for repo in repos:
             if r["head_branch"] not in open_heads: why = "PR closed"
             elif open_heads[r["head_branch"]] != r["head_sha"]: why = "PR head moved"
         elif r["event"] == "merge_group":
-            # A group that merged is on main, and its run is main's test result: keep it.
             if (heads is not None and r["head_sha"] not in heads and r["created_at"] < old
                     and gh("api", f"repos/tuna-os/{repo}/compare/main...{r['head_sha']}", "--jq", ".status").strip() in ("diverged", "ahead")):
                 why = "merge group rebuilt"
-        # Only a newer commit supersedes a run. A second run for the same commit
-        # (a label or body edit) must finish: a cancelled copy of a required
-        # check blocks the merge (escape-hatch#533, 2026-12-22). Manual runs may
-        # differ in their inputs, so a newer one never replaces them.
         if (not why and newest[k]["head_sha"] != r["head_sha"]
                 and r["event"] not in ("schedule", "workflow_dispatch", "repository_dispatch")): why = "superseded"
         if r["created_at"] < "2026-12-15" and not why: why = "stale (queued since %s)" % r["created_at"][:10]

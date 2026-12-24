@@ -1,12 +1,5 @@
 package main
 
-// The contributor relay protocol, as the full hive speaks it (protocol 1.4,
-// src/pkg/dashboard/contribute_ws.go there): auth_challenge, auth_response,
-// auth_ok; ready, task_assign or task_unavailable; task_accepted, then the
-// task's credential in token_refresh, re-minted before it expires;
-// task_progress keeps the lease; task_complete or task_failed ends it;
-// task_revoke takes it back. Only the parts an existing relay needs.
-
 import (
 	"context"
 	"encoding/json"
@@ -28,10 +21,10 @@ const (
 	contribMaxMessage = 1 << 20
 	contribHeartbeat  = 30 * time.Second
 	contribDeadline   = 90 * time.Second
-	leaseIdle         = 30 * time.Minute // no progress: the lease ends
-	leaseMax          = 4 * time.Hour    // absolute backstop
-	tokenLife         = 55 * time.Minute // installation tokens live an hour
-	offlineAdopt      = 15 * time.Minute // a PR needing fixes, its author gone: hive-lite takes it over
+	leaseIdle         = 30 * time.Minute
+	leaseMax          = 4 * time.Hour
+	tokenLife         = 55 * time.Minute
+	offlineAdopt      = 15 * time.Minute
 )
 
 var (
@@ -40,7 +33,6 @@ var (
 	contribCapset = []string{"token_refresh", "credential_after_accept", "completion_verdict", "task_unavailable_reasons"}
 )
 
-// wsMsg is the subset of the full hive's WSMessage this hub reads or writes.
 type wsMsg struct {
 	Type               string    `json:"type"`
 	Seq                int       `json:"seq,omitempty"`
@@ -92,7 +84,6 @@ type wsFixPR struct {
 	ConflictDetail string   `json:"conflict_detail,omitempty"`
 }
 
-// ContributeHub serves the relays. nil when [contribute] is off.
 type ContributeHub struct {
 	cfg   *Config
 	store *Store
@@ -100,11 +91,11 @@ type ContributeHub struct {
 	gh    *GH
 	git   *Git
 	kick  func()
-	busy  func(bead string) bool // a hive-lite agent is on the bead
+	busy  func(bead string) bool
 
 	mu       sync.Mutex
-	sessions map[string]*contribSession // connection id -> session
-	holds    map[string]time.Time       // contributor id -> no work until (after a failure)
+	sessions map[string]*contribSession
+	holds    map[string]time.Time
 	seq      atomic.Int64
 	up       websocket.Upgrader
 }
@@ -115,9 +106,9 @@ type contribSession struct {
 	conn   *websocket.Conn
 	wmu    sync.Mutex
 	c      *Contributor
-	auth   wsMsg       // what the relay said about itself (backend, model, effort)
-	authed atomic.Bool // set once auth_ok is sent; the heartbeat reads it
-	tmu    sync.Mutex  // task and tokExp: the read loop, the expiry loop and fix rounds all touch them
+	auth   wsMsg
+	authed atomic.Bool
+	tmu    sync.Mutex
 	task   *wsMsg
 	tokExp time.Time
 }
@@ -134,7 +125,6 @@ func (s *contribSession) setTask(t *wsMsg) {
 	s.tmu.Unlock()
 }
 
-// takeIdle sets t as the task if the session has none.
 func (s *contribSession) takeIdle(t *wsMsg) bool {
 	s.tmu.Lock()
 	defer s.tmu.Unlock()
@@ -151,8 +141,7 @@ func newContributeHub(cfg *Config, st *Store, f *Forge, gh *GH, git *Git) *Contr
 	}
 	return &ContributeHub{cfg: cfg, store: st, forge: f, gh: gh, git: git, kick: func() {}, busy: func(string) bool { return false },
 		sessions: map[string]*contribSession{},
-		// relays are not browsers: no origin to check
-		up: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}}
+		up:       websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}}
 }
 
 func (h *ContributeHub) nextSeq() int { return int(h.seq.Add(1)) }
@@ -180,7 +169,6 @@ func (h *ContributeHub) serveWS(w http.ResponseWriter, r *http.Request) {
 		h.mu.Unlock()
 		conn.Close()
 	}()
-	// the full hive sends a nonce and never checks it: the token is the proof
 	if s.send(wsMsg{Type: "auth_challenge", Seq: 1, Nonce: randomHex(16)}) != nil {
 		return
 	}
@@ -219,7 +207,6 @@ func (h *ContributeHub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handle answers one frame; false ends the connection.
 func (s *contribSession) handle(m wsMsg) bool {
 	h := s.h
 	switch m.Type {
@@ -255,7 +242,7 @@ func (s *contribSession) handle(m wsMsg) bool {
 		return true
 	case "ready":
 		if s.cur() != nil {
-			return true // still on a task; its end frees the relay
+			return true
 		}
 		if h.heldUntil(s.c.ID).After(time.Now()) {
 			return s.send(wsMsg{Type: "task_unavailable", Reason: "cooling_down"}) == nil
@@ -270,7 +257,6 @@ func (s *contribSession) handle(m wsMsg) bool {
 		s.setTask(task)
 		return s.send(*task) == nil
 	case "task_accepted":
-		// also sent on reconnect for the task the relay was on: resume it
 		if t := s.cur(); t == nil || t.TaskID != m.TaskID {
 			t := h.leasedTask(s.c.ID, m.TaskID)
 			if t == nil {
@@ -278,7 +264,7 @@ func (s *contribSession) handle(m wsMsg) bool {
 			}
 			s.setTask(t)
 		} else {
-			s.setTask(t) // a fresh credential for it
+			s.setTask(t)
 		}
 		h.progress(m.TaskID)
 		s.refreshToken()
@@ -291,9 +277,6 @@ func (s *contribSession) handle(m wsMsg) bool {
 			state := "declined"
 			if m.Type == "task_failed" {
 				state = "failed"
-				// hold the contributor back: an agent out of quota failed in a
-				// second and was re-offered the same item at once, 6 times in
-				// 30s (2026-12-19). A quota failure is not its fault.
 				why := m.Reason + " " + m.FailureReason
 				if quotaRE.MatchString(why) {
 					until := limitReset(why, time.Now())
@@ -318,7 +301,7 @@ func (s *contribSession) handle(m wsMsg) bool {
 		}
 		return true
 	}
-	return true // other frames (quota_hold, knowledge_state, ...): nothing to do here
+	return true
 }
 
 func (h *ContributeHub) hold(id string, until time.Time) {
@@ -336,8 +319,6 @@ func (h *ContributeHub) heldUntil(id string) time.Time {
 	return h.holds[id]
 }
 
-// refreshToken mints the task's credential, scoped to its repository and the
-// tier's permissions, when there is none or it is near its end.
 func (s *contribSession) refreshToken() {
 	s.tmu.Lock()
 	t, exp := s.task, s.tokExp
@@ -358,11 +339,6 @@ func (s *contribSession) refreshToken() {
 	_ = s.send(wsMsg{Type: "token_refresh", GitHubToken: tok, TokenExpiresAt: exp.UTC().Format(time.RFC3339)})
 }
 
-// ---- the queue ----
-
-// offerable is the work a contributor may take: what hive-lite's own worker
-// would take next (actionable, no PR, nobody on it, no ruling or person
-// pending), longest-waiting first.
 func (h *ContributeHub) offerable() []*Bead {
 	bs, err := h.store.Beads("stage = ? AND COALESCE(pr_number,0) = 0 AND decide_why = '' AND escalated = 0 AND plumb = ''", StActionable)
 	if err != nil {
@@ -380,11 +356,15 @@ func (h *ContributeHub) offerable() []*Bead {
 	return out
 }
 
-// lease hands the contributor the longest-waiting ready item.
 func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 	for _, b := range h.offerable() {
 		if covered, err := h.forge.OpenPRCovers(context.Background(), b.Repo, b.Issue); covered || err != nil {
-			continue // someone's open PR works it already, or GitHub could not say
+			continue
+		}
+		base, err := h.forge.BaseBranch(context.Background(), b)
+		if err != nil {
+			log.Printf("contribute: %s is not offered: %v", b.ID, err)
+			continue
 		}
 		now := time.Now()
 		id := "hl_" + randomHex(8)
@@ -395,7 +375,7 @@ func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 			continue
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			continue // another relay took it first
+			continue
 		}
 		ctx := context.Background()
 		is, _ := h.forge.Issue(ctx, b.Repo, b.Issue)
@@ -407,7 +387,6 @@ func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 				labels = append(labels, l.Name)
 			}
 		}
-		base, _ := h.forge.DefaultBranch(ctx, b.Repo)
 		if tiers[c.Tier].comment {
 			until := now.Add(leaseIdle).UTC().Format(time.RFC3339)
 			_ = h.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf("<!-- hive:claim who=%s kind=contributor at=%s until=%s -->\nClaimed by `%s` (a contributor's agent) until %s.",
@@ -444,8 +423,6 @@ func (h *ContributeHub) endTask(taskID, state string, pr int) {
 	h.kick()
 }
 
-// expire ends leases with no progress for leaseIdle or older than leaseMax,
-// and tells a connected relay its task is gone.
 func (h *ContributeHub) expire() {
 	now := time.Now()
 	rows, err := h.store.db.Query(`SELECT task_id FROM contrib_tasks WHERE state = 'leased' AND (progress_at < ? OR assigned_at < ?)`,
@@ -492,12 +469,6 @@ func (h *ContributeHub) Loop(ctx context.Context) {
 	}
 }
 
-// ---- completion ----
-
-// complete takes a finished task. A PR is verified as the full hive does it
-// (it exists, targets this repo's default branch, and its author is the
-// contributor), then joins the bead, so hive-lite's reviewer and merge gate
-// take over. Anything else frees the item for the next taker.
 func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 	c := s.c
 	c.Completed++
@@ -506,9 +477,6 @@ func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 	if b != nil && m.PRURL != "" {
 		if n, err := h.verifyPR(b, c, m.PRURL); err != nil {
 			log.Printf("contribute: %s's PR %s refused: %v", c.Login, m.PRURL, err)
-			// tell the contributor: only logging it let a client's submit
-			// report success (hivecommons/hive#25301's pilot). A relay that
-			// has moved on ignores a revoke for a task it finished.
 			_ = s.send(wsMsg{Type: "task_revoke", TaskID: task.TaskID, Reason: "PR refused: " + err.Error()})
 		} else {
 			pr = n
@@ -571,7 +539,10 @@ func (h *ContributeHub) verifyPR(b *Bead, c *Contributor, url string) (int, erro
 	if err := h.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d", b.Repo, n), nil, &p); err != nil {
 		return 0, err
 	}
-	base, _ := h.forge.DefaultBranch(ctx, b.Repo)
+	base, err := h.forge.BaseBranch(ctx, b)
+	if err != nil {
+		return 0, err
+	}
 	switch {
 	case p.State != "open":
 		return 0, errors.New("the PR is not open")
@@ -583,7 +554,6 @@ func (h *ContributeHub) verifyPR(b *Bead, c *Contributor, url string) (int, erro
 	return n, nil
 }
 
-// stamp adds the full hive's attribution trailer to a contributor's PR, once.
 func (h *ContributeHub) stamp(ctx context.Context, repo string, n int, a wsMsg) {
 	var p struct {
 		Body string `json:"body"`
@@ -602,21 +572,17 @@ func orDash(s string) string {
 	return s
 }
 
-// ---- fix rounds on a contributor's PR ----
-
-// fix sends a fix round on a contributor's PR back to its author: hive-lite
-// may not push to their fork (a hive sign-off would break DCO). With the
-// author gone for offlineAdopt, hive-lite adopts the PR into a branch of its
-// own. handled false: not a contributor's PR, hive-lite's worker fixes it; or
-// a "metadata" ask whose author is gone (a new PR would keep the title and
-// lose the description), which is the decider's.
 func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedback) (handled bool) {
 	cid, login, n, adopted, ok := h.store.ContribPR(b.ID)
 	if !ok || adopted || n != pr.Number {
 		return false
 	}
+	// An earlier round's refusal says nothing about this one: the author may be back.
+	if strings.HasPrefix(b.LastError, adoptRefused) {
+		b.LastError = ""
+	}
 	if h.store.Leased(b.ID) {
-		return true // the author is on it
+		return true
 	}
 	h.mu.Lock()
 	var s *contribSession
@@ -629,18 +595,21 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	if s == nil {
 		c, _ := h.store.Contributor(cid)
 		if c != nil && time.Since(time.Unix(c.LastActive, 0)) < offlineAdopt {
-			return true // it may be back soon
+			return true
 		}
 		if fb.Why == "metadata" {
 			return false
 		}
 		if err := h.adopt(ctx, b, pr, login); err != nil {
 			log.Printf("contribute: adopt %s PR #%d: %v", b.ID, n, err)
+			if errors.Is(err, errBase) {
+				b.LastError = adoptRefused + baseRefusal(err)
+			}
 		}
 		return true
 	}
 	fp := wsFixPR{Repo: b.Repo, Number: n, HeadSHA: pr.Head.SHA}
-	conflictHead := "" // counted in ConflictRounds once the author pushes (ConflictPushed)
+	conflictHead := ""
 	switch fb.Why {
 	case "ci":
 		for _, c := range fb.Checks {
@@ -677,10 +646,10 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		Prompt: prompt}
 	if !s.takeIdle(t) {
 		_, _ = h.store.db.Exec(`UPDATE contrib_tasks SET state = 'declined', conflict_head = '' WHERE task_id = ?`, id)
-		return true // it took other work meanwhile; the next tick tries again
+		return true
 	}
 	if fb.Why != "conflict" {
-		b.Retries++ // counts toward max_retries, as a worker's would; ConflictPushed and ConflictUnpushed count the conflict rounds
+		b.Retries++
 	}
 	if s.send(*t) != nil {
 		s.setTask(nil)
@@ -689,9 +658,9 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	return true
 }
 
-// adopt continues a contributor's PR in hive-lite's own branch: the PR's head
-// becomes hive-lite/<issue>, a PR from it credits the contributor, and the
-// original is closed with a pointer. The feedback is handled next tick.
+// adoptRefused starts the LastError of a contributor's PR that hive-lite cannot take over: that needs a ruling.
+const adoptRefused = "the PR's author is offline and hive-lite cannot take the PR over: "
+
 func (h *ContributeHub) adopt(ctx context.Context, b *Bead, pr *PRState, login string) error {
 	np, err := continuePR(ctx, h.git, h.forge, h.gh, b, pr, login, "its author went offline with changes requested", "Closes", "you went offline with changes requested")
 	if err != nil {
@@ -703,7 +672,6 @@ func (h *ContributeHub) adopt(ctx context.Context, b *Bead, pr *PRState, login s
 	return nil
 }
 
-// contribPrompt is the essence of the full hive's task prompt.
 func contribPrompt(b *Bead, title, base string) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "Resolve %s#%d: %s\nhttps://github.com/%s/issues/%d\n\n", b.Repo, b.Issue, title, b.Repo, b.Issue)
@@ -725,8 +693,6 @@ func (f *Forge) Issue(ctx context.Context, repo string, n int) (*Issue, error) {
 	return &is, err
 }
 
-// ScopedToken mints an installation token limited to one repository and the
-// given permissions: a contributor's task credential.
 func (g *GH) ScopedToken(ctx context.Context, repo string, perms map[string]string) (string, time.Time, error) {
 	if g.key == nil {
 		return "", time.Time{}, errors.New("contributor task tokens need App auth (app_id and key_file)")
@@ -757,7 +723,7 @@ func (g *GH) ScopedToken(ctx context.Context, repo string, perms map[string]stri
 		return "", time.Time{}, err
 	}
 	if out.ExpiresAt.IsZero() || time.Until(out.ExpiresAt) > tokenLife {
-		out.ExpiresAt = time.Now().Add(tokenLife) // re-mint before GitHub's hour is up
+		out.ExpiresAt = time.Now().Add(tokenLife)
 	}
 	return out.Token, out.ExpiresAt, nil
 }

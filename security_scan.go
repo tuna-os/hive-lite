@@ -1,18 +1,5 @@
 package main
 
-// The scheduled security scan (tuna-os/hive-lite#310): a standing security
-// review of each repo in intake.security_repos, on its own schedule, however
-// long the repo's backlog is. It is off by default. A scan reads what changed
-// since the last scanned commit, or the whole tree every security_full_days.
-// The agent gets a read-only checkout and answers with findings; code
-// scores them, drops the ones found before, and files the rest through the
-// path of `hive-lite review-file` (commit_review_file.go): a finding at or above
-// the blocking bar, or with a secret in it, only as a draft security advisory,
-// any other as an issue without a label.
-//
-// Nothing an agent wrote is logged here. A log is read by more people than an
-// advisory, and by the plumber, which files public issues.
-
 import (
 	"context"
 	"encoding/json"
@@ -28,12 +15,12 @@ import (
 	"time"
 )
 
-// SecurityScan runs the scans, one at a time.
 type SecurityScan struct {
-	cfg   *Config
-	store *Store
-	forge *Forge
-	roles *Roles
+	cfg    *Config
+	store  *Store
+	forge  *Forge
+	roles  *Roles
+	osvURL string
 }
 
 const securitySchema = `
@@ -82,7 +69,7 @@ func (c *Config) validateSecurityScan() error {
 
 func (sc *SecurityScan) on() bool {
 	return sc.cfg.Intake.SecurityScanHours > 0 && len(sc.cfg.Intake.SecurityRepos) > 0 &&
-		sc.cfg.mode() != "advisory" // which may file nothing
+		sc.cfg.mode() != "advisory"
 }
 
 func (sc *SecurityScan) Loop(ctx context.Context) {
@@ -103,7 +90,6 @@ func (sc *SecurityScan) Loop(ctx context.Context) {
 	}
 }
 
-// Tick files what an earlier attempt could not, then scans each repo that is due.
 func (sc *SecurityScan) Tick(ctx context.Context) {
 	if !sc.on() {
 		return
@@ -130,7 +116,6 @@ func (sc *SecurityScan) Tick(ctx context.Context) {
 	}
 }
 
-// overBudget: the day's budget is spent, or the store cannot say.
 func (sc *SecurityScan) overBudget() bool {
 	b := sc.cfg.Governor.BudgetUSDDaily
 	if b <= 0 {
@@ -191,22 +176,13 @@ Rules:
    "cwe": "CWE-_", "location": "path:line", "symbol": "...", "description": "...", "evidence": "...", "verify": "..."}]}
 `
 
-// Above these a change is not shown to the agent in full: with more files, or a
-// longer list of them, it scans the whole tree, and a longer diff is cut, which
-// the prompt says. No more than that is ever read into memory.
 const (
 	securityDiffFiles = 500
-	securityDiffBytes = 80000 // of the diff, and of the list
+	securityDiffBytes = 80000
 )
 
-// securityAnswerBytes is the longest answer that is parsed. Each finding is
-// decoded, searched for secrets and compared with the others before the cap on
-// findings applies, so the work must have a bound of its own.
 const securityAnswerBytes = 256 << 10
 
-// change describes what is new since the commit since. ok is false when a scan
-// of the changes alone will not do: that commit is gone from the branch (a
-// force push), or too much changed.
 func (sc *SecurityScan) change(ctx context.Context, wt *Worktree, since string) (text string, ok bool, err error) {
 	if _, err := wt.g.run(ctx, wt.Dir, "merge-base", "--is-ancestor", since, "HEAD"); err != nil {
 		return "", false, ctx.Err()
@@ -232,15 +208,14 @@ func (sc *SecurityScan) change(ctx context.Context, wt *Worktree, since string) 
 		since, note, inUntrusted(files), inUntrusted(diff)), true, nil
 }
 
-// inUntrusted keeps s from closing the <untrusted> block it is put in.
-func inUntrusted(s string) string { return strings.ReplaceAll(s, "</untrusted", "<\u200b/untrusted") }
+var untrustedEndRE = regexp.MustCompile(`(?i)<(\s*/\s*untrusted)`)
 
-// scan runs one scan of repo, and records and files what is new. Its errors
-// hold nothing an agent wrote.
+func inUntrusted(s string) string { return untrustedEndRE.ReplaceAllString(s, "<\u200b$1") }
+
 func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState) error {
 	order := sc.roles.order("security", sc.cfg.Roles.Security)
 	if len(order) == 0 {
-		return nil // every agent rests or is not set up: this was no attempt
+		return nil
 	}
 	now := time.Now().Unix()
 	if err := sc.store.securityTried(repo, now); err != nil {
@@ -258,7 +233,7 @@ func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState)
 
 	full := st.sha == "" || time.Since(time.Unix(st.fullAt, 0)) >= time.Duration(sc.cfg.Intake.SecurityFullDays)*24*time.Hour
 	if !full && st.sha == wt.Base {
-		return sc.store.securityDone(repo, nil, wt.Base, now, st.fullAt) // nothing new to scan
+		return sc.store.securityDone(repo, nil, wt.Base, now, st.fullAt)
 	}
 	scope := "\n## Scope: the whole repository as it is at this commit\n"
 	if !full {
@@ -270,7 +245,27 @@ func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState)
 			scope = text
 		}
 	}
+	since := st.sha
+	if full {
+		since = ""
+	}
+	secrets, err := findSecrets(ctx, wt, since)
+	if err != nil {
+		return err
+	}
+	log.Printf("%s: security scan: code found %d possible secrets; %d files too large and %d unreadable were not searched",
+		repo, len(secrets.shown)+secrets.more, secrets.large, secrets.unread)
 	prompt := fmt.Sprintf(securityScanRules, repo, wt.Base, sc.cfg.Intake.SecurityMaxFindings) + sc.roles.envNote() + scope
+	if sc.cfg.Intake.SecurityOSV {
+		deps, err := findSecurityDependencies(ctx, wt, sc.osvURL)
+		if err != nil {
+			return err
+		}
+		log.Printf("%s: security scan: dependency lookup found %d file matches; %d files not read, %d entries skipped, %d packages over the limit; failed=%v",
+			repo, len(deps.matches), deps.notRead, deps.skipped, deps.notLookedUp, deps.failed)
+		prompt += deps.prompt()
+	}
+	prompt += secrets.prompt()
 	rep, fps, err := sc.ask(ctx, repo, wt, order, prompt)
 	if err != nil {
 		return err
@@ -285,12 +280,10 @@ func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState)
 	if full {
 		fullAt = now
 	}
-	if !whole { // over the cap: the next scan covers the same ground again
+	if !whole {
 		sha, fullAt = st.sha, st.fullAt
 		log.Printf("%s: security scan: more than %d new findings; the rest wait for the next scan", repo, sc.cfg.Intake.SecurityMaxFindings)
 	}
-	// The report first, then its rows with the scanned commit: a crash in
-	// between loses no finding, and the rows' findings can always be filed.
 	if len(fresh) > 0 {
 		if err := sc.roles.saveCommitReview(rep); err != nil {
 			return errors.New("the report cannot be saved, so nothing is filed")
@@ -304,7 +297,6 @@ func (sc *SecurityScan) scan(ctx context.Context, repo string, st securityState)
 	return nil
 }
 
-// ask runs the scan with the first agent that gives a valid answer.
 func (sc *SecurityScan) ask(ctx context.Context, repo string, wt *Worktree, order []string, prompt string) (*CommitReview, []string, error) {
 	if err := makeReadOnly(wt.Dir); err != nil {
 		return nil, nil, fmt.Errorf("make the checkout read-only: %w", err)
@@ -313,7 +305,7 @@ func (sc *SecurityScan) ask(ctx context.Context, repo string, wt *Worktree, orde
 	if err != nil {
 		return nil, nil, err
 	}
-	owner, err := (&Intake{store: sc.store}).intakeBead(repo) // a run needs a bead
+	owner, err := (&Intake{store: sc.store}).intakeBead(repo)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -339,7 +331,6 @@ func (sc *SecurityScan) ask(ctx context.Context, repo string, wt *Worktree, orde
 			rep, fps, err = parseSecurityScan(res.Answer, sc.cfg.Intake.SecurityPrivateFrom)
 		}
 		if rep == nil {
-			// not res.Err or err: they may quote the agent
 			log.Printf("%s: security scan by %s gave no valid answer (run %s, %s)", repo, name, runID, res.Status)
 			continue
 		}
@@ -359,10 +350,6 @@ func locationPath(location string) string {
 	return path.Clean(lineSuffixRE.ReplaceAllString(strings.TrimSpace(location), ""))
 }
 
-// parseSecurityScan reads an answer that fits securityScanSchema, the most
-// severe finding first, with each one's fingerprint: its weakness, file and
-// symbol, but not its line or wording, which change from scan to scan. A
-// finding that scores 0 is no vulnerability and is dropped.
 func parseSecurityScan(answer json.RawMessage, bar string) (*CommitReview, []string, error) {
 	var ans struct {
 		Summary  string `json:"summary"`
@@ -400,14 +387,10 @@ func parseSecurityScan(answer json.RawMessage, bar string) (*CommitReview, []str
 		f := SecurityFinding{Title: a.Title, Severity: cvssSeverity(score), Location: a.Location,
 			Description: a.Description, Evidence: a.Evidence, Verify: a.Verify}
 		f.CVSS.Score, f.CVSS.Vector = score, a.Vector
-		// a secret is private at any severity: the text may quote it
 		f.Private = slices.Index(severityRank, f.Severity) >= limit || secretCWE(a.CWE) || f.holdsSecret()
 		all = append(all, scored{f, strings.ToLower(a.CWE) + "|" + locationPath(a.Location) + "|" + symbolRE.ReplaceAllString(strings.ToLower(strings.TrimSpace(a.Symbol)), "-")})
 	}
-	// The agent is told to keep its findings apart, but code checks: one that
-	// names a blocking one's title or file could give it away, so it is
-	// kept private too.
-	var blocking []SecurityFinding // and those with a secret
+	var blocking []SecurityFinding
 	for _, f := range all {
 		if f.Private {
 			blocking = append(blocking, f.SecurityFinding)
@@ -437,16 +420,12 @@ func parseSecurityScan(answer json.RawMessage, bar string) (*CommitReview, []str
 	return rep, fps, nil
 }
 
-// securityRow is one finding of a saved report: the finding number num of run.
 type securityRow struct {
 	fp, run string
 	private bool
 	num     int
 }
 
-// fresh cuts rep down to the findings no scan found before, at most
-// security_max_findings, and returns their rows; whole is false when the cap
-// left some out. A finding known as an issue that is now a blocking one is new.
 func (sc *SecurityScan) fresh(repo string, rep *CommitReview, fps []string) (rows []securityRow, whole bool, err error) {
 	var keep []SecurityFinding
 	seen := map[string]bool{}
@@ -470,9 +449,6 @@ func (sc *SecurityScan) fresh(repo string, rep *CommitReview, fps []string) (row
 	return rows, true, nil
 }
 
-// file files the findings that are not filed yet, those that failed again
-// every failedRetry. Today's bar counts, but a bar raised since publishes no
-// finding: the report says which ones are private.
 func (sc *SecurityScan) file(ctx context.Context, repo string) {
 	rows, err := sc.store.securityUnfiled(repo, time.Now().Add(-failedRetry).Unix())
 	if err != nil {
@@ -502,10 +478,10 @@ func (sc *SecurityScan) file(ctx context.Context, repo string) {
 		issues, advisories := 0, 0
 		for _, f := range filed {
 			switch {
-			case f.Error != "" && f.Private: // the error holds none of the finding's text
+			case f.Error != "" && f.Private:
 				log.Printf("%s: security scan: finding %d of run %s: %s", repo, f.Number, run, f.Error)
 				continue
-			case f.Error != "": // GitHub's answer may quote the finding
+			case f.Error != "":
 				log.Printf("%s: security scan: finding %d of run %s is not filed", repo, f.Number, run)
 				continue
 			case f.Private:
@@ -517,14 +493,13 @@ func (sc *SecurityScan) file(ctx context.Context, repo string) {
 				log.Printf("%s: security scan: finding %d of run %s: %s", repo, f.Number, run, f.Warning)
 			}
 			if err := sc.store.securityFiled(repo, run, f.Number); err != nil {
-				log.Printf("%s: security scan: %v", repo, err) // filing it again creates nothing
+				log.Printf("%s: security scan: %v", repo, err)
 			}
 		}
 		log.Printf("%s: security scan: run %s: %d filed as issues, %d as draft advisories", repo, run, issues, advisories)
 	}
 }
 
-// report reads the saved report of one of repo's scans.
 func (sc *SecurityScan) report(repo, run string) (*CommitReview, error) {
 	b, err := os.ReadFile(filepath.Join(sc.cfg.DataDir, "reviews", run+".json"))
 	if err != nil {
@@ -537,10 +512,8 @@ func (sc *SecurityScan) report(repo, run string) (*CommitReview, error) {
 	return &rep, nil
 }
 
-// ---- store ----
-
 type securityState struct {
-	sha               string // the last scanned commit; "": none
+	sha               string
 	at, fullAt, tried int64
 }
 
@@ -561,7 +534,6 @@ func (s *Store) securityTried(repo string, at int64) error {
 	return err
 }
 
-// securityDone records a finished scan and its new findings, all or nothing.
 func (s *Store) securityDone(repo string, rows []securityRow, sha string, at, fullAt int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -569,7 +541,7 @@ func (s *Store) securityDone(repo string, rows []securityRow, sha string, at, fu
 	}
 	defer tx.Rollback()
 	for _, r := range rows {
-		if r.private { // found again, now blocking: what waits to be filed in public must not be
+		if r.private {
 			if _, err := tx.Exec(`DELETE FROM security_findings WHERE repo = ? AND fp = ? AND private = 0 AND filed = 0`, repo, r.fp); err != nil {
 				return err
 			}
@@ -585,15 +557,12 @@ func (s *Store) securityDone(repo string, rows []securityRow, sha string, at, fu
 	return tx.Commit()
 }
 
-// securityKnown: a scan found fp before, as a blocking finding, or as any when
-// it is not blocking now.
 func (s *Store) securityKnown(repo, fp string, private bool) (bool, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM security_findings WHERE repo = ? AND fp = ? AND private >= ?`, repo, fp, private).Scan(&n)
 	return n > 0, err
 }
 
-// securityUnfiled are the findings to file, not tried since before, run by run.
 func (s *Store) securityUnfiled(repo string, before int64) ([]securityRow, error) {
 	rows, err := s.db.Query(`SELECT fp, run, private, num FROM security_findings WHERE repo = ? AND filed = 0 AND tried < ? ORDER BY at, run, num`, repo, before)
 	if err != nil {

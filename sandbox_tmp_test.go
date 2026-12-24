@@ -10,8 +10,6 @@ import (
 	"github.com/hivecommons/hive/crux/sandbox"
 )
 
-// A podman session's /tmp is a directory of its run on disk: podman's own is
-// a tmpfs, charged to the session's memory.
 func TestPodmanSessionTmpIsOnDisk(t *testing.T) {
 	bin, home := t.TempDir(), t.TempDir()
 	args := filepath.Join(bin, "args")
@@ -36,9 +34,6 @@ func TestPodmanSessionTmpIsOnDisk(t *testing.T) {
 	}
 }
 
-// A corrective retry runs in the HOME that the agent before had: a link it left
-// at .tmp, or on the way to a mount point, must not make podman mount, or the
-// daemon change, another directory of the host.
 func TestPodmanSessionTmpIsNoLink(t *testing.T) {
 	bin, mirror := t.TempDir(), t.TempDir()
 	args := filepath.Join(bin, "args")
@@ -73,5 +68,30 @@ func TestPodmanSessionTmpIsNoLink(t *testing.T) {
 			t.Errorf("%s: the daemon wrote through the link: %v", link, es)
 		}
 		_ = os.Remove(args)
+	}
+}
+
+func TestPodmanSessionMakesTheInputsMountPoint(t *testing.T) {
+	bin, home, data, ws := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "podman"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	var c Config
+	c.Sandbox.Engine, c.Sandbox.Image, c.DataDir = "podman", "runner:x", data
+	in := c.inputsDir(ws)
+	if err := os.MkdirAll(in, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rel, ok := strings.CutPrefix(in, "/tmp/")
+	if !ok {
+		t.Skip("the test's directory is not under /tmp")
+	}
+	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: home}
+	if _, err := l.Run(context.Background(), sandbox.LaunchSpec{Name: "s", Image: "runner:x", Workspace: ws, Command: []string{"true"}}); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(filepath.Join(home, ".tmp", rel)); err != nil || !fi.IsDir() {
+		t.Fatalf("no mount point for the input files: %v", err)
 	}
 }

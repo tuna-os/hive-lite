@@ -1,16 +1,5 @@
 package main
 
-// Security advisories, phase 1 of tuna-os/hive-lite#311: intake and triage.
-// hive-lite notices a repository's advisories in the triage and draft states,
-// has an allowed agent reproduce or refute each one on a read-only checkout,
-// and writes the result into that advisory. It is off until an operator lists
-// agents in [advisories]. It changes no code and never sets an advisory's
-// state: accepting, merging, releasing and publishing stay with the maintainer.
-//
-// Nothing an advisory says, and nothing an agent says about one, may leave
-// this file by another way than PATCH .../security-advisories/{ghsa}: not in
-// a log line, the store, an error or any other forge call.
-
 import (
 	"bytes"
 	"context"
@@ -29,28 +18,16 @@ import (
 	"github.com/hivecommons/hive/crux/agentstep"
 )
 
-// AdvisoryConfig is [advisories].
 type AdvisoryConfig struct {
-	// Agents may read undisclosed vulnerability details, in this order of
-	// configuration. Empty (the default): no agent does, and advisories are
-	// not even listed. No agent outside it ever takes over.
 	Agents []string `toml:"agents"`
 }
 
-// directVendors are the model vendors that may get undisclosed details, by
-// the host of their own API, and the vendor's own CLI that hive-lite runs for
-// it. Google is allowed too, but hive-lite has no backend for its CLI yet; a
-// process agent may send what it reads anywhere, so none is accepted.
 var directVendors = map[string]string{"api.anthropic.com": "claude", "api.openai.com": "codex"}
 
-// validateAdvisories refuses an agent whose settings do not show that it
-// reaches an allowed vendor directly.
 func (c *Config) validateAdvisories() error {
 	if len(c.Advisories.Agents) == 0 {
 		return nil
 	}
-	// local runs a reported exploit on the host. A Job's network and the log of
-	// its pod are the cluster's: hive-lite cannot keep the report in there.
 	if c.Sandbox.Engine != "podman" {
 		return fmt.Errorf("advisories.agents: sandbox.engine %q cannot keep a report private: only podman can", c.Sandbox.Engine)
 	}
@@ -70,7 +47,6 @@ func (c *Config) validateAdvisories() error {
 		if want := directVendors[u.Host]; a.Backend != want {
 			return fmt.Errorf("advisories.agents: %s: backend %q: %s needs the vendor's own CLI, %q", n, a.Backend, u.Host, want)
 		}
-		// either could point the CLI at another service
 		if len(a.Env) > 0 || len(a.HomeFiles) > 0 {
 			return fmt.Errorf("advisories.agents: %s has env or home_files, which can send its traffic elsewhere: list an agent without them", n)
 		}
@@ -83,38 +59,26 @@ func (c *Config) validateAdvisories() error {
 
 const (
 	advisoryEvery    = 10 * time.Minute
-	advisoryRetry    = time.Hour // between tries of one advisory
+	advisoryRetry    = time.Hour
 	advisoryMaxTries = 3
-	advisoryPutTries = 5 // looks at an advisory after a write, 30 seconds in all
+	advisoryPutTries = 5
 
-	// advisoryNote starts the heading of a result in an advisory. It proves
-	// nothing: a report may have it too. The mark after it does.
 	advisoryNote = "### hive-lite triage: "
 
-	// advisoryRunsDir, under data_dir, holds all a private run writes; the
-	// checkouts are work/<advisoryWork>*. Both are cleared after each run and,
-	// for a daemon that was killed, at the next tick.
 	advisoryRunsDir = "advisory-runs"
 	advisoryWork    = "advisory-"
 
-	// advisoryLog starts every log line about advisories. The plumber leaves
-	// such lines out of its digest, which other models read.
 	advisoryLog = "advisory triage: "
 )
 
-// The states of an advisory in the store, which holds nothing of its text.
 const (
 	advTriaged = "triaged"
-	advWaiting = "waiting" // no allowed agent can run
-	advRetry   = "retry"   // a try failed; the next one comes later
-	advFailed  = "failed"  // every try failed: a person's turn
-	// advUnsure: a result was being written, and may be in an advisory that is
-	// public by now. Kept, with the result's mark, until the listing shows what
-	// came of it.
-	advUnsure = "unsure"
+	advWaiting = "waiting"
+	advRetry   = "retry"
+	advFailed  = "failed"
+	advUnsure  = "unsure"
 )
 
-// advisoryVuln is one entry of an advisory's vulnerabilities.
 type advisoryVuln struct {
 	Package struct {
 		Ecosystem string `json:"ecosystem"`
@@ -125,7 +89,6 @@ type advisoryVuln struct {
 	Functions []string `json:"vulnerable_functions,omitempty"`
 }
 
-// advisoryReport is what triage reads of an advisory.
 type advisoryReport struct {
 	GHSA            string         `json:"ghsa_id"`
 	State           string         `json:"state"`
@@ -196,10 +159,9 @@ type advisoryVerdict struct {
 		Range     string `json:"vulnerable_version_range"`
 		Patched   string `json:"patched_versions"`
 	} `json:"vulnerabilities,omitempty"`
-	score float64 // of Vector
+	score float64
 }
 
-// parseAdvisoryVerdict checks an answer. Its errors quote nothing.
 func parseAdvisoryVerdict(b json.RawMessage) (*advisoryVerdict, error) {
 	schema, err := agentstep.ParseSchema(advisorySchema)
 	if err != nil {
@@ -210,8 +172,6 @@ func parseAdvisoryVerdict(b json.RawMessage) (*advisoryVerdict, error) {
 	if len(schema.Validate(b)) > 0 || json.Unmarshal(b, &v) != nil {
 		return nil, bad
 	}
-	// what was decoded is checked too: Go takes "Result" for "result", so a
-	// second key can replace the one that the schema saw
 	if got, err := json.Marshal(v); err != nil || len(schema.Validate(got)) > 0 {
 		return nil, bad
 	}
@@ -227,16 +187,14 @@ func parseAdvisoryVerdict(b json.RawMessage) (*advisoryVerdict, error) {
 	return &v, nil
 }
 
-// AdvisoryTriage runs phase 1, one advisory at a time.
 type AdvisoryTriage struct {
 	cfg   *Config
 	store *Store
 	forge *Forge
 	roles *Roles
-	pause time.Duration // the first wait after a write that is not settled; doubles
+	pause time.Duration
 }
 
-// off says why advisories are not triaged, or "".
 func (t *AdvisoryTriage) off() string {
 	switch {
 	case len(t.cfg.Advisories.Agents) == 0:
@@ -250,7 +208,7 @@ func (t *AdvisoryTriage) off() string {
 func (t *AdvisoryTriage) Loop(ctx context.Context) {
 	if why := t.off(); why != "" {
 		log.Print(advisoryLog + "off: " + why)
-		t.sweep() // what an earlier configuration may have left
+		t.sweep()
 		return
 	}
 	t.pause = 2 * time.Second
@@ -266,7 +224,6 @@ func (t *AdvisoryTriage) Loop(ctx context.Context) {
 	}
 }
 
-// Tick triages what is due in every repository.
 func (t *AdvisoryTriage) Tick(ctx context.Context) {
 	if t.off() != "" {
 		return
@@ -286,7 +243,6 @@ func (t *AdvisoryTriage) Tick(ctx context.Context) {
 	}
 }
 
-// sweep deletes what a killed run left behind.
 func (t *AdvisoryTriage) sweep() {
 	left, _ := filepath.Glob(filepath.Join(t.cfg.DataDir, "work", advisoryWork+"*"))
 	for _, dir := range append(left, filepath.Join(t.cfg.DataDir, advisoryRunsDir)) {
@@ -300,11 +256,9 @@ func (t *AdvisoryTriage) repo(ctx context.Context, repo string) error {
 	if t.forge.Renamed(ctx, repo) {
 		return nil
 	}
-	if _, err := t.forge.gh.Token(ctx); err != nil { // names the permissions
+	if _, err := t.forge.gh.Token(ctx); err != nil {
 		return bare(err)
 	}
-	// Without the permission the list has the published ones only, and the
-	// result of a run could not be written.
 	if access, known := t.forge.gh.permission("repository_advisories"); known && access != "write" {
 		return errors.New("the App lacks the permission `repository_advisories: write`")
 	}
@@ -323,7 +277,7 @@ func (t *AdvisoryTriage) repo(ctx context.Context, repo string) error {
 		}
 		if st.State == advUnsure && strings.Contains(a.Description, st.Mark) {
 			if !a.open() {
-				continue // hive-lite status shows it until a person removed the result
+				continue
 			}
 			if err := t.store.SetAdvisory(repo, a.GHSA, advTriaged, st.Tries); err != nil {
 				return err
@@ -336,7 +290,7 @@ func (t *AdvisoryTriage) repo(ctx context.Context, repo string) error {
 			}
 			continue
 		}
-		if st.State == advUnsure { // it was not written
+		if st.State == advUnsure {
 			st.State = advRetry
 			if st.Tries >= advisoryMaxTries {
 				st.State = advFailed
@@ -363,12 +317,10 @@ func (t *AdvisoryTriage) repo(ctx context.Context, repo string) error {
 	return nil
 }
 
-// triage handles one advisory and records what came of it. An error means
-// that nothing was tried, or that the store failed.
 func (t *AdvisoryTriage) triage(ctx context.Context, repo, ghsa string, st AdvisoryState) error {
 	order := t.roles.order("advisory", t.cfg.Advisories.Agents)
 	if len(order) == 0 {
-		if st.State != advWaiting { // say it once
+		if st.State != advWaiting {
 			log.Printf(advisoryLog+"%s: an advisory waits: no agent in advisories.agents can run now (see hive-lite status)", repo)
 		}
 		return t.store.SetAdvisory(repo, ghsa, advWaiting, st.Tries)
@@ -385,8 +337,6 @@ func (t *AdvisoryTriage) triage(ctx context.Context, repo, ghsa string, st Advis
 	if err := makeReadOnly(wt.Dir); err != nil {
 		return err
 	}
-	// The report will be in its .crux. An agent can open what it writes there
-	// to other users of the host, but not this directory above it.
 	if err := os.Chmod(wt.Dir, 0o500); err != nil {
 		return err
 	}
@@ -394,14 +344,13 @@ func (t *AdvisoryTriage) triage(ctx context.Context, repo, ghsa string, st Advis
 	if err != nil {
 		return err
 	}
-	owner, err := (&Intake{store: t.store}).intakeBead(repo) // a run needs a bead
+	owner, err := (&Intake{store: t.store}).intakeBead(repo)
 	if err != nil {
 		return err
 	}
-	limited := true // every agent hit its usage limit
+	limited := true
 	for _, name := range order {
 		ag := t.cfg.Agents[name]
-		// the list, or what the agent before got, may be hours old
 		a, err := t.read(ctx, repo, ghsa)
 		if err != nil {
 			limited = false
@@ -409,7 +358,7 @@ func (t *AdvisoryTriage) triage(ctx context.Context, repo, ghsa string, st Advis
 			break
 		}
 		if !a.open() {
-			return nil // the next listing drops it
+			return nil
 		}
 		prompt, err := t.prompt(repo, wt.Base, a)
 		if err != nil {
@@ -430,7 +379,6 @@ func (t *AdvisoryTriage) triage(ctx context.Context, repo, ghsa string, st Advis
 		}
 		if res.Err != nil || res.Status != "succeeded" {
 			limited = limited && errors.Is(res.Err, errLimit)
-			// not the error: it may quote what the agent printed
 			log.Printf(advisoryLog+"%s: agent %s gave no result (%s)", repo, name, dash(res.Status))
 			continue
 		}
@@ -440,14 +388,13 @@ func (t *AdvisoryTriage) triage(ctx context.Context, repo, ghsa string, st Advis
 			log.Printf(advisoryLog+"%s: agent %s: %v", repo, name, err)
 			continue
 		}
-		// made only now, so neither the report nor the agent can have it
 		mark := rand.Text()
-		if err := t.store.ExpectResult(repo, ghsa, mark, st.Tries+1); err != nil { // the daemon may be killed in it
+		if err := t.store.ExpectResult(repo, ghsa, mark, st.Tries+1); err != nil {
 			return err
 		}
 		if err := t.write(ctx, repo, a, wt.Base, ag, v, mark); errors.Is(err, errUnsure) {
 			log.Printf(advisoryLog+"%s: NEEDS A PERSON NOW: %v (see hive-lite status)", repo, err)
-			return nil // stays advUnsure
+			return nil
 		} else if err != nil {
 			log.Printf(advisoryLog+"%s: the result was not kept: %s", repo, noID(err, ghsa))
 			break
@@ -477,9 +424,7 @@ func (t *AdvisoryTriage) prompt(repo, sha string, a *advisoryReport) (string, er
 		"\n## The report\n<untrusted>\n" + string(b) + "\n</untrusted>\n", nil
 }
 
-// text is all an agent gets of the report, and so what its verdict is about.
 func (a *advisoryReport) text() ([]byte, error) {
-	// json.Marshal escapes < and >, so the report cannot close the tag
 	return json.MarshalIndent(map[string]any{"summary": a.Summary, "description": a.Description, "severity": a.Severity,
 		"cvss_vector": a.vector(), "vulnerabilities": a.Vulnerabilities}, "", " ")
 }
@@ -493,20 +438,17 @@ func (a *advisoryReport) vector() string {
 
 func advisoryPath(repo, ghsa string) string { return "/repos/" + repo + "/security-advisories/" + ghsa }
 
-// noID is an error about one advisory for the log: a network error names the
-// URL.
 func noID(err error, ghsa string) string {
 	return strings.ReplaceAll(bare(err).Error(), ghsa, "GHSA-…")
 }
 
-// read gets one advisory as it is now.
 func (t *AdvisoryTriage) read(ctx context.Context, repo, ghsa string) (*advisoryReport, error) {
 	tok, err := t.forge.gh.Token(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var a advisoryReport
-	if _, err := t.forge.gh.page(ctx, t.forge.gh.api+advisoryPath(repo, ghsa), tok, &a); err != nil { // page keeps no copy, unlike Do
+	if _, err := t.forge.gh.page(ctx, t.forge.gh.api+advisoryPath(repo, ghsa), tok, &a); err != nil {
 		return nil, err
 	}
 	if a.GHSA != ghsa {
@@ -520,11 +462,6 @@ var (
 	errUnsure         = errors.New("a triage result may be in an advisory that is published or closed by now, and could not be taken back")
 )
 
-// write puts the result into the advisory, if that is still open and still
-// says what the agent was asked about. Severity and versions change only when
-// the defect was reproduced, and the note keeps what they replaced. mark is
-// in its heading, and tells this result from any other text. The state is
-// never sent.
 func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisoryReport, sha string, ag *Agent, v *advisoryVerdict, mark string) error {
 	now, err := t.read(ctx, repo, asked.GHSA)
 	if err != nil {
@@ -574,7 +511,6 @@ func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisory
 		s.WriteString("\nSeverity and affected versions are unchanged.\n")
 	}
 	s.WriteString("\n#### Evidence\n\n")
-	// GitHub takes 65,535 characters
 	room := 65000 - len([]rune(now.Description)) - len([]rune(s.String()))
 	if room < 200 {
 		return errors.New("the advisory's description has no room for the result")
@@ -583,16 +519,10 @@ func (t *AdvisoryTriage) write(ctx context.Context, repo string, asked *advisory
 	return t.put(ctx, repo, now, mark, in)
 }
 
-// put sends in, which adds the result with this mark to the advisory now.
-// GitHub has no conditional update (If-Match) for advisories, so a person may
-// publish or close it after the last look at it. The answer tells: then what
-// in replaced is put back at once. The error is errUnsure when the result may
-// still be there.
 func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryReport, mark string, in map[string]any) error {
 	undo := map[string]any{"description": now.Description}
 	if _, ok := in["vulnerabilities"]; ok {
-		undo["vulnerabilities"] = append([]advisoryVuln{}, now.Vulnerabilities...) // [], never null
-		// GitHub takes a vector or a severity, not both
+		undo["vulnerabilities"] = append([]advisoryVuln{}, now.Vulnerabilities...)
 		switch {
 		case now.vector() != "":
 			undo["cvss_vector_string"] = now.vector()
@@ -602,13 +532,13 @@ func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryRepo
 			undo["severity"] = nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute) // a shutdown must not split it
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 	defer cancel()
 	path := advisoryPath(repo, now.GHSA)
 	after := &advisoryReport{}
 	err := t.forge.write(ctx, "", "PATCH", path, repo, in, after)
 	if he := (*HTTPError)(nil); errors.As(err, &he) && he.Status < 500 || errors.Is(err, errQuota) {
-		return err // not applied
+		return err
 	}
 	if err == nil && after.GHSA != now.GHSA {
 		err = errNotTheAdvisory
@@ -617,7 +547,7 @@ func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryRepo
 		if i > 0 {
 			time.Sleep(t.pause << (i - 1))
 		}
-		if err != nil { // the last write may have been applied, or not
+		if err != nil {
 			if after, err = t.read(ctx, repo, now.GHSA); err != nil {
 				continue
 			}
@@ -635,9 +565,6 @@ func (t *AdvisoryTriage) put(ctx context.Context, repo string, now *advisoryRepo
 	return errUnsure
 }
 
-// privateStep runs one agent on undisclosed content: read-only checkout, no
-// shared cache, no network but the model, no container log, and no copy of the
-// prompt, transcript or HOME afterwards.
 func (r *Roles) privateStep(ctx context.Context, b *Bead, a *Agent, dir, prompt string, schema json.RawMessage) StepResult {
 	release, err := r.acquireAgentSlot(ctx, a)
 	if err != nil {
@@ -648,15 +575,13 @@ func (r *Roles) privateStep(ctx context.Context, b *Bead, a *Agent, dir, prompt 
 	return res
 }
 
-// AdvisoryState is all the store keeps of an advisory.
 type AdvisoryState struct {
 	Repo, GHSA, State string
-	Mark              string // of the result being written: random, and only in advUnsure
+	Mark              string
 	Tries             int
 	At                time.Time
 }
 
-// Advisory is the state of one advisory; the zero state when it is new.
 func (s *Store) Advisory(repo, ghsa string) (AdvisoryState, error) {
 	all, err := s.advisories(`WHERE repo = ? AND ghsa = ?`, repo, ghsa)
 	if err != nil || len(all) == 0 {
@@ -684,13 +609,10 @@ func (s *Store) advisories(where string, args ...any) ([]AdvisoryState, error) {
 	return out, rows.Err()
 }
 
-// SetAdvisory records a state other than advUnsure.
 func (s *Store) SetAdvisory(repo, ghsa, state string, tries int) error {
 	return s.setAdvisory(repo, ghsa, state, "", tries)
 }
 
-// ExpectResult records, before the write, that the result with this mark may
-// be in the advisory: advUnsure.
 func (s *Store) ExpectResult(repo, ghsa, mark string, tries int) error {
 	return s.setAdvisory(repo, ghsa, advUnsure, mark, tries)
 }
@@ -707,9 +629,6 @@ func (s *Store) DropAdvisory(repo, ghsa string) error {
 	return err
 }
 
-// printAdvisories lists the open advisories hive-lite knows, for the operator
-// on the host. It reads the database itself: the status page and its JSON may
-// be served to others, and do not mention them.
 func printAdvisories(cfg *Config) {
 	path := filepath.Join(cfg.DataDir, "hive.db")
 	if _, err := os.Stat(path); err != nil {

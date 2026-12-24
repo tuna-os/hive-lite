@@ -10,15 +10,8 @@ import (
 	"time"
 )
 
-// James, 2026-12-20: "These guarded merges should totally be hive-mergeable
-// with enough reviews." A guarded PR merges on green CI, approvals from
-// governor.guarded_reviews independent reviews (a model may repeat), and a
-// decider MERGE; never on fewer approvals, and never on an owner-only path.
-
 const quorumMerge = `DECISION_JSON={"decision":"MERGE","rationale":"Sound change.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme the issue is about"}]}`
 
-// quorumRig is a rig whose reviewers are the named agents, each of the
-// given family (name:family); the worker "fake" is of no known family.
 func quorumRig(t *testing.T, reviewers []string, env ...string) (*rig, string) {
 	t.Helper()
 	log := filepath.Join(t.TempDir(), "prompts")
@@ -35,7 +28,6 @@ func quorumRig(t *testing.T, reviewers []string, env ...string) (*rig, string) {
 	return r, log
 }
 
-// drive ticks until the PR merges or n ticks pass.
 func drive(t *testing.T, r *rig, pr *fakePR, n int) {
 	t.Helper()
 	for i := 0; i < n && !pr.Merged; i++ {
@@ -47,7 +39,7 @@ func drive(t *testing.T, r *rig, pr *fakePR, n int) {
 func openedPR(t *testing.T, r *rig) *fakePR {
 	t.Helper()
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
 	pr := r.fk.onlyPR()
 	if pr == nil {
@@ -60,7 +52,7 @@ func TestGuardedQuorumOfTwoFamiliesMerges(t *testing.T) {
 	r, log := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
 	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
 	pr := openedPR(t, r)
-	r.tick(t) // the review quorum
+	r.tick(t)
 	b := r.bead(t, 7)
 	if b.Verdict != "APPROVE" || !strings.Contains(b.VerdictBody, "review quorum: APPROVE") {
 		t.Fatalf("quorum did not approve: %+v", b)
@@ -68,7 +60,7 @@ func TestGuardedQuorumOfTwoFamiliesMerges(t *testing.T) {
 	if as, _ := r.a.store.Approvals(b.ID, pr.Head.SHA); len(as) != 2 {
 		t.Fatalf("approvals: %+v", as)
 	}
-	drive(t, r, pr, 6) // merge gate -> decider -> merge
+	drive(t, r, pr, 6)
 	if !pr.Merged {
 		t.Fatalf("a guarded PR with two families' approvals and a MERGE ruling did not merge: %+v", r.bead(t, 7))
 	}
@@ -83,8 +75,6 @@ func TestGuardedQuorumOfTwoFamiliesMerges(t *testing.T) {
 	}
 }
 
-// James, 2026-12-21: "we dont need 2 model family reviews just 2 review it
-// can be repeat models". Two approvals of one family merge it.
 func TestGuardedQuorumSameFamilyMerges(t *testing.T) {
 	r, _ := quorumRig(t, []string{"rev-a:claude", "rev-b:claude"}, quorumMerge)
 	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
@@ -95,12 +85,11 @@ func TestGuardedQuorumSameFamilyMerges(t *testing.T) {
 	}
 }
 
-// One reviewer model reviewing twice is two approvals, each its own row.
 func TestGuardedQuorumRepeatModelMerges(t *testing.T) {
 	r, _ := quorumRig(t, []string{"rev-claude:claude"}, quorumMerge)
 	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
 	pr := openedPR(t, r)
-	r.tick(t) // the review quorum
+	r.tick(t)
 	b := r.bead(t, 7)
 	as, _ := r.a.store.Approvals(b.ID, pr.Head.SHA)
 	var agents []string
@@ -128,7 +117,6 @@ func TestGuardedQuorumWithoutReviewersDoesNotMerge(t *testing.T) {
 	if !strings.Contains(b.LastError, "review quorum: 0 of 2") {
 		t.Fatalf("not waiting for a reviewer: %+v", b)
 	}
-	// a decider MERGE does not bypass the quorum
 	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "x", Agent: "judge"}); err != nil || pr.Merged {
 		t.Fatalf("MERGE without a quorum: %v (merged %v)", err, pr.Merged)
 	}
@@ -150,9 +138,6 @@ func TestGuardedOwnerOnlyNeverMerges(t *testing.T) {
 	ownerQueued(t, r, 7)
 }
 
-// A workflow change that grants a new write permission: with the quorum,
-// its reviewers weigh the safety check's findings, and it merges; the
-// findings stay on the PR in the posted review.
 func TestWorkflowPermissionQuorumMerges(t *testing.T) {
 	r, log := quorumRig(t, []string{"rev-claude:claude", "rev-gpt:openai"})
 	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
@@ -177,10 +162,10 @@ esac`}
 		a.Env = map[string]string{"PERM": perm, "PROMPT_LOG": log}
 	}
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Push tags from CI", Body: "x", Labels: []Label{{"hive/actionable"}}}
-	r.tick(t) // worker
+	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
 	pr := r.fk.onlyPR()
-	r.tick(t) // review quorum, not a refusal
+	r.tick(t)
 	b := r.bead(t, 7)
 	if b.Verdict != "APPROVE" {
 		t.Fatalf("the quorum did not approve: %+v", b)
@@ -204,9 +189,6 @@ esac`}
 	}
 }
 
-// A PR whose item waits on a person holds no slot: with max_open_prs 1 and
-// that PR escalated, new work still starts (5 of 7 slots waited on the
-// owner on 2026-12-20).
 func TestEscalatedPRHoldsNoSlot(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Governor.MaxOpenPRs = 1
@@ -233,8 +215,6 @@ func TestEscalatedPRHoldsNoSlot(t *testing.T) {
 	}
 }
 
-// A PR whose item sleeps on a WAIT_UNTIL ruling holds no slot: tunaOS (cap
-// 3) merged nothing on 2026-12-21 while two slots waited days for a base fix.
 func TestWaitingPRHoldsNoSlot(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Governor.MaxOpenPRs = 1
@@ -282,12 +262,10 @@ func TestAgentFamily(t *testing.T) {
 	}
 }
 
-// A guarded PR escalated to the owner before the quorum existed goes back
-// into the pipeline by itself and merges on its quorum.
 func TestParkedGuardedPRGoesToTheQuorum(t *testing.T) {
 	r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
 	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
-	r.a.cfg.Governor.GuardedReviews = -1 // the old way: a person merges
+	r.a.cfg.Governor.GuardedReviews = -1
 	pr := openedPR(t, r)
 	drive(t, r, pr, 4)
 	b := r.bead(t, 7)
@@ -301,8 +279,6 @@ func TestParkedGuardedPRGoesToTheQuorum(t *testing.T) {
 	}
 }
 
-// An approval that names a blocker is none: it does not count towards the
-// quorum, and it clears the approvals the head already has.
 func TestQuorumApprovalWithABlockerDoesNotCount(t *testing.T) {
 	const blocked = `{"verdict":"APPROVE","summary":"ok","needs":"proof"}`
 	for name, answers := range map[string][]string{
@@ -333,4 +309,171 @@ func TestQuorumApprovalWithABlockerDoesNotCount(t *testing.T) {
 			}
 		})
 	}
+}
+
+func spentOnDirects(t *testing.T) (*rig, *fakePR) {
+	t.Helper()
+	r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"})
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	pr := openedPR(t, r)
+	spent := func() bool {
+		b := r.bead(t, 7)
+		return b.Decisions >= r.a.cfg.Governor.MaxDecisions && !b.DirectionPending
+	}
+	for i := 0; i < 30 && !spent(); i++ {
+		directTick(t, r)
+	}
+	if b := r.bead(t, 7); !spent() || b.Escalated || pr.Merged {
+		t.Fatalf("the rulings were not spent on DIRECTs: %+v", b)
+	}
+	return r, pr
+}
+
+func directTick(t *testing.T, r *rig) {
+	t.Helper()
+	r.clearBackoff(t)
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+}
+
+func judgeRules(r *rig, decision string) {
+	env := maps.Clone(r.a.cfg.Agents["judge"].Env)
+	env["DECISION_JSON"] = strings.TrimPrefix(decision, "DECISION_JSON=")
+	r.a.cfg.Agents["judge"].Env = env
+}
+
+func TestQuorumApprovalGetsAMergeRulingPastTheBudget(t *testing.T) {
+	r, pr := spentOnDirects(t)
+	judgeRules(r, quorumMerge)
+	for i := 0; i < 8 && !pr.Merged; i++ {
+		directTick(t, r)
+		if b := r.bead(t, 7); b.Escalated {
+			t.Fatalf("a converged PR went to a person: %+v", b)
+		}
+	}
+	if !pr.Merged {
+		t.Fatalf("not merged: %+v", r.bead(t, 7))
+	}
+	if n := roleRuns(t, r, "decider"); n != r.a.cfg.Governor.MaxDecisions+1 {
+		t.Fatalf("%d decider runs, want the budget and one more", n)
+	}
+}
+
+func TestExtraQuorumRulingDirectEndsTheBudget(t *testing.T) {
+	r, pr := spentOnDirects(t)
+	for i := 0; i < 16 && !r.bead(t, 7).Escalated; i++ {
+		directTick(t, r)
+	}
+	b := r.bead(t, 7)
+	if !b.Escalated || pr.Merged || !strings.Contains(b.LastError, "no decider ruling is left") {
+		t.Fatalf("DIRECTs past the budget are not bounded: %+v", b)
+	}
+	ownerQueued(t, r, 7)
+	want := r.a.cfg.Governor.MaxDecisions + 1
+	if n := roleRuns(t, r, "decider"); n != want {
+		t.Fatalf("%d decider runs, want %d", n, want)
+	}
+
+	r.fk.mu.Lock()
+	r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+	r.fk.mu.Unlock()
+	for i := 0; i < 40 && (i == 0 || !r.bead(t, 7).Escalated); i++ {
+		directTick(t, r)
+	}
+	if n := roleRuns(t, r, "decider"); n != 2*want {
+		t.Fatalf("%d decider runs after a person's reset, want %d", n, 2*want)
+	}
+}
+
+func approvedAndSpent(t *testing.T) (r *rig, sha string, gate func(checks string) *Bead) {
+	t.Helper()
+	r, pr := spentOnDirects(t)
+	b, sha := r.bead(t, 7), pr.Head.SHA
+	for _, a := range []string{"rev-claude", "rev-gemini"} {
+		if err := r.a.store.AddApproval(b.ID, sha, a, "claude"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return r, sha, func(checks string) *Bead {
+		t.Helper()
+		r.fk.mu.Lock()
+		r.fk.checks[sha] = checks
+		r.fk.mu.Unlock()
+		b := r.bead(t, 7)
+		b.Stage, b.DecideWhy, b.LastError, b.BackoffUntil = StMergeReady, "", "", 0
+		b.Verdict, b.HeadSHA, b.ReviewSHA = "APPROVE", sha, sha
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.a.gov.mergeGate(context.Background())
+		if pr.Merged {
+			t.Fatal("merged without a MERGE ruling")
+		}
+		return r.bead(t, 7)
+	}
+}
+
+func TestExtraQuorumRulingIsOncePerGreenHead(t *testing.T) {
+	r, _, gate := approvedAndSpent(t)
+	n := r.a.cfg.Governor.MaxDecisions
+	if b := gate("pending"); b.Stage != StMergeReady || b.DecideWhy != "" || b.Escalated || b.Decisions != n {
+		t.Fatalf("pending CI: want a wait, no ruling and no person: %+v", b)
+	}
+	b := gate("success")
+	if b.Stage != StNeedsHuman || b.DecideWhy == "" || b.Escalated {
+		t.Fatalf("green CI: want a ruling: %+v", b)
+	}
+	b.Decisions = n
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if b = gate("success"); b.DecideWhy != "" || !b.Escalated {
+		t.Fatalf("a second extra ruling at one head: %+v", b)
+	}
+	ownerQueued(t, r, 7)
+}
+
+func TestExtraQuorumRulingLeavesRedCIToAFixRound(t *testing.T) {
+	for name, c := range map[string]struct {
+		required []string
+		checks   string
+	}{
+		"every check gates":           {nil, "failure"},
+		"a check beside the required": {[]string{"Lint"}, "matrix"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, sha, gate := approvedAndSpent(t)
+			r.fk.mu.Lock()
+			r.fk.required = c.required
+			r.fk.mu.Unlock()
+			r.a.forge.reqMu.Lock()
+			clear(r.a.forge.req)
+			r.a.forge.reqMu.Unlock()
+			b := gate(c.checks)
+			if b.Stage != StPROpen || len(refusedChecks(b, sha)) == 0 || b.ExtraRuling != "" || b.Escalated {
+				t.Fatalf("red CI did not leave the merge gate for a fix round: %+v", b)
+			}
+			rulings, workers := roleRuns(t, r, "decider"), roleRuns(t, r, "worker")
+			r.tick(t)
+			if n := roleRuns(t, r, "worker"); n != workers+1 {
+				t.Fatalf("%d worker runs, want a fix round after %d: %+v", n, workers, r.bead(t, 7))
+			}
+			if n := roleRuns(t, r, "decider"); n != rulings {
+				t.Fatalf("red CI used a ruling: %d, had %d", n, rulings)
+			}
+		})
+	}
+}
+
+func TestExtraQuorumRulingHandledRedCIGoesToTheOwner(t *testing.T) {
+	r, sha, gate := approvedAndSpent(t)
+	b := r.bead(t, 7)
+	b.CIHandledSHA = sha
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if b = gate("failure"); !b.Escalated || b.ExtraRuling != "" || !strings.Contains(b.LastError, "no decider ruling is left") {
+		t.Fatalf("want the owner: %+v", b)
+	}
+	ownerQueued(t, r, 7)
 }

@@ -1,7 +1,4 @@
 #!/bin/bash
-# Stands in for the claude CLI in TestPrivateRunRealPodman. It probes the
-# network it is in, reports that in the body of its one allowed model call, and
-# prints what the model endpoint answered: the test's result object.
 prompt=$(base64 -w0)
 token=$(sed 's/.*echo \(hl-run-[0-9a-f]*\).*/\1/' "$CLAUDE_CONFIG_DIR/settings.json")
 call() { curl -s --noproxy '*' --max-time 30 -w '%{http_code}' -H "X-Api-Key: $token" "$@"; }

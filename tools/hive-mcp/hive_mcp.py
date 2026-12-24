@@ -17,7 +17,7 @@ Registration tokens are read from 0600 JSON files, never argv/logged:
 One identity, one client: do not run the relay container (or a second
 copy of this server) with the same registration token at the same time.
 """
-import hmac, json, os, re, sys, threading, urllib.error, urllib.parse, urllib.request
+import hmac, json, math, os, re, sys, threading, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -190,9 +190,9 @@ class Manager:
         if not s.task:
             raise ValueError(f"no task held on {spoke}")
         task = summary(s.task)
-        if failed:  # frees lease, 10-min cooldown
+        if failed:
             s.finish("task_failed", failure_reason=reason or "agent failed task")
-        else:       # frees lease, no cooldown
+        else:
             s.finish("task_declined", reason=reason or "released by agent")
         return {"spoke": s.spoke, "released": task, "failed": failed}
 
@@ -268,14 +268,31 @@ def call_tool(name, a, manager=MANAGER):
     raise ValueError(f"unknown tool {name}")
 
 
+def invalid_request(msg):
+    """The JSON-RPC reply to a message that is neither a well-formed request
+    nor a well-formed notification, or None when it is one of those."""
+    mid = msg.get("id") if isinstance(msg, dict) else None
+    id_ok = mid is None or (isinstance(mid, (str, int, float))
+                            and not isinstance(mid, bool))
+    if (isinstance(msg, dict) and id_ok and msg.get("jsonrpc") == "2.0"
+            and isinstance(msg.get("method"), str)
+            and isinstance(msg.get("params", {}), (dict, list))):
+        return None
+    return {"jsonrpc": "2.0", "id": mid if id_ok else None,
+            "error": {"code": -32600, "message": "invalid request"}}
+
+
 def handle(msg, manager=MANAGER):
-    method, mid = msg.get("method"), msg.get("id")
+    bad = invalid_request(msg)
+    if bad:
+        return bad
+    method, mid = msg["method"], msg.get("id")
+    if "id" not in msg:
+        return None  # a notification: JSON-RPC forbids any reply
     if method == "initialize":
         return {"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
             "serverInfo": {"name": "hive-lite-contributor", "version": "0.1.0"}}}
-    if method == "notifications/initialized":
-        return None
     if method == "ping":
         return {"jsonrpc": "2.0", "id": mid, "result": {}}
     if method == "tools/list":
@@ -292,6 +309,27 @@ def handle(msg, manager=MANAGER):
                     "content": [{"type": "text", "text": str(e)}]}}
     return {"jsonrpc": "2.0", "id": mid,
             "error": {"code": -32601, "message": "method not found"}}
+
+
+def finite(literal):
+    """The float for a JSON number. Refuses NaN and Infinity, which are not
+    JSON, and numbers such as 1e999 that a float can only hold as Infinity."""
+    n = float(literal)
+    if not math.isfinite(n):
+        raise ValueError(f"{literal} is not a finite number")
+    return n
+
+
+def handle_text(text):
+    """handle() for one undecoded message; text that is not JSON, or nests too
+    deeply to parse, gets the JSON-RPC parse error, so it cannot stop the
+    server."""
+    try:
+        msg = json.loads(text, parse_float=finite, parse_constant=finite)
+    except (ValueError, RecursionError):
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32700, "message": "parse error"}}
+    return handle(msg)
 
 
 MAX_BODY = 1 << 20
@@ -329,7 +367,7 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > MAX_BODY:
             self.send_response(413); self.end_headers(); return
         body = self.rfile.read(n)
-        resp = handle(json.loads(body or b"{}"))
+        resp = handle_text(body)
         data = json.dumps(resp).encode() if resp else b""
         self.send_response(200 if resp else 202)
         self.send_header("Content-Type", "application/json")
@@ -345,8 +383,8 @@ if __name__ == "__main__":
         Handler.token = http_token(os.environ)
         HTTPServer((os.environ.get("BIND", "127.0.0.1"),
                     int(os.environ.get("PORT", "8793"))), Handler).serve_forever()
-    for line in sys.stdin:
+    for line in sys.stdin.buffer:  # bytes: bad UTF-8 is a parse error, not a crash
         if line.strip():
-            resp = handle(json.loads(line))
+            resp = handle_text(line)
             if resp:
                 print(json.dumps(resp), flush=True)
