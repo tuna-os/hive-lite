@@ -273,6 +273,13 @@ func (f *Forge) DefaultBranch(ctx context.Context, repo string) (string, error) 
 	return r.DefaultBranch, err
 }
 
+func (f *Forge) orDefault(ctx context.Context, repo, branch string) (string, error) {
+	if branch != "" {
+		return branch, nil
+	}
+	return f.DefaultBranch(ctx, repo)
+}
+
 func (f *Forge) AddLabel(ctx context.Context, runID, repo string, n int, labels ...string) error {
 	return f.write(ctx, runID, "POST", fmt.Sprintf("/repos/%s/issues/%d/labels", repo, n), repo, map[string]any{"labels": labels}, nil)
 }

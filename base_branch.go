@@ -8,117 +8,127 @@ import (
 	"log"
 	"regexp"
 	"strings"
-	"time"
 )
 
-// An item works on the default branch unless a base branch is on record for it.
-// Triage records one that a maintainer's own words name, and a DIRECT ruling may
-// set one. The record is apart from the bead, which starts afresh for each part
-// of an issue.
+// An item's base is the branch its work starts from and its PR merges into.
+// Triage sets one that a maintainer's own words name, and a DIRECT ruling may set
+// any; without one it is the default branch.
 
-var errBase = errors.New("base branch refused")
+const baseSchema = `
+CREATE TABLE IF NOT EXISTS item_bases (
+    bead_id TEXT PRIMARY KEY,        -- no row: the default branch
+    branch TEXT NOT NULL
+);
+`
 
-func (s *Store) BaseBranch(id string) (string, error) {
-	var branch string
-	err := s.db.QueryRow(`SELECT branch FROM base_branches WHERE id = ?`, id).Scan(&branch)
-	if errors.Is(err, sql.ErrNoRows) {
+// Base returns the branch set for the item, or "" for the default branch.
+func (s *Store) Base(id string) (string, error) {
+	if s == nil {
 		return "", nil
+	}
+	var branch string
+	err := s.db.QueryRow(`SELECT branch FROM item_bases WHERE bead_id = ?`, id).Scan(&branch)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
 	}
 	return branch, err
 }
 
-func (s *Store) setBaseBranch(id, branch string) error {
+// SetBase records the item's base; "" goes back to the default branch.
+func (s *Store) SetBase(id, branch string) error {
 	if branch == "" {
-		_, err := s.db.Exec(`DELETE FROM base_branches WHERE id = ?`, id)
+		_, err := s.db.Exec(`DELETE FROM item_bases WHERE bead_id = ?`, id)
 		return err
 	}
-	_, err := s.db.Exec(`INSERT INTO base_branches (id, branch) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET branch = excluded.branch`, id, branch)
+	_, err := s.db.Exec(`INSERT INTO item_bases (bead_id, branch) VALUES (?, ?)
+		ON CONFLICT(bead_id) DO UPDATE SET branch = excluded.branch`, id, branch)
 	return err
 }
 
-// BaseBranch is the branch that b's new PR targets: the recorded one, else the default.
-func (f *Forge) BaseBranch(ctx context.Context, b *Bead) (branch string, recorded bool, err error) {
-	if f.store != nil {
-		if branch, err = f.store.BaseBranch(b.ID); err != nil || branch != "" {
-			return branch, branch != "", err
+var errBase = errors.New("base refused")
+
+// errBaseChanged ends a first run whose item got another base while it worked.
+var errBaseChanged = errors.New("the item's base branch changed during the run")
+
+// checkBase accepts any branch that exists in repo, except one of hive-lite's
+// work branches (hive-lite/<issue>), which hive-lite pushes over. It returns "" for the default branch.
+func (f *Forge) checkBase(ctx context.Context, repo, name string) (string, error) {
+	if _, ok := issueOfBranch(name); ok {
+		return "", fmt.Errorf("%w: %q is a work branch of hive-lite", errBase, name)
+	}
+	def, err := f.DefaultBranch(ctx, repo)
+	if err != nil {
+		return "", fmt.Errorf("%w: the default branch of %s: %w", errInfra, repo, err)
+	}
+	if name == def {
+		return "", nil
+	}
+	var br struct {
+		Name string `json:"name"`
+	}
+	err = f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/branches/%s", repo, urlPathEscape(name)), nil, &br)
+	if err != nil && !isNotFound(err) {
+		return "", fmt.Errorf("%w: branch %q of %s: %w", errInfra, name, repo, err)
+	}
+	// GitHub answers for a renamed branch with the new one.
+	if err != nil || br.Name != name {
+		return "", fmt.Errorf("%w: %q is not a branch of %s (a fork's branch does not count); name one that exists there, or leave base out for the default branch %q", errBase, name, repo, def)
+	}
+	return name, nil
+}
+
+// BaseBranch returns the branch the item's work starts from. The error wraps
+// errBase when the one set for it no longer exists.
+func (f *Forge) BaseBranch(ctx context.Context, b *Bead) (string, error) {
+	base, err := f.store.Base(b.ID)
+	if err != nil {
+		return "", fmt.Errorf("the item's base branch: %w", err)
+	}
+	if base != "" {
+		if base, err = f.checkBase(ctx, b.Repo, base); err != nil {
+			return "", err
 		}
 	}
-	branch, err = f.DefaultBranch(ctx, b.Repo)
-	return branch, false, err
+	if base == "" {
+		return f.DefaultBranch(ctx, b.Repo)
+	}
+	return base, nil
 }
 
-// baseRef is what a checkout of b's base starts from. It fails with errBase when
-// the recorded branch is gone.
-func (f *Forge) baseRef(ctx context.Context, b *Bead) (string, error) {
-	base, recorded, err := f.BaseBranch(ctx, b)
-	if err != nil || !recorded {
-		return base, err
+// checkRulingBase checks the base a ruling names, and returns "" for the default branch.
+func (f *Forge) checkRulingBase(ctx context.Context, b *Bead, pr *PRState, d *Decision) (string, error) {
+	d.Base = strings.TrimSpace(d.Base)
+	if d.Base == "" {
+		return "", nil
 	}
-	why, err := f.refuseBase(ctx, b.Repo, base)
-	if err != nil {
-		return "", err
+	if d.Decision != "DIRECT" {
+		return "", fmt.Errorf("%w: only DIRECT sets a base, not %s", errBase, d.Decision)
 	}
-	if why != "" {
-		return "", fmt.Errorf("%w: `%s` is on record for this item, but %s", errBase, base, why)
+	if pr != nil && d.Base != pr.Base.Ref {
+		return "", fmt.Errorf("%w: PR #%d is open against %q, and the base is set only while the item has no open PR", errBase, pr.Number, pr.Base.Ref)
 	}
-	return "refs/heads/" + base, nil
+	return f.checkBase(ctx, b.Repo, d.Base)
 }
 
-// recordBase puts a checked branch on record for an item. The default branch
-// takes the record away.
-func (f *Forge) recordBase(ctx context.Context, repo, id, branch string) error {
-	def, err := f.DefaultBranch(ctx, repo)
+// keepsBase fails with errBaseChanged when a new PR of b against base would no
+// longer be on the base of b, or of an issue bundled with it.
+func (r *Roles) keepsBase(ctx context.Context, b *Bead, others []int, base string) error {
+	now, err := r.forge.BaseBranch(ctx, b)
 	if err != nil {
 		return err
 	}
-	if branch == def {
-		branch = ""
+	if now != base {
+		return fmt.Errorf("%w: the work started from `%s`, and the base is `%s` now, so nothing was pushed", errBaseChanged, base, now)
 	}
-	return f.store.setBaseBranch(id, branch)
-}
-
-func branchName(s string) string {
-	return strings.TrimPrefix(strings.TrimSpace(s), "refs/heads/")
-}
-
-func validBranch(name string) bool {
-	if name == "" || len(name) > 200 || strings.ContainsAny(name, " ~^:?*[\\`'\"<>") || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "refs/") ||
-		strings.HasSuffix(name, ".") || strings.Contains(name, "..") || strings.Contains(name, "@{") ||
-		strings.ContainsFunc(name, func(r rune) bool { return r < ' ' || r == 0x7f }) {
-		return false
-	}
-	for _, part := range strings.Split(name, "/") {
-		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
-			return false
+	for _, n := range others {
+		// Only items without a base of their own are bundled.
+		if set, err := r.store.Base(beadID(b.Repo, n)); err != nil {
+			return err
+		} else if set != "" {
+			return fmt.Errorf("%w: #%d shares this PR, and its base is `%s` now, so nothing was pushed", errBaseChanged, n, set)
 		}
 	}
-	return true
-}
-
-// refuseBase says why branch cannot be a base in repo, or "".
-func (f *Forge) refuseBase(ctx context.Context, repo, branch string) (string, error) {
-	switch {
-	case strings.Contains(branch, ":"):
-		return fmt.Sprintf("it names a branch of a fork or of another repository, and only a branch of `%s` itself counts", repo), nil
-	case !validBranch(branch):
-		return "it is not a valid branch name", nil
-	case strings.HasPrefix(branch, BranchPrefix):
-		return "it is one of hive-lite's own PR branches, which it rewrites", nil
-	}
-	missing := fmt.Sprintf("`%s` has no such branch (a branch of a fork does not count)", repo)
-	var got struct {
-		Name string `json:"name"`
-	}
-	err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/branches/%s", repo, urlPathEscape(branch)), nil, &got)
-	switch {
-	case isNotFound(err):
-		return missing, nil
-	case err != nil:
-		return "", fmt.Errorf("%w: base branch %s: %w", errInfra, branch, err)
-	case got.Name != branch: // GitHub answers for a renamed branch under its new name
-		return missing + fmt.Sprintf("; GitHub calls it `%s` now", got.Name), nil
-	}
-	return "", nil
+	return nil
 }
 
 // maintainerNames reports whether a maintainer's own words on the issue name
@@ -148,73 +158,51 @@ func maintainerNames(repo string, is *Issue, cs []Comment, branch string) bool {
 	return false
 }
 
-// settleBase records the base branch of a verdict, before anything can start
-// work on the issue. A branch that it refuses goes to a person or a ruling with the
-// reason: work on the default branch would be work in the wrong place.
-func (in *Intake) settleBase(ctx context.Context, repo string, is *Issue, v *triageVerdict) error {
-	branch := branchName(v.BaseBranch)
-	v.BaseBranch = ""
-	if branch == "" || v.Verdict != "ACTIONABLE" && v.Verdict != "NEEDS_DECISION" {
+// settleBase checks the base that triage gives, before apply records it. One
+// that it refuses turns the issue into a question with the reason: work on the
+// default branch would be work in the wrong place.
+func (in *Intake) settleBase(ctx context.Context, repo string, is *Issue, set string, v *triageVerdict) error {
+	if v.Verdict != "ACTIONABLE" && v.Verdict != "NEEDS_DECISION" {
+		v.Base = ""
+	}
+	if v.Base == "" {
 		return nil
 	}
-	def, err := in.forge.DefaultBranch(ctx, repo)
-	if err != nil {
+	branch, err := in.forge.checkBase(ctx, repo, v.Base)
+	if err != nil && !errors.Is(err, errBase) {
 		return err
 	}
-	cs, err := in.forge.IssueComments(ctx, repo, is.Number)
+	why := ""
 	if err != nil {
-		return err
-	}
-	if branch == def {
-		// Every other issue is on it already; only a maintainer's word takes a record away.
-		if !maintainerNames(repo, is, cs, branch) {
-			return nil
+		why = strings.TrimPrefix(err.Error(), errBase.Error()+": ")
+	} else if v.Base != set { // the one on record was accepted before
+		cs, err := in.forge.IssueComments(ctx, repo, is.Number)
+		if err != nil {
+			return err
 		}
-		return in.forge.recordBase(ctx, repo, beadID(repo, is.Number), branch)
+		if !maintainerNames(repo, is, cs, v.Base) {
+			if branch == "" { // nothing to refuse, but only a maintainer or a ruling takes a record away
+				v.Base = ""
+				return nil
+			}
+			why = "no maintainer names it in their own words on this issue, and only a maintainer or a ruling can choose the base branch"
+		}
 	}
-	why, err := in.forge.refuseBase(ctx, repo, branch)
-	if err != nil {
-		return err
-	}
-	if why == "" && !maintainerNames(repo, is, cs, branch) {
-		why = "no maintainer names it in their own words on this issue, and only a maintainer or a ruling can choose the base branch"
-	}
+	v.baseIsDefault = branch == ""
 	if why == "" {
-		v.BaseBranch = branch
-		return in.forge.recordBase(ctx, repo, beadID(repo, is.Number), branch)
+		return nil
 	}
-	shown := strings.NewReplacer("`", "", "\n", " ").Replace(trunc(branch, 200))
-	log.Printf("%s: base branch %q refused: %s", beadID(repo, is.Number), branch, why)
-	refused := fmt.Sprintf("This issue seems to be for the base branch `%s`, which hive-lite refuses: %s.", shown, why)
+	log.Printf("%s: base %q refused: %s", beadID(repo, is.Number), v.Base, why)
+	shown := "`" + strings.NewReplacer("`", "", "\n", " ").Replace(trunc(v.Base, 200)) + "`"
+	refused := fmt.Sprintf("This issue seems to be for the base branch %s, which hive-lite refuses: %s.",
+		shown, strings.ReplaceAll(why, fmt.Sprintf("%q", v.Base), shown))
 	if v.Verdict == "ACTIONABLE" {
 		v.Question = refused + fmt.Sprintf(" A maintainer can name an existing branch of `%s` in a comment, or say that the work goes on the default branch.", repo)
 	} else {
 		v.Question = refused + "\n\n" + v.Question
 	}
-	v.Verdict, v.baseRefused = "NEEDS_DECISION", true
+	v.Verdict, v.Base, v.DoneWhen, v.baseRefused = "NEEDS_DECISION", "", "", true
 	return nil
-}
-
-// checkRuledBase checks the base branch of a ruling. Only a DIRECT without an
-// open PR can set one.
-func (f *Forge) checkRuledBase(ctx context.Context, repo string, d *Decision, pr *PRState) error {
-	d.BaseBranch = branchName(d.BaseBranch)
-	if d.BaseBranch == "" || d.Decision != "DIRECT" {
-		d.BaseBranch = ""
-		return nil
-	}
-	if pr != nil {
-		if d.BaseBranch == pr.Base.Ref {
-			d.BaseBranch = ""
-			return nil
-		}
-		return fmt.Errorf("%w: PR #%d already targets `%s`, and only a person changes the base of an open PR", errBase, pr.Number, pr.Base.Ref)
-	}
-	why, err := f.refuseBase(ctx, repo, d.BaseBranch)
-	if err == nil && why != "" {
-		err = fmt.Errorf("%w: `%s`: %s", errBase, d.BaseBranch, why)
-	}
-	return err
 }
 
 const deciderApproved = "✅ approved by hive-lite's decider on the maintainer's behalf: "
@@ -224,45 +212,60 @@ func ruledMerge(b *Bead, sha string) bool {
 	return b.Verdict == "APPROVE" && b.ReviewSHA == sha && strings.HasPrefix(b.VerdictBody, deciderApproved)
 }
 
-const closedOnBaseMark = "closed the issue after the merge of PR #"
+// setTriagedBase records the base that triage chose, unless work on the item
+// has begun, and reports whether it did.
+func (in *Intake) setTriagedBase(id string, v *triageVerdict) (bool, error) {
+	if v.Base == "" {
+		return false, nil
+	}
+	b, err := in.store.Bead(id)
+	if err != nil {
+		return false, err
+	}
+	if b != nil && (b.PR != 0 || b.Stage == StClaimed || in.store.Leased(id)) {
+		log.Printf("%s: triage names the base %s, but work on the item has begun: not changed", id, v.Base)
+		return false, nil
+	}
+	branch := v.Base
+	if v.baseIsDefault {
+		branch = ""
+	}
+	return branch != "", in.store.SetBase(id, branch)
+}
 
-// closeAfterBaseMerge closes the issue of a PR that merged into another branch than
-// the default: GitHub ignores the PR's closing keyword there. A PR that only refers
-// to the issue leaves it open, and so does a person who opened it again.
-func (s *itemStep) closeAfterBaseMerge(ctx context.Context) *outcome {
-	g, b := s.g, s.b
-	if b.Stage != StMerged || s.needsHuman || b.PR == 0 || strings.HasPrefix(b.LastError, mergedOpenMark) || strings.HasPrefix(b.LastError, closedOnBaseMark) {
+func baseNote(base, def string) string {
+	return fmt.Sprintf("\n## Base branch\nThis item's base branch is `%s`, not the default branch `%s`: its work starts from `%s` and its PR merges into it.\n"+
+		"Where the rules above ask what the default branch holds (is it done, does it still work), look at `%s`.\n", base, def, base, base)
+}
+
+// closeAfterMerge closes the issue of a PR that merged into another branch than
+// the default one, where GitHub ignores "Closes #n". A PR that only refs
+// the issue leaves it open.
+func (g *Governor) closeAfterMerge(ctx context.Context, b *Bead) error {
+	if g.cfg.mode() == "advisory" {
 		return nil
-	}
-	if time.Now().Unix() < b.BackoffUntil {
-		return rest()
-	}
-	again := func(err error) *outcome {
-		log.Printf("%s: closing the issue after the merge of PR #%d: %v", b.ID, b.PR, err)
-		b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
-		return rest()
 	}
 	p, err := g.forge.GetPR(ctx, b.Repo, b.PR)
 	if isNotFound(err) {
 		return nil
 	}
 	if err != nil {
-		return again(err)
+		return err
+	}
+	if !p.Merged || p.Base.Ref == "" || !closingRE(b.Issue).MatchString(p.Body) {
+		return nil
 	}
 	def, err := g.forge.DefaultBranch(ctx, b.Repo)
 	if err != nil {
-		return again(err)
+		return err
 	}
-	if !p.Merged || p.Base.Ref == def || !closingRE(b.Issue).MatchString(p.Body) {
+	if p.Base.Ref == def {
 		return nil
 	}
 	if err := g.forge.CloseIssue(ctx, "", b.Repo, b.Issue, "completed"); err != nil {
-		return again(err)
+		return err
 	}
-	b.LastError, b.BackoffUntil = fmt.Sprintf("%s%d", closedOnBaseMark, b.PR), 0
-	log.Printf("%s: PR #%d merged into %s: closed the issue", b.ID, b.PR, p.Base.Ref)
-	if err := g.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf("🐝 hive-lite: PR #%d does this and merged into `%s`. GitHub closes an issue itself only for a merge into the default branch, so hive-lite closed it.", b.PR, p.Base.Ref)); err != nil {
-		log.Printf("%s: %v", b.ID, err)
-	}
-	return rest()
+	_ = g.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf("🐝 hive-lite: PR #%d merged into `%s` and closes this issue. GitHub does that itself only for the default branch.", b.PR, p.Base.Ref))
+	log.Printf("%s: closed: PR #%d merged into %s", b.ID, b.PR, p.Base.Ref)
+	return nil
 }

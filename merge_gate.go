@@ -112,7 +112,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 					continue
 				}
 			}
-			ci, err := g.forge.PRCI(ctx, repo, p)
+			ci, err := g.forge.CIState(ctx, repo, p.Base.Ref, p.Head.SHA)
 			if err != nil {
 				ci = CI{}
 			}

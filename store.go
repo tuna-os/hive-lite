@@ -204,11 +204,6 @@ CREATE TABLE IF NOT EXISTS follow_ups (
     at INTEGER NOT NULL,
     PRIMARY KEY (repo, fp)
 );
--- The branch an item's checkout and PR start from, when it is not the default (base_branch.go).
-CREATE TABLE IF NOT EXISTS base_branches (
-    id TEXT PRIMARY KEY,
-    branch TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS approvals (
     bead_id TEXT NOT NULL,
     sha TEXT NOT NULL,               -- the PR head the approval is for
@@ -307,6 +302,9 @@ func openStore(path string) (*Store, error) {
 	}
 	if _, err := db.Exec(securitySchema); err != nil {
 		return nil, fmt.Errorf("store: security scans: %w", err)
+	}
+	if _, err := db.Exec(baseSchema); err != nil {
+		return nil, fmt.Errorf("store: item bases: %w", err)
 	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)

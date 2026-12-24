@@ -44,7 +44,7 @@ func (s *itemStep) followDirections(ctx context.Context) *outcome {
 
 func (s *itemStep) readCI(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
-	state, err := g.forge.PRCI(ctx, b.Repo, pr)
+	state, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 	if err != nil {
 		return rest()
 	}

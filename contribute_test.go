@@ -380,6 +380,7 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',55)`)
 	pr := &PRState{PR: PR{Number: 55, Title: "fix: the thing"}}
 	pr.Head.SHA = sh(t, cr.remote, "git", "rev-parse", "main")[:40]
+	pr.Base.Ref = "main"
 	a, _ := dial(t, cr.url, "tok-a")
 	if !cr.h.fix(context.Background(), b, pr, &Feedback{Why: "review", Verdict: "add a test"}) {
 		t.Fatal("not handled")

@@ -231,7 +231,7 @@ type wfResult struct {
 }
 
 func (r *Roles) WorkflowGate(ctx context.Context, repo string, pr *PRState) (touched bool, findings []string, err error) {
-	key := repo + "@" + pr.Head.SHA + ":" + pr.Base.Ref
+	key := repo + "@" + pr.Head.SHA + " onto " + pr.Base.Ref
 	r.wf.mu.Lock()
 	if res, ok := r.wf.seen[key]; ok {
 		r.wf.mu.Unlock()

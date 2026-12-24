@@ -16,14 +16,14 @@ type reqEntry struct {
 
 const reqTTL = 10 * time.Minute
 
-// RequiredChecks names the checks that branch requires; "" is the default branch.
-func (f *Forge) RequiredChecks(ctx context.Context, repo, branch string) ([]string, error) {
-	e, err := f.requiredOn(ctx, repo, branch)
+// RequiredChecks lists the checks that the rules of base require; "" is the default branch.
+func (f *Forge) RequiredChecks(ctx context.Context, repo, base string) ([]string, error) {
+	e, err := f.requiredOn(ctx, repo, base)
 	return e.names, err
 }
 
-func (f *Forge) requiredOn(ctx context.Context, repo, branch string) (reqEntry, error) {
-	key := repo + "\x00" + branch
+func (f *Forge) requiredOn(ctx context.Context, repo, base string) (reqEntry, error) {
+	key := repo + "@" + base
 	f.reqMu.Lock()
 	if e, ok := f.req[key]; ok && time.Since(e.at) < reqTTL {
 		f.reqMu.Unlock()
@@ -34,7 +34,7 @@ func (f *Forge) requiredOn(ctx context.Context, repo, branch string) (reqEntry, 
 	if err != nil {
 		return reqEntry{}, err
 	}
-	branch = cmp.Or(branch, def)
+	branch := cmp.Or(base, def)
 	seen := map[string]bool{}
 	var names []string
 	add := func(n string) {
@@ -99,7 +99,7 @@ func (f *Forge) CheckRuns(ctx context.Context, repo, sha string) ([]CheckRun, er
 			Total     int        `json:"total_count"`
 			CheckRuns []CheckRun `json:"check_runs"`
 		}
-		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100&page=%d", repo, sha, page), nil, &pg); err != nil {
+		if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100&page=%d", repo, urlPathEscape(sha), page), nil, &pg); err != nil {
 			return nil, err
 		}
 		all = append(all, pg.CheckRuns...)
@@ -134,7 +134,7 @@ func (f *Forge) CommitStatuses(ctx context.Context, repo, sha string) ([]commitS
 	var st struct {
 		Statuses []commitStatus `json:"statuses"`
 	}
-	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, sha), nil, &st); err != nil {
+	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/commits/%s/status", repo, urlPathEscape(sha)), nil, &st); err != nil {
 		return nil, err
 	}
 	return st.Statuses, nil
@@ -148,20 +148,11 @@ type CI struct {
 	HeadFailures []CheckRun
 	Idle         bool
 	Stuck        []CheckRun
-	Ungated      bool // the PR's base is not the default branch and requires no checks
+	Ungated      bool // the base is not the default branch and requires no checks
 }
 
-// CIState is the CI of a commit as the default branch gates it.
-func (f *Forge) CIState(ctx context.Context, repo, sha string) (CI, error) {
-	return f.CIStateOn(ctx, repo, "", sha)
-}
-
-// PRCI is the CI of the PR's head as its base gates it.
-func (f *Forge) PRCI(ctx context.Context, repo string, pr *PRState) (CI, error) {
-	return f.CIStateOn(ctx, repo, pr.Base.Ref, pr.Head.SHA)
-}
-
-func (f *Forge) CIStateOn(ctx context.Context, repo, base, sha string) (CI, error) {
+// CIState reads the checks of sha as the rules of base gate them; "" is the default branch.
+func (f *Forge) CIState(ctx context.Context, repo, base, sha string) (CI, error) {
 	var runs struct {
 		CheckRuns []CheckRun
 	}
@@ -297,11 +288,9 @@ func failedHeadChecks(checks []CheckRun) []CheckRun {
 	return failed
 }
 
-// notOnBase leaves out the failures that the default branch has too. They excuse
-// nothing in a PR for another branch: ciFix takes those of its own base to a ruling.
-func (f *Forge) notOnBase(ctx context.Context, repo, prBase string, failed []CheckRun) []CheckRun {
-	base, err := f.DefaultBranch(ctx, repo)
-	if err != nil || base == "" || prBase != "" && prBase != base {
+func (f *Forge) notOnBase(ctx context.Context, repo, base string, failed []CheckRun) []CheckRun {
+	base, err := f.orDefault(ctx, repo, base)
+	if err != nil || base == "" {
 		return failed
 	}
 	runs, err := f.CheckRuns(ctx, repo, base)

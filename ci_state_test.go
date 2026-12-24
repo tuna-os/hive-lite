@@ -31,6 +31,7 @@ func TestCIRedOnBaseGoesToDecider(t *testing.T) {
 	r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.fk.onlyPR().Base.Ref = "v4"
+	r.fk.requiredOn = map[string][]string{"v4": {"build"}} // one it does not require is forgiven, as on main
 	r.fk.checks["v4"] = "build-red"
 	r.fk.syncHeads(t, r.remote, "build-red")
 	r.tick(t)
@@ -253,7 +254,7 @@ func TestCIMixedKeepsOnlyHeadFailures(t *testing.T) {
 	r.fk.onlyPR().Base.Ref = "v4"
 	r.fk.checks["v4"] = "build-red"
 	r.fk.syncHeads(t, r.remote, "build-lint-red")
-	ci, err := r.a.forge.CIState(context.Background(), "o/r", r.fk.onlyPR().Head.SHA)
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", "", r.fk.onlyPR().Head.SHA)
 	if err != nil || len(ci.Failed) != 2 {
 		t.Fatalf("fixture: %+v %v", ci, err)
 	}
@@ -273,7 +274,7 @@ func TestCIMixedKeepsOnlyHeadFailures(t *testing.T) {
 func TestCIReadsEveryCheckRunPage(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	r.fk.checks["abc"] = "failure-on-page-2"
-	ci, err := r.a.forge.CIState(context.Background(), "o/r", "abc")
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", "", "abc")
 	if err != nil || ci.State != "failure" || len(ci.Failed) != 1 || ci.Failed[0].Name != "Lint" {
 		t.Fatalf("CI over two pages: %+v %v", ci, err)
 	}
@@ -283,7 +284,7 @@ func TestCIUsesLatestRunOfEachCheck(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	for mode, want := range map[string]string{"rerun-green": "success", "rerun-red": "failure"} {
 		r.fk.checks["abc"+mode] = mode
-		ci, err := r.a.forge.CIState(context.Background(), "o/r", "abc"+mode)
+		ci, err := r.a.forge.CIState(context.Background(), "o/r", "", "abc"+mode)
 		if err != nil || ci.State != want {
 			t.Errorf("%s: state %q (err %v), want %s", mode, ci.State, err, want)
 		}
@@ -295,7 +296,7 @@ func TestCIGatesOnRequiredChecks(t *testing.T) {
 	r.fk.required = []string{"Lint"}
 	for mode, want := range map[string]string{"matrix": "success", "matrix-lint-red": "failure", "matrix-no-lint": "pending"} {
 		r.fk.checks["sha-"+mode] = mode
-		ci, err := r.a.forge.CIState(context.Background(), "o/r", "sha-"+mode)
+		ci, err := r.a.forge.CIState(context.Background(), "o/r", "", "sha-"+mode)
 		if err != nil || ci.State != want {
 			t.Errorf("%s: state %q (err %v), want %s", mode, ci.State, err, want)
 		}
@@ -305,13 +306,13 @@ func TestCIGatesOnRequiredChecks(t *testing.T) {
 	}
 	r2 := newRig(t, "auto-merge")
 	r2.fk.checks["m"] = "matrix"
-	if ci, _ := r2.a.forge.CIState(context.Background(), "o/r", "m"); ci.State != "failure" {
+	if ci, _ := r2.a.forge.CIState(context.Background(), "o/r", "", "m"); ci.State != "failure" {
 		t.Errorf("without rules a failing check must block, got %s", ci.State)
 	}
 	r3 := newRig(t, "auto-merge")
 	r3.fk.rulesErr = true
 	r3.fk.checks["m"] = "success"
-	if ci, _ := r3.a.forge.CIState(context.Background(), "o/r", "m"); ci.State != "pending" {
+	if ci, _ := r3.a.forge.CIState(context.Background(), "o/r", "", "m"); ci.State != "pending" {
 		t.Errorf("unreadable rules must be a wait, got %s", ci.State)
 	}
 }
@@ -323,7 +324,7 @@ func TestDeciderSeesCheckNamesAndRejection(t *testing.T) {
 	r.fk.checkRuns["s"] = []CheckRun{{
 		Name: "Pipelines as Code CI / hive-lite-test", Status: "completed", Conclusion: "cancelled",
 	}}
-	ci, err := r.a.forge.CIState(context.Background(), "o/r", "s")
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", "", "s")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +337,7 @@ func TestDeciderSeesCheckNamesAndRejection(t *testing.T) {
 	}
 	r2 := newRig(t, "auto-merge")
 	r2.fk.checks["s"] = "success"
-	ci, _ = r2.a.forge.CIState(context.Background(), "o/r", "s")
+	ci, _ = r2.a.forge.CIState(context.Background(), "o/r", "", "s")
 	if n := ciNote(ci); !strings.Contains(n, "- test: success") {
 		t.Errorf("green check missing from the note:\n%s", n)
 	}
@@ -354,11 +355,11 @@ func TestFailureAlsoOnDefaultBranchDoesNotBlock(t *testing.T) {
 	ctx := context.Background()
 	r.fk.checks["pr"] = "failure"
 	r.fk.checks["main"] = "failure"
-	if ci, err := r.a.forge.CIState(ctx, "o/r", "pr"); err != nil || ci.State != "success" {
+	if ci, err := r.a.forge.CIState(ctx, "o/r", "", "pr"); err != nil || ci.State != "success" {
 		t.Fatalf("red on main too: state %q err %v", ci.State, err)
 	}
 	r.fk.checks["main"] = "success"
-	if ci, _ := r.a.forge.CIState(ctx, "o/r", "pr"); ci.State != "failure" {
+	if ci, _ := r.a.forge.CIState(ctx, "o/r", "", "pr"); ci.State != "failure" {
 		t.Fatalf("green on main, red on the PR: state %q", ci.State)
 	}
 }
@@ -368,12 +369,12 @@ func TestMissingRequiredCheckStillSurfacesThePRsFailure(t *testing.T) {
 	r.fk.required = []string{"Lint"}
 	r.fk.checks["pr"] = "matrix-no-lint-red"
 	r.fk.checks["main"] = "matrix-no-lint"
-	ci, err := r.a.forge.CIState(context.Background(), "o/r", "pr")
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", "", "pr")
 	if err != nil || ci.State != "failure" || len(ci.Failed) != 1 || ci.Failed[0].Name != "sailfin:tuna" {
 		t.Fatalf("PR-caused failure hidden behind a missing required check: %+v err %v", ci, err)
 	}
 	r.fk.checks["main"] = "matrix-no-lint-red"
-	if ci, _ := r.a.forge.CIState(context.Background(), "o/r", "pr"); ci.State != "pending" {
+	if ci, _ := r.a.forge.CIState(context.Background(), "o/r", "", "pr"); ci.State != "pending" {
 		t.Fatalf("a failure main shares must not block: %q", ci.State)
 	}
 }

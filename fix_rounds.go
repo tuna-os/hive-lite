@@ -48,6 +48,9 @@ func (s *itemStep) fix(ctx context.Context, fb *Feedback) *outcome {
 		return decided(g.park(ctx, b, is, pr, why))
 	}
 	if g.contrib != nil && g.contrib.fix(ctx, b, pr, fb) {
+		if strings.HasPrefix(b.LastError, adoptRefused) {
+			return decided(g.park(ctx, b, is, pr, b.LastError))
+		}
 		return rest()
 	}
 	if mergesBase(fb.Why) {

@@ -93,6 +93,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if why := checkFollowUps(g.cfg, d); why != "" {
 		return errors.New("follow_ups refused: " + why)
 	}
+	base, err := g.forge.checkRulingBase(ctx, b, pr, d)
+	if err != nil {
+		return err
+	}
 	var (
 		ci       CI
 		touched  bool
@@ -109,7 +113,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return errors.New("MERGE without an open PR")
 		}
 		var err error
-		ci, err = g.forge.PRCI(ctx, b.Repo, pr)
+		ci, err = g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 		if err != nil {
 			return err
 		}
@@ -148,11 +152,6 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 	}
-	if d.Decision == "DIRECT" && d.BaseBranch != "" {
-		if err := g.forge.recordBase(ctx, b.Repo, b.ID, d.BaseBranch); err != nil {
-			return fmt.Errorf("%w: base branch: %w", errInfra, err)
-		}
-	}
 	if b.DecideWhy == triageDecision && d.Decision != "ESCALATE" {
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision)
 	}
@@ -185,10 +184,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if ev := formatEvidence(d.Evidence); ev != "" {
 		body += "\n\n" + ev
 	}
-	if d.Decision == "DIRECT" && d.BaseBranch != "" {
-		body += "\n\n**Base branch:** `" + d.BaseBranch + "`"
-	}
 	if d.Decision == "DIRECT" {
+		if d.Base != "" {
+			body += "\n\nBase branch: `" + d.Base + "`"
+		}
 		body += "\n\n<details><summary>direction to the worker</summary>\n\n" + d.Direction + "\n</details>"
 	}
 	if d.Decision == "WAIT_UNTIL" {
@@ -420,6 +419,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
 	default:
+		if d.Base != "" {
+			if err := g.store.SetBase(b.ID, base); err != nil {
+				return err
+			}
+		}
 		statusBody = body
 		unpark()
 		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError, b.MalformedNoChange = d.Direction, "", 0, 0, "", 0

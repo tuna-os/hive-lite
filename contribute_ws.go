@@ -361,6 +361,11 @@ func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 		if covered, err := h.forge.OpenPRCovers(context.Background(), b.Repo, b.Issue); covered || err != nil {
 			continue
 		}
+		base, err := h.forge.BaseBranch(context.Background(), b)
+		if err != nil {
+			log.Printf("contribute: %s is not offered: %v", b.ID, err)
+			continue
+		}
 		now := time.Now()
 		id := "hl_" + randomHex(8)
 		res, err := h.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at)
@@ -382,7 +387,6 @@ func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 				labels = append(labels, l.Name)
 			}
 		}
-		base, _, _ := h.forge.BaseBranch(ctx, b)
 		if tiers[c.Tier].comment {
 			until := now.Add(leaseIdle).UTC().Format(time.RFC3339)
 			_ = h.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf("<!-- hive:claim who=%s kind=contributor at=%s until=%s -->\nClaimed by `%s` (a contributor's agent) until %s.",
@@ -535,7 +539,10 @@ func (h *ContributeHub) verifyPR(b *Bead, c *Contributor, url string) (int, erro
 	if err := h.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/pulls/%d", b.Repo, n), nil, &p); err != nil {
 		return 0, err
 	}
-	base, _, _ := h.forge.BaseBranch(ctx, b)
+	base, err := h.forge.BaseBranch(ctx, b)
+	if err != nil {
+		return 0, err
+	}
 	switch {
 	case p.State != "open":
 		return 0, errors.New("the PR is not open")
@@ -591,6 +598,9 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		}
 		if err := h.adopt(ctx, b, pr, login); err != nil {
 			log.Printf("contribute: adopt %s PR #%d: %v", b.ID, n, err)
+			if errors.Is(err, errBase) {
+				b.LastError = adoptRefused + err.Error()
+			}
 		}
 		return true
 	}
@@ -643,6 +653,9 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	log.Printf("contribute: %s fix round (%s) on PR #%d to %s", b.ID, fb.Why, n, login)
 	return true
 }
+
+// adoptRefused starts the LastError of a contributor's PR that hive-lite cannot take over: that needs a ruling.
+const adoptRefused = "the PR's author is offline and hive-lite cannot take the PR over: "
 
 func (h *ContributeHub) adopt(ctx context.Context, b *Bead, pr *PRState, login string) error {
 	np, err := continuePR(ctx, h.git, h.forge, h.gh, b, pr, login, "its author went offline with changes requested", "Closes", "you went offline with changes requested")

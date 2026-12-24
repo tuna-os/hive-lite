@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,257 +11,538 @@ import (
 	"time"
 )
 
-const longLived = "claude/long-lived"
+const triagedOnBluefin = `{"verdict":"ACTIONABLE","done_when":"go test ./...","rationale":"a port to bluefin","base":"bluefin"}`
 
-// pushBranch adds a commit with one file to a branch of the remote, and starts
-// the branch from main when it is new.
-func (r *rig) pushBranch(t *testing.T, branch, file, line string) string {
+// withBluefin gives the remote a branch bluefin that has diverged from main.
+func withBluefin(t *testing.T, r *rig) (tip string) {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "branch")
-	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
-	if strings.Contains(sh(t, dir, "git", "branch", "-r"), "origin/"+branch) {
-		sh(t, dir, "git", "checkout", "-q", branch)
-	} else {
-		sh(t, dir, "git", "checkout", "-q", "-b", branch)
+	sh(t, r.remote, "git", "branch", "bluefin", "main")
+	r.pushToMain(t, "ONLY-MAIN.md", "only on main")
+	r.fk.branches = append(r.fk.branches, "bluefin")
+	r.fk.requiredOn = map[string][]string{"bluefin": {"test"}}
+	return r.pushTo(t, "bluefin", "ONLY-BLUEFIN.md", "only on bluefin")
+}
+
+// issueNaming is a maintainer's issue that names bluefin.
+func issueNaming(labels ...Label) *Issue {
+	return &Issue{AuthorAssociation: "OWNER", Number: 7, Title: "Port the panel", Body: "base: bluefin\nPlease do this on the `bluefin` branch.", User: User{"boss"}, Labels: labels, UpdatedAt: "2026-01-01T00:00:00Z"}
+}
+
+// triagedPR has triage judge issue 7 and a worker open its PR.
+func triagedPR(t *testing.T, r *rig) *fakePR {
+	t.Helper()
+	r.fk.issues[7] = issueNaming()
+	r.intake(t)
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatalf("no PR: %+v", r.bead(t, 7))
 	}
-	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, file)), 0o755); err != nil {
-		t.Fatal(err)
+	return pr
+}
+
+func onBluefin(t *testing.T, r *rig, pr *fakePR, tip string) {
+	t.Helper()
+	if pr.Base.Ref != "bluefin" {
+		t.Fatalf("the PR's base is %q, want bluefin", pr.Base.Ref)
 	}
-	f, err := os.OpenFile(filepath.Join(dir, file), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if ps := parents(t, r.remote, "hive-lite/7"); !slices.Equal(ps, []string{tip}) {
+		t.Fatalf("the work branch starts from %v, want bluefin's tip %s", ps, tip)
+	}
+}
+
+func readLog(t *testing.T, path string) string {
+	t.Helper()
+	p, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fmt.Fprintln(f, line)
-	f.Close()
-	sh(t, dir, "git", "add", ".")
-	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "on "+branch)
-	sh(t, dir, "git", "push", "-q", "origin", "HEAD:refs/heads/"+branch)
-	return strings.TrimSpace(sh(t, dir, "git", "rev-parse", "HEAD"))
+	return string(p)
 }
 
-func triagedFor(base string) string {
-	return `TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"go test passes","rationale":"small","base_branch":"` + base + `"}`
+func TestBaseSetByTriageFromCheckoutToClose(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := backlogRig(t, triagedOnBluefin, "PROMPT_LOG="+plog)
+	tip := withBluefin(t, r)
+	// A tag of the same name must not stand in for the branch.
+	sh(t, r.remote, "git", "tag", "bluefin", "main")
+	pr := triagedPR(t, r)
+	onBluefin(t, r, pr, tip)
+	if c := comments(r, 7); !strings.Contains(c, "**Base branch:** `bluefin`") {
+		t.Errorf("the triage comment does not name the base:\n%s", c)
+	}
+	r.fk.syncHeads(t, r.remote, "success")
+	os.Remove(plog)
+	r.tick(t)
+	review := readLog(t, plog)
+	if !strings.Contains(review, "## Diff (bluefin...HEAD)") || !strings.Contains(review, "+line ") || strings.Contains(review, "ONLY-") {
+		t.Errorf("the reviewer did not get the diff against bluefin:\n%s", review)
+	}
+	for i := 0; i < 3 && !pr.Merged; i++ {
+		r.tick(t)
+	}
+	if !pr.Merged {
+		t.Fatalf("not merged: %+v", r.bead(t, 7))
+	}
+	r.tick(t)
+	if r.fk.closed[7] != "completed" {
+		t.Fatalf("GitHub does not close the issue for a merge into bluefin, and hive-lite did not either: %+v", r.bead(t, 7))
+	}
+	// A person who opens it again is not overruled.
+	delete(r.fk.closed, 7)
+	r.clearBackoff(t)
+	r.tick(t)
+	if len(r.fk.closed) != 0 {
+		t.Error("the reopened issue was closed again")
+	}
 }
 
-// baseRig has issue 7, filed by a maintainer for the long-lived branch, triaged
-// and with its PR open.
-func baseRig(t *testing.T, env ...string) (r *rig, tip string) {
-	t.Helper()
-	r = newRig(t, "auto-merge", append([]string{triagedFor(longLived)}, env...)...)
-	r.a.cfg.Intake.Triage = true
-	tip = r.pushBranch(t, longLived, "runa/lib.rs", "fn main() {}")
-	r.fk.branches = []string{"main", longLived}
-	r.fk.issues[7] = &Issue{Number: 7, Title: "Fix runa", Body: "This belongs on `" + longLived + "`, not on `main`.",
-		User: User{"boss"}, AuthorAssociation: "OWNER", UpdatedAt: "t1"}
+func TestBaseOfPartialPRKeepsTheIssueOpen(t *testing.T) {
+	r := backlogRig(t, triagedOnBluefin, "WORKER_PARTIAL=1")
+	tip := withBluefin(t, r)
+	pr := triagedPR(t, r)
+	for i := 0; i < 5 && !pr.Merged; i++ {
+		r.fk.syncHeads(t, r.remote, "success")
+		r.tick(t)
+	}
+	r.tick(t)
+	if !pr.Merged || len(r.fk.closed) != 0 {
+		t.Fatalf("merged %t, closed %v: the issue is to stay open", pr.Merged, r.fk.closed)
+	}
+	// The next part starts from bluefin too.
+	r.clearBackoff(t)
+	r.tick(t)
+	open := r.openPRs()
+	if len(open) != 1 {
+		t.Fatalf("no PR for the next part: %+v", r.bead(t, 7))
+	}
+	onBluefin(t, r, open[0], tip)
+}
+
+func TestBaseSetByDecider(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+plog,
+		`DECISION_JSON={"decision":"DIRECT","direction":"Port it.","base":"bluefin","rationale":"It belongs on bluefin.","evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}`))
+	tip := withBluefin(t, r)
+	r.fk.issues[7] = issueNaming(Label{"hive/actionable"})
+	for i := 0; i < 4 && r.fk.onlyPR() == nil; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatalf("no PR: %+v", r.bead(t, 7))
+	}
+	onBluefin(t, r, pr, tip)
+	if !strings.Contains(readLog(t, plog), `"base": "<for DIRECT`) {
+		t.Error("the decider's prompt does not mention base")
+	}
+	if c := comments(r, 7); !strings.Contains(c, "Base branch: `bluefin`") {
+		t.Errorf("the ruling does not name the base:\n%s", c)
+	}
+}
+
+func TestBaseUnknownInARulingIsRefused(t *testing.T) {
+	for _, base := range []string{"nope", "other/repo:main", "hive-lite/9"} {
+		t.Run(base, func(t *testing.T) {
+			want := `base refused: "` + base + `"`
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "PROMPT_LOG="+plog,
+				`DECISION_JSON={"decision":"DIRECT","direction":"Port it.","base":"`+base+`","rationale":"x","evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}`))
+			r.fk.branches = []string{"hive-lite/9"}
+			r.fk.issues[7] = issueNaming(Label{"hive/actionable"})
+			r.tick(t)
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); !strings.Contains(b.LastError, want) || b.Direction != "" {
+				t.Fatalf("decider: %+v, want %q", b, want)
+			}
+			os.Remove(plog)
+			r.clearBackoff(t)
+			r.tick(t)
+			if !strings.Contains(readLog(t, plog), "Your last ruling's base was refused") {
+				t.Error("the next decider is not told why the base was refused")
+			}
+		})
+	}
+}
+
+// Every existing branch is accepted, whatever its name, and works from the checkout to the merge.
+func TestBaseWithAnUnusualNameIsUsed(t *testing.T) {
+	for i, base := range []string{"-x", "--force", "fix#1", "50%25", "hive-lite/docs"} {
+		// Not the branch name: it would go into the path of the store, where "#" and "%" have a meaning.
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r := backlogRig(t, strings.Replace(triagedOnBluefin, `"bluefin"}`, `"`+base+`"}`, 1), "PROMPT_LOG="+plog)
+			tip := withBluefin(t, r)
+			sh(t, r.remote, "git", "update-ref", "refs/heads/"+base, tip)
+			r.fk.branches = append(r.fk.branches, base)
+			r.fk.requiredOn[base] = []string{"test"}
+			r.fk.comments[7] = []Comment{{ID: 901, Body: "Or rather on `" + base + "`.", User: User{"boss"}, AuthorAssociation: "OWNER"}}
+			pr := triagedPR(t, r)
+			if ps := parents(t, r.remote, "hive-lite/7"); pr.Base.Ref != base || !slices.Equal(ps, []string{tip}) {
+				t.Fatalf("the PR's base is %q and its branch starts from %v, want %q at %s", pr.Base.Ref, ps, base, tip)
+			}
+
+			tip = r.pushTo(t, "bluefin", "README.md", "moved")
+			sh(t, r.remote, "git", "update-ref", "refs/heads/"+base, tip)
+			r.fk.syncHeads(t, r.remote, "")
+			r.fk.conflict = true
+			for i := 0; i < 3 && len(parents(t, r.remote, pr.Head.Ref)) != 2; i++ {
+				r.tick(t)
+				r.clearBackoff(t)
+			}
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != tip {
+				t.Fatalf("parents %v, want a merge of the base's tip %s: %+v", ps, tip, r.bead(t, 7))
+			}
+
+			r.fk.conflict = false
+			r.fk.syncHeads(t, r.remote, "success")
+			red := []CheckRun{{ID: 1, Name: "lint", Status: "completed", Conclusion: "failure"}}
+			r.fk.checkRuns = map[string][]CheckRun{base: red, pr.Head.SHA: red}
+			ci, err := r.a.forge.CIState(context.Background(), "o/r", base, pr.Head.SHA)
+			if err != nil || len(ci.Failed) != 0 {
+				t.Errorf("a check that is red on the base too counts against the PR: %+v %v", ci, err)
+			}
+			r.fk.checkRuns = nil
+			os.Remove(plog)
+			for i := 0; i < 5 && !pr.Merged; i++ {
+				r.tick(t)
+				r.clearBackoff(t)
+			}
+			if !pr.Merged {
+				t.Fatalf("not merged: %+v", r.bead(t, 7))
+			}
+			if review := readLog(t, plog); !strings.Contains(review, "## Diff ("+base+"...HEAD)") || !strings.Contains(review, "+line ") {
+				t.Errorf("the reviewer did not get the diff against the base:\n%s", review)
+			}
+		})
+	}
+}
+
+func TestBaseNotGivenIsTheDefaultBranch(t *testing.T) {
+	r := backlogRig(t, `{"verdict":"ACTIONABLE","done_when":"go test ./...","rationale":"small"}`)
+	withBluefin(t, r)
+	main := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", "main"))
+	pr := triagedPR(t, r) // its body asks for bluefin
+	if pr.Base.Ref != "main" || !slices.Equal(parents(t, r.remote, "hive-lite/7"), []string{main}) {
+		t.Fatalf("the issue's text chose the base: %q", pr.Base.Ref)
+	}
+	if strings.Contains(comments(r, 7), "Base branch") {
+		t.Error("the triage comment names a base that triage did not set")
+	}
+	for i := 0; i < 5 && !pr.Merged; i++ {
+		r.fk.syncHeads(t, r.remote, "success")
+		r.tick(t)
+	}
+	r.tick(t)
+	if !pr.Merged || len(r.fk.closed) != 0 {
+		t.Fatalf("merged %t, closed %v: GitHub closes the issue here", pr.Merged, r.fk.closed)
+	}
+}
+
+func TestBaseNamedAsTheDefaultBranchResetsIt(t *testing.T) {
+	r := backlogRig(t, triagedOnBluefin)
+	withBluefin(t, r)
+	r.fk.issues[7] = issueNaming()
+	r.intake(t)
+	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = strings.Replace(triagedOnBluefin, `"bluefin"}`, `"main"}`, 1)
+	r.fk.issues[7].UpdatedAt = "2026-01-02T00:00:00Z"
+	r.fk.issues[7].Labels = nil
+	r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 901, Body: "Do it on `main` after all.", User: User{"boss"}, AuthorAssociation: "OWNER"})
 	r.intake(t)
 	r.tick(t)
-	return r, tip
-}
-
-func lastPrompt(t *testing.T, log, of string) string {
-	t.Helper()
-	b, _ := os.ReadFile(log)
-	last := ""
-	for _, p := range strings.Split(string(b), "\n=====\n") {
-		if strings.Contains(p, of) {
-			last = p
-		}
-	}
-	if last == "" {
-		t.Fatalf("no prompt with %q", of)
-	}
-	return last
-}
-
-func TestMaintainersBaseBranchGetsTheCheckoutAndThePR(t *testing.T) {
-	log := filepath.Join(t.TempDir(), "prompts")
-	r, tip := baseRig(t, "PROMPT_LOG="+log)
-	pr := r.fk.onlyPR()
-	if pr == nil || pr.Base.Ref != longLived {
-		t.Fatalf("the PR does not target the recorded base: %+v", pr)
-	}
-	if got := parents(t, r.remote, pr.Head.Ref); !slices.Equal(got, []string{tip}) {
-		t.Fatalf("the work starts from %v, want the tip %s of %s", got, tip, longLived)
-	}
-	if p := lastPrompt(t, log, "You are the worker for"); !strings.Contains(p, "not the default branch") || !strings.Contains(p, longLived) {
-		t.Errorf("the worker is not told its branch:\n%s", p)
-	}
-	if c := comments(r, 7); !strings.Contains(c, "**Base branch:** `"+longLived+"`") {
-		t.Errorf("the status does not name the base branch: %s", c)
+	if pr := r.fk.onlyPR(); pr == nil || pr.Base.Ref != "main" {
+		t.Fatalf("the base was not reset: %+v", pr)
 	}
 }
 
-func TestConflictAndReviewUseTheRecordedBase(t *testing.T) {
-	log := filepath.Join(t.TempDir(), "prompts")
-	r, _ := baseRig(t, "PROMPT_LOG="+log)
-	r.pushToMain(t, "only-on-main.txt", "x")
-	tip := r.pushBranch(t, longLived, "README.md", "the branch moved")
-	// A tag of the same name must not stand in for the branch.
-	sh(t, r.remote, "git", "tag", longLived, "main")
-	r.fk.syncHeads(t, r.remote, "success")
+func TestBaseConflictRoundMergesThatBranch(t *testing.T) {
+	r := backlogRig(t, triagedOnBluefin)
+	withBluefin(t, r)
+	pr := triagedPR(t, r)
+	tip := r.pushTo(t, "bluefin", "README.md", "moved")
+	r.pushToMain(t, "README.md", "unrelated")
+	r.fk.syncHeads(t, r.remote, "")
 	r.fk.conflict = true
-	pr, b := r.fk.onlyPR(), r.bead(t, 7)
-	r.a.gov.markConflict(b, pr.Head.SHA)
-	if err := r.a.store.Save(b); err != nil {
+	for i := 0; i < 3 && len(parents(t, r.remote, pr.Head.Ref)) != 2; i++ {
+		r.tick(t)
+		r.clearBackoff(t)
+	}
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != tip {
+		t.Fatalf("parents %v, want a merge of bluefin's tip %s: %+v", ps, tip, r.bead(t, 7))
+	}
+}
+
+func TestBaseRulesGateTheMerge(t *testing.T) {
+	r := backlogRig(t, triagedOnBluefin)
+	withBluefin(t, r)
+	r.fk.requiredOn = map[string][]string{"bluefin": {"image"}}
+	pr := triagedPR(t, r)
+	r.fk.syncHeads(t, r.remote, "success") // "test" passed, "image" is missing
+	for range 4 {
+		r.tick(t)
+	}
+	if pr.Merged {
+		t.Fatal("merged without the check that bluefin requires")
+	}
+	// A check that is red on main only is the PR's own failure here.
+	red := []CheckRun{{ID: 1, Name: "image", Status: "completed", Conclusion: "failure"}, {ID: 2, Name: "lint", Status: "completed", Conclusion: "failure"}}
+	r.fk.requiredOn = nil
+	r.a.forge.req = nil
+	r.fk.checkRuns = map[string][]CheckRun{"main": red, "bluefin": red[1:], pr.Head.SHA: red}
+	ci, err := r.a.forge.CIState(context.Background(), "o/r", "bluefin", pr.Head.SHA)
+	if err != nil || ci.State != "failure" || len(ci.Failed) != 1 || ci.Failed[0].Name != "image" {
+		t.Fatalf("CI against bluefin: %+v %v", ci, err)
+	}
+}
+
+func TestBaseThatIsGone(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(backlogRig(t, triagedOnBluefin, "PROMPT_LOG="+plog))
+	withBluefin(t, r)
+	r.fk.issues[7] = issueNaming()
+	r.intake(t)
+	r.fk.branches = nil
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !strings.Contains(b.DecideWhy, `base refused: "bluefin"`) || r.fk.onlyPR() != nil {
+		t.Fatalf("not sent to the ruling step at once with the reason: %+v", b)
+	}
+	for i := 0; i < 6 && r.bead(t, 7).Decisions == 0; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); b.Decisions != 1 || !strings.Contains(readLog(t, plog), "its base branch `bluefin` no longer exists") {
+		t.Fatalf("the decider was not asked about it: %+v", b)
+	}
+}
+
+func TestBaseIsNotChangedUnderAnOpenPR(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	withBluefin(t, r)
+	r.fk.issues[7] = issueNaming(Label{"hive/actionable"})
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.syncHeads(t, r.remote, "success")
+	b := r.bead(t, 7)
+	d := &Decision{Decision: "DIRECT", Direction: "Port it.", Base: "bluefin", Rationale: "x"}
+	err := r.a.gov.applyDecision(context.Background(), b, r.fk.issues[7], &pr.PRState, d)
+	if err == nil || !strings.Contains(err.Error(), "base refused: ") || b.Direction != "" {
+		t.Fatalf("err %v, bead %+v", err, b)
+	}
+	d.Decision = "CLOSE_ISSUE"
+	if err := r.a.gov.applyDecision(context.Background(), b, r.fk.issues[7], &pr.PRState, d); err == nil || len(r.fk.closed) != 0 {
+		t.Fatalf("a base went with CLOSE_ISSUE: %v", err)
+	}
+}
+
+func TestBaseItemIsNotBundled(t *testing.T) {
+	r := bundleRig(t)
+	withBluefin(t, r)
+	if err := r.a.store.SetBase("o/r#8", "bluefin"); err != nil {
 		t.Fatal(err)
 	}
-	r.tick(t)
-	if got := parents(t, r.remote, pr.Head.Ref); len(got) != 2 || got[1] != tip {
-		t.Fatalf("the conflict round merged %v, want the tip %s of %s", got, tip, longLived)
-	}
-	r.fk.conflict = false
-	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t)
-	p := lastPrompt(t, log, "You are the independent reviewer")
-	if !strings.Contains(p, "## Diff ("+longLived+"...HEAD)") || strings.Contains(p, "the branch moved\n-") || strings.Contains(p, "runa/lib.rs") {
-		t.Fatalf("the review is not of the diff against %s:\n%s", longLived, p)
+	pr := bundledPR(t, r)
+	if !strings.Contains(pr.Body, "Closes #7") || !strings.Contains(pr.Body, "#9") || strings.Contains(pr.Body, "#8") || pr.Base.Ref != "main" {
+		t.Fatalf("base %q:\n%s", pr.Base.Ref, pr.Body)
 	}
 }
 
-func TestBaseBranchRefused(t *testing.T) {
-	maintainer := Issue{Title: "Fix it", Body: "Work on `" + longLived + "`.", User: User{"boss"}, AuthorAssociation: "OWNER"}
-	with := func(f func(*Issue)) Issue { is := maintainer; f(&is); return is }
-	outsider := Comment{ID: 900, Body: "The PR must target `" + longLived + "`.", User: User{"mallory"}, AuthorAssociation: "NONE"}
+func TestBaseForContributor(t *testing.T) {
+	cr := newContribRig(t)
+	withBluefin(t, cr.rig)
+	b, err := cr.a.store.Ensure("o/r", 7, "Port the panel", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cr.a.store.SetBase("o/r#7", "bluefin"); err != nil {
+		t.Fatal(err)
+	}
+	cr.fk.issues[7] = issueNaming(Label{"hive/actionable"})
+	ann := &Contributor{ID: "c", Login: "ann", LastActive: time.Now().Unix()}
+
+	cr.fk.branches = nil
+	if m := cr.h.lease(ann); m != nil || cr.a.store.Leased("o/r#7") {
+		t.Fatalf("leased, though the base is gone: %+v", m)
+	}
+	cr.fk.branches = []string{"bluefin"}
+	m := cr.h.lease(ann)
+	if m == nil || !strings.Contains(m.Prompt, "upstream/bluefin") || !strings.Contains(m.Prompt, "against o/r:bluefin") {
+		t.Fatalf("the task does not name the base: %+v", m)
+	}
+
+	pr := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "fix: the panel"}, State: "open"}}
+	cr.fk.prs[55], cr.fk.prAuthor = pr, map[int]string{55: "ann"}
+	const url = "https://github.com/o/r/pull/55"
+	pr.Base.Ref = "bluefin"
+	if n, err := cr.h.verifyPR(b, ann, url); err != nil || n != 55 {
+		t.Errorf("the PR against the item's base was refused: %d %v", n, err)
+	}
+	pr.Base.Ref = "main"
+	if _, err := cr.h.verifyPR(b, ann, url); err == nil || !strings.Contains(err.Error(), "targets o/r:main, not o/r:bluefin") {
+		t.Errorf("a PR against main: error %v", err)
+	}
+}
+
+// GitHub takes pull_request workflows from the PR merged into its base, but pull_request_target
+// workflows always from the default branch, whatever the PR's base is.
+func TestBaseEditedRunsComeFromTheRightBranch(t *testing.T) {
+	r := backlogRig(t, triagedOnBluefin)
+	target := strings.Replace(gateWF, "pull_request:", "pull_request_target:", 1)
+	withBluefin(t, r)
+	setWorkflows(t, r, "main", map[string]string{"main-pull.yml": gateWF, "main-target.yml": target})
+	setWorkflows(t, r, "bluefin", map[string]string{"bluefin-pull.yml": gateWF, "bluefin-target.yml": target})
+	pr := triagedPR(t, r)
+	r.fk.syncHeads(t, r.remote, "success")
+	if _, err := r.a.roles.git.PRRef(context.Background(), "o/r", &pr.PRState); err != nil {
+		t.Fatal(err)
+	}
+	runs, _, err := r.a.roles.expectEdited(context.Background(), "o/r", &pr.PRState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range runs {
+		got = append(got, e.Event+" "+e.Workflow)
+	}
+	if want := []string{"pull_request bluefin-pull.yml", "pull_request_target main-target.yml"}; !slices.Equal(got, want) {
+		t.Fatalf("after an edit of a PR into bluefin, waits for %q, want %q", got, want)
+	}
+}
+
+func TestBaseOfThePRGatesTheStatusComment(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	withBluefin(t, r)
+	r.fk.issues[7] = issueNaming(Label{"hive/actionable"})
+	r.tick(t)
+	pr := r.fk.onlyPR()
+	r.fk.syncHeads(t, r.remote, "success")
+	pr.Base.Ref = "bluefin" // a person retargeted it, so the item has no base on record
+	r.fk.requiredOn = map[string][]string{"bluefin": {"image"}}
+	red := []CheckRun{{ID: 1, Name: "image", Status: "completed", Conclusion: "failure"}}
+	r.fk.checkRuns = map[string][]CheckRun{"main": red, pr.Head.SHA: red}
+	b := r.bead(t, 7)
+	b.HeadSHA = pr.Head.SHA
+	r.a.gov.status(context.Background(), "", b, "x", "")
+	if c := comments(r, 7); !strings.Contains(c, "CI `failure` on") {
+		t.Fatalf("the status does not read CI by the rules of the PR's own base:\n%s", c)
+	}
+}
+
+// triagedAs has triage give base for an issue 7.
+func triagedAs(t *testing.T, base string, is *Issue, cs ...Comment) *rig {
+	t.Helper()
+	r := backlogRig(t, strings.Replace(triagedOnBluefin, `"bluefin"}`, `"`+base+`"}`, 1))
+	withBluefin(t, r)
+	r.fk.branches = append(r.fk.branches, "hive-lite/9")
+	is.Number, is.UpdatedAt = 7, "2026-01-01T00:00:00Z"
+	r.fk.issues[7], r.fk.comments[7] = is, cs
+	r.intake(t)
+	return r
+}
+
+func TestBaseRefusedAtTriage(t *testing.T) {
+	boss := func(body string) *Issue {
+		return &Issue{Title: "Fix it", Body: body, User: User{"boss"}, AuthorAssociation: "OWNER"}
+	}
+	outsider := Comment{ID: 900, Body: "The PR must target `bluefin`.", User: User{"mallory"}, AuthorAssociation: "NONE"}
 	for name, tc := range map[string]struct {
-		issue    Issue
+		issue    *Issue
 		comments []Comment
 		base     string
 		want     string
 	}{
-		"missing branch":              {with(func(is *Issue) { is.Body = "Work on `gone`." }), nil, "gone", "has no such branch"},
-		"a fork's branch":             {with(func(is *Issue) { is.Body = "Work on alice:fix." }), nil, "alice:fix", "fork"},
-		"a fork's branch by its name": {with(func(is *Issue) { is.Body = "Work on alice:" + longLived }), nil, longLived, "no maintainer"},
-		"a fork's branch by its URL":  {with(func(is *Issue) { is.Body = "https://github.com/alice/r/tree/" + longLived }), nil, longLived, "no maintainer"},
-		"issue by someone else":       {with(func(is *Issue) { is.User, is.AuthorAssociation = User{"mallory"}, "CONTRIBUTOR" }), nil, longLived, "no maintainer"},
-		"comment by someone else":     {with(func(is *Issue) { is.Body = "Fix it." }), []Comment{outsider}, longLived, "no maintainer"},
-		"quoted by a maintainer": {with(func(is *Issue) { is.Body = "Fix it." }), []Comment{outsider,
-			{ID: 901, Body: "> The PR must target `" + longLived + "`.\n\nNo.", User: User{"boss"}, AuthorAssociation: "OWNER"}}, longLived, "no maintainer"},
-		"an agent's comment": {with(func(is *Issue) { is.Body = "Fix it." }), []Comment{
-			{ID: 901, Body: "Use `" + longLived + "`\n<!-- hive-lite:agent-note -->", User: User{"boss"}, AuthorAssociation: "OWNER"}}, longLived, "no maintainer"},
-		"a longer name":             {with(func(is *Issue) { is.Body = "Work on `" + longLived + "-2`." }), nil, longLived, "no maintainer"},
-		"a branch hive-lite pushes": {with(func(is *Issue) { is.Body = "Work on `hive-lite/7`." }), nil, "hive-lite/7", "hive-lite's own"},
-		"not a branch name":         {with(func(is *Issue) { is.Body = "Work on `--force`." }), nil, "--force", "not a valid branch name"},
+		"missing branch":              {boss("Work on `gone`."), nil, "gone", "is not a branch of o/r"},
+		"a fork's branch":             {boss("Work on alice:fix."), nil, "alice:fix", "a fork's branch does not count"},
+		"a fork's branch by its name": {boss("Work on alice:bluefin"), nil, "bluefin", "no maintainer"},
+		"a fork's branch by its URL":  {boss("https://github.com/alice/r/tree/bluefin"), nil, "bluefin", "no maintainer"},
+		"issue by someone else":       {&Issue{Title: "Fix it", Body: "Work on `bluefin`.", User: User{"mallory"}, AuthorAssociation: "CONTRIBUTOR"}, nil, "bluefin", "no maintainer"},
+		"comment by someone else":     {boss("Fix it."), []Comment{outsider}, "bluefin", "no maintainer"},
+		"quoted by a maintainer": {boss("Fix it."), []Comment{outsider,
+			{ID: 901, Body: "> The PR must target `bluefin`.\n\nNo.", User: User{"boss"}, AuthorAssociation: "OWNER"}}, "bluefin", "no maintainer"},
+		"an agent's comment": {boss("Fix it."), []Comment{
+			{ID: 901, Body: "Use `bluefin`\n<!-- hive-lite:agent-note -->", User: User{"boss"}, AuthorAssociation: "OWNER"}}, "bluefin", "no maintainer"},
+		"a longer name":             {boss("Work on `bluefin-2`."), nil, "bluefin", "no maintainer"},
+		"a branch hive-lite pushes": {boss("Work on `hive-lite/9`."), nil, "hive-lite/9", "is a work branch of hive-lite"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := newRig(t, "auto-merge", triagedFor(tc.base))
-			r.a.cfg.Intake.Triage = true
-			r.pushBranch(t, longLived, "runa/lib.rs", "x")
-			r.fk.branches = []string{"main", longLived, "hive-lite/7"}
-			is := tc.issue
-			is.Number, is.UpdatedAt = 7, "t1"
-			r.fk.issues[7], r.fk.comments[7] = &is, slices.Clone(tc.comments)
-			r.intake(t)
+			r := triagedAs(t, tc.base, tc.issue, tc.comments...)
 			r.tick(t)
-			if hasLabel(is.Labels, "stage/010-actionable") || !hasLabel(is.Labels, r.a.cfg.Intake.Decision) || r.fk.onlyPR() != nil {
-				t.Fatalf("the base branch was not refused: labels %v, PR %+v", is.Labels, r.fk.onlyPR())
+			if ls := r.fk.issues[7].Labels; hasLabel(ls, "stage/010-actionable") || !hasLabel(ls, r.a.cfg.Intake.Decision) || r.fk.onlyPR() != nil {
+				t.Fatalf("the base was not refused: labels %v, PR %+v", ls, r.fk.onlyPR())
 			}
-			if c := comments(r, 7); !strings.Contains(c, "base branch") || !strings.Contains(c, tc.want) {
+			if set, err := r.a.store.Base("o/r#7"); set != "" || err != nil {
+				t.Errorf("on record: %q %v", set, err)
+			}
+			if c := comments(r, 7); !strings.Contains(c, "base branch `"+tc.base+"`, which hive-lite refuses") || !strings.Contains(c, tc.want) {
 				t.Fatalf("the reason %q is not given:\n%s", tc.want, c)
 			}
 		})
 	}
 }
 
-func TestMaintainersCommentNamesTheBaseBranch(t *testing.T) {
-	for _, text := range []string{"The PR must target " + longLived + ".", "https://github.com/o/r/tree/" + longLived, "Use origin/" + longLived + ", please"} {
-		r := newRig(t, "auto-merge", triagedFor(longLived))
-		r.a.cfg.Intake.Triage = true
-		r.pushBranch(t, longLived, "runa/lib.rs", "x")
-		r.fk.issues[7] = &Issue{Number: 7, Title: "Fix it", User: User{"mallory"}, AuthorAssociation: "NONE", UpdatedAt: "t1"}
-		r.fk.comments[7] = []Comment{{ID: 901, Body: text, User: User{"boss"}, AuthorAssociation: "MEMBER"}}
-		r.intake(t)
+func TestBaseNamedInAMaintainersComment(t *testing.T) {
+	for _, text := range []string{"The PR must target bluefin.", "https://github.com/o/r/tree/bluefin", "Use origin/bluefin, please"} {
+		r := triagedAs(t, "bluefin", &Issue{Title: "Fix it", User: User{"mallory"}, AuthorAssociation: "NONE"},
+			Comment{ID: 901, Body: text, User: User{"boss"}, AuthorAssociation: "MEMBER"})
 		r.tick(t)
-		if pr := r.fk.onlyPR(); pr == nil || pr.Base.Ref != longLived {
+		if pr := r.fk.onlyPR(); pr == nil || pr.Base.Ref != "bluefin" {
 			t.Errorf("%q: PR %+v", text, pr)
 		}
 	}
 }
 
-func TestARecordedBaseBranchThatIsGone(t *testing.T) {
-	log := filepath.Join(t.TempDir(), "prompts")
-	r := newRig(t, "auto-merge", triagedFor(longLived), "PROMPT_LOG="+log, `DECISION_JSON={"decision":"ESCALATE","rationale":"The branch is gone."}`)
-	r.a.cfg.Intake.Triage = true
-	r.pushBranch(t, longLived, "runa/lib.rs", "x")
-	r.fk.issues[7] = &Issue{Number: 7, Title: "Fix it", Body: "On " + longLived, User: User{"boss"}, AuthorAssociation: "OWNER", UpdatedAt: "t1"}
+// A base that a ruling chose needs no maintainer's words when triage repeats it,
+// and nobody else's words take it away.
+func TestBaseOnRecordStaysUntilAMaintainerMovesIt(t *testing.T) {
+	for _, tc := range []struct{ by, assoc, gives, want string }{
+		{"mallory", "NONE", "bluefin", "bluefin"},
+		{"mallory", "NONE", "main", "bluefin"},
+		{"boss", "OWNER", "main", ""},
+	} {
+		r := backlogRig(t, strings.Replace(triagedOnBluefin, `"bluefin"}`, `"`+tc.gives+`"}`, 1))
+		withBluefin(t, r)
+		if err := r.a.store.SetBase("o/r#7", "bluefin"); err != nil {
+			t.Fatal(err)
+		}
+		is := &Issue{Number: 7, Title: "Fix it", Body: "This goes on `main`.", User: User{tc.by}, AuthorAssociation: tc.assoc, UpdatedAt: "2026-01-01T00:00:00Z"}
+		r.fk.issues[7] = is
+		r.intake(t)
+		if !hasLabel(is.Labels, "stage/010-actionable") {
+			t.Errorf("%+v: refused: %v\n%s", tc, is.Labels, comments(r, 7))
+		}
+		if got, err := r.a.store.Base("o/r#7"); err != nil || got != tc.want {
+			t.Errorf("%+v: on record %q (%v)", tc, got, err)
+		}
+	}
+}
+
+func TestBaseIsRecordedWithATriageQuestion(t *testing.T) {
+	r := backlogRig(t, `{"verdict":"NEEDS_DECISION","question":"A or B?","rationale":"x","base":"refs/heads/bluefin"}`)
+	withBluefin(t, r)
+	r.fk.issues[7] = issueNaming()
 	r.intake(t)
-	r.fk.branches = []string{"main"}
-	withDecider(r)
-	r.tick(t)
-	if b := r.bead(t, 7); r.fk.onlyPR() != nil || b.Stage != StNeedsHuman || !strings.Contains(b.DecideWhy, "has no such branch") {
-		t.Fatalf("not back to the ruling step with the reason: %+v", b)
-	}
-	r.tick(t)
-	if p := lastPrompt(t, log, "You decide on behalf"); !strings.Contains(p, "has no such branch") {
-		t.Fatalf("the decider is not told:\n%s", p)
+	if got, err := r.a.store.Base("o/r#7"); err != nil || got != "bluefin" {
+		t.Fatalf("on record %q (%v)", got, err)
 	}
 }
 
-func decisionIssue(r *rig) {
-	r.fk.issues[7] = &Issue{Number: 7, Title: "Fix runa", User: User{"mallory"}, AuthorAssociation: "NONE",
-		Labels: []Label{{"hive/actionable"}, {r.a.cfg.Intake.Decision}}}
-}
-
-func TestRulingSetsTheBaseBranch(t *testing.T) {
-	log := filepath.Join(t.TempDir(), "prompts")
-	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log,
-		`DECISION_JSON={"decision":"DIRECT","direction":"Append a line.","base_branch":"`+longLived+`","rationale":"It belongs there.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`))
-	tip := r.pushBranch(t, longLived, "runa/lib.rs", "x")
-	r.fk.branches = []string{"main", longLived}
-	decisionIssue(r)
-	r.tick(t)
-	r.tick(t)
-	pr := r.fk.onlyPR()
-	if pr == nil || pr.Base.Ref != longLived || !slices.Equal(parents(t, r.remote, pr.Head.Ref), []string{tip}) {
-		t.Fatalf("the ruled base branch is not used: %+v", pr)
-	}
-	// Without a PR, the next ruling gets a checkout of that branch: only it has the file it cites.
-	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","rationale":"Done.","evidence":[{"kind":"file","ref":"runa/lib.rs","claim":"it is there"}]}`
-	d, err := r.a.roles.Decide(t.Context(), r.bead(t, 7), r.fk.issues[7], nil)
-	if err != nil || d.Decision != "CLOSE_ISSUE" {
-		t.Fatalf("the ruling did not see %s: %v", longLived, err)
-	}
-	if p := lastPrompt(t, log, "You decide on behalf"); !strings.Contains(p, "base branch is `"+longLived+"`") {
-		t.Errorf("the decider is not told the item's base branch:\n%s", p)
-	}
-}
-
-func TestRulingsBaseBranchRefused(t *testing.T) {
-	ruling := `DECISION_JSON={"decision":"DIRECT","direction":"Append a line.","base_branch":"gone","rationale":"x","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`
-	t.Run("missing", func(t *testing.T) {
-		r := withDecider(newRig(t, "auto-merge", ruling))
-		r.fk.branches = []string{"main"}
-		decisionIssue(r)
-		r.tick(t)
-		if b := r.bead(t, 7); r.fk.onlyPR() != nil || b.Direction != "" || !strings.Contains(b.LastError, "has no such branch") {
-			t.Fatalf("not refused: %+v", b)
-		}
-	})
-	t.Run("the open PR has another base", func(t *testing.T) {
-		r := withDecider(newRig(t, "auto-merge", ruling))
-		r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
-		r.tick(t)
-		if _, err := r.a.roles.Decide(t.Context(), r.bead(t, 7), r.fk.issues[7], &r.fk.onlyPR().PRState); err == nil || !strings.Contains(err.Error(), "already targets `main`") {
-			t.Fatalf("not refused: %v", err)
-		}
-	})
-}
-
+// Without required checks on the base, green checks are not enough: only a ruling merges.
 func TestBaseWithoutRequiredChecksNeedsARuling(t *testing.T) {
-	r, _ := baseRig(t)
-	withDecider(r)
+	r := withDecider(backlogRig(t, triagedOnBluefin))
 	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"MERGE","rationale":"Sound.","evidence":[{"kind":"file","ref":"README.md","claim":"read"}]}`
-	r.fk.required, r.fk.requiredOn, r.a.forge.req = []string{"test"}, map[string][]string{longLived: nil}, nil
+	withBluefin(t, r)
+	r.fk.required, r.fk.requiredOn = []string{"test"}, map[string][]string{"bluefin": nil}
+	pr := triagedPR(t, r)
 	r.fk.syncHeads(t, r.remote, "success")
-	r.tick(t)
-	pr := r.fk.onlyPR()
-	for i := 0; i < 4 && r.bead(t, 7).DecideWhy == ""; i++ {
-		if pr.Merged {
-			t.Fatal("merged with no ruling, though the base branch requires no checks")
-		}
+	for i := 0; i < 5 && r.bead(t, 7).DecideWhy == ""; i++ {
 		r.tick(t)
+		if pr.Merged {
+			t.Fatal("merged with no ruling, though the base requires no checks")
+		}
 	}
-	if b := r.bead(t, 7); pr.Merged || !strings.Contains(b.DecideWhy, "requires no checks") {
-		t.Fatalf("no ruling asked for: merged %v, %+v", pr.Merged, b)
+	if b := r.bead(t, 7); !strings.Contains(b.DecideWhy, "requires no checks") {
+		t.Fatalf("no ruling asked for: %+v", b)
 	}
 	for i := 0; i < 4 && !pr.Merged; i++ {
 		r.tick(t)
@@ -270,168 +552,229 @@ func TestBaseWithoutRequiredChecksNeedsARuling(t *testing.T) {
 	}
 }
 
-func TestRequiredChecksAreThoseOfTheRecordedBase(t *testing.T) {
-	r, _ := baseRig(t)
-	r.fk.required, r.fk.requiredOn, r.a.forge.req = []string{"test"}, map[string][]string{longLived: {"runa"}}, nil
+// A check that is red on main too excuses nothing in a PR into another branch.
+func TestBaseGateDoesNotExcuseWhatIsRedOnMain(t *testing.T) {
+	r := backlogRig(t, triagedOnBluefin)
+	withBluefin(t, r)
+	pr := triagedPR(t, r)
 	r.fk.syncHeads(t, r.remote, "success")
-	for i := 0; i < 4; i++ {
-		r.tick(t)
+	checks := func(lint string) []CheckRun {
+		return []CheckRun{{ID: 1, Name: "test", Status: "completed", Conclusion: "success"}, {ID: 2, Name: "lint", Status: "completed", Conclusion: lint}}
 	}
-	if pr := r.fk.onlyPR(); pr.Merged {
-		t.Fatal("merged without the check that its base branch requires")
+	r.fk.checkRuns = map[string][]CheckRun{"main": checks("failure"), "bluefin": checks("success"), pr.Head.SHA: checks("failure")}
+	// The item is approved and at the merge gate, so nothing but the red check holds it.
+	atGate := func() {
+		t.Helper()
+		b := r.bead(t, 7)
+		b.Stage, b.Verdict, b.ReviewSHA, b.HeadSHA, b.LastError, b.BackoffUntil = StMergeReady, "APPROVE", pr.Head.SHA, pr.Head.SHA, "", 0
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.a.gov.mergeGate(context.Background())
 	}
-	// A check that is red on main too is no excuse on another branch.
-	r.fk.requiredOn[longLived], r.a.forge.req = []string{"test"}, nil
-	r.fk.checkRuns = map[string][]CheckRun{}
-	red := []CheckRun{{ID: 1, Name: "test", Status: "completed", Conclusion: "success"}, {ID: 2, Name: "lint", Status: "completed", Conclusion: "failure"}}
-	r.fk.checkRuns["main"], r.fk.checkRuns[r.fk.onlyPR().Head.SHA] = red, red
-	r.clearBackoff(t)
-	r.tick(t)
-	if pr := r.fk.onlyPR(); pr.Merged {
-		t.Fatal("merged over a failure, because main fails too")
+	atGate()
+	if b := r.bead(t, 7); pr.Merged || !strings.HasPrefix(b.LastError, refusedCIMarkPrefix) || !strings.Contains(b.LastError, "lint") {
+		t.Fatalf("merged %t over a failure that main has too: %+v", pr.Merged, b)
+	}
+	r.fk.checkRuns["bluefin"] = checks("failure")
+	atGate()
+	if !pr.Merged {
+		t.Fatalf("not merged, though the check is red on its own base too: %+v", r.bead(t, 7))
 	}
 }
 
-// mergedOnBase has the PR on the long-lived branch merged on its green required check.
-func mergedOnBase(t *testing.T, env ...string) *rig {
+// duringTheWorker runs one tick, and calls change while the worker is at work.
+func (r *rig) duringTheWorker(t *testing.T, change func()) {
 	t.Helper()
-	r, _ := baseRig(t, env...)
-	r.fk.requiredOn, r.a.forge.req = map[string][]string{longLived: {"test"}}, nil
-	r.fk.syncHeads(t, r.remote, "success")
-	for i := 0; i < 5 && r.bead(t, 7).Stage != StMerged; i++ {
-		r.tick(t)
-	}
-	if b := r.bead(t, 7); b.Stage != StMerged {
-		t.Fatalf("not merged on the base's green required check: %+v", b)
-	}
-	return r
-}
-
-func TestMergeIntoAnotherBranchClosesTheIssue(t *testing.T) {
-	r := mergedOnBase(t)
+	dir := t.TempDir()
+	started, finish := filepath.Join(dir, "started"), filepath.Join(dir, "finish")
+	a := r.a.cfg.Agents["fake"]
+	cmd := a.Cmd
+	a.Cmd = []string{"sh", "-c", `cat > /dev/null; : > "` + started + `"; while [ ! -e "` + finish + `" ]; do sleep 0.02; done
+echo line >> README.md; echo '{"summary":"Appended a line.","title":"docs: append a line"}'`}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 1000 {
+			if _, err := os.Stat(started); err == nil {
+				change()
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		_ = os.WriteFile(finish, nil, 0o644)
+	}()
 	r.tick(t)
-	if r.fk.closed[7] != "completed" || !strings.Contains(comments(r, 7), "merged into `"+longLived+"`") {
-		t.Fatalf("the issue was not closed: %v\n%s", r.fk.closed, comments(r, 7))
+	<-done
+	if _, err := os.Stat(started); err != nil {
+		t.Fatal("no worker ran")
 	}
-	delete(r.fk.closed, 7)
-	r.tick(t)
-	if _, again := r.fk.closed[7]; again {
-		t.Fatal("an issue that a person opened again was closed again")
-	}
-	if b := r.bead(t, 7); !strings.HasPrefix(b.LastError, mergedOpenMark) {
-		t.Fatalf("the reopened issue does not go on: %+v", b)
-	}
+	a.Cmd = cmd
 }
 
-func TestPartialMergeIntoAnotherBranchKeepsTheIssueOpen(t *testing.T) {
-	r := mergedOnBase(t, "WORKER_PARTIAL=1")
-	r.tick(t)
-	if len(r.fk.closed) != 0 {
-		t.Fatalf("closed: %v", r.fk.closed)
-	}
-	if _, err := r.a.store.db.Exec(`UPDATE beads SET backoff_until = ?`, time.Now().Add(-time.Minute).Unix()); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 2; i++ {
-		r.tick(t)
-	}
-	n := 0
-	for _, pr := range r.fk.prs {
-		if n++; pr.Base.Ref != longLived {
-			t.Fatalf("the next part left the base branch: %+v", pr.PRState)
-		}
-	}
-	if n != 2 {
-		t.Fatalf("%d PRs, want the next part's too", n)
-	}
-}
-
-func TestItemWithoutABaseBranchStaysOnTheDefault(t *testing.T) {
-	r := newRig(t, "auto-merge", `TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"x","rationale":"small"}`)
-	r.a.cfg.Intake.Triage = true
-	r.pushBranch(t, longLived, "runa/lib.rs", "x")
-	r.fk.issues[7] = &Issue{Number: 7, Title: "Fix it", Body: "See also " + longLived, User: User{"boss"}, AuthorAssociation: "OWNER", UpdatedAt: "t1"}
-	r.intake(t)
-	r.tick(t)
-	pr := r.fk.onlyPR()
-	if pr == nil || pr.Base.Ref != "main" {
-		t.Fatalf("PR %+v", pr)
-	}
-	r.fk.syncHeads(t, r.remote, "success")
-	for i := 0; i < 5 && r.bead(t, 7).Stage != StMerged; i++ {
-		r.tick(t)
-	}
-	r.tick(t)
-	if b := r.bead(t, 7); b.Stage != StMerged || len(r.fk.closed) != 0 {
-		t.Fatalf("closed %v, %+v", r.fk.closed, b)
-	}
-}
-
-func TestTriageNamesTheDefaultBranch(t *testing.T) {
-	for by, want := range map[string]string{"mallory": longLived, "boss": ""} {
-		r := newRig(t, "auto-merge", triagedFor("main"))
-		r.a.cfg.Intake.Triage = true
-		is := &Issue{Number: 7, Title: "Fix it", Body: "This goes on `main`.", User: User{by}, AuthorAssociation: "NONE", UpdatedAt: "t1"}
-		if by == "boss" {
-			is.AuthorAssociation = "OWNER"
-		}
-		r.fk.issues[7] = is
-		if err := r.a.store.setBaseBranch("o/r#7", longLived); err != nil {
-			t.Fatal(err)
-		}
-		r.intake(t)
-		if !hasLabel(is.Labels, "stage/010-actionable") {
-			t.Errorf("%s: the default branch was refused: %v\n%s", by, is.Labels, comments(r, 7))
-		}
-		if got, err := r.a.store.BaseBranch("o/r#7"); err != nil || got != want {
-			t.Errorf("%s: on record %q (%v), want %q", by, got, err, want)
-		}
-	}
-}
-
-func TestItemWithABaseBranchIsNotBundled(t *testing.T) {
-	r := newRig(t, "auto-merge")
-	r.a.cfg.Governor.BundleMaxRepo = map[string]int{"o/r": 3}
-	var cs []candidate
-	for n := 7; n <= 8; n++ {
-		is := &Issue{Number: n, Title: "fix(parser): drops the last line", Body: "In src/parser/read.go"}
-		b, err := r.a.store.Ensure("o/r", n, is.Title, fmt.Sprint("u", n))
-		if err != nil {
-			t.Fatal(err)
-		}
-		cs = append(cs, candidate{bead: b, issue: is, role: "worker"})
-	}
-	if got := r.a.gov.pickBundle(cs[0], cs); len(got) != 1 {
-		t.Fatalf("fixture: the two issues do not bundle: %v", got)
-	}
-	if err := r.a.store.setBaseBranch("o/r#8", longLived); err != nil {
-		t.Fatal(err)
-	}
-	for i := range cs {
-		if got := r.a.gov.pickBundle(cs[i], cs); len(got) != 0 {
-			t.Errorf("#%d is bundled across base branches", cs[i].bead.Issue)
-		}
-	}
-}
-
-// A target branch keeps an issue from the worker only while no base branch
-// makes that work possible.
-func TestTargetBranchYieldsToABaseBranch(t *testing.T) {
-	for name, tc := range map[string]struct {
-		target, base, recorded, want string
-	}{
-		"no base branch":              {longLived, "", "", "NEEDS_DECISION"},
-		"a base branch in the answer": {longLived, longLived, "", "ACTIONABLE"},
-		"a base branch on record":     {longLived, "", longLived, "ACTIONABLE"},
-		"another base on record":      {longLived, "", "release/1", "NEEDS_DECISION"},
-		"the default as the base":     {longLived, "main", longLived, "NEEDS_DECISION"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			v := triageVerdict{Verdict: "ACTIONABLE", DoneWhen: "x", TargetBranch: tc.target, BaseBranch: tc.base}
-			v.keepOffOtherBranch("main", tc.recorded)
-			if v.Verdict != tc.want {
-				t.Errorf("verdict %s, want %s", v.Verdict, tc.want)
+func TestBaseChangedDuringTheRunStartsAgain(t *testing.T) {
+	for _, tc := range []struct{ from, to, want string }{{"", "bluefin", "bluefin"}, {"bluefin", "", "main"}} {
+		t.Run("to "+tc.want, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			withBluefin(t, r)
+			r.fk.issues[7] = issueNaming(Label{"hive/actionable"})
+			if err := r.a.store.SetBase("o/r#7", tc.from); err != nil {
+				t.Fatal(err)
+			}
+			r.duringTheWorker(t, func() {
+				if err := r.a.store.SetBase("o/r#7", tc.to); err != nil {
+					t.Error(err)
+				}
+			})
+			b := r.bead(t, 7)
+			if r.fk.onlyPR() != nil || strings.Contains(sh(t, r.remote, "git", "branch"), "hive-lite/7") {
+				t.Fatalf("published work that started from another base: %+v", r.fk.onlyPR())
+			}
+			if b.Stage != StActionable || b.Retries != 0 || !strings.Contains(b.LastError, errBaseChanged.Error()) {
+				t.Fatalf("not free to start again: %+v", b)
+			}
+			r.tick(t)
+			pr, tip := r.fk.onlyPR(), strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", tc.want))
+			if pr == nil || pr.Base.Ref != tc.want || !slices.Equal(parents(t, r.remote, "hive-lite/7"), []string{tip}) {
+				t.Fatalf("the second run is not on %s: %+v", tc.want, pr)
 			}
 		})
+	}
+}
+
+func TestBaseOfABundledIssueChangedDuringTheRun(t *testing.T) {
+	r := bundleRig(t)
+	withBluefin(t, r)
+	r.duringTheWorker(t, func() {
+		if r.a.store.bundleState("o/r#8") != "open" {
+			t.Error("fixture: #8 is not bundled")
+		}
+		if err := r.a.store.SetBase("o/r#8", "bluefin"); err != nil {
+			t.Error(err)
+		}
+	})
+	if pr := r.fk.onlyPR(); pr != nil {
+		t.Fatalf("a PR into %s closes #8, whose base is bluefin:\n%s", pr.Base.Ref, pr.Body)
+	}
+	for i := 0; i < 3 && r.fk.onlyPR() == nil; i++ {
+		r.tick(t)
+	}
+	if pr := r.fk.onlyPR(); pr == nil || pr.Base.Ref != "main" || strings.Contains(pr.Body, "#8") {
+		t.Fatalf("want a PR into main without #8: %+v", pr)
+	}
+}
+
+// The gate asks which required checks the change stops producing: those of the PR's own base.
+func TestBaseRequiredChecksInTheWorkflowGate(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	withBluefin(t, r)
+	setWorkflows(t, r, "main", map[string]string{"ci.yml": wfBase})
+	setWorkflows(t, r, "bluefin", map[string]string{"ci.yml": wfBase})
+	sh(t, r.remote, "git", "branch", "drops-test", "bluefin")
+	setWorkflows(t, r, "drops-test", map[string]string{"ci.yml": strings.Replace(wfBase, "name: Test\n", "name: Renamed\n", 1)})
+	sha := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", "drops-test"))
+	sh(t, r.remote, "git", "update-ref", "refs/pull/55/head", sha)
+	pr := &PRState{PR: PR{Number: 55}, State: "open"}
+	pr.Head.Ref, pr.Head.SHA, pr.Base.Ref = "drops-test", sha, "bluefin"
+	for base, want := range map[string]int{"Test": 1, "other": 0} {
+		r.fk.required = []string{map[string]string{"Test": "other", "other": "Test"}[base]}
+		r.fk.requiredOn = map[string][]string{"bluefin": {base}}
+		r.a.forge.req, r.a.roles.wf.seen = nil, nil
+		touched, findings, err := r.a.roles.WorkflowGate(context.Background(), "o/r", pr)
+		if err != nil || !touched || len(findings) != want {
+			t.Errorf("bluefin requires %q and main %q: findings %q (touched %t, %v), want %d", base, r.fk.required, findings, touched, err, want)
+		}
+	}
+}
+
+func leftPR(r *rig, base, sha string) *fakePR {
+	p := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "feat: x", Body: "Closes #7"}, State: "open"}}
+	p.Head.Ref, p.Head.SHA, p.Base.Ref = "feat/x", sha, base
+	p.Head.Repo = &struct {
+		FullName string `json:"full_name"`
+	}{"o/r"}
+	p.User, p.UpdatedAt = User{"ann"}, time.Now().Add(-72*time.Hour)
+	r.fk.prs[55] = p
+	return p
+}
+
+// The commits of a left PR go on unchanged, so they go only into the branch they were made for.
+func TestBaseOfALeftPR(t *testing.T) {
+	for _, tc := range []struct {
+		set, of string
+		carried bool
+	}{{"bluefin", "bluefin", true}, {"bluefin", "main", false}, {"", "bluefin", false}, {"", "main", true}} {
+		t.Run(tc.set+" on record, PR into "+tc.of, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			withBluefin(t, r)
+			if err := r.a.store.SetBase("o/r#7", tc.set); err != nil {
+				t.Fatal(err)
+			}
+			sh(t, r.remote, "git", "update-ref", "refs/pull/55/head", tc.of)
+			r.fk.issues[7] = issueNaming()
+			r.fk.issues[7].State = "open"
+			left := leftPR(r, tc.of, "abc")
+			r.a.gov.carryOnLeft(context.Background(), "o/r", map[int]*PRState{}, map[int]*PRState{55: &left.PRState})
+			if !tc.carried {
+				if len(r.fk.prs) != 1 || left.State != "open" || strings.Contains(sh(t, r.remote, "git", "branch"), "hive-lite/7") {
+					t.Fatalf("commits made for %s were carried on: %d PRs, the left one is %s", tc.of, len(r.fk.prs), left.State)
+				}
+				return
+			}
+			if np := r.fk.prs[r.bead(t, 7).PR]; np == nil || np.Base.Ref != tc.of || left.State != "closed" {
+				t.Fatalf("not carried on into %s: %+v", tc.of, np)
+			}
+		})
+	}
+}
+
+// A PR of an offline contributor that is on another base cannot be taken over: a ruling decides.
+func TestBaseOfAnOfflineContributorsPR(t *testing.T) {
+	cr := newContribRig(t)
+	withDecider(cr.rig)
+	withBluefin(t, cr.rig)
+	c := cr.contributor(t, "ann", "contributor", "tok-a")
+	c.LastActive = time.Now().Add(-offlineAdopt - time.Minute).Unix()
+	if err := cr.a.store.SaveContributor(c); err != nil {
+		t.Fatal(err)
+	}
+	b := cr.ready(t, 7)
+	if _, err := cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_ann','ann',55)`); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, cr.remote, "git", "update-ref", "refs/pull/55/head", "bluefin")
+	pr := leftPR(cr.rig, "bluefin", strings.TrimSpace(sh(t, cr.remote, "git", "rev-parse", "bluefin")))
+	b.PR, b.HeadSHA, b.Stage = 55, pr.Head.SHA, StPROpen
+	b.Verdict, b.ReviewSHA, b.VerdictBody = "REQUEST_CHANGES", pr.Head.SHA, "add a test"
+	if err := cr.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	cr.fk.checks[pr.Head.SHA] = "success"
+	for i := 0; i < 3 && cr.bead(t, 7).DecideWhy == ""; i++ {
+		cr.a.gov.Tick(context.Background())
+		if len(cr.a.gov.Jobs()) > 0 {
+			break
+		}
+	}
+	b = cr.bead(t, 7)
+	if len(cr.fk.prs) != 1 || pr.State != "open" || !strings.HasPrefix(b.DecideWhy, adoptRefused) || !strings.Contains(b.DecideWhy, `targets "bluefin"`) {
+		t.Fatalf("%d PRs; not at the ruling step with the reason: %+v", len(cr.fk.prs), b)
+	}
+	cr.tick(t)
+}
+
+// Work meant for the base on record is a worker's; work meant for a third branch is not.
+func TestBaseOnRecordAndTheTargetBranch(t *testing.T) {
+	for target, want := range map[string]string{"bluefin": "ACTIONABLE", "release/1": "NEEDS_DECISION"} {
+		r := backlogRig(t, `{"verdict":"ACTIONABLE","done_when":"x","rationale":"y","target_branch":"`+target+`"}`)
+		withBluefin(t, r)
+		if err := r.a.store.SetBase("o/r#7", "bluefin"); err != nil {
+			t.Fatal(err)
+		}
+		r.fk.issues[7] = issueNaming()
+		r.intake(t)
+		if v, why := r.a.store.TriageNote("o/r#7"); v != want {
+			t.Errorf("%s: %s (%s), want %s", target, v, why, want)
+		}
 	}
 }
