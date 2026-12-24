@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -183,6 +184,91 @@ func TestDispatchReusesARecentRun(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunsAreSharedByTheirInputs(t *testing.T) {
+	sound := map[string]string{"sound_only": "true"}
+	now := time.Now().Unix()
+	for name, tc := range map[string]struct {
+		asked, waited map[string]string
+		runID, since  int64
+		share         bool
+	}{
+		"same inputs, run known":          {sound, sound, 77, now - 600, true},
+		"same inputs, run not listed yet": {sound, sound, 0, now - 3, true},
+		"no inputs, other run has some":   {nil, sound, 77, now - 600, false},
+		"no inputs, other not listed yet": {nil, sound, 0, now - 3, false},
+		"inputs, other run has none":      {sound, nil, 77, now - 600, false},
+		"same inputs, too old":            {sound, sound, 77, now - 4*3600, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge", "WORKER_NOCHANGE=1")
+			for _, n := range []int{7, 8} {
+				r.fk.issues[n] = &Issue{Number: n, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			}
+			r.tick(t)
+			spec := RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true, Inputs: tc.waited}
+			other := r.bead(t, 8)
+			j, _ := json.Marshal(plumbing{RunSpec: spec, Since: tc.since, RunID: tc.runID})
+			other.Plumb = string(j)
+			if err := r.a.store.Save(other); err != nil {
+				t.Fatal(err)
+			}
+			r.fk.runs = []WorkflowRun{{ID: 77, Status: "in_progress", Event: "workflow_dispatch", HeadSHA: "main", CreatedAt: time.Unix(tc.since, 0).UTC().Format(time.RFC3339)}}
+			b := r.bead(t, 7)
+			spec.Inputs = tc.asked
+			if err := r.a.gov.startRun(context.Background(), b, &Decision{Decision: "RUN", Run: &spec, RunID: "test"}); err != nil {
+				t.Fatal(err)
+			}
+			started := strings.Contains(strings.Join(r.fk.writes, "\n"), "/dispatches")
+			var p plumbing
+			if err := json.Unmarshal([]byte(b.Plumb), &p); err != nil {
+				t.Fatal(err)
+			}
+			if started == tc.share || (p.Reused != "") != tc.share || tc.share && (p.RunID != tc.runID || p.Since != tc.since) {
+				t.Fatalf("share %v, but started a run: %v, and wait for %+v", tc.share, started, p)
+			}
+		})
+	}
+}
+
+func TestRunDropsInputsThatRepeatTheDefault(t *testing.T) {
+	dir := t.TempDir()
+	wf := filepath.Join(dir, ".github", "workflows")
+	os.MkdirAll(wf, 0o755)
+	os.WriteFile(filepath.Join(wf, "ci.yml"), []byte(`on:
+  workflow_dispatch:
+    inputs:
+      core_only:
+        type: boolean
+        default: false # a measurement
+      sound_only:
+        default: 'false'
+      shards:
+        description: "default: 9"
+        default: 5
+      flavor:
+        type: string
+      publish:
+        default: false
+jobs: {}
+`), 0o644)
+	for _, tc := range []struct{ in, want map[string]string }{
+		{map[string]string{"core_only": "false", "sound_only": "false", "shards": "5"}, nil},
+		{map[string]string{"core_only": "false", "sound_only": "true"}, map[string]string{"sound_only": "true"}},
+		{map[string]string{"shards": "9", "flavor": ""}, map[string]string{"shards": "9", "flavor": ""}},
+		{map[string]string{"publish": "false"}, map[string]string{"publish": "false"}},
+	} {
+		tc.in["publish"] = "false"
+		if tc.want == nil {
+			tc.want = map[string]string{}
+		}
+		tc.want["publish"] = "false"
+		spec := RunSpec{Workflow: "ci.yml", Dispatch: true, Inputs: tc.in}
+		if why := checkRun(&spec, dir, "main", nil, false, pacConf{Prefix: defaultPaCPrefix}); why != "" || !maps.Equal(spec.Inputs, tc.want) {
+			t.Errorf("got %v (%s), want %v", spec.Inputs, why, tc.want)
+		}
 	}
 }
 

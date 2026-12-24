@@ -1,0 +1,8 @@
+[Unit]
+Description=Use a saved Codex limit reset when it pays off
+
+[Service]
+Type=oneshot
+Environment=PATH=/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/.local/share/hive-lite/limit-resets.py --apply
+StandardOutput=append:%h/.local/state/hive-lite/limit-resets.log

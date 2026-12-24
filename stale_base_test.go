@@ -130,4 +130,61 @@ func TestStaleBranchUpdatedBeforeCIFixRound(t *testing.T) {
 			t.Fatalf("a no-change round on an updated head did not reach the decider: writes %v bead %+v", r.fk.writes, b)
 		}
 	})
+	for _, tc := range []struct {
+		name, log string
+		base      []string
+		update    bool
+	}{
+		{"failure names a file only the PR changes", "FAIL README.md:3: bad link", []string{"go.mod"}, false},
+		{"failure names a file the base changed", "go.mod:4: unknown block, see README.md", []string{"go.mod"}, true},
+		{"both changed the file", "FAIL README.md:3: bad link", []string{"README.md"}, true},
+		{"failure names no changed file", "timed out waiting for the display", []string{"go.mod"}, true},
+		{"no log", "", []string{"go.mod"}, true},
+		{"too many base changes to know", "FAIL README.md:3: bad link", baseFilesN(300), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			r.fk.behind, r.fk.baseFiles, r.fk.checkText = 3, tc.base, tc.log
+			r.fk.syncHeads(t, r.remote, "build-red")
+			r.tick(t)
+			wantUpdates, wantFix := 0, 1
+			if tc.update {
+				wantUpdates, wantFix = 1, 0
+			}
+			if b := r.bead(t, 8); updates(r) != wantUpdates || b.Retries != wantFix {
+				t.Fatalf("want %d updates and %d fix rounds: writes %v bead %+v", wantUpdates, wantFix, r.fk.writes, b)
+			}
+		})
+	}
+}
+
+func baseFilesN(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("gen/%d.txt", i)
+	}
+	return out
+}
+
+func TestNamesFile(t *testing.T) {
+	for _, tc := range []struct {
+		text, file string
+		want       bool
+	}{
+		{"error in src/lib.rs:4", "src/lib.rs", true},
+		{"/home/runner/work/x/x/src/lib.rs:4:1", "src/lib.rs", true},
+		{"error in mysrc/lib.rs", "src/lib.rs", false},
+		{"src/lib.rst is fine, src/lib.rs is not", "src/lib.rs", true},
+		{"src/lib.rst", "src/lib.rs", false},
+		{"docs/README.md", "README.md", false},
+		{"./README.md", "README.md", false},
+		{"README.md:3", "README.md", true},
+		{"", "README.md", false},
+	} {
+		if got := namesFile(tc.text, tc.file); got != tc.want {
+			t.Errorf("namesFile(%q, %q) = %v", tc.text, tc.file, got)
+		}
+	}
 }

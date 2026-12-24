@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -109,10 +110,33 @@ func checkRun(spec *RunSpec, dir, base string, pr *PRState, allowPublish bool, p
 		}
 		return ""
 	}
-	return checkDispatch(*spec, src, func(name string) string {
+	if why := checkDispatch(*spec, src, func(name string) string {
 		b, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", name))
 		return string(b)
-	}, allowPublish)
+	}, allowPublish); why != "" {
+		return why
+	}
+	if spec.Ref == base {
+		dropDefaults(spec, src)
+	}
+	return ""
+}
+
+// dropDefaults removes the inputs that repeat the workflow's default, so that
+// two rulings that ask for the same run compare as equal. An input that
+// publishes stays as it was checked.
+func dropDefaults(spec *RunSpec, src []byte) {
+	declared := dispatchInputs(src)
+	in := map[string]string{}
+	for k, v := range spec.Inputs {
+		if def := declared[k]; def == "" || def != v || publishRE.MatchString(k) {
+			in[k] = v
+		}
+	}
+	if len(in) == 0 {
+		in = nil
+	}
+	spec.Inputs = in
 }
 
 func checkDispatch(spec RunSpec, src []byte, local func(name string) string, allowPublish bool) string {
@@ -121,7 +145,7 @@ func checkDispatch(spec RunSpec, src []byte, local func(name string) string, all
 	}
 	declared := dispatchInputs(src)
 	for k := range spec.Inputs {
-		if !declared[k] {
+		if _, ok := declared[k]; !ok {
 			return fmt.Sprintf("%s declares no input %q", spec.Workflow, k)
 		}
 	}
@@ -138,7 +162,7 @@ func checkDispatch(spec RunSpec, src []byte, local func(name string) string, all
 		}
 	}
 	for k, v := range spec.Inputs {
-		if !declared[k] {
+		if _, ok := declared[k]; !ok {
 			return fmt.Sprintf("%s declares no input %q", spec.Workflow, k)
 		}
 		if !publishRE.MatchString(k) && publishRE.MatchString(v) {
@@ -265,9 +289,12 @@ func falsy(v string) bool {
 	return false
 }
 
-func dispatchInputs(src []byte) map[string]bool {
-	out := map[string]bool{}
+// dispatchInputs gives the inputs of workflow_dispatch and their defaults, ""
+// for none.
+func dispatchInputs(src []byte) map[string]string {
+	out := map[string]string{}
 	wd, in, key := -1, -1, -1
+	name, sub := "", -1
 	for _, l := range strings.Split(string(src), "\n") {
 		t := strings.TrimSpace(l)
 		if t == "" || strings.HasPrefix(t, "#") {
@@ -295,8 +322,17 @@ func dispatchInputs(src []byte) map[string]bool {
 			}
 			if ind == key {
 				if k, _, ok := strings.Cut(t, ":"); ok {
-					out[strings.Trim(k, `"'`)] = true
+					name, sub = strings.Trim(k, `"'`), -1
+					out[name] = ""
 				}
+				continue
+			}
+			if sub < 0 {
+				sub = ind
+			}
+			if v, ok := strings.CutPrefix(t, "default:"); ok && ind == sub && name != "" {
+				v, _, _ = strings.Cut(v, " #")
+				out[name] = strings.Trim(strings.TrimSpace(v), `"'`)
 			}
 		}
 	}
@@ -347,7 +383,7 @@ func (f *Forge) FindRun(ctx context.Context, repo string, p plumbing) (*Workflow
 	return first, nil
 }
 
-func (f *Forge) ReusableRun(ctx context.Context, repo string, s RunSpec) (run *WorkflowRun, head string, err error) {
+func (f *Forge) ReusableRun(ctx context.Context, repo string, s RunSpec, others map[int64]bool) (run *WorkflowRun, head string, err error) {
 	if len(s.Inputs) > 0 {
 		return nil, "", nil
 	}
@@ -372,6 +408,9 @@ func (f *Forge) ReusableRun(ctx context.Context, repo string, s RunSpec) (run *W
 		w := &r.Runs[i]
 		t, err := time.Parse(time.RFC3339, w.CreatedAt)
 		if err != nil || time.Since(t) > plumbReuse || w.Event != "workflow_dispatch" || (s.Ref != base && w.HeadSHA != c.SHA) {
+			continue
+		}
+		if others[w.ID] {
 			continue
 		}
 		if w.Status != "completed" || w.Conclusion == "success" || w.Conclusion == "failure" {
@@ -499,6 +538,39 @@ func (f *Forge) RunReport(ctx context.Context, repo string, run *WorkflowRun) st
 
 var errRerunRefused = errors.New("GitHub refused the re-run")
 
+// waitedRuns looks at the dispatched runs of the same workflow and ref that
+// other items of the repo wait for. same is one with the same inputs. others are
+// the runs with other inputs, which GitHub's list does not tell apart; certain
+// is false when the ID of such a run is not known yet.
+func (g *Governor) waitedRuns(b *Bead, s RunSpec) (same *plumbing, others map[int64]bool, certain bool) {
+	beads, err := g.store.Beads("repo = ? AND id != ? AND plumb != ''", b.Repo, b.ID)
+	if err != nil {
+		log.Printf("%s: RUN %s: no look for a run to share: %v", b.ID, s.Workflow, err)
+		return nil, nil, false
+	}
+	others, certain = map[int64]bool{}, true
+	for _, o := range beads {
+		var q plumbing
+		if json.Unmarshal([]byte(o.Plumb), &q) != nil || q.PaC || !q.Dispatch || q.Workflow != s.Workflow || q.Ref != s.Ref ||
+			time.Since(time.Unix(q.Since, 0)) > plumbReuse {
+			continue
+		}
+		switch {
+		case maps.Equal(q.Inputs, s.Inputs):
+			same = &q
+		case q.RunID != 0:
+			others[q.RunID] = true
+		default:
+			certain = false
+		}
+	}
+	return same, others, certain
+}
+
+func sharedNote(q *plumbing) string {
+	return fmt.Sprintf("No new run was started: another item already waits for this one, dispatched at %s on %s with the same inputs. If it cannot answer your question (it lacks a change that merged later, or you need a second measurement), give the same RUN again and a new one starts.", time.Unix(q.Since, 0).UTC().Format(time.RFC3339), q.Ref)
+}
+
 func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	p := plumbing{RunSpec: *d.Run, Since: time.Now().Unix(), RunID: d.waitRun}
 	if isPaC(p.Workflow, g.cfg.PaC().Prefix) {
@@ -522,15 +594,24 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 		p.RunID, p.Attempt = run.ID, run.RunAttempt+1
 	}
 	if p.Dispatch && runSpecKey(p.RunSpec) != b.RunsLastSpec {
-		run, head, err := g.forge.ReusableRun(ctx, b.Repo, p.RunSpec)
-		if err != nil {
+		same, others, certain := g.waitedRuns(b, p.RunSpec)
+		var run *WorkflowRun
+		var head string
+		var err error
+		if same == nil && certain {
+			run, head, err = g.forge.ReusableRun(ctx, b.Repo, p.RunSpec, others)
+		}
+		if same != nil {
+			p.RunID, p.Since, p.Reused = same.RunID, same.Since, sharedNote(same)
+			log.Printf("%s: RUN %s: share the run that another item started at %s", b.ID, p.Workflow, time.Unix(same.Since, 0).UTC().Format(time.RFC3339))
+		} else if err != nil {
 			log.Printf("%s: RUN %s: no look for a run to reuse: %v", b.ID, p.Workflow, err)
 		} else if run != nil {
 			p.RunID, p.Reused = run.ID, reusedNote(run, p.Ref, head)
 			log.Printf("%s: RUN %s: reuse run %d (%s)", b.ID, p.Workflow, run.ID, run.Status)
 		}
 	}
-	if p.Dispatch && p.RunID == 0 {
+	if p.Dispatch && p.RunID == 0 && p.Reused == "" {
 		if err := g.forge.Dispatch(ctx, d.RunID, b.Repo, p.RunSpec); err != nil {
 			return fmt.Errorf("dispatch %s: %w", p.Workflow, err)
 		}

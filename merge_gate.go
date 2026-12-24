@@ -14,6 +14,8 @@ import (
 
 const queuedPrefix = "in merge queue @"
 
+const mergeRefusedMark = "merge: "
+
 func queuedMark(sha string) string {
 	return fmt.Sprintf(queuedPrefix+"%s since %d", sha, time.Now().Unix())
 }
@@ -226,7 +228,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
 			} else if err != nil {
 				log.Printf("%s: merge: %v", b.ID, err)
-				b.LastError = "merge: " + err.Error()
+				b.LastError = mergeRefusedMark + err.Error()
 				b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
 			} else {
 				log.Printf("%s: merged PR #%d", b.ID, b.PR)

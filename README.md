@@ -53,6 +53,18 @@ Items labelled `needs_human` wait for you:
 When you close an issue or take its actionable label off while its PR is open, the item is parked: no agent
 pushes to the PR, and hive-lite does not merge it. Reopen or label the issue again to go on.
 
+## Conflict rounds
+
+A conflict round waits while another PR of the repository changes one of the same files and is about to merge:
+it is approved or in the merge queue, and it has no conflict itself. A round before that merge would have to be
+repeated. The wait ends when that PR merges, closes, leaves the queue, is parked or gets a hold label, and after
+2 hours for one head at the latest. When a file list cannot be read, or has 300 files, the round does not wait.
+A PR outside the queue counts only while the merge gate could merge it: its checks and E2E proof pass, merges are
+not paused, and GitHub has not refused the merge.
+
+The wait delays only the conflict round. A person's change request, a ruling or a review that asks for changes
+starts its fix round at once, and that round merges the base in. Failed checks start the conflict round at once.
+
 ## Input files
 
 A ruling can give the worker files from CI runs and releases of managed repositories (`input_files`).
