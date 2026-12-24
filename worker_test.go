@@ -499,3 +499,17 @@ func TestWorkerPromptCIFixPaCCheck(t *testing.T) {
 		t.Fatal("still points at .github/workflows")
 	}
 }
+
+func TestWorkerRulesSplitIndependentChanges(t *testing.T) {
+	for _, want := range []string{
+		"independent changes go in separate, sequential PRs",
+		`do one and set "partial": true`,
+		"over 200 changed lines (additions+deletions)",
+		"split it, or say in the summary why it cannot be split",
+		"Upstream syncs and generated files are exempt",
+	} {
+		if !strings.Contains(workerRules, want) {
+			t.Errorf("worker rules lack %q", want)
+		}
+	}
+}

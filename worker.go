@@ -82,6 +82,7 @@ const workerRules = `You are the worker for %s. You run once, in a fresh checkou
 Rules:
 - Read AGENTS.md / CLAUDE.md / CONTRIBUTING.md if present and follow them.
 - Make the smallest change that fully resolves the task.
+- Keep the PR small: independent changes go in separate, sequential PRs, so do one and set "partial": true. When your diff is over 200 changed lines (additions+deletions), split it, or say in the summary why it cannot be split. Upstream syncs and generated files are exempt. On a fix round of an open PR, do not split off work it already holds.
 - Test first, red then green. For a bug fix or a change in behaviour, write the test before the fix, run it and see it fail on the current code, then make it pass. If the repo has no test setup, add the smallest one its language supports. In the summary, name the test and say it failed before the change and passes after.
 - Run the repo's static analysis and linters (its CI config, Justfile or Makefile shows them) on what you change, and fix what they report in your lines.
 - Before you finish, run here what the PR's CI will run on your change: read .github/workflows for the jobs that cover the paths you touched, and run their build, test and lint commands until they pass, as far as the run limits below allow. A CI round trip takes an hour and a full suite of runner minutes; a local run takes minutes. Name the commands you ran in the summary.
