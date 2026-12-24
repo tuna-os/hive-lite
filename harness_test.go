@@ -96,6 +96,7 @@ type fakeGH struct {
 	tokenPerms                                 map[string]string
 	dirs                                       map[string]bool
 	issueListCode                              int
+	failPage                                   string // this page of the open issues and PRs fails
 	artifacts                                  map[int64][]map[string]any
 	releases                                   map[string][]map[string]any
 	blobs                                      map[string][]byte
@@ -407,13 +408,17 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case p == "/issues" && r.Method == "GET":
 		l := []Issue{}
 		want := r.URL.Query().Get("labels")
-		for _, n := range slices.Sorted(maps.Keys(f.issues)) {
+		if page := r.URL.Query().Get("page"); f.failPage != "" && page == f.failPage {
+			http.Error(w, `{"message":"boom"}`, 500)
+			return
+		}
+		for _, n := range slices.Backward(slices.Sorted(maps.Keys(f.issues))) {
 			is := f.issues[n]
 			if _, gone := f.closed[n]; !gone && (want == "" || hasLabel(is.Labels, want)) {
 				l = append(l, *is)
 			}
 		}
-		out(l)
+		out(paged(r.URL.Query(), l))
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "labels":
 		if f.addLabelFailures > 0 {
 			f.addLabelFailures--
@@ -533,7 +538,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		http.Error(w, `{"message":"Not Found"}`, 404)
 	case p == "/pulls" && r.Method == "GET":
-		if f.listPRsErr {
+		if f.listPRsErr || f.failPage != "" && r.URL.Query().Get("page") == f.failPage {
 			http.Error(w, `{"message":"boom"}`, 500)
 			return
 		}
@@ -542,12 +547,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		l := []PRState{}
-		for _, pr := range f.prs {
-			if pr.State == "open" {
+		for _, n := range slices.Backward(slices.Sorted(maps.Keys(f.prs))) {
+			if pr := f.prs[n]; pr.State == "open" {
 				l = append(l, pr.PRState)
 			}
 		}
-		out(l)
+		out(paged(r.URL.Query(), l))
 	case p == "/pulls" && r.Method == "POST":
 		if f.force422 {
 			http.Error(w, `{"message":"Validation Failed","errors":[{"message":"A pull request already exists for o:`+in["head"].(string)+`."}]}`, 422)

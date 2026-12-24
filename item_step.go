@@ -421,6 +421,10 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 				b.resetConflicts()
 				return rest()
 			}
+			if err == nil && p.State == "open" && b.Stage != StActionable && b.Stage != StClaimed {
+				log.Printf("%s: PR #%d is open, but not on the list of open PRs: checking again on the next tick", b.ID, b.PR)
+				return rest()
+			}
 		}
 		if b.Stage != StActionable && b.Stage != StClaimed {
 			b.Stage = StActionable
