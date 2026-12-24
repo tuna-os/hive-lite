@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -594,6 +595,12 @@ func (f *Forge) OpenIssues(ctx context.Context, repo string, pages int) ([]Issue
 		}
 	}
 	return out, nil
+}
+
+// AllIssues lists a repo's issues, open and closed, without its pull requests.
+func (f *Forge) AllIssues(ctx context.Context, repo string) ([]Issue, error) {
+	all, err := allPages[Issue](ctx, f.gh, "/repos/"+repo+"/issues?state=all&sort=created&direction=desc")
+	return slices.DeleteFunc(all, func(i Issue) bool { return i.PullRequest != nil }), err
 }
 
 func allPages[T any](ctx context.Context, gh *GH, path string) ([]T, error) {

@@ -64,3 +64,86 @@ func TestPlumberFilesTheCauseOnce(t *testing.T) {
 		t.Fatal("the same cause was filed twice")
 	}
 }
+
+// "Good enough" is a category: a minor clog is not filed, and a cause that was declined (the
+// label, or closed as not planned) is never filed again. One closed as fixed may be.
+func TestPlumberLeavesGoodEnoughAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name, impact, label, reason string
+		filed                       bool
+	}{
+		{name: "minor", impact: "minor"},
+		{name: "labelled", impact: "wastes", label: "hive-lite/good-enough", reason: "completed"},
+		{name: "not planned", impact: "wastes", reason: "not_planned"},
+		{name: "fixed, then back", impact: "wastes", reason: "completed", filed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", `PLUMBER_JSON={"issue":true,"impact":"`+tc.impact+`","fingerprint":"slow-path","title":"A path is slow","body":"**Symptom**"}`))
+			lg := filepath.Join(t.TempDir(), "spoke.log")
+			os.WriteFile(lg, []byte(time.Now().UTC().Add(-time.Hour).Format("2006/01/02 15:04:05")+" o/r#1: worker failed: timeout\n"), 0o644)
+			r.a.cfg.Plumber.Repo, r.a.cfg.Plumber.Logs = "o/r", []string{lg}
+			r.fk.mu.Lock()
+			if tc.reason != "" {
+				is := &Issue{Number: 900, Title: "A path is slow", Body: "<!-- hive-lite:plumber fp=slow-path -->"}
+				if tc.label != "" {
+					is.Labels = []Label{{tc.label}}
+				}
+				r.fk.issues[900], r.fk.closed[900] = is, tc.reason
+			}
+			n := len(r.fk.issues)
+			r.fk.mu.Unlock()
+			p := &Plumber{cfg: r.a.cfg, store: r.a.store, forge: r.a.forge, roles: r.a.roles}
+			if err := p.Run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			r.fk.mu.Lock()
+			defer r.fk.mu.Unlock()
+			if got := len(r.fk.issues) > n; got != tc.filed {
+				t.Fatalf("filed=%v, want %v", got, tc.filed)
+			}
+		})
+	}
+}
+
+// Quiet areas are filed only when they block, and an area filed three times this week waits for a
+// person, whatever it is.
+func TestPlumberQuietAndRepeatingAreas(t *testing.T) {
+	for _, tc := range []struct {
+		name, area, impact string
+		earlier            int
+		age                time.Duration
+		filed              bool
+	}{
+		{name: "quiet area, wasteful", area: "pr-text", impact: "wastes"},
+		{name: "quiet area, blocking", area: "pr-text", impact: "blocks", filed: true},
+		{name: "third time this week", area: "conflicts", impact: "blocks", earlier: 3},
+		{name: "old filings do not count", area: "conflicts", impact: "blocks", earlier: 3, age: 8 * 24 * time.Hour, filed: true},
+		{name: "under the cap", area: "conflicts", impact: "wastes", earlier: 2, filed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", `PLUMBER_JSON={"issue":true,"impact":"`+tc.impact+`","area":"`+tc.area+`","fingerprint":"new-cause","title":"T","body":"B"}`))
+			lg := filepath.Join(t.TempDir(), "spoke.log")
+			os.WriteFile(lg, []byte(time.Now().UTC().Add(-time.Hour).Format("2006/01/02 15:04:05")+" o/r#1: worker failed: timeout\n"), 0o644)
+			r.a.cfg.Plumber.Repo, r.a.cfg.Plumber.Logs = "o/r", []string{lg}
+			r.a.cfg.Plumber.QuietAreas = []string{"pr-text"}
+			r.fk.mu.Lock()
+			for i := range tc.earlier {
+				n := 900 + i
+				r.fk.issues[n] = &Issue{Number: n, CreatedAt: time.Now().Add(-tc.age - time.Hour).UTC().Format(time.RFC3339),
+					Body: "<!-- hive-lite:plumber fp=old-" + string(rune('a'+i)) + " area=" + tc.area + " -->"}
+				r.fk.closed[n] = "completed"
+			}
+			n := len(r.fk.issues)
+			r.fk.mu.Unlock()
+			p := &Plumber{cfg: r.a.cfg, store: r.a.store, forge: r.a.forge, roles: r.a.roles}
+			if err := p.Run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			r.fk.mu.Lock()
+			defer r.fk.mu.Unlock()
+			if got := len(r.fk.issues) > n; got != tc.filed {
+				t.Fatalf("filed=%v, want %v", got, tc.filed)
+			}
+		})
+	}
+}
