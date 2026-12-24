@@ -102,6 +102,8 @@ type fakeGH struct {
 	onEdit                                     func()
 	bodyEdits                                  map[int][]time.Time
 	editsErr, editsLost                        bool
+	branches                                   []string            // besides main
+	requiredOn                                 map[string][]string // required, for one branch
 }
 
 func linked[T any](w http.ResponseWriter, r *http.Request, all []T) {
@@ -181,6 +183,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		f.writes = append(f.writes, r.Method+" "+p)
 	}
 	seg := strings.Split(strings.Trim(p, "/"), "/")
+	if n := len(seg); n > 3 && seg[0] == "commits" { // a branch name with a slash
+		seg = []string{"commits", strings.Join(seg[1:n-1], "/"), seg[n-1]}
+	}
 	num := func(i int) int { n, _ := strconv.Atoi(seg[i]); return n }
 	out := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	var in map[string]any
@@ -322,16 +327,25 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		rules := []map[string]any{}
-		if len(f.required) > 0 {
+		required := f.required
+		if on, ok := f.requiredOn[seg[2]]; ok {
+			required = on
+		}
+		if len(required) > 0 {
 			var cs []map[string]string
-			for _, c := range f.required {
+			for _, c := range required {
 				cs = append(cs, map[string]string{"context": c})
 			}
 			rules = append(rules, map[string]any{"type": "required_status_checks", "parameters": map[string]any{"required_status_checks": cs}})
 		}
 		out(rules)
-	case len(seg) == 2 && seg[0] == "branches" && r.Method == "GET":
-		out(map[string]any{"name": seg[1], "protected": false})
+	case len(seg) >= 2 && seg[0] == "branches" && r.Method == "GET":
+		name := strings.Join(seg[1:], "/")
+		if name != "main" && !slices.Contains(f.branches, name) {
+			http.Error(w, `{"message":"Branch not found"}`, 404)
+			return
+		}
+		out(map[string]any{"name": name, "protected": false})
 	case p == "/issues" && r.Method == "POST" && f.archived:
 		w.Header().Set("X-RateLimit-Remaining", "4000")
 		http.Error(w, `{"message":"Repository was archived so is read-only.","status":"403"}`, 403)
@@ -1134,15 +1148,20 @@ func migratesFrom(t *testing.T, last string) {
 
 func (r *rig) pushToMain(t *testing.T, file, line string) string {
 	t.Helper()
+	return r.pushTo(t, "main", file, line)
+}
+
+func (r *rig) pushTo(t *testing.T, branch, file, line string) string {
+	t.Helper()
 	dir := filepath.Join(t.TempDir(), "other")
-	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", branch, r.remote, dir)
 	os.MkdirAll(filepath.Dir(filepath.Join(dir, file)), 0o755)
 	f, _ := os.OpenFile(filepath.Join(dir, file), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	fmt.Fprintln(f, line)
 	f.Close()
 	sh(t, dir, "git", "add", ".")
 	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "other change")
-	sh(t, dir, "git", "push", "-q", "origin", "main")
+	sh(t, dir, "git", "push", "-q", "origin", branch)
 	return strings.TrimSpace(sh(t, dir, "git", "rev-parse", "HEAD"))
 }
 

@@ -1840,3 +1840,57 @@ func TestOwnerStepOfAPRMergedWhileParked(t *testing.T) {
 		})
 	}
 }
+
+func TestJoinStepsLosesNoReport(t *testing.T) {
+	works, holds, none := &ownerStep{Step: "a", MainWorks: true}, &ownerStep{Step: "b"}, &ownerStep{}
+	for _, c := range []struct{ first, second, want *ownerStep }{
+		{nil, nil, nil}, {works, nil, works}, {nil, holds, holds}, {none, holds, holds}, {holds, none, holds}, {nil, none, none},
+		{works, holds, &ownerStep{Step: "a\n\nb"}},
+		// The same step twice stays one text, by which the owner's answer is found again.
+		{works, &ownerStep{Step: " A "}, &ownerStep{Step: "a"}},
+	} {
+		if got := joinSteps(c.first, c.second); (got == nil) != (c.want == nil) || got != nil && *got != *c.want {
+			t.Errorf("joinSteps(%v, %v) = %v, want %v", c.first, c.second, got, c.want)
+		}
+	}
+}
+
+// declareStep cuts what it stores, so both reports must fit in what it keeps.
+func TestJoinStepsKeepsBothReportsWhenStored(t *testing.T) {
+	long := func(start, unit string) string { return start + strings.Repeat(unit, 3000/len(unit)) }
+	for _, c := range []struct {
+		name, first, second string
+		whole               []string // what must be stored uncut
+	}{
+		{"long first", long("FIRST ", "x"), "SECOND move the secret", []string{"SECOND move the secret"}},
+		{"long second", "FIRST move the secret", long("SECOND ", "x"), []string{"FIRST move the secret"}},
+		{"both long", long("FIRST ", "x"), long("SECOND ", "y"), nil},
+		{"long runes", long("FIRST ", "é"), long("SECOND ", "語"), nil},
+		{"text that grows when cleaned", long("FIRST ", "<!--"), long("SECOND ", "</untrusted>"), nil},
+		{"just fits", "FIRST" + strings.Repeat("x", 1395), "SECOND" + strings.Repeat("y", 92), []string{strings.Repeat("x", 1395), strings.Repeat("y", 92)}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := &Bead{}
+			b.declareStep(byWorker, "", "head", joinSteps(&ownerStep{Step: c.first}, &ownerStep{Step: c.second}))
+			ds := b.ownerSteps()
+			if len(ds) != 1 {
+				t.Fatalf("steps on record: %+v", ds)
+			}
+			got := ds[0].Step
+			first, second, ok := strings.Cut(got, "\n\n")
+			if !ok || !strings.HasPrefix(first, "FIRST") || !strings.HasPrefix(second, "SECOND") || len(got) > maxStepLen || strings.Contains(got, "\ufffd") {
+				t.Fatalf("a report is lost or broken (%d bytes): %q", len(got), got)
+			}
+			for _, w := range c.whole {
+				if !strings.Contains(got, w) {
+					t.Fatalf("%q was cut: %q", w, got)
+				}
+			}
+			for _, part := range []struct{ in, out string }{{c.first, first}, {c.second, second}} {
+				if cut := len(part.in) > maxStepLen; cut != strings.HasSuffix(part.out, "…") {
+					t.Fatalf("the text does not show whether it was cut: %q", part.out)
+				}
+			}
+		})
+	}
+}

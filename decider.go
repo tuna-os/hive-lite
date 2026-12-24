@@ -36,6 +36,7 @@ type Decision struct {
 	Rationale    string     `json:"rationale"`
 	Evidence     []Evidence `json:"evidence"`
 	Run          *RunSpec   `json:"run,omitempty"`
+	Base         string     `json:"base,omitempty"`
 	InputFiles   *InputSpec `json:"input_files,omitempty"`
 	Agent        string     `json:"-"`
 	RunID        string     `json:"-"`
@@ -48,10 +49,24 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errInfra, err)
 	}
-	base := ref
+	base, itemBase, baseGone := ref, "", ""
 	if pr != nil {
 		if ref, err = r.git.PRRef(ctx, b.Repo, pr); err != nil {
 			return nil, err
+		}
+		if pr.Base.Ref != base {
+			itemBase = pr.Base.Ref
+		}
+	} else if set, err := r.store.Base(b.ID); err != nil {
+		return nil, fmt.Errorf("%w: %w", errInfra, err)
+	} else if set != "" {
+		if itemBase, err = r.forge.checkBase(ctx, b.Repo, set); errors.Is(err, errBase) {
+			baseGone = set
+		} else if err != nil {
+			return nil, err
+		}
+		if itemBase != "" {
+			ref = "refs/heads/" + itemBase
 		}
 	}
 	wt, err := r.git.Checkout(ctx, b.Repo, ref, strings.NewReplacer("/", "_", "#", "-").Replace(b.ID)+"-decide")
@@ -61,7 +76,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	defer wt.Remove()
 	in := deciderInput{Repo: b.Repo, Issue: issue, Facts: facts(r.cfg, wt.Dir), Why: b.DecideWhy, Retries: b.Retries,
 		Decisions: b.Decisions, RunsUsed: b.RunsUsed, RunsTotal: b.RunsTotal, Direction: b.Direction, LastError: b.LastError,
-		Base: base, PR: pr, VerdictBody: b.VerdictBody, ReviewSHA: b.ReviewSHA, Now: time.Now()}
+		Base: base, ItemBase: itemBase, BaseGone: baseGone, PR: pr, VerdictBody: b.VerdictBody, ReviewSHA: b.ReviewSHA, Now: time.Now()}
 	if refuseDirect(b, pr) && !strings.Contains(in.Why, directedNoChangeWhy(pr.Head.SHA)) {
 		in.Why = directedNoChangeWhy(pr.Head.SHA) + "another DIRECT at this head is refused.\n\nSince then: " + in.Why
 	}
@@ -70,7 +85,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	if pr != nil {
 		in.Diff, in.Commits = wt.RangeDiff(ctx, pr.Base.Ref)
-		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Head.SHA); err == nil {
+		if ci, err := r.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); err == nil {
 			in.CI = &ci
 			in.FailLogs = r.failLogs(ctx, b.Repo, ci.Failed)
 		}
@@ -156,6 +171,12 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			if why := checkFollowUps(r.cfg, &d); why != "" {
 				res.Err = errors.New("follow_ups refused: " + why)
 				infra = false
+			}
+		}
+		if res.Err == nil {
+			if _, err := r.forge.checkRulingBase(ctx, b, pr, &d); err != nil {
+				res.Err = err
+				infra = infra && errors.Is(err, errInfra)
 			}
 		}
 		if res.Err == nil {

@@ -93,6 +93,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if why := checkFollowUps(g.cfg, d); why != "" {
 		return errors.New("follow_ups refused: " + why)
 	}
+	base, err := g.forge.checkRulingBase(ctx, b, pr, d)
+	if err != nil {
+		return err
+	}
 	var (
 		ci       CI
 		touched  bool
@@ -109,7 +113,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return errors.New("MERGE without an open PR")
 		}
 		var err error
-		ci, err = g.forge.CIState(ctx, b.Repo, pr.Head.SHA)
+		ci, err = g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 		if err != nil {
 			return err
 		}
@@ -181,6 +185,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		body += "\n\n" + ev
 	}
 	if d.Decision == "DIRECT" {
+		if d.Base != "" {
+			body += "\n\nBase branch: `" + d.Base + "`"
+		}
 		body += "\n\n<details><summary>direction to the worker</summary>\n\n" + d.Direction + "\n</details>"
 	}
 	if d.Decision == "WAIT_UNTIL" {
@@ -412,6 +419,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
 	default:
+		if d.Base != "" {
+			if err := g.store.SetBase(b.ID, base); err != nil {
+				return err
+			}
+		}
 		statusBody = body
 		unpark()
 		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError, b.MalformedNoChange = d.Direction, "", 0, 0, "", 0

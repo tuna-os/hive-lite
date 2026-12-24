@@ -239,6 +239,8 @@ func (r *Roles) expectEdited(ctx context.Context, repo string, pr *PRState) (out
 	if out, err := r.git.run(ctx, mirror, "merge-tree", "--write-tree", "--no-messages", "refs/heads/"+pr.Base.Ref, pr.Head.SHA); err == nil {
 		merged = strings.TrimSpace(out)
 	}
+	// Since December 2025 GitHub takes a pull_request_target workflow from the default branch, whatever
+	// the PR's base: https://docs.github.com/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target
 	branch, err := r.forge.DefaultBranch(ctx, repo)
 	if err != nil {
 		return nil, headAt, err
@@ -492,7 +494,7 @@ func (g *Governor) awaitEdited(ctx context.Context, b *Bead, pr *PRState, w *edi
 		}
 	}
 	if open {
-		ci, err := g.forge.CIState(ctx, b.Repo, w.Head)
+		ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, w.Head)
 		if err == nil && len(ci.Stuck) > 0 && !g.clearStuck(ctx, b, pr, ci) {
 			b.doneWaiting()
 			return fmt.Sprintf("hive-lite edited the description of PR #%d, and %s %q, which reads it, has been %s since %s on %s and could not be cleared", pr.Number, parkStuck, ci.Stuck[0].Name, ci.Stuck[0].Status, ci.Stuck[0].Since, short(w.Head))
@@ -512,7 +514,7 @@ func (g *Governor) awaitEdited(ctx context.Context, b *Bead, pr *PRState, w *edi
 			pr.Number, strings.Join(missing, ", "), short(w.Head), editedStart)
 	}
 	if b.StuckMark == cancelMark(w.Head) {
-		ci, err := g.forge.CIState(ctx, b.Repo, w.Head)
+		ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, w.Head)
 		if err != nil || g.clearStuck(ctx, b, pr, ci) {
 			return ""
 		}
