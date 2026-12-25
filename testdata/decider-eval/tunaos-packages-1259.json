@@ -1,0 +1,37 @@
+{
+  "name": "tunaos-packages-1259",
+  "repo": "tuna-os/tunaos-packages",
+  "source": "https://github.com/tuna-os/tunaos-packages/issues/1259",
+  "pattern": "review rejects stale PR description after a fix round",
+  "missing": "The issue body, PR #1402's title and body, the review's text and the comments. The issue title and the facts are from tuna-os/hive-lite#168 and the review of PR #192; copy the rest from the source.",
+  "issue": {
+    "number": 1259,
+    "title": "Package COSMIC session debs for Debian 13 (trixie) and publish to tideforge/debian-trixie",
+    "body": ""
+  },
+  "why": "the fix round made no change (last feedback: review): the worker answered in a comment instead of editing the PR body. The reviewer approved the code but returned REQUEST_CHANGES for the PR description: the fix round before reverted the first commit, and the description still describes it (trixie in `targets`, 25 queue roots, catalog regenerated).",
+  "last_error": "the agent made no change",
+  "pr": {
+    "number": 1402,
+    "title": "(title not recorded in this case)",
+    "body": "(Body not recorded in this case. It describes the reverted first commit: trixie in `targets`, 25 queue roots, catalog regenerated.)",
+    "head_ref": "hive-lite/1259",
+    "base_ref": "main",
+    "ci_state": "success",
+    "checks": []
+  },
+  "runs_used": 0,
+  "decisions_made": 0,
+  "managed_repos": [
+    "tuna-os/tunaos-packages"
+  ],
+  "expect": {
+    "decisions": [
+      "DIRECT"
+    ],
+    "who": "",
+    "follow_ups": false,
+    "rationale_not_contains": [],
+    "run_workflow_not": []
+  }
+}

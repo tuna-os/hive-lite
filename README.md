@@ -73,6 +73,9 @@ They use the decider's list of what only you can do (`ownerSteps` in `decider_pr
   mentioned: an agent does it, an operator does it, or it is yours. Without a decider the issue is yours at once.
 - An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
 
+Before a decider MERGE marks hive-lite's own draft ready, an experiment's title or a body with a "Do not merge"
+notice is replaced, each on its own, with text built from the branch. If that fails, the PR stays a draft.
+
 ## Another base branch
 
 An item's work starts from the default branch and its PR merges there. For another branch, a maintainer
