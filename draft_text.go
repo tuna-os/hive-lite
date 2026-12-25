@@ -11,25 +11,35 @@ import (
 	"unicode"
 )
 
-var draftHoldNoticeRE = regexp.MustCompile(`(?im)^[\W_]*do not merge(?:[ \t]+this(?:[ \t]+(?:pr|pull request|branch))?)?` +
-	`(?:[*_]*[ \t\r]*$|[*_]*[.,:;!]|[*_]*[ \t]*[–—]|[*_]*[ \t]+[-(]|[*_]*[ \t]+[*_]*(?:until|before|yet|unless)\b)`)
+var draftHoldNoticeRE = regexp.MustCompile(`(?im)^[ \t]*(?:(?:>|#+|[\p{So}\x{FE0F}])[ \t]*)*[*_]*do not merge` +
+	`(?:[ \t]+this[ \t]+(?:pr|pull request|branch)\b` +
+	`|(?:[ \t]+this)?[*_]*(?:[.!]+[*_]*(?:[ \t]|\r?$)|[ \t]*\r?$|[ \t]+[*_]*(?:until|before|yet)\b))`)
 
-var draftWordRE = regexp.MustCompile(`(?i)experiment|draft`)
+var quotedTextRE = regexp.MustCompile("(?ms)<!--.*?-->|^[ \t]*```.*?^[ \t]*```|^[ \t]*~~~.*?^[ \t]*~~~")
+
+var draftMarkerRE = regexp.MustCompile(`(?i)[(\[]\s*(?:draft|experiment)[\s,:;]*#([0-9]+)\s*[)\]]`)
+
+var experimentSubjectRE = regexp.MustCompile(`(?i)^\s*(?:ci(?:\([^)]*\))?!?:\s*)?experiment(?:[\s:(]|$)`)
 
 var issueNumberRE = regexp.MustCompile(`#([0-9]+)`)
 
 var fixRoundSubjectRE = regexp.MustCompile(`^(?:fix: address \w+ feedback|Merge \S+ into \S+)$`)
 
 func staleDraftPRTitle(title string, issues ...int) bool {
-	if !draftWordRE.MatchString(title) {
-		return false
+	marks := draftMarkerRE.FindAllStringSubmatch(title, -1)
+	if experimentSubjectRE.MatchString(title) {
+		marks = append(marks, issueNumberRE.FindAllStringSubmatch(title, -1)...)
 	}
-	for _, m := range issueNumberRE.FindAllStringSubmatch(title, -1) {
+	for _, m := range marks {
 		if n, err := strconv.Atoi(m[1]); err == nil && !slices.Contains(issues, n) {
 			return true
 		}
 	}
 	return false
+}
+
+func holdNotice(body string) bool {
+	return draftHoldNoticeRE.MatchString(quotedTextRE.ReplaceAllString(body, ""))
 }
 
 func (g *Governor) refreshDraftPRText(ctx context.Context, runID string, b *Bead, pr *PRState, keepOpen bool) error {
@@ -38,24 +48,29 @@ func (g *Governor) refreshDraftPRText(ctx context.Context, runID string, b *Bead
 		return err
 	}
 	nums := append([]int{b.Issue}, others...)
-	staleTitle := staleDraftPRTitle(pr.Title, nums...)
-	if !staleTitle && !draftHoldNoticeRE.MatchString(pr.Body) {
-		return nil
-	}
-	files, commits, err := g.roles.git.PRChange(ctx, b.Repo, pr)
-	if err != nil {
-		return err
-	}
-	if len(files) == 0 {
-		return errors.New("the branch changes no files")
-	}
 	agent := b.AuthorAgent
 	if agent == "" {
 		agent = "hive-lite"
 	}
+	var failed error
 	_, err = g.roles.editPR(ctx, runID, b, pr.Number, func(title, old string) (string, string) {
-		if staleTitle || draftWordRE.MatchString(title) {
-			title = trunc(strings.Join(strings.Fields(agentPRText(branchTitle(files, commits))), " "), 100)
+		staleTitle, staleBody := staleDraftPRTitle(title, nums...), holdNotice(old)
+		if !staleTitle && !staleBody {
+			return title, old
+		}
+		files, commits, err := g.roles.git.PRChange(ctx, b.Repo, pr)
+		if err == nil && len(files) == 0 {
+			err = errors.New("the branch changes no files")
+		}
+		if err != nil {
+			failed = err
+			return title, old
+		}
+		if staleTitle {
+			title = trunc(strings.Join(strings.Fields(agentPRText(branchTitle(files, commits, nums...))), " "), 100)
+		}
+		if !staleBody {
+			return title, old
 		}
 		_, _, footer := splitDescription(old)
 		if footer == "" {
@@ -65,7 +80,7 @@ func (g *Governor) refreshDraftPRText(ctx context.Context, runID string, b *Bead
 			agentPRText(trunc(branchSummary(files, commits, nums...), 50000)) + "\n\n" + footer
 		return title, g.roles.carryProof(b.Repo, old, body)
 	})
-	return err
+	return errors.Join(failed, err)
 }
 
 func draftLinks(old string, nums []int, keepLeadOpen bool) []string {
@@ -83,9 +98,9 @@ func draftLinks(old string, nums []int, keepLeadOpen bool) []string {
 	return links
 }
 
-func branchTitle(files []string, commits []prCommit) string {
+func branchTitle(files []string, commits []prCommit, issues ...int) string {
 	for _, c := range commits {
-		if !fixRoundSubjectRE.MatchString(c.Subject) && !draftWordRE.MatchString(c.Subject) {
+		if !fixRoundSubjectRE.MatchString(c.Subject) && !staleDraftPRTitle(c.Subject, issues...) {
 			return c.Subject
 		}
 	}
