@@ -50,6 +50,7 @@ type fakeGH struct {
 	ruleset                                    string
 	merges                                     int
 	conflict                                   bool
+	unknown                                    int // this many reads of a PR answer "unknown" first
 	archived                                   bool
 	issuesOff                                  bool
 	baseMoved                                  int
@@ -677,6 +678,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		p := fp.PRState
 		if f.conflict {
 			p.MergeableState = "dirty"
+		}
+		if f.unknown > 0 {
+			f.unknown--
+			p.MergeableState = "unknown"
 		}
 		raw, _ := json.Marshal(p)
 		var m map[string]any
