@@ -116,11 +116,16 @@ Checks of the same name in different repositories are counted as one.
 
 Score: PRs where the check was last, less those in `after q/m`, times the hours of the part named. It is an
 upper bound in PR-hours, not a forecast: it multiplies a count by a median, the median includes the PRs in
-`after q/m`, and a late start includes real work the check waits for. Rows are one repository, week and check.
+`after q/m`, and a late start includes real work the check waits for. Rows are one repository, week and check,
+except the first, which adds two gates that wait for the same jobs.
+
+"Last" does not mean "required": a check no merge waits for can complete last, and gates that finish together
+split the count between them. Which checks are required was looked into for tuna-desktop only (below); for
+the other rows it was not checked, and some may be optional or only collect other jobs' results.
 
 | repository, week | check | part | PRs x h | upper bound PR-h |
 |---|---|---|---|---|
-| tuna-desktop W52 | `proof-lanes` | late start | 388 x 0.25 | 97 |
+| tuna-desktop W52 | `check` and `check-scripts`, behind `ci-gate` (seen as `ci-gate` and `proof-lanes`) | duration of the jobs the gates wait for | 81 x 0.21 + 388 x 0.25 | 114 |
 | escape-hatch W52 | `el10-gnome-win11pro / e2e` | duration | 77 x 0.65 | 50 |
 | escape-hatch W52 | `bootc-migrate-ci / required-checks` | late start | 27 x 1.58 | 43 |
 | escape-hatch W52 | `e2e-proof-gate` | late start | 15 x 2.64 | 40 |
@@ -130,31 +135,53 @@ No top-10 row has a late start of tens of hours. The 5.76 h one rests on 6 PRs a
 the same head, so treat it as doubtful. Outside the top 10, `tuna-os/.github` W51 shows late starts of 73.4 h
 and 71.39 h with a duration of 0.0 h: that is noise, not a wait to remove.
 
-### The one wait: `proof-lanes` starting late in tuna-os/tuna-desktop
+### The one wait: the `check` job behind `ci-gate` in tuna-os/tuna-desktop
 
-- **What:** `proof-lanes` completed last on 430 tuna-desktop PRs in W52 (388 before queue or merge). It
-  runs for 0.0 h and starts a median 0.25 h (15 minutes) after the first check run. The time is late start,
-  not duration. In the same row `ci_run` is 0.24 h over 522 measured PRs and `cycle_h` is 1.25 h over 699.
-- **Not shown by the data:** why it starts late (`needs:`, a serial job, a runner or a trigger), or how much
-  of the 15 minutes is work the gate must wait for. Read the repository's workflows and a few runs first.
-- **Expected saving:** at most 0.25 h on each of those PRs, about 97 PR-hours in the W52 rows. The real
-  figure is lower by whatever the required work takes, and is unknown until the chain is read. `ci_run` is
-  not the largest stage in that row (`merge_queue`, 0.27 h, is), so the median `cycle_h` may move less.
+**From the report.** In W52, `proof-lanes` completed last on 430 tuna-desktop PRs (388 before queue or merge)
+and `ci-gate` on 82 (81), together 512 of the 522 measured. Both run for 0.0 h and start late (medians
+0.25 h and 0.21 h after the first check run). The report names no job that they wait for.
+
+**From the review of this document** ([PR #471](https://github.com/tuna-os/hive-lite/pull/471)), which read
+tuna-desktop's ruleset, `ci.yml` and job times; these are not in the artifact:
+
+- The `main` ruleset (28229332) requires only `ci-gate`. No ruleset requires `proof-lanes`, so it holds no
+  merge, and starting it earlier or removing it would save about nothing.
+- Both gates need `check` and `check-scripts`. In six successful pull request runs from around 2026-12-24 the
+  two gates started and finished within 1 second of each other (run 51685850230, for example), and one of
+  `check` and `check-scripts` was the last prerequisite to finish. Each took about 11 to 14 minutes.
+- tuna-desktop PR #3187, merged 2026-12-25T17:11Z (after the window), cut `check-scripts` from 12-15 minutes
+  to 8 min 19 s. Its description says a passing merge is not faster yet, because `check` still takes 13-17
+  minutes.
+
+So the wait to remove is the run time of `check`: duration, not late start.
+
+- **Expected saving:** only the time taken off whichever prerequisite finishes last counts. With
+  `check-scripts` near 8 minutes and `check` at 13-17, shortening `check` can save about 5 to 9 minutes per
+  PR before `check-scripts`, or another job, becomes the last one. Over the 469 PRs counted above that is
+  roughly 40 to 70 PR-hours a week, well under the 114 in the ranking. This is an estimate from a few runs,
+  not a measurement, and it is not clearly more than the next rows could save.
+  `merge_queue` (0.27 h) is the largest stage in the W52 row, so the
+  median `cycle_h` may move less.
 - **Where:** another repository, so this change edits only this document.
 
-**Before and after.** Before: tuna-desktop 2026-W52 above (`cycle_h` 1.25, `ci_run` 0.24, `proof-lanes` late
-start 0.25). That row holds only the days of W52 inside the window. After: the same `--stages` report over a
-7-day window that starts after the change merges; a Monday run of `speed-report.yml` covers one whole ISO
-week. Compare tuna-desktop's `cycle_h` (created to merged), `ci_run`, the `proof-lanes` late start and the
-measured counts. If `proof-lanes` is no longer among the long poles, say which check took its place.
+**Before and after.** Before, from the W52 row above (only its days inside the window): `cycle_h` 1.25,
+`ci_run` 0.24, `ci-gate` late start 0.21. This predates PR #3187, so a later window includes that change too
+and the report alone cannot separate the two. Therefore also take the job durations of `check` and
+`check-scripts`, and the `ci-gate` start, from successful pull request runs: those between PR #3187 and the
+follow-up change against those after it. Then run the same `--stages` report over a 7-day window that starts
+after the change merges (a Monday run of `speed-report.yml` covers one whole ISO week) and compare the
+`ci-gate` late start, `ci_run`, `cycle_h` and the measured counts. `proof-lanes` leaving the long poles is
+not a gain by itself: `ci-gate` can take its place with the same `ci_run`.
 
 ### Proposed follow-up
 
 - **Repository:** `tuna-os/tuna-desktop`
-- **Title:** `perf(ci): shorten the wait before proof-lanes starts`
-- **Body:** In hive-lite's stage report for 2026-12-18..25 (run 51794910620), `proof-lanes` was the last
-  check to complete on 430 PRs merged in W52. It started a median 15 minutes after the first check run and
-  ran for about no time. Find what it waits for (`needs:`, a serial job, a runner or a trigger) from the
-  workflow and recent runs, and remove that one wait. Do not drop or weaken a required check or review, and
-  add no service or daemon. If all of the 15 minutes is required work, say so with the job timings.
-  Before: `ci_run` 0.24 h, `cycle_h` 1.25 h. Report the change to tuna-os/hive-lite#407.
+- **Title:** `perf(ci): shorten the check job that ci-gate waits for`
+- **Body:** The `main` ruleset requires only `ci-gate`, which needs `check` and `check-scripts`. In hive-lite's
+  stage report for 2026-12-18..25 (run 51794910620), `ci-gate` or `proof-lanes`, which waits for the same two
+  jobs but is not required, completed last on 512 of the 522 measured PRs in W52. PR #3187 cut
+  `check-scripts` to 8 min 19 s but says passing merges are not faster yet, because `check` still takes 13-17
+  minutes. Shorten `check`: time its steps in recent runs and cut the slowest wait. Do not drop or weaken a
+  required check or review, and add no service or daemon. Report the `check`, `check-scripts` and `ci-gate`
+  timings before and after to tuna-os/hive-lite#407. Before, from the report: `ci_run` 0.24 h, `cycle_h`
+  1.25 h.
