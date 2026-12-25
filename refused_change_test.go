@@ -116,74 +116,69 @@ func TestRefusalIsBoundedUntrustedData(t *testing.T) {
 
 const oldRefusal = "the agent changed a denied path: secret/key"
 
-// Every way on from a refused round, other than the next run of the same work,
-// leaves the refusal behind.
-func TestRefusalDoesNotOutliveItsWork(t *testing.T) {
-	ctx := context.Background()
-	parked := func(b *Bead, lastErr string) {
-		b.Stage, b.Escalated, b.LastError, b.BackoffUntil = StNeedsHuman, true, lastErr, 0
-	}
-	step := func(t *testing.T, r *rig, b *Bead, pr *PRState) *itemStep {
-		return &itemStep{g: r.a.gov, b: b, issue: r.fk.issues[7], pr: pr, inQueue: func() bool { return false }}
-	}
-	ruled := func(d *Decision) func(*testing.T, *rig, *Bead, *PRState) {
-		return func(t *testing.T, r *rig, b *Bead, pr *PRState) {
-			b.Stage, b.DecideWhy = StNeedsHuman, "what now?"
-			d.Rationale = "Look."
-			if err := r.a.gov.applyDecision(ctx, b, r.fk.issues[7], pr, d); err != nil {
-				t.Fatal(err)
-			}
+type refusalStep = func(*testing.T, *rig, *Bead, *PRState)
+
+func parkedItem(b *Bead, lastErr string) {
+	b.Stage, b.Escalated, b.LastError, b.BackoffUntil = StNeedsHuman, true, lastErr, 0
+}
+
+func stepOf(r *rig, b *Bead, pr *PRState) *itemStep {
+	return &itemStep{g: r.a.gov, b: b, issue: r.fk.issues[7], pr: pr, inQueue: func() bool { return false }}
+}
+
+func ruled(d *Decision) refusalStep {
+	return func(t *testing.T, r *rig, b *Bead, pr *PRState) {
+		t.Helper()
+		b.Stage, b.DecideWhy = StNeedsHuman, "what now?"
+		d.Rationale = "Look."
+		if err := r.a.gov.applyDecision(context.Background(), b, r.fk.issues[7], pr, d); err != nil {
+			t.Fatal(err)
 		}
 	}
-	for name, on := range map[string]func(*testing.T, *rig, *Bead, *PRState){
-		"the parked PR passes the merge gate": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
-			parked(b, "3 fix rounds did not converge (last feedback: ci)")
-			s := step(t, r, b, pr)
-			s.needsHuman = true
-			s.recheckParkedGate(ctx)
-			if b.Escalated {
-				t.Fatalf("not released: %+v", b)
+}
+
+// afterRefusal runs each step on an item with an open PR and the refusal reason.
+func afterRefusal(t *testing.T, reason, want string, steps map[string]refusalStep) {
+	for name, on := range steps {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			openedPR(t, r)
+			b := r.bead(t, 7)
+			prs, _, err := r.a.gov.forge.OpenPRs(context.Background(), b.Repo)
+			if err != nil || prs[7] == nil {
+				t.Fatalf("open PRs: %v %v", prs, err)
 			}
-		},
-		"a parked guarded PR goes to its quorum": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
-			r.a.cfg.Governor.GuardedPaths, r.a.cfg.Governor.GuardedReviews = []string{"o/r:README.md"}, 2
-			for _, name := range []string{"one", "two"} {
-				a := *r.a.cfg.Agents["fake"]
-				a.Name, a.Family = name, name
-				r.a.cfg.Agents[name] = &a
-				r.a.cfg.Roles.Reviewer = append(r.a.cfg.Roles.Reviewer, name)
+			b.RefusedChange = reason
+			on(t, r, b, prs[7])
+			if b.RefusedChange != want {
+				t.Errorf("refusal %q, want %q", b.RefusedChange, want)
 			}
-			withDecider(r)
-			parked(b, "PR changes the guarded path README.md")
-			if !r.a.gov.unparkForQuorum(ctx, b, r.fk.issues[7], pr) {
-				t.Fatal("not released")
-			}
-		},
-		"the owner step is withdrawn": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
-			parked(b, ownerStepWhy+": x")
-			if !r.a.gov.releaseWithdrawn(ctx, b, r.fk.issues[7]) {
-				t.Fatal("not released")
-			}
-		},
-		"the owner answers and there is no decider": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
-			r.a.cfg.Governor.Maintainer = "boss"
-			b.declareStep(byWorker, "", pr.Head.SHA, &ownerStep{Step: "Add the key."})
-			b.moveSteps("", stepAsked)
-			parked(b, ownerStepWhy+": x")
-			later := time.Now().Add(time.Hour)
-			r.fk.issues[7].UpdatedAt = later.UTC().Format(time.RFC3339)
-			r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 99, Body: "done", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: later})
-			s := step(t, r, b, pr)
-			s.needsHuman = true
-			s.holdForHuman(ctx)
-			if b.Stage != StPROpen {
-				t.Fatalf("not released: %+v", b)
-			}
-		},
+		})
+	}
+}
+
+func passesTheGate(t *testing.T, r *rig, b *Bead, pr *PRState) {
+	parkedItem(b, "3 fix rounds did not converge (last feedback: ci)")
+	s := stepOf(r, b, pr)
+	s.needsHuman = true
+	s.recheckParkedGate(context.Background())
+	if b.Escalated {
+		t.Fatalf("not released: %+v", b)
+	}
+}
+
+func waitsForMain(t *testing.T, r *rig, b *Bead, pr *PRState) {
+	r.a.gov.parkForMainBreakage(context.Background(), b, r.fk.issues[7], 12)
+}
+
+// The reason goes when its work ends, or a ruling or a person starts it anew.
+func TestRefusalDoesNotOutliveItsWork(t *testing.T) {
+	ctx := context.Background()
+	afterRefusal(t, oldRefusal, "", map[string]refusalStep{
 		"the PR merged and the decider takes the next part": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
 			withDecider(r)
 			b.Stage, b.LastError, b.BackoffUntil = StMerged, mergedOpenMark+"1", 0
-			step(t, r, b, nil).continueAfterMerge(ctx)
+			stepOf(r, b, nil).continueAfterMerge(ctx)
 			if b.PR != 0 {
 				t.Fatalf("no next part: %+v", b)
 			}
@@ -193,31 +188,134 @@ func TestRefusalDoesNotOutliveItsWork(t *testing.T) {
 			r.fk.prs[pr.Number].State = "closed"
 			r.fk.mu.Unlock()
 			b.Stage = StPROpen
-			step(t, r, b, nil).workWithoutPR(ctx)
+			stepOf(r, b, nil).workWithoutPR(ctx)
 			if b.PR != 0 {
 				t.Fatalf("still has its PR: %+v", b)
 			}
 		},
-		"the item waits for a breakage of main": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
-			r.a.gov.parkForMainBreakage(ctx, b, r.fk.issues[7], 12)
+		"a person merged the PR before the next ruling": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
+			withDecider(r)
+			r.fk.mu.Lock()
+			r.fk.prs[pr.Number].State, r.fk.prs[pr.Number].Merged = "closed", true
+			r.fk.mu.Unlock()
+			b.Stage, b.DecideWhy = StNeedsHuman, "what now?"
+			if c, ok := r.a.gov.askDecider(ctx, b, r.fk.issues[7], nil); !ok || c.bead.PR != 0 {
+				t.Fatalf("the merged PR stays: %v %+v", ok, b)
+			}
 		},
-		"a RUN ruling":         ruled(&Decision{Decision: "RUN", Run: &RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true}}),
 		"a CLOSE_ISSUE ruling": ruled(&Decision{Decision: "CLOSE_ISSUE"}),
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newRig(t, "auto-merge")
-			openedPR(t, r)
-			b := r.bead(t, 7)
-			prs, _, err := r.a.gov.forge.OpenPRs(ctx, b.Repo)
-			if err != nil || prs[7] == nil {
-				t.Fatalf("open PRs: %v %v", prs, err)
+	})
+}
+
+// The same PR goes on, so the same change would be refused again.
+func TestRefusalStaysWhileItsWorkGoesOn(t *testing.T) {
+	ctx := context.Background()
+	afterRefusal(t, oldRefusal, oldRefusal, map[string]refusalStep{
+		"the parked PR passes the merge gate":   passesTheGate,
+		"the item waits for a breakage of main": waitsForMain,
+		"a parked guarded PR goes to its quorum": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
+			r.a.cfg.Governor.GuardedPaths, r.a.cfg.Governor.GuardedReviews = []string{"o/r:README.md"}, 2
+			for _, name := range []string{"one", "two"} {
+				a := *r.a.cfg.Agents["fake"]
+				a.Name, a.Family = name, name
+				r.a.cfg.Agents[name] = &a
+				r.a.cfg.Roles.Reviewer = append(r.a.cfg.Roles.Reviewer, name)
 			}
-			b.RefusedChange = oldRefusal
-			on(t, r, b, prs[7])
-			if b.RefusedChange != "" {
-				t.Errorf("kept the old refusal: %q", b.RefusedChange)
+			withDecider(r)
+			parkedItem(b, "PR changes the guarded path README.md")
+			if !r.a.gov.unparkForQuorum(ctx, b, r.fk.issues[7], pr) {
+				t.Fatal("not released")
 			}
-		})
+		},
+		"the owner step is withdrawn": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
+			parkedItem(b, ownerStepWhy+": x")
+			if !r.a.gov.releaseWithdrawn(ctx, b, r.fk.issues[7]) {
+				t.Fatal("not released")
+			}
+		},
+		"the owner answers and there is no decider": func(t *testing.T, r *rig, b *Bead, pr *PRState) {
+			r.a.cfg.Governor.Maintainer = "boss"
+			b.declareStep(byWorker, "", pr.Head.SHA, &ownerStep{Step: "Add the key."})
+			b.moveSteps("", stepAsked)
+			parkedItem(b, ownerStepWhy+": x")
+			later := time.Now().Add(time.Hour)
+			r.fk.issues[7].UpdatedAt = later.UTC().Format(time.RFC3339)
+			r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 99, Body: "done", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: later})
+			s := stepOf(r, b, pr)
+			s.needsHuman = true
+			s.holdForHuman(ctx)
+			if b.Stage != StPROpen {
+				t.Fatalf("not released: %+v", b)
+			}
+		},
+		"a RUN ruling":        ruled(&Decision{Decision: "RUN", Run: &RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true}}),
+		"a WAIT_UNTIL ruling": ruled(&Decision{Decision: "WAIT_UNTIL", Until: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), Then: "look again"}),
+	})
+}
+
+// A verify failure that a breakage of main or since-passed checks explain is stale.
+func TestVerifyRefusalEndsWhenTheChecksExplainIt(t *testing.T) {
+	afterRefusal(t, "verify exited 1: boom", "", map[string]refusalStep{
+		"the parked PR passes the merge gate":   passesTheGate,
+		"the item waits for a breakage of main": waitsForMain,
+	})
+}
+
+// RUN and WAIT_UNTIL come back to the decider, which must still know why the
+// rounds failed. An item without a PR keeps it through the wait too.
+func TestDeciderIsToldOfTheRefusalAfterAWait(t *testing.T) {
+	for _, withPR := range []bool{true, false} {
+		for _, decision := range []string{"RUN", "WAIT_UNTIL"} {
+			if decision == "RUN" && !withPR {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, PR %v", decision, withPR), func(t *testing.T) {
+				r := newRig(t, "auto-merge")
+				var pr *PRState
+				if withPR {
+					openedPR(t, r)
+					prs, _, err := r.a.gov.forge.OpenPRs(context.Background(), "o/r")
+					if err != nil || prs[7] == nil {
+						t.Fatalf("open PRs: %v %v", prs, err)
+					}
+					pr = prs[7]
+				} else {
+					r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+					if _, err := r.a.store.Ensure("o/r", 7, "Add a line", ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				judge := promptKeeper(t, r, `{"decision":"ESCALATE","rationale":"A person."}`)
+				b := r.bead(t, 7)
+				b.RefusedChange = oldRefusal
+				d := &Decision{Decision: decision, Until: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), Then: "look again"}
+				if decision == "RUN" {
+					d.Run = &RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true}
+				}
+				ruled(d)(t, r, b, pr)
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				if decision == "RUN" {
+					b = r.bead(t, 7)
+					if _, err := r.a.roles.Decide(context.Background(), b, r.fk.issues[7], pr); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := 0; i < 4; i++ {
+					if _, err := os.Stat(filepath.Join(judge, "prompt.1")); err == nil {
+						break
+					}
+					if _, err := r.a.store.db.Exec(`UPDATE beads SET wait_until = 1, backoff_until = 0`); err != nil {
+						t.Fatal(err)
+					}
+					r.tick(t)
+				}
+				if p := read(t, judge, "prompt.1"); !strings.Contains(p, oldRefusal) {
+					t.Errorf("the decider is not told of the refusal:\n%s", p)
+				}
+			})
+		}
 	}
 }
 

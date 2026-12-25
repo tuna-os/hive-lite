@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS beads (
     base_merged TEXT NOT NULL DEFAULT '',           -- the last head whose conflict rounds found the base already merged in, how many did, and the base tip the last one saw (baseMergedRounds); no release resets it
     conflict_hold TEXT NOT NULL DEFAULT '',          -- the head whose conflict round waits for another PR, since when, and for which PR (holdConflict)
     unknown_asks TEXT NOT NULL DEFAULT '',           -- the head whose mergeability was unknown before its review, and how often it was asked again (askAgain)
-    refused_change TEXT NOT NULL DEFAULT ''          -- why hive-lite refused the last worker change (refusedNote); a good round or a new ruling clears it
+    refused_change TEXT NOT NULL DEFAULT ''          -- why hive-lite refused the last worker change (refusedNote); kept until a good round, a new direction or the end of the work
 );
 
 CREATE TABLE IF NOT EXISTS runs (

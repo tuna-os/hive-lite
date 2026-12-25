@@ -130,6 +130,16 @@ func noteRefusal(b *Bead, err error) {
 	}
 }
 
+const verifyExited = "verify exited"
+
+// forgetVerifyRefusal drops a refusal by verify where the failure it shows is
+// explained: main was broken, or the checks have passed since.
+func (b *Bead) forgetVerifyRefusal() {
+	if strings.HasPrefix(b.RefusedChange, verifyExited) {
+		b.RefusedChange = ""
+	}
+}
+
 // refusedNote gives reason as data: it holds file names and verify output.
 func refusedNote(reason string, max int) string {
 	if reason == "" {
@@ -703,7 +713,7 @@ func (r *Roles) verify(ctx context.Context, repo, dir string) error {
 	res, err := l.Run(ctx, sandbox.LaunchSpec{Image: r.cfg.Sandbox.Image, Workspace: dir, Command: argv,
 		NetworkMode: r.cfg.Sandbox.Network, EnvAllowlist: podmanHostEnv, Env: env})
 	if err == nil && res.ExitCode != 0 {
-		err = refusedChange{fmt.Errorf("verify exited %d: %s", res.ExitCode, tail(res.Stdout+res.Stderr, 600))}
+		err = refusedChange{fmt.Errorf(verifyExited+" %d: %s", res.ExitCode, tail(res.Stdout+res.Stderr, 600))}
 	}
 	return err
 }
