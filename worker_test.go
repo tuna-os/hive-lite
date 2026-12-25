@@ -89,7 +89,7 @@ func TestWorkerTimeoutRetryUsesDifferentAgentAndSmallerSlice(t *testing.T) {
 	}
 }
 
-func TestFixRoundAfterWorkerTimeoutAsksForSmallerSlice(t *testing.T) {
+func TestFixRoundAfterWorkerTimeoutAsksForAFocusedChange(t *testing.T) {
 	const note = "previous attempt hit the run timeout"
 	r := newRig(t, "auto-merge")
 	r.a.cfg.Roles.InOrder = []string{"worker"}
@@ -137,8 +137,8 @@ func TestFixRoundAfterWorkerTimeoutAsksForSmallerSlice(t *testing.T) {
 			t.Errorf("fix round %d: timeout note = %v, want %v:\n%s", i+1, !want, want, prompts[i])
 		}
 	}
-	if !strings.Contains(prompts[1], "smaller slice") || !strings.Contains(prompts[1], "partial") {
-		t.Errorf("the note does not ask for a smaller partial slice:\n%s", prompts[1])
+	if strings.Contains(prompts[1], "smaller slice") || !strings.Contains(prompts[1], "address the feedback with a focused change") {
+		t.Errorf("the note does not fit a fix round:\n%s", prompts[1])
 	}
 }
 
