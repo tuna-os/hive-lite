@@ -551,6 +551,13 @@ func (b *Bead) answeredStepNote() string {
 // read before the PR merged.
 const mergedStepWhy = answeredWhy + " and its PR merged"
 
+// The clock on the ruling on an answer for a merged step: a comment mark whose
+// ID is the PR and At the start of the wait.
+const (
+	mergedStepMark = "merged-step"
+	mergedStepWait = time.Hour
+)
+
 // afterMergeWhy tells the decider what an issue filed by fileOwnerSteps is.
 const afterMergeWhy = "a merged PR left this step: the issue names the PR and which agents (triage, the worker or a reviewer) reported it. " +
 	"The default branch works without it, and nobody has checked whose step it is: what the report calls it decides nothing. " +
@@ -690,7 +697,8 @@ func (g *Governor) fileSteps(ctx context.Context, b *Bead, suffix string) error 
 // when the PR merged before anyone ruled on it: a merge alone does not show that
 // the step is done, and his comment may. It reports whether b's steps must not
 // be filed now. A decider that fails maxDeciderRejections times leaves them to
-// be filed.
+// be filed, and so does one that has not ruled within mergedStepWait, for want
+// of a slot, of budget or of an agent. A hold does not count towards that wait.
 func (g *Governor) ruleOnAnswer(ctx context.Context, b *Bead) bool {
 	asked := func(d declaredStep) bool { return d.State == stepAsked || d.State == stepAnswered }
 	step := b.openSteps(asked)
@@ -702,10 +710,16 @@ func (g *Governor) ruleOnAnswer(ctx context.Context, b *Bead) bool {
 	if handed && time.Now().Unix() < b.BackoffUntil {
 		return true
 	}
+	wait := g.store.CommentMark(b.Repo, b.Issue, mergedStepMark)
+	if wait.ID != int64(b.PR) || wait.At == 0 {
+		wait = CommentMark{ID: int64(b.PR), At: time.Now().Unix()}
+		g.store.SetCommentMark(b.Repo, b.Issue, mergedStepMark, wait)
+	}
+	late := time.Since(time.Unix(wait.At, 0)) >= mergedStepWait
 	cs, err := g.forge.IssueComments(ctx, b.Repo, b.Issue)
 	if err != nil {
 		log.Printf("%s: owner steps: %v", b.ID, err)
-		return true
+		return !late
 	}
 	var answer *Comment
 	for i := len(cs) - 1; i >= 0 && answer == nil; i-- {
@@ -719,7 +733,7 @@ func (g *Governor) ruleOnAnswer(ctx context.Context, b *Bead) bool {
 	is, err := g.forge.GetIssue(ctx, b.Repo, b.Issue)
 	if err != nil {
 		log.Printf("%s: owner steps: %v", b.ID, err)
-		return true
+		return !late
 	}
 	// The steps he was not asked for are filed now; the ruling is not about them.
 	given := map[string]bool{}
@@ -737,6 +751,7 @@ func (g *Governor) ruleOnAnswer(ctx context.Context, b *Bead) bool {
 	}
 	// No agent acts on a held issue: the answer is ruled on once the label is gone.
 	if hasLabel(is.Labels, g.cfg.Labels.Hold) {
+		g.store.SetCommentMark(b.Repo, b.Issue, mergedStepMark, CommentMark{})
 		if err := g.store.Save(b); err != nil {
 			log.Printf("%s: save: %v", b.ID, err)
 		}
@@ -753,6 +768,10 @@ func (g *Governor) ruleOnAnswer(ctx context.Context, b *Bead) bool {
 	if err := g.store.Save(b); err != nil {
 		log.Printf("%s: save: %v", b.ID, err)
 		return true
+	}
+	if late {
+		log.Printf("%s: no ruling on the answer to a merged step within %s: filing the step", b.ID, mergedStepWait)
+		return false
 	}
 	if !g.overBudget() {
 		g.dispatch(ctx, candidate{bead: b, issue: is, role: "decider"})

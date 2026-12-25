@@ -2127,6 +2127,101 @@ func TestOwnerStepAnsweredAfterTheOwnerMerged(t *testing.T) {
 		}
 		asksNoMore(t, r)
 	})
+	// late ages the clock on the ruling, as if it had waited all that time.
+	late := func(t *testing.T, r *rig) {
+		t.Helper()
+		if _, err := r.a.store.db.Exec(`UPDATE comment_marks SET at = at - ? WHERE marker = ? AND at > 0`,
+			int64(mergedStepWait/time.Second), mergedStepMark); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, block := range map[string]func(*testing.T, *rig){
+		"no free slot": func(t *testing.T, r *rig) {
+			r.a.cfg.Governor.MaxParallel = 1
+			r.a.gov.mu.Lock()
+			defer r.a.gov.mu.Unlock()
+			r.a.gov.jobs["o/r#99"] = &Job{Role: "worker"}
+		},
+		"over budget": func(t *testing.T, r *rig) {
+			r.a.cfg.Governor.BudgetUSDDaily = 1
+			if _, err := r.a.store.db.Exec(`UPDATE runs SET est_cost_usd = 2`); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a usage limit": func(t *testing.T, r *rig) {
+			for _, a := range r.a.cfg.Agents {
+				a.Cmd = []string{"sh", "-c", `cat >/dev/null; echo "usage limit reached. Resets in 16h"; exit 1`}
+			}
+		},
+	} {
+		t.Run("the decider cannot run in time: "+name, func(t *testing.T) {
+			r, _ := merged(t, closeRuling)
+			block(t, r)
+			r.says(t, "boss", "OWNER", "Not done yet.")
+			// tick does not wait for the job that holds the slot.
+			step := func() {
+				r.clearBackoff(t)
+				r.a.gov.Tick(context.Background())
+				for i := 0; slices.ContainsFunc(r.a.gov.Jobs(), func(j Job) bool { return j.Role != "worker" }); i++ {
+					if i > 2400 {
+						t.Fatal("jobs did not finish")
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+			}
+			for range 3 {
+				step()
+			}
+			if got := others(r); len(got) != 0 {
+				t.Fatalf("filed before the wait was over: %+v", got[0])
+			}
+			late(t, r)
+			for range 3 {
+				step()
+			}
+			if got := others(r); len(got) != 1 || !strings.Contains(got[0].Body, moveSecret) {
+				t.Fatalf("want the step filed, got %d: %+v", len(got), r.bead(t, 7))
+			}
+			// The open issue goes on to the after-merge ruling, which waits too.
+			if b := r.bead(t, 7); b.Escalated || b.OwnerSteps != "" || hasLabel(r.fk.issues[7].Labels, "needs-human") {
+				t.Fatalf("the source still asks: %+v %+v", b, r.fk.issues[7].Labels)
+			}
+		})
+	}
+	t.Run("the only slot goes to the answer first", func(t *testing.T) {
+		r, log := merged(t, closeRuling)
+		r.a.cfg.Governor.MaxParallel = 1
+		r.fk.mu.Lock()
+		r.fk.issues[8] = &Issue{Number: 8, Title: "Another thing", State: "open", Labels: []Label{{"hive/actionable"}, {r.a.cfg.Labels.First}}}
+		r.fk.mu.Unlock()
+		r.says(t, "boss", "OWNER", "Done.")
+		r.tick(t)
+		if _, closed := r.fk.closed[7]; !closed {
+			prompts, _ := os.ReadFile(log)
+			t.Fatalf("another candidate took the slot: %+v\n%s", r.bead(t, 7), trunc(string(prompts), 600))
+		}
+	})
+	t.Run("a long hold does not use up the wait", func(t *testing.T) {
+		r, _ := merged(t, closeRuling)
+		r.a.cfg.Governor.BudgetUSDDaily = 1
+		if _, err := r.a.store.db.Exec(`UPDATE runs SET est_cost_usd = 2`); err != nil {
+			t.Fatal(err)
+		}
+		r.says(t, "boss", "OWNER", "Done.")
+		r.tick(t)
+		r.fk.issues[7].Labels = append(r.fk.issues[7].Labels, Label{r.a.cfg.Labels.Hold})
+		late(t, r)
+		r.tick(t)
+		late(t, r)
+		r.fk.mu.Lock()
+		r.fk.issues[7].Labels = slices.DeleteFunc(r.fk.issues[7].Labels, func(l Label) bool { return l.Name == r.a.cfg.Labels.Hold })
+		r.fk.mu.Unlock()
+		r.a.cfg.Governor.BudgetUSDDaily = 0
+		r.tick(t)
+		if _, closed := r.fk.closed[7]; !closed || len(others(r)) != 0 {
+			t.Fatalf("not ruled on after the hold: %+v", r.bead(t, 7))
+		}
+	})
 	// #456: the PR merged into another branch, where hive-lite itself closes the issue.
 	onRelease := func(t *testing.T, ruling string) *rig {
 		t.Helper()

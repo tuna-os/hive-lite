@@ -162,6 +162,9 @@ func (g *Governor) Tick(ctx context.Context) {
 	g.mu.Lock()
 	g.unslotted = 0
 	g.mu.Unlock()
+	// Before the candidates: a ruling on the answer for a merged step is not
+	// ranked among them, and would find every slot taken.
+	g.fileOwnerSteps(ctx)
 	dispatched := 0
 	for _, c := range cands {
 		if overBudget {
@@ -190,7 +193,6 @@ func (g *Governor) Tick(ctx context.Context) {
 		g.mu.Unlock()
 	}
 	g.mergeGate(ctx)
-	g.fileOwnerSteps(ctx)
 	g.mu.Lock()
 	g.lastTick, g.tickDur = start, time.Since(start)
 	g.tickErr = ""
