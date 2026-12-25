@@ -33,22 +33,7 @@ jobs:
       - name: test (race)
         env:
           LITE_REQUIRE_PODMAN: "1"
-        run: |
-          set -o pipefail
-          go test -race -count=1 -timeout 25m ./... 2>&1 | tee "$RUNNER_TEMP/go-test.txt"
-      - name: Say what failed
-        if: failure()
-        run: |
-          out="$RUNNER_TEMP/go-test.txt"
-          [ -s "$out" ] || exit 0
-          # Failed tests first: the annotation is cut after 1000 characters.
-          text=$({
-            grep -E '^ *--- FAIL' "$out"
-            grep -E 'DATA RACE|panic:|test timed out' "$out"
-            awk '/^ +[^ ]*_test\.go:[0-9]+: /{n=4} /^ *(=== |--- |FAIL|ok )/{n=0} n>0{print; n--}' "$out"
-          } | head -c 900 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')
-          [ -n "$text" ] || exit 0
-          echo "::error title=hive-lite-test::$text"
+        run: go test -race -count=1 -timeout 25m ./...
       - name: hive-mcp tests (Python, stdlib only)
         run: python3 -m unittest discover -s tools/hive-mcp/tests
       - name: speed script tests (Python, stdlib only)
