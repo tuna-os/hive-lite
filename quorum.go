@@ -323,7 +323,7 @@ func (g *Governor) unparkForQuorum(ctx context.Context, b *Bead, is *Issue, pr *
 	if err != nil || !gs.quorum(n) {
 		return false
 	}
-	if err := keepIfMerged(ctx, g.forge, b); err != nil {
+	if _, err := keepIfMerged(ctx, g.forge, b); err != nil {
 		log.Printf("%s: stays parked: %v", b.ID, err)
 		return false
 	}

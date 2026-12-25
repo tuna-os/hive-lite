@@ -44,24 +44,34 @@ func (b *Bead) leavesFindings() bool {
 	return merged.MergedFindings != "" && !merged.judged()
 }
 
+// mergedHead records the head that merged, as the forge has it: a push that no
+// tick saw is not the head an approval was given for.
+func (b *Bead) mergedHead(p *PRState) {
+	if p.Head.SHA != "" {
+		b.HeadSHA = p.Head.SHA
+	}
+}
+
 // keepIfMerged is called before the verdict is dropped or replaced: a person may
-// have merged the PR meanwhile. When the forge cannot say, it returns an error
-// and the caller leaves the verdict as it is, to ask again.
-func keepIfMerged(ctx context.Context, forge *Forge, b *Bead) error {
+// have merged the PR meanwhile, which it reports. When the forge cannot say, it
+// returns an error and the caller leaves the verdict as it is, to ask again.
+// With nothing to keep, it does not ask and reports false.
+func keepIfMerged(ctx context.Context, forge *Forge, b *Bead) (bool, error) {
 	if b.PR == 0 || !b.openFindings() && b.MergedFindings == "" {
-		return nil
+		return false, nil
 	}
 	p, err := forge.GetPR(ctx, b.Repo, b.PR)
 	if isNotFound(err) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("has PR #%d merged? %w", b.PR, err)
+		return false, fmt.Errorf("has PR #%d merged? %w", b.PR, err)
 	}
 	if p.Merged {
+		b.mergedHead(p)
 		b.keepMergedFindings()
 	}
-	return nil
+	return p.Merged, nil
 }
 
 // leavePR is called before PR n takes the place of b's PR, whose verdict is not
@@ -70,7 +80,7 @@ func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
 	if b.PR == n {
 		return nil
 	}
-	if err := keepIfMerged(ctx, forge, b); err != nil {
+	if _, err := keepIfMerged(ctx, forge, b); err != nil {
 		return err
 	}
 	if b.openFindings() {
@@ -139,6 +149,7 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 	if err != nil {
 		return err
 	}
+	b.mergedHead(p)
 	// Those of this PR's review, and those an earlier merge left.
 	if b.keepMergedFindings(); b.MergedFindings == "" {
 		return g.store.Save(b)

@@ -89,7 +89,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 			continue
 		}
 		// The verdict goes below, and its PR may have merged unnoticed.
-		if err := keepIfMerged(ctx, g.forge, b); err != nil {
+		if _, err := keepIfMerged(ctx, g.forge, b); err != nil {
 			log.Printf("%s: carry on PR #%d: %v", b.ID, n, err)
 			g.mu.Lock()
 			delete(g.triedLeft, key)

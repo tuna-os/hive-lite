@@ -110,6 +110,7 @@ func (g *Governor) mergedNote(ctx context.Context, b *Bead, open *PRState) (stri
 	if !g.stepsBeforeMerged(b) || b.OwnerSteps != "" {
 		return "", fmt.Errorf("PR #%d merged, and its owner steps are filed first", b.PR)
 	}
+	b.mergedHead(p)
 	return fmt.Sprintf("\n\nPR #%d of this item merged while the item waited, and the issue is still open.", b.PR), nil
 }
 

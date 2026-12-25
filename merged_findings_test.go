@@ -537,8 +537,10 @@ func TestMergedFindingsDroppedByAnApprovedMerge(t *testing.T) {
 		t.Run(head, func(t *testing.T) {
 			r := newRig(t, "auto-merge")
 			mergedItem(t, r, true, func(b *Bead) {
-				b.MergedFindings, b.Verdict, b.VerdictBody, b.ReviewSHA, b.HeadSHA = openFinding, "APPROVE", "fine", "abc", head
+				b.MergedFindings, b.Verdict, b.VerdictBody, b.ReviewSHA, b.HeadSHA = openFinding, "APPROVE", "fine", "abc", "abc"
 			})
+			// Only the forge knows of a push that no tick has seen.
+			r.fk.prs[41].Head.SHA = head
 			r.tick(t)
 			r.tick(t)
 			if n := len(followUpIssues(r)); n != filed {
@@ -548,6 +550,65 @@ func TestMergedFindingsDroppedByAnApprovedMerge(t *testing.T) {
 				t.Fatalf("the findings stay: %+v", b)
 			}
 		})
+	}
+}
+
+// A person merges while the decider runs: its MERGE is no approval of what merged.
+func TestMergedFindingsSurviveAMergeRulingAfterTheMerge(t *testing.T) {
+	for _, path := range []string{"plain", "quorum"} {
+		for _, closed := range []bool{false, true} {
+			t.Run(fmt.Sprint(path, ",closed=", closed), func(t *testing.T) {
+				r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+				b := r.bead(t, 7)
+				b.Stage, b.DecideWhy = StNeedsHuman, "merge it?"
+				b.Direction, b.DirectionPending = "go on", true
+				if path == "quorum" {
+					r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+					r.a.cfg.Governor.GuardedReviews = 2
+					for _, agent := range []string{"one", "two"} {
+						if err := r.a.store.AddApproval(b.ID, pr.Head.SHA, agent, agent); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				seen := pr.PRState // as the decider saw it
+				r.setPR(func() {
+					pr.Merged, pr.State = true, "closed"
+					if closed {
+						r.fk.closed[7] = "completed"
+					}
+				})
+				decisions := b.Decisions
+				if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &seen, &Decision{Decision: "MERGE", Rationale: "Sound.", Agent: "fake"}); err != nil {
+					t.Fatal(err)
+				}
+				if b.Verdict == "APPROVE" || b.ReviewSHA != "" || b.VerdictBody != "" || b.Decisions != decisions ||
+					b.DecideWhy != "" || b.Direction != "" || b.DirectionPending || !strings.Contains(b.MergedFindings, openFinding) {
+					t.Fatalf("the ruling counted as an approval: %+v", b)
+				}
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				for range 5 {
+					r.clearBackoff(t)
+					r.tick(t)
+					if b = r.bead(t, 7); b.PR != 0 && b.PR != pr.Number {
+						break
+					}
+				}
+				filed := followUpIssues(r)
+				if closed {
+					if len(filed) != 1 || !strings.Contains(filed[0].Body, openFinding) {
+						t.Fatalf("%d follow-up issues, want 1 with the findings: %+v", len(filed), b)
+					}
+				} else if len(filed) != 0 || b.PR == 0 || b.PR == pr.Number || !strings.Contains(b.MergedFindings, openFinding) {
+					t.Fatalf("no findings round: %+v", b)
+				}
+			})
+		}
 	}
 }
 
@@ -680,7 +741,7 @@ func TestMergedFindingsForgeCannotSay(t *testing.T) {
 	})
 	t.Run("the quorum unpark", func(t *testing.T) {
 		r, b := setup(t)
-		if err := keepIfMerged(t.Context(), r.a.roles.forge, b); err == nil {
+		if _, err := keepIfMerged(t.Context(), r.a.roles.forge, b); err == nil {
 			t.Fatal("no error")
 		}
 		unchanged(t, b)

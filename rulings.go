@@ -122,6 +122,19 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if err != nil {
 			return err
 		}
+		// A person may have merged meanwhile. A ruling made without knowing that
+		// approves nothing: reconcile takes the item on to merged.
+		merged, err := keepIfMerged(ctx, g.forge, b)
+		if err != nil {
+			return err
+		}
+		if merged || now.Merged {
+			b.mergedHead(now)
+			b.keepMergedFindings()
+			b.DecideWhy, b.Direction, b.DirectionPending = "", "", false
+			log.Printf("%s: PR #%d merged while the decider ran: its MERGE ruling is dropped", b.ID, pr.Number)
+			return nil
+		}
 		if proof := g.missingProof(b.Repo, now.Labels, ci); proof != "" {
 			return fmt.Errorf("%s %q has not passed at %s (CI: %s)", proofRefused, proof, short(pr.Head.SHA), ci.State)
 		}
@@ -149,9 +162,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if d.Decision == "DIRECT" {
 		b.MergedFindings = strings.TrimPrefix(b.MergedFindings, judgedMark) // it overrules the worker
 	}
-	if d.Decision == "CLOSE_ISSUE" || d.Decision == "MERGE" {
+	if d.Decision == "CLOSE_ISSUE" {
 		// A person may have merged while the decider ran.
-		if err := keepIfMerged(ctx, g.forge, b); err != nil {
+		if _, err := keepIfMerged(ctx, g.forge, b); err != nil {
 			return err
 		}
 	}

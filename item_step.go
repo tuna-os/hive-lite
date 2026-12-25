@@ -426,6 +426,7 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 				if !g.stepsBeforeMerged(b) {
 					return rest()
 				}
+				b.mergedHead(p)
 				b.Stage = StMerged
 
 				b.resetConflicts()
