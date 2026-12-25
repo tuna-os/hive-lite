@@ -8,8 +8,9 @@ import (
 )
 
 // prsOwnFailure tells whether the failed checks point at the PR and not at the
-// base: a log names a file that only the PR changed, and no log names a file
-// that the base changed since. Merging the base in would then only run CI again
+// base: a log names a file that only the PR changed, no log names a file that
+// the base changed since, and no failed check also failed on the base commit the
+// PR was built on. Merging the base in would then only run CI again
 // before the same fix round. When that cannot be told, it says false.
 func (g *Governor) prsOwnFailure(ctx context.Context, b *Bead, pr *PRState, failed []CheckRun) bool {
 	if len(failed) == 0 || len(failed) > maxOwnFailureLogs {
@@ -19,7 +20,7 @@ func (g *Governor) prsOwnFailure(ctx context.Context, b *Bead, pr *PRState, fail
 	if err != nil || len(own) == 0 {
 		return false
 	}
-	base, complete, err := g.forge.BaseChanges(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
+	base, mergeBase, complete, err := g.forge.BaseChanges(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 	if err != nil || !complete {
 		return false
 	}
@@ -32,11 +33,27 @@ func (g *Governor) prsOwnFailure(ctx context.Context, b *Bead, pr *PRState, fail
 		logs.WriteString(lg + "\n")
 	}
 	file := ownFailureFile(own, base, logs.String())
-	if file == "" {
+	if file == "" || g.failedOn(ctx, b.Repo, mergeBase, failed) {
 		return false
 	}
 	log.Printf("%s: PR #%d: CI failed on %s, which only the PR changes: no branch update", b.ID, pr.Number, file)
 	return true
+}
+
+// failedOn tells whether one of the failed checks also failed on sha. When the
+// checks of sha cannot be read, it says true.
+func (g *Governor) failedOn(ctx context.Context, repo, sha string, failed []CheckRun) bool {
+	if sha == "" {
+		return true
+	}
+	runs, err := g.forge.CheckRuns(ctx, repo, sha)
+	if err != nil {
+		return true
+	}
+	return slices.ContainsFunc(latestRuns(runs), func(r CheckRun) bool {
+		return r.Conclusion == "failure" &&
+			slices.ContainsFunc(failed, func(c CheckRun) bool { return c.Name == r.Name })
+	})
 }
 
 // maxOwnFailureLogs bounds how many failed checks prsOwnFailure reads.
