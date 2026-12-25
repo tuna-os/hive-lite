@@ -158,8 +158,82 @@ func (f *Forge) checkInputs(ctx context.Context, d *Decision) error {
 	if d.Decision != "DIRECT" {
 		return refuseInputs("only a DIRECT ruling can name input_files")
 	}
-	_, err := f.resolveInputs(ctx, d.InputFiles, defaultInputLimits)
-	return err
+	srcs, err := f.resolveInputs(ctx, d.InputFiles, defaultInputLimits)
+	if err != nil {
+		return err
+	}
+	return f.checkArchives(ctx, srcs, defaultInputLimits)
+}
+
+// checkArchives applies the unpacked limits to what the artifacts' entry lists
+// declare, so that a ruling over them is refused before a worker is dispatched.
+// The declarations are untrusted: fetchInputs applies the limits to the real bytes.
+func (f *Forge) checkArchives(ctx context.Context, srcs []inputSource, lim inputLimits) (err error) {
+	if !slices.ContainsFunc(srcs, func(s inputSource) bool { return s.zip != "" }) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, inputsTimeout)
+	defer cancel()
+	dir := filepath.Join(f.cfg.DataDir, "inputs")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("%w: %w", errInfra, err)
+	}
+	w, err := os.CreateTemp(dir, "check-*.zip")
+	if err != nil {
+		return fmt.Errorf("%w: %w", errInfra, err)
+	}
+	tmp := w.Name()
+	defer func() {
+		rmErr := os.Remove(tmp)
+		// A refusal stays one, and is counted, also when the removal fails.
+		if rmErr != nil && err == nil {
+			rmErr = fmt.Errorf("%w: %w", errInfra, rmErr)
+		}
+		err = errors.Join(err, rmErr)
+	}()
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("%w: %w", errInfra, err)
+	}
+	left := lim
+	for _, s := range srcs {
+		if s.zip == "" {
+			for _, p := range s.parts {
+				left.files--
+				left.bytes -= p.size
+			}
+		}
+	}
+	for _, s := range srcs {
+		if s.zip == "" {
+			continue
+		}
+		zipped, err := f.downloadInput(ctx, s.zip, "", tmp, os.O_TRUNC, left.zipped)
+		var pe *fs.PathError
+		switch {
+		case errors.Is(err, errTooLarge):
+			return overZipped(s.from, lim)
+		case errors.As(err, &pe):
+			return fmt.Errorf("%w: %s: %w", errInfra, s.from, err)
+		case err != nil:
+			return f.inputErr(err, s.from)
+		}
+		left.zipped -= zipped
+		own := lim
+		_, err = unzipInput(tmp, "", lim, &own)
+		if errors.As(err, &overUnpacked{}) {
+			if err := f.store.SetOverLimit(s.zip); err != nil {
+				return fmt.Errorf("%w: %w", errInfra, err)
+			}
+			return overAlone(s.from, lim)
+		}
+		if err == nil {
+			_, err = unzipInput(tmp, "", lim, &left)
+		}
+		if err != nil {
+			return fmt.Errorf("%w (%s)", err, s.from)
+		}
+	}
+	return nil
 }
 
 func (f *Forge) resolveInputs(ctx context.Context, spec *InputSpec, lim inputLimits) ([]inputSource, error) {
@@ -249,7 +323,7 @@ CREATE TABLE IF NOT EXISTS over_limit_artifacts (
 );
 `
 
-// OverLimit reports whether a worker found the artifact over the unpacked limits by itself.
+// OverLimit reports whether the artifact was found over the unpacked limits by itself.
 func (s *Store) OverLimit(zip string) (bool, error) {
 	if s == nil {
 		return false, nil
@@ -551,15 +625,20 @@ func newDirs(seen map[string]bool, dir string, most int) int {
 	return n
 }
 
+// unzipInput unpacks src into dst and takes what it holds from left. With no dst
+// it writes nothing and goes by the sizes that the entry list declares.
 func unzipInput(src, dst string, lim inputLimits, left *inputLimits) (int, error) {
 	f, err := os.Open(src)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %w", errInfra, err)
 	}
 	defer f.Close()
 	zr, err := openZip(f, left.files+left.dirs)
+	var pe *fs.PathError
 	if errors.Is(err, errTooLarge) {
 		return 0, overEntries(lim)
+	} else if errors.As(err, &pe) {
+		return 0, fmt.Errorf("%w: %w", errInfra, err)
 	} else if err != nil {
 		return 0, refuseInputs("the archive cannot be read: %v", err)
 	}
@@ -586,8 +665,15 @@ func unzipInput(src, dst string, lim inputLimits, left *inputLimits) (int, error
 		if left.files--; left.files < 0 {
 			return n, overLimit("the archive", lim)
 		}
-		to := filepath.Join(dst, filepath.FromSlash(e.Name))
-		wrote, err := unzipEntry(e, to, left.bytes)
+		var wrote int64
+		switch {
+		case dst != "":
+			wrote, err = unzipEntry(e, filepath.Join(dst, filepath.FromSlash(e.Name)), left.bytes)
+		case left.bytes < 0 || e.UncompressedSize64 > uint64(left.bytes):
+			err = errTooLarge
+		default:
+			wrote = int64(e.UncompressedSize64)
+		}
 		if errors.Is(err, errTooLarge) {
 			return n, overLimit("the archive", lim)
 		} else if err != nil {
