@@ -504,6 +504,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		copy.State = "open"
 		if _, closed := f.closed[num(1)]; closed {
 			copy.State = "closed"
+			copy.ClosedAt = cmp.Or(copy.ClosedAt, time.Now().UTC().Format(time.RFC3339))
 		}
 		out(&copy)
 	case len(seg) == 2 && seg[0] == "issues" && r.Method == "PATCH":
