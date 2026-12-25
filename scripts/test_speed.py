@@ -677,6 +677,43 @@ class StageTests(unittest.TestCase):
         got = {name: s["median_h"] for name, s in row["stages"].items()}
         self.assertEqual((got["ci_queue"], got["ci_run"]), (None, None))
 
+    def long_poles(self, *checks, **kwargs):
+        nodes = [stage_node(i, checks=c, **kwargs) for i, c in enumerate(checks, 1)]
+        res = json.loads(self.stages(nodes, "--json"))
+        self.assertEqual(res["rows"][0]["long_poles"], res["long_poles"])  # one group
+        return [tuple(p[k] for k in ("name", "last", "late_start_h_median", "duration_h_median",
+                                     "after_queue_or_merge")) for p in res["long_poles"]]
+
+    def test_late_starting_long_pole(self):
+        got = self.long_poles((("03:30", "04:00", "build"), ("06:00", "06:30", "e2e")))
+        self.assertEqual(got, [("e2e", 1, 2.5, 0.5, 0)])
+
+    def test_long_run_is_the_long_pole_and_medians_are_over_its_prs(self):
+        got = self.long_poles((("03:30", "04:00", "build"), ("03:30", "09:00", "slow")),
+                              (("03:30", "04:00", "build"), ("03:30", "07:00", "slow")))
+        self.assertEqual(got, [("slow", 2, 0.0, 4.5, 0)])
+
+    def test_long_pole_the_pr_did_not_wait_for_is_counted(self):
+        # Queued at 10:00, merged at 11:00.
+        got = self.long_poles((("03:30", "12:00", "optional"),), (("03:30", "10:30", "optional"),),
+                              (("03:30", "05:00", "optional"),))
+        self.assertEqual(got, [("optional", 3, 0.0, 7.0, 2)])
+
+    def test_pr_with_incomplete_history_has_no_long_pole(self):
+        for kwargs in ({"more_runs": True}, {"pushed": None}, {"checks": (("03:30", None),)}):
+            res = json.loads(self.stages([stage_node(1, **kwargs)], "--json"))
+            self.assertEqual((res["long_poles"], res["rows"][0]["long_poles"]), ([], []), kwargs)
+
+    def test_three_most_frequent_long_poles_are_kept_and_printed(self):
+        names = ("a", "b", "b", "c", "c", "d", "d")
+        nodes = [stage_node(i, checks=(("03:30", "05:00", n),)) for i, n in enumerate(names, 1)]
+        res = json.loads(self.stages(nodes, "--json"))
+        self.assertEqual([p["name"] for p in res["long_poles"]], ["b", "c", "d"])
+        lines = self.stages(nodes).splitlines()
+        self.assertIn("  tuna-os/a 2026-W51: b: last on 2, late start 0.0, run 1.5, after queue/merge 0", lines)
+        self.assertIn("  all: d: last on 2, late start 0.0, run 1.5, after queue/merge 0", lines)
+        self.assertTrue(lines[-1].startswith("largest observed wait: "))
+
     def test_table_groups_by_repository_and_week(self):
         out = self.stages([stage_node(1, repo="tuna-os/b", approved=None), stage_node(2)])
         lines = out.splitlines()
