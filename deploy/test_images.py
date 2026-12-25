@@ -63,6 +63,19 @@ class PublishedImagesTest(unittest.TestCase):
         self.assertIn("--output=type=cacheonly", build_job)
         self.assertNotIn("--push", build_job)
 
+    def test_superseded_pull_request_builds_are_cancelled(self):
+        workflow = (ROOT / ".github/workflows/publish-images.yml").read_text()
+        build_job, publish_job = workflow.split("  publish:", 1)
+
+        self.assertRegex(
+            build_job,
+            r"(?m)^    concurrency:\n"
+            r"      group: publish-images-build-\$\{\{ github\.event\.pull_request\.number \}\}\n"
+            r"      cancel-in-progress: true$",
+        )
+        self.assertIn("cancel-in-progress: false", publish_job)
+        self.assertNotIn("cancel-in-progress: true", publish_job)
+
     def test_ci_runs_image_configuration_tests(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
 
