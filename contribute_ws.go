@@ -506,6 +506,8 @@ func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 	_, _ = h.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES (?,?,?,?)
 		ON CONFLICT(bead) DO UPDATE SET contributor=excluded.contributor, login=excluded.login, pr=excluded.pr, adopted=0`, b.ID, c.ID, c.Login, pr)
 	b.PR, b.HeadSHA, b.Stage, b.AuthorAgent, b.LastError = pr, p.Head.SHA, StPROpen, "contributor:"+c.Login, ""
+	b.clearVerdict()
+	b.MergedFindings = "" // the contributor had them in the prompt
 	_ = h.store.Save(b)
 	h.stamp(ctx, b.Repo, pr, s.auth)
 	_ = h.forge.AddLabel(ctx, "", b.Repo, pr, "author/clanker")
@@ -685,6 +687,9 @@ func contribPrompt(b *Bead, title, base string) string {
 	fmt.Fprintf(&s, "Open the PR against %s:%s from your own fork, and confirm its URL starts with https://github.com/%s/pull/. ", b.Repo, base, b.Repo)
 	fmt.Fprintf(&s, "Say 'Closes #%d' in the PR description only if the PR does everything the issue asks; for part of it say 'Refs #%d' and list what is left. ", b.Issue, b.Issue)
 	s.WriteString("Do not edit .github/workflows/. hive-lite's reviewer reviews the PR and its merge gate merges it on green CI.\n")
+	if b.MergedFindings != "" {
+		s.WriteString("\n" + findingsNote(b.MergedFindings))
+	}
 	if b.Direction != "" {
 		fmt.Fprintf(&s, "\nThe maintainer's ruling on this issue (binding):\n%s\n", b.Direction)
 	}

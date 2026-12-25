@@ -98,6 +98,9 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	if b.VerdictBody != "" && b.PostedReviewSHA != b.ReviewSHA {
 		body += "\n\n<details><summary>last review</summary>\n\n" + b.VerdictBody + "\n</details>"
 	}
+	if b.MergedFindings != "" {
+		body += "\n\n<details><summary>review findings left open by a merged PR</summary>\n\n" + noMentions(trunc(b.MergedFindings, 8000)) + "\n</details>"
+	}
 	if !parked && g.cfg.mode() != "advisory" && g.forge.AddLabel(ctx, "", b.Repo, b.Issue, label) == nil {
 		b.Escalated = true
 	}

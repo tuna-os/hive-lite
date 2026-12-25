@@ -146,6 +146,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 	}
+	if closeNow && d.Decision == "CLOSE_ISSUE" && b.MergedFindings != "" {
+		d.FollowUps = append(d.FollowUps, closingFindings(b))
+	}
 	if closeNow {
 		var err error
 		if filed, err = g.fileFollowUps(ctx, b, d); err != nil {
@@ -369,6 +372,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 		unpark()
 		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending = StClosed, "", "", false
+		b.MergedFindings = "" // filed above
 	case "RUN":
 		b.Decisions--
 		b.RunsUsed, b.RunsTotal = b.RunsUsed+1, b.RunsTotal+1

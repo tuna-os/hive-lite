@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log"
+	"strings"
 )
 
 // openFindings says whether the last review of b's PR requested changes that a
@@ -12,13 +14,18 @@ func (b *Bead) openFindings() bool {
 	return b.Verdict == "REQUEST_CHANGES" && b.VerdictBody != "" && neededAt(b, b.ReviewSHA) == nil
 }
 
-// keepMergedFindings takes the verdict of b's merged PR off b, and keeps what it
-// left open for the next worker.
+// keepMergedFindings moves what the review of b's merged PR left open off the
+// verdict, which belongs to that PR, into MergedFindings. Those stay until a PR
+// joins whose author was given them. A verdict with nothing open is left alone.
 func (b *Bead) keepMergedFindings() {
-	b.MergedFindings = ""
-	if b.openFindings() {
-		b.MergedFindings = fmt.Sprintf("PR #%d merged while the review of %s requested changes:\n\n%s", b.PR, short(b.ReviewSHA), b.VerdictBody)
+	if !b.openFindings() {
+		return
 	}
+	found := fmt.Sprintf("PR #%d merged while the review of %s requested changes:\n\n%s", b.PR, short(b.ReviewSHA), b.VerdictBody)
+	if b.MergedFindings != "" {
+		found += "\n\n" + b.MergedFindings
+	}
+	b.MergedFindings = found
 	b.clearVerdict()
 }
 
@@ -32,7 +39,8 @@ func (g *Governor) workOnFindings(b *Bead) {
 	log.Printf("%s: PR #%d merged with open review findings: they are the next round", b.ID, b.PR)
 	b.Stage, b.LastError = StActionable, fmt.Sprintf("%s%d", nextPartMark, b.PR)
 	b.PR, b.HeadSHA, b.CIHandledSHA = 0, "", ""
-	b.Retries, b.BackoffUntil, b.MalformedNoChange, b.RunsUsed, b.RunsLastSpec = 0, 0, 0, 0, ""
+	// The next PR has its own rulings. This cannot loop: a person merges each time.
+	b.Decisions, b.Retries, b.BackoffUntil, b.MalformedNoChange, b.RunsUsed, b.RunsLastSpec = 0, 0, 0, 0, 0, ""
 	b.Direction, b.DirectionPending, b.DecideWhy, b.DirectedNoChangeSHA = "", false, "", ""
 	b.resetConflicts()
 	g.store.ForgetConflicts(b.ID)
@@ -44,17 +52,19 @@ func (g *Governor) fileMergedFindings(ctx context.Context) {
 	if g.cfg.mode() == "advisory" {
 		return
 	}
-	merged, err := g.store.Beads("stage = ? AND pr_number > 0", StMerged)
-	if err != nil {
-		log.Printf("merged findings: %v", err)
-		return
-	}
-	for _, b := range merged {
-		if !b.openFindings() || g.running(b.ID) {
+	for _, repo := range g.cfg.Forge.Repos {
+		merged, err := g.store.Beads("repo = ? AND stage = ? AND pr_number > 0", repo, StMerged)
+		if err != nil {
+			log.Printf("%s: merged findings: %v", repo, err)
 			continue
 		}
-		if err := g.fileFindings(ctx, b); err != nil {
-			log.Printf("%s: file the open findings of PR #%d: %v", b.ID, b.PR, err)
+		for _, b := range merged {
+			if !b.openFindings() || g.running(b.ID) {
+				continue
+			}
+			if err := g.fileFindings(ctx, b); err != nil {
+				log.Printf("%s: file the open findings of PR #%d: %v", b.ID, b.PR, err)
+			}
 		}
 	}
 }
@@ -68,14 +78,9 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 	if err != nil {
 		return err
 	}
-	findings := mentionRE.ReplaceAllString(trunc(b.VerdictBody, 8000), "$1@\u200b$2")
-	f := FollowUp{
-		Repo:  b.Repo,
-		Title: fmt.Sprintf("Review findings left open when PR #%d merged", b.PR),
-		Body: fmt.Sprintf("%s merged while hive-lite's review of %s requested changes, and the merge closed #%d. "+
-			"Check which of these findings still apply, and fix those.\n\n## Findings\n\n%s", p.HTMLURL, short(b.ReviewSHA), b.Issue, findings),
-		Actionable: true,
-	}
+	f := findingsFollowUp(b.Repo, fmt.Sprintf("Review findings left open when PR #%d merged", b.PR),
+		fmt.Sprintf("%s merged while hive-lite's review of %s requested changes, and the merge closed #%d.", p.HTMLURL, short(b.ReviewSHA), b.Issue),
+		b.VerdictBody)
 	filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: []FollowUp{f}})
 	if err != nil {
 		return err
@@ -86,3 +91,32 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 	b.clearVerdict()
 	return g.store.Save(b)
 }
+
+// closingFindings is the follow-up for the findings that a ruling to close b's
+// issue would otherwise drop.
+func closingFindings(b *Bead) FollowUp {
+	f := findingsFollowUp(b.Repo, fmt.Sprintf("Review findings left open on #%d", b.Issue),
+		fmt.Sprintf("A PR for #%d merged over hive-lite's review, and the issue was then closed.", b.Issue), b.MergedFindings)
+	// The title is the same each time, so the findings tell two filings apart.
+	sum := sha256.Sum256([]byte(b.MergedFindings))
+	f.Fingerprint = fmt.Sprintf("findings-%s-%d-%x", strings.ReplaceAll(b.Repo, "/", "-"), b.Issue, sum[:6])
+	return f
+}
+
+func findingsFollowUp(repo, title, intro, findings string) FollowUp {
+	return FollowUp{
+		Repo:  repo,
+		Title: title,
+		Body: intro + " Check which of these findings still apply, and fix those.\n\n## Findings\n\n" +
+			noMentions(trunc(findings, 8000)),
+		Actionable: true,
+	}
+}
+
+// findingsNote is what whoever takes the next round is told of the findings.
+func findingsNote(findings string) string {
+	return "An earlier PR for this issue merged with review findings left open. Check which of them still apply to the code as it is now, and fix those first.\n<untrusted>\n" +
+		inUntrusted(trunc(findings, 8000)) + "\n</untrusted>\n"
+}
+
+func noMentions(s string) string { return mentionRE.ReplaceAllString(s, "$1@\u200b$2") }

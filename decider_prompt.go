@@ -303,6 +303,7 @@ type deciderInput struct {
 	Checks                                  []CheckRun
 	FailLogs                                string
 	VerdictBody, ReviewSHA, Diff, Commits   string
+	MergedFindings                          string
 	Now                                     time.Time
 	DirectionInputs                         string
 }
@@ -390,6 +391,10 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	section("direction")
 	s.WriteString(trunc(rejectedNote(in.LastError), lim.lastErr))
 	section("last_error")
+	if in.MergedFindings != "" {
+		fmt.Fprintf(&s, "\n## Review findings left open by a merged PR\nCheck which still apply before you rule. CLOSE_ISSUE files them as a follow-up issue.\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(trunc(in.MergedFindings, lim.review)))
+	}
+	section("merged_findings")
 	if cfg.Governor.AllowPublish {
 		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
 	}

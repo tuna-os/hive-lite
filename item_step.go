@@ -351,8 +351,8 @@ func (s *itemStep) restartReopened(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	if b.Stage == StClosed && !s.needsHuman && pr == nil && g.store.InStageFor(b.ID) > reopenGrace {
 		log.Printf("%s: reopened: starting again", b.ID)
-		totalRuns, steps := b.RunsTotal, b.carried()
-		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns}
+		totalRuns, steps, findings := b.RunsTotal, b.carried(), b.MergedFindings
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns, MergedFindings: findings}
 		b.setOwnerSteps(steps)
 	}
 	if b.Stage == StMerged && b.OwnerSteps != "" {

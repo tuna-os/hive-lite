@@ -778,7 +778,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		}
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if b.MergedFindings != "" {
-			fmt.Fprintf(&s, "An earlier PR for this issue merged with review findings left open. Check which of them still apply to this checkout, and fix those first. Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change and say so.\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(trunc(b.MergedFindings, 8000)))
+			s.WriteString(findingsNote(b.MergedFindings) + "Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change and say so.\n")
 		} else if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}

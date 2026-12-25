@@ -96,6 +96,12 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 			continue
 		}
 		ours[issue] = np
+		// The verdict below goes; if it is a merged PR's, its findings must not.
+		if b.PR != 0 && b.openFindings() {
+			if old, err := g.forge.GetPR(ctx, repo, b.PR); err != nil || old.Merged {
+				b.keepMergedFindings()
+			}
+		}
 		_ = g.forge.AddLabel(ctx, "", repo, issue, g.cfg.Labels.Actionable)
 		b.PR, b.HeadSHA, b.AuthorAgent, b.Stage = np.Number, np.Head.SHA, "adopted:"+p.User.Login, StPROpen
 		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA, b.MalformedNoChange = 0, false, "", "", "", 0
