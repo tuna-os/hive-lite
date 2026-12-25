@@ -72,11 +72,18 @@ var (
 // A direction needs input files when it holds an item of the list that sources
 // writes, or when a clause tells the worker to work with the artifacts of a run.
 // The second is a guess from the wording, kept narrow: the verb is an instruction
-// ("use", "and compare", "using"), is not negated, and takes the artifacts
-// directly or through "from", "with", "in" and the like.
+// ("use", "and compare", "the worker must check", a leading "using"), is not
+// negated, and takes the artifacts directly or through "from", "with", "in" and
+// the like, with no "when", "why" and such in between.
 const (
 	inputName = `[\w./*-]+`
 	inputRun  = `(?:(?:CI|workflow|Actions)\s+)?runs?\s+#?\d+`
+	inputVerb = `(?:use|reuse|compare|diff|take|copy|extract|unpack|unzip|fetch|get|grab|pull|download|read|inspect|examine|analy[sz]e|parse|load|` +
+		`open|view|look|review|check|verify|validate|apply|update|replace|refresh|restore|rebuild|recreate|regenerate|generate|write)`
+	// The start of a clause, up to its verb.
+	inputLead = `^\s*(?:[-*]\s+|\d+\)\s*)?(?:(?:and|then|also|first|next|now|please|so|just|only|carefully|(?:make|be)\s+sure\s+to|` +
+		`(?:you|(?:the\s+)?(?:worker|agent))\s+(?:must|should|will|needs?\s+to|has\s+to|have\s+to))\s+)*`
+	listItem = `(?:(?:the|a|an|its)\s+)?[\w./*'-]+(?:\s+[\w./*'-]+){0,2}?`
 )
 
 var (
@@ -84,28 +91,47 @@ var (
 
 	mdLinkRE       = regexp.MustCompile(`\[([^\]\n]*)\]\([^)\n]*\)`)
 	mdMarkRE       = regexp.MustCompile("`|\"|\\*\\*")
+	commaListRE    = regexp.MustCompile(`(?i)(?:,[ \t]*` + listItem + `)+,?[ \t]+(and|or)[ \t]`)
 	rulingClauseRE = regexp.MustCompile(`[;:,!?\n—]|\.(?:\s|$)|\s-\s`)
-	inputVerbRE    = regexp.MustCompile(`(?i)(?:(?:^\s*(?:[-*]\s+|\d+\)\s*)?(?:(?:and|then|also|first|next|now|please|so|just|you\s+(?:must|should|need\s+to))\s+)*|\b(?:and|then)\s+)` +
-		`\b(?:use|compare|take|copy|read|inspect|open|apply|update|download|look)|\busing)\b`)
-	negatedRE      = regexp.MustCompile(`(?i)\b(?:not|never|no|without|stop|stops|can|could|would|cannot)\b|n['’]t\b`)
-	runArtifactsRE = regexp.MustCompile(`(?i)^(?:(?:\s+[\w./*'()-]+){0,6}?\s+(?:from|with|against|in|at|out\s+of|using))??` +
+	inputVerbRE    = regexp.MustCompile(`(?i)(?:` + inputLead + `(?:` + inputVerb + `|using)|\b(?:and|then)\s+` + inputVerb + `)\b`)
+	negatedRE      = regexp.MustCompile(`(?i)\b(?:not|never|no|without|stop|stops|can|could|would|cannot|(?:fail|fails|failed|unable|tries|tried)\s+to)\b|n['’]t\b`)
+	runArtifactsRE = regexp.MustCompile(`(?i)^(?:(?:\s+[\w./*'()-]+){0,10}?\s+(?:from|with|against|in|at|out\s+of|using))??` +
 		`(?:\s+(?:the|those|these|that|its|both|all))?(?:` +
 		`(?:\s+(` + inputName + `)(?:\s+and\s+(?:the\s+)?` + inputName + `)?)??\s+artifacts?(?:\s+(` + inputName + `))??` +
 		`(?:\s*\(\s*|\s+(?:of|from|for|in)\s+(?:the\s+)?)` + inputRun +
 		`|\s+` + inputRun + `['’]s(?:\s+` + inputName + `)??\s+artifacts?\b)`)
+	// Between the verb and the run, these make it a remark, not an input.
+	remarkRE = regexp.MustCompile(`(?i)\b(?:when|whenever|while|if|after|because|since|why|whether|how)\b|` +
+		`\b(?:fails|failed|crashes|crashed)\b.*\busing\b|^\s+that\s+(?:the|its|both|all)\s+(?:` + inputName + `\s+)?artifacts?\b`)
 	// Words that make "artifact" part of another thing: "the artifact upload".
 	notAnArtifact = []string{"step", "upload", "uploads", "job", "log", "logs", "action", "name", "names", "no"}
+	// A comma before one of these starts a new clause, not another item of a list.
+	clauseWordRE = regexp.MustCompile(`(?i)\b(?:` + inputVerb + `|using|and|then|so|but|since|because|which|when|while|if|not|never|no|do|don['’]t|fix|leave|is|are|was|were)\b`)
 )
 
+// joinLists drops the middle of "shots, logs and baseline", so that the comma
+// does not part the verb from what follows the list.
+func joinLists(text string) string {
+	return commaListRE.ReplaceAllStringFunc(text, func(list string) string {
+		words := strings.Fields(list)
+		conj := words[len(words)-1]
+		if clauseWordRE.MatchString(strings.Join(words[:len(words)-1], " ")) {
+			return list
+		}
+		return " " + conj + " "
+	})
+}
+
 func usesRunArtifacts(direction string) bool {
-	text := mdMarkRE.ReplaceAllString(mdLinkRE.ReplaceAllString(direction, "$1"), "")
+	text := joinLists(mdMarkRE.ReplaceAllString(mdLinkRE.ReplaceAllString(direction, "$1"), ""))
 	for _, clause := range rulingClauseRE.Split(text, -1) {
 		for _, v := range inputVerbRE.FindAllStringIndex(clause, -1) {
 			if negatedRE.MatchString(clause[:v[1]]) {
 				continue
 			}
 			m := runArtifactsRE.FindStringSubmatch(clause[v[1]:])
-			if m != nil && !slices.ContainsFunc(m[1:], func(w string) bool { return slices.Contains(notAnArtifact, strings.ToLower(w)) }) {
+			if m != nil && !remarkRE.MatchString(m[0]) &&
+				!slices.ContainsFunc(m[1:], func(w string) bool { return slices.Contains(notAnArtifact, strings.ToLower(w)) }) {
 				return true
 			}
 		}
