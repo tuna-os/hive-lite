@@ -1,0 +1,66 @@
+name: CI cost
+# What CI costs per merged PR (speed.py --ci): every Tuesday over the last 7 days, or by hand.
+# A day after speed.yml and speed-report.yml, which draw on the same hourly API limit.
+# The token sees public repositories only.
+on:
+  schedule:
+    - cron: '17 6 * * 2'
+  workflow_dispatch:
+    inputs:
+      since:
+        description: Window start, UTC (e.g. 2026-12-19); default 7 days before until
+        type: string
+      until:
+        description: Window end, UTC, not included (e.g. 2026-12-24T21:00:00Z); default now
+        type: string
+      sample:
+        description: Most PRs measured per repository (0 measures all)
+        type: string
+        default: '10'
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+concurrency:
+  group: ci-cost
+jobs:
+  ci-cost:
+    name: ci-cost
+    runs-on: ubuntu-latest
+    # The script waits out the token's hourly limit, up to 4 hours in all.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SINCE: ${{ inputs.since }}
+          UNTIL: ${{ inputs.until }}
+          SAMPLE: ${{ inputs.sample }}
+        run: |
+          # A scheduled run has no inputs.
+          until=${UNTIL:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+          since=$SINCE
+          if [ -z "$since" ]; then
+            end=$(date -u -d "$until" +%s)
+            since=$(date -u -d "@$((end - 7 * 86400))" +%Y-%m-%dT%H:%M:%SZ)
+          fi
+          # One run only: a second does not fit in the token's hourly limit.
+          python3 scripts/speed.py --ci --json --since "$since" --until "$until" --sample "${SAMPLE:-10}" \
+            --repo tuna-os/tuna-desktop --repo tuna-os/escape-hatch --repo tuna-os/tunaOS \
+            --repo tuna-os/tunaos-packages --repo tuna-os/hive-lite > ci-cost.json
+          cat ci-cost.json
+          {
+            echo '```json'
+            cat ci-cost.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-cost
+          path: ci-cost.json
+          retention-days: 90
+          if-no-files-found: error

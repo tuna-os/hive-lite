@@ -24,7 +24,7 @@ For each system and window it reports, over PRs the Apps authored:
   issue_to_merge_h_median  median hours from a closed issue opened to the merge
                 of the PR that closed it (PRs that only ref an issue not counted)
 
-Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--json-out FILE] [--daily] [--weekly] [--backlog] [--ci [--sample N]] [--stages]
+Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--json-out FILE] [--daily] [--weekly] [--backlog] [--ci [--sample N] [--repo owner/name]...] [--stages]
 --daily prints one row per day and system: the trend. Reopens falling and
 human touches staying near zero is hive-lite getting better.
 --weekly is the same in rows of 7 days counted from --since; the last row may
@@ -75,6 +75,11 @@ most 300 files of a diff; changes past them are not compared.
 times (0, the default, measures all). merged and merged_per_day always count
 every PR. A full run costs one request per PR and one per run, against GitHub's
 limit of 5000 per hour.
+--repo owner/name (repeatable) limits the rows and the per-PR requests to those
+repositories; the search for merged PRs still covers all of tuna-os.
+.github/workflows/ci-cost.yml runs --ci --json over the repositories it names
+every Tuesday for the last 7 days, or by hand (`since`, `until`, `sample`); the
+JSON is in the run's summary and `ci-cost` artifact.
 
 --stages prints where PR age accumulates: one row per tuna-os repository and ISO
 week (UTC, by merge time) for every PR merged in the window, whoever wrote it.
@@ -368,10 +373,12 @@ def pr_ci(repo, pr, queued):
             "stale": len(stale), "stale_min": sum(heads[h] for h in stale)}
 
 
-def ci_measure(since, until, sample):
-    repos = {}
+def ci_measure(since, until, sample, only=()):
+    repos, only = {}, {r.lower() for r in only}
     for p in merged_prs(since, until):
-        repos.setdefault(p["repository"]["nameWithOwner"], []).append(p)
+        name = p["repository"]["nameWithOwner"]
+        if not only or name.lower() in only:
+            repos.setdefault(name, []).append(p)
     days = max((until - since).total_seconds() / 86400, 1e-9)
     res = {}
     for repo, merged in sorted(repos.items()):
@@ -523,6 +530,8 @@ def main():
     ap.add_argument("--backlog", action="store_true", help="open issue and PR counts for tunaOS and tuna-desktop")
     ap.add_argument("--ci", action="store_true", help="per repository: heads and runner-minutes per merged PR, stale-base reruns")
     ap.add_argument("--sample", type=int, default=0, help="with --ci: measure at most N PRs per repository")
+    ap.add_argument("--repo", action="append", default=[], metavar="OWNER/NAME",
+                    help="with --ci: measure only this repository (repeatable)")
     ap.add_argument("--stages", action="store_true", help="per repository and week: median hours in each stage of a PR's life")
     ap.add_argument("--json-out", metavar="FILE", help="also write what --json prints to FILE, from the same fetch")
     a = ap.parse_args()
@@ -531,9 +540,11 @@ def main():
     if a.stages and (a.split or a.daily or a.weekly or a.backlog or a.ci):
         ap.error("--stages combines only with --since, --until, --json and --json-out")
     if a.ci and (a.split or a.daily or a.weekly or a.backlog):
-        ap.error("--ci combines only with --since, --until, --json and --sample")
+        ap.error("--ci combines only with --since, --until, --json, --sample and --repo")
     if a.sample < 0 or (a.sample and not a.ci):
         ap.error("--sample takes a positive number and needs --ci")
+    if a.repo and not a.ci:
+        ap.error("--repo needs --ci")
     since, until = ts(a.since if "T" in a.since else a.since + "T00:00:00Z"), ts(a.until if "T" in a.until else a.until + "T00:00:00Z")
     if a.backlog:
         print(f"UTC date: {now:%Y-%m-%d}")
@@ -564,7 +575,7 @@ def main():
         print(f"largest observed wait: {res['largest'] or '-'}")
         return
     if a.ci:
-        res = ci_measure(since, until, a.sample)
+        res = ci_measure(since, until, a.sample, a.repo)
         if a.json:
             print(json.dumps(res, indent=1))
             return

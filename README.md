@@ -185,6 +185,21 @@ no_training = true
 - If the log says `NEEDS A PERSON NOW`, a result may be on a published or closed advisory: remove it.
 - Before you publish, reload the advisory page, so that you see a result written while it was open.
 
+## CI cost
+
+The [CI cost workflow](.github/workflows/ci-cost.yml) publishes heads and runner-minutes per merged PR, and stale-base
+reruns ([`speed.py --ci`](scripts/speed.py)), every week. To compare before and after the stale-base cuts, run it by
+hand for two windows with the same `sample`:
+
+```sh
+# before #424
+gh workflow run ci-cost.yml -f since=2026-12-19 -f until=2026-12-24T21:00:00Z
+# after: start no earlier than 2026-12-26, and set until once the window has passed
+gh workflow run ci-cost.yml -f since=2026-12-26 -f until=<end>
+```
+
+The JSON is in each run's summary and its `ci-cost` artifact, kept for 90 days.
+
 ## Find it
 
 | Topic | File |
