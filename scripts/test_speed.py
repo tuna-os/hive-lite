@@ -279,7 +279,7 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(len(queries), len(once))
 
     def test_json_out_does_not_combine_with_other_reports(self):
-        for mode in ("--ci", "--stages", "--backlog"):
+        for mode in ("--ci", "--backlog"):
             with self.subTest(mode), contextlib.redirect_stderr(io.StringIO()) as err:
                 with self.assertRaises(SystemExit):
                     self.run_main([], [], mode, "--json-out", "x")
@@ -668,6 +668,14 @@ class StageTests(unittest.TestCase):
         self.assertIn("-(0/1)", lines[3])
         self.assertTrue(lines[-1].startswith("largest observed wait: "))
 
+    def test_json_out_writes_the_json_of_the_same_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "stages.json")
+            out = self.stages([stage_node(1)], "--json-out", str(path))
+            written = json.loads(path.read_text())
+        self.assertIn("largest observed wait:", out)
+        self.assertEqual(written, json.loads(self.stages([stage_node(1)], "--json")))
+
     def test_stages_does_not_combine_with_other_reports(self):
         for other in ("--ci", "--daily", "--weekly", "--backlog"):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -706,6 +714,92 @@ class SpeedWorkflowTests(unittest.TestCase):
     def test_a_failed_script_fails_the_step(self):
         r, _ = self.run_step("raise SystemExit('gh api graphql failed')\n")
         self.assertNotEqual(r.returncode, 0)
+
+
+class RateLimitTests(unittest.TestCase):
+    LIMITED = "gh: API rate limit exceeded for installation ID 1. (HTTP 403)"
+    SECONDARY = "gh: You have exceeded a secondary rate limit. (HTTP 403)"
+
+    def call(self, errors, remaining=0, args=("graphql",)):
+        """api() against a gh that fails with each of errors, then succeeds."""
+        errors, now = list(errors), 1_000_000
+        limits = {"resources": {k: {"remaining": remaining, "reset": now + 600} for k in ("core", "graphql")}}
+
+        def gh(cmd, **_kwargs):
+            if cmd[-1] == "rate_limit":
+                return speed.subprocess.CompletedProcess(cmd, 0, json.dumps(limits), "")
+            if errors:
+                return speed.subprocess.CompletedProcess(cmd, 1, "", errors.pop(0))
+            return speed.subprocess.CompletedProcess(cmd, 0, '{"ok": 1}', "")
+
+        log = io.StringIO()
+        with (
+            patch.object(speed.subprocess, "run", side_effect=gh),
+            patch.object(speed.time, "time", return_value=now),
+            patch.object(speed.time, "sleep") as sleep,
+            patch.object(speed, "waited", 0),
+            contextlib.redirect_stderr(log),
+        ):
+            try:
+                res = speed.api(list(args))
+            except SystemExit as e:
+                res = str(e)
+        return res, [c.args[0] for c in sleep.call_args_list], log.getvalue()
+
+    def test_waits_for_the_reset_and_retries(self):
+        for args in (("graphql",), ("repos/tuna-os/a/commits/x",)):
+            res, sleeps, log = self.call([self.LIMITED], args=args)
+            self.assertEqual((res, sleeps), ({"ok": 1}, [605]))
+            self.assertIn("rate limit", log)
+
+    def test_secondary_limit_backs_off(self):
+        res, sleeps, _ = self.call([self.SECONDARY] * 3, remaining=100)
+        self.assertEqual((res, sleeps), ({"ok": 1}, [60, 120, 240]))
+
+    def test_waits_do_not_use_up_the_ordinary_retries(self):
+        res, _, _ = self.call(["boom", self.LIMITED, self.LIMITED, self.LIMITED, "boom"])
+        self.assertEqual(res, {"ok": 1})
+        res, sleeps, _ = self.call(["boom"] * 3)
+        self.assertEqual((res, sleeps), ("gh api failed: boom", []))
+
+    def test_total_wait_is_bounded(self):
+        res, sleeps, _ = self.call([self.LIMITED] * 100)
+        self.assertIn("rate limit", res)
+        self.assertLessEqual(sum(sleeps), speed.MAX_WAIT_S)
+
+
+class StagesWorkflowTests(unittest.TestCase):
+    def run_step(self, days):
+        """Run the speed-report.yml measuring step against a stand-in speed.py."""
+        root = Path(__file__).resolve().parent.parent
+        text = (root / ".github/workflows/speed-report.yml").read_text()
+        script = textwrap.dedent(text.split("        run: |\n")[1].split("\n      - ")[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "scripts").mkdir()
+            Path(tmp, "scripts/speed.py").write_text("import sys\nprint(' '.join(sys.argv[1:]))\n")
+            env = {**os.environ, "DAYS": days, "GITHUB_STEP_SUMMARY": str(Path(tmp, "summary"))}
+            r = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=tmp, env=env,
+                               capture_output=True, text=True)
+            summary = Path(tmp, "summary")
+            return r, summary.read_text() if summary.exists() else ""
+
+    def test_window_is_whole_days_and_reaches_log_and_summary(self):
+        for days, want in (("", 7), ("2", 2)):  # a scheduled run has no input
+            before = datetime.now(timezone.utc).date()
+            r, summary = self.run_step(days)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            args = r.stdout.split()
+            since, until = (datetime.fromisoformat(args[args.index(a) + 1]).date() for a in ("--since", "--until"))
+            self.assertEqual((until - since).days, want)
+            self.assertGreaterEqual(until, before)
+            self.assertIn(r.stdout.strip(), summary)
+            self.assertIn("public", summary)
+
+    def test_days_must_be_a_positive_integer(self):
+        for days in ("0", "-1", "1.5", "7; echo no", "$(echo 7)"):
+            r, summary = self.run_step(days)
+            self.assertNotEqual(r.returncode, 0, days)
+            self.assertNotIn("--stages", r.stdout + summary)
 
 
 class WorkflowTests(unittest.TestCase):

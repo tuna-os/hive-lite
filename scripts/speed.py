@@ -30,10 +30,14 @@ human touches staying near zero is hive-lite getting better.
 --weekly is the same in rows of 7 days counted from --since; the last row may
 be shorter.
 --json-out FILE also writes the --json result to FILE, without reading GitHub
-again.
+again; it goes with the system report and with --stages.
 .github/workflows/speed.yml runs --weekly with --json-out over the four weeks
 before today every Monday, or by hand over a given window; the numbers are in
 the run's summary and `speed` artifact.
+.github/workflows/speed-report.yml does the same for --stages over the last 7
+days (by hand: `days`), with the JSON in the `speed-stages` artifact.
+A call GitHub rate-limits waits for the limit's reset (a secondary limit: a
+growing pause) and is retried; after 4 hours of waiting in all, the run fails.
 --split compares the full hive before it with hive-lite after it, the fair
 reading when one ran instead of the other. Without it, both systems are
 counted over the whole window.
@@ -102,7 +106,7 @@ final push), only fix_rounds can be measured. Commit statuses are not check runs
 "largest" wait is the stage with the highest median; the last line takes the
 medians over all PRs.
 """
-import argparse, json, re, statistics, subprocess, sys
+import argparse, json, re, statistics, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
@@ -121,14 +125,10 @@ REOPENS_Q = """query{nodes(ids:%s){... on Issue{id
 
 
 def gql(q, after=None):
-    args = ["gh", "api", "graphql", "-f", "query=" + Q, "-f", "q=" + q]
+    args = ["graphql", "-f", "query=" + Q, "-f", "q=" + q]
     if after:
         args += ["-f", "after=" + after]
-    for _ in range(3):
-        r = subprocess.run(args, capture_output=True, text=True)
-        if r.returncode == 0:
-            return json.loads(r.stdout)["data"]["search"]
-    sys.exit("gh api graphql failed: " + r.stderr[:300])
+    return api(args)["data"]["search"]
 
 
 def prs(app, since, until):
@@ -242,14 +242,41 @@ def stamp(t):
     return f"{t:%Y-%m-%dT%H:%M:%SZ}"
 
 
+RATE_LIMITED = re.compile(r"rate limit|HTTP 429|submitted too quickly", re.I)
+MAX_WAIT_S = 4 * 3600  # in all; below speed-report.yml's job timeout
+waited = 0
+
+
+def wait_for_limit(resource, pause, error):
+    """Sleep until resource's limit resets; pause seconds when it is not used up (a secondary limit)."""
+    global waited
+    r = subprocess.run(["gh", "api", "rate_limit"], capture_output=True, text=True)
+    limit = json.loads(r.stdout)["resources"][resource] if r.returncode == 0 else None
+    if limit and limit["remaining"] == 0:
+        delay = max(limit["reset"] - time.time(), 0) + 5
+    else:
+        delay, pause = pause, min(pause * 2, 900)
+    if waited + delay > MAX_WAIT_S:
+        sys.exit(f"gh api: rate limit still hit after waiting {waited:.0f}s: {error[:300]}")
+    print(f"gh api: {resource} rate limit, waiting {delay:.0f}s", file=sys.stderr, flush=True)
+    time.sleep(delay)
+    waited += delay
+    return pause
+
+
 def api(args, missing_ok=False):
     """`gh api` output as JSON; None for a 404 or 422 when missing_ok."""
-    for _ in range(3):
+    failures, pause = 0, 60
+    while failures < 3:
         r = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
         if r.returncode == 0:
             return json.loads(r.stdout)
         if missing_ok and ("HTTP 404" in r.stderr or "HTTP 422" in r.stderr):
             return None
+        if RATE_LIMITED.search(r.stderr):
+            pause = wait_for_limit("graphql" if args[0] == "graphql" else "core", pause, r.stderr)
+        else:
+            failures += 1
     sys.exit("gh api failed: " + r.stderr[:300])
 
 
@@ -477,14 +504,7 @@ def stages_measure(since, until):
 
 def open_backlog(repo):
     endpoint = f"repos/{repo}/issues?state=open&per_page=100"
-    r = subprocess.run(
-        ["gh", "api", "--paginate", "--slurp", endpoint],
-        capture_output=True, text=True,
-    )
-    if r.returncode != 0:
-        sys.exit("gh api failed: " + r.stderr[:300])
-    pages = json.loads(r.stdout)
-    items = [item for page in pages for item in page]
+    items = [item for page in api(["--paginate", "--slurp", endpoint]) for item in page]
     return (
         sum("pull_request" not in item for item in items),
         sum("pull_request" in item for item in items),
@@ -506,10 +526,10 @@ def main():
     ap.add_argument("--stages", action="store_true", help="per repository and week: median hours in each stage of a PR's life")
     ap.add_argument("--json-out", metavar="FILE", help="also write what --json prints to FILE, from the same fetch")
     a = ap.parse_args()
-    if a.json_out and (a.backlog or a.ci or a.stages):
-        ap.error("--json-out does not combine with --backlog, --ci or --stages")
+    if a.json_out and (a.backlog or a.ci):
+        ap.error("--json-out does not combine with --backlog or --ci")
     if a.stages and (a.split or a.daily or a.weekly or a.backlog or a.ci):
-        ap.error("--stages combines only with --since, --until and --json")
+        ap.error("--stages combines only with --since, --until, --json and --json-out")
     if a.ci and (a.split or a.daily or a.weekly or a.backlog):
         ap.error("--ci combines only with --since, --until, --json and --sample")
     if a.sample < 0 or (a.sample and not a.ci):
@@ -524,8 +544,12 @@ def main():
         return
     if a.stages:
         res = stages_measure(since, until)
+        report = json.dumps(res, indent=1)
+        if a.json_out:
+            with open(a.json_out, "w") as f:
+                print(report, file=f)
         if a.json:
-            print(json.dumps(res, indent=1))
+            print(report)
             return
         print(f"window {res['window']}, median hours (PRs measured/merged)")
         width = max([len("repository"), *(len(r["repository"]) for r in res["rows"])])
