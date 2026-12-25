@@ -6,10 +6,12 @@ package main
 // the decider is given what else there is, and rules.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -74,6 +76,7 @@ func (s *Store) followUpsOf(src itemRef) ([]itemRef, error) {
 type relatedIssue struct {
 	ref         itemRef
 	title, body string
+	asked       string // why it waits for the owner, if it does
 }
 
 // relatedIssues are what there is beside the item under ruling.
@@ -132,7 +135,12 @@ func (r *Roles) relatedNote(ctx context.Context, b *Bead) (relatedIssues, error)
 		}
 		open := is.State != "closed"
 		asks := open && hasLabel(is.Labels, r.cfg.Labels.NeedsHuman)
-		entry := relatedIssue{ref, is.Title, is.Body}
+		entry := relatedIssue{ref: ref, title: is.Title, body: is.Body}
+		if asks {
+			if entry.asked, err = r.askedOf(ref); err != nil {
+				return out, fmt.Errorf("reading what %s waits for: %w", ref, err)
+			}
+		}
 		switch {
 		case step:
 			out.step, out.stepState, out.stepText, out.stepAsks = ref, "closed", &entry, asks
@@ -149,14 +157,93 @@ func (r *Roles) relatedNote(ctx context.Context, b *Bead) (relatedIssues, error)
 	return out, nil
 }
 
-// entryOverhead is what an entry takes beside its title, body and reference:
-// the wrapper and the marks of two cuts.
-const entryOverhead = 64
+// askedOf is why ref waits for the owner: the question is often in the
+// escalation alone, not in the issue.
+func (r *Roles) askedOf(ref itemRef) (string, error) {
+	// follow_ups lowercases repositories, a bead's ID does not.
+	beads, err := r.store.Beads("lower(repo) = ? AND issue = ?", strings.ToLower(ref.repo), ref.n)
+	if err != nil || len(beads) == 0 {
+		return "", err
+	}
+	why := beads[0].parkedWhy()
+	if why == "" || why == parkedByLabel {
+		// Parked again by its label: the escalation comment still says it.
+		_, posted, _ := strings.Cut(r.store.CommentMark(ref.repo, ref.n, escalationMarker).Key, "\x00")
+		if posted, _, _ = strings.Cut(posted, "\x00"); posted != "" {
+			why = posted
+		}
+	}
+	return why, nil
+}
 
-// note is the prompt's section, at most limit bytes. What hive-lite says comes
-// first, and each title and body is shortened before it is wrapped, so that no
-// cut drops an instruction or leaves an untrusted block open.
-func (in relatedIssues) note(limit int) string {
+var uncheckedRE = regexp.MustCompile(`(?m)^[ \t]*(?:[-*+]|\d+[.)]) \[ \].*$`)
+
+// cutText shortens s to at most n bytes. What is left to do is often far down,
+// so it keeps both ends and the unchecked checklist lines between them.
+func cutText(s string, n int) string {
+	const gap = "\n…\n"
+	if len(s) <= n {
+		return s
+	}
+	room := n - 2*len(gap)
+	if room <= 0 {
+		return ""
+	}
+	boxes := uncheckedRE.FindAllStringIndex(s, -1)
+	want := 0
+	for _, b := range boxes {
+		want += b[1] - b[0] + 1
+	}
+	forBoxes := min(want, room/2)
+	head := (room - forBoxes) / 2
+	end := len(s) - (room - forBoxes - head)
+	var kept strings.Builder
+	for _, b := range boxes {
+		if (b[1] > head && b[0] < end) && kept.Len()+b[1]-b[0]+1 <= forBoxes {
+			kept.WriteString(s[b[0]:b[1]] + "\n")
+		}
+	}
+	mid := gap
+	if kept.Len() > 0 {
+		mid += strings.TrimSuffix(kept.String(), "\n") + gap
+	}
+	return strings.ToValidUTF8(s[:head]+mid+s[end:], "")
+}
+
+// entryOverhead is what an entry takes beside its title, question, body and
+// reference: the wrapper, their labels and the mark of a cut title.
+const entryOverhead = 96
+
+// rooms splits left bytes over the entries. Each gets all it wants unless space
+// is short; then the short ones stay whole and the long ones share equally.
+// A step's source, first when there is one, may take up to half before that.
+func rooms(want []int, left int, source bool) []int {
+	out := make([]int, len(want))
+	order := make([]int, len(want))
+	for i := range order {
+		order[i] = i
+	}
+	total := 0
+	for _, w := range want {
+		total += w
+	}
+	if source && total > left {
+		out[0] = min(want[0], max(left/2, left/len(want)))
+		left, order = left-out[0], order[1:]
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(want[a], want[b]) })
+	for i, e := range order {
+		out[e] = max(0, min(want[e], left/(len(order)-i)))
+		left -= out[e]
+	}
+	return out
+}
+
+// note is the prompt's section, at most limit bytes, with up to full bytes of
+// each body and question. What hive-lite says comes first, and each text is
+// shortened before it is wrapped, so that no cut drops an instruction or leaves
+// an untrusted block open.
+func (in relatedIssues) note(limit, full int) string {
 	const heading = "\n## Related issues (from hive-lite's records)\n"
 	limit -= len(heading)
 	var s strings.Builder
@@ -174,7 +261,7 @@ func (in relatedIssues) note(limit int) string {
 		s.WriteString("\n")
 	}
 	if in.stepAsks || len(in.waiting) > 0 {
-		s.WriteString("\nIssues of the same item wait for the owner now; their text is below. Read them before you ESCALATE to the owner, so that one step is asked for once: " +
+		s.WriteString("\nIssues of the same item wait for the owner now; their text, and what the owner was asked on them, is below. Read them before you ESCALATE to the owner, so that one step is asked for once: " +
 			"if one of them already asks for all that is left here, rule CLOSE_ISSUE on this issue as its duplicate; if it asks for part of it, rule WAIT_UNTIL with it in \"waits_on\". " +
 			"If you still ESCALATE, name in the rationale the one issue where the owner should answer.\n")
 	}
@@ -192,12 +279,25 @@ func (in relatedIssues) note(limit int) string {
 	if in.stepText != nil {
 		entries = append([]relatedIssue{*in.stepText}, entries...)
 	}
+	want := make([]int, len(entries))
 	for i, e := range entries {
-		// An equal share of what is left; a short entry leaves more to the next.
-		room := max(0, (limit-s.Len())/(len(entries)-i)-entryOverhead-len(e.ref.String()))
-		title := trunc(inUntrusted(e.title), min(500, room/3))
-		body := trunc(inUntrusted(e.body), max(0, min(3000, room-len(title))))
-		fmt.Fprintf(&s, "\n- %s\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", e.ref, title, body)
+		e.title, e.body, e.asked = inUntrusted(e.title), inUntrusted(e.body), inUntrusted(e.asked)
+		entries[i] = e
+		want[i] = entryOverhead + len(e.ref.String()) + min(500, len(e.title)) + min(full, len(e.body)) + min(full, len(e.asked))
+	}
+	room := rooms(want, limit-s.Len(), in.stepText != nil)
+	for i, e := range entries {
+		left := max(0, room[i]-entryOverhead-len(e.ref.String()))
+		// The title has a third, and more if the rest does not need it.
+		title := trunc(e.title, min(500, max(left/3, left-len(e.asked)-len(e.body))))
+		left = max(0, left-len(title))
+		// The question and the body share what is left; a short one stays whole.
+		asked := cutText(e.asked, min(full, max(left/2, left-len(e.body))))
+		body := cutText(e.body, min(full, left-len(asked)))
+		if asked != "" {
+			asked = "Asked of the owner: " + asked + "\n\n"
+		}
+		fmt.Fprintf(&s, "\n- %s\n<untrusted>\nTitle: %s\n\n%s%s\n</untrusted>\n", e.ref, title, asked, body)
 	}
 	if s.Len() == 0 {
 		return ""
