@@ -135,7 +135,8 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 	}
 	head := p.Head.SHA
 	approved := o.Verdict == "APPROVE" && o.ReviewSHA == head
-	dirty := p.MergeableState == "dirty" || (p.MergeableState == "unknown" && conflicted(o, head))
+	// A marked PR gets a conflict round (resolveConflict) whatever GitHub says of it.
+	dirty := p.MergeableState == "dirty" || conflicted(o, head) || conflictNoChange(o, head)
 	if approved && !dirty {
 		return g.aboutToMerge(ctx, o, pr.Base.Ref)
 	}
@@ -154,11 +155,12 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 		return false
 	}
 	if !dirty {
-		if len(refusedChecks(o, head)) > 0 {
+		ci, err := g.forge.CIState(ctx, o.Repo, p.Base.Ref, head)
+		if err != nil {
 			return false
 		}
-		ci, err := g.forge.CIState(ctx, o.Repo, p.Base.Ref, head)
-		return err == nil && ci.State != "failure" && (ci.State != "success" || g.missingProof(o.Repo, p.Labels, ci) == "")
+		gate, ok := g.checksMayPass(ctx, o, p, ci)
+		return ok && !slices.ContainsFunc(refusedChecks(o, head), func(name string) bool { return name != gate })
 	}
 	// Its own round must be able to run.
 	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, o.Repo) ||
@@ -181,7 +183,9 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 // aboutToMerge says whether o's PR is approved or queued, and nothing known keeps it from
 // merging into base. A dirty PR never is: ahead orders those.
 func (g *Governor) aboutToMerge(ctx context.Context, o *Bead, base string) bool {
-	if o.PR == 0 || o.Verdict != "APPROVE" || o.ReviewSHA != o.HeadSHA || o.BackoffUntil > time.Now().Unix() || o.LastError == heldReason {
+	// The backoff that lets an E2E proof settle stops nothing.
+	backedOff := o.BackoffUntil > time.Now().Unix() && o.LastError != "" && o.LastError != proofWaitMark(o.HeadSHA)
+	if o.PR == 0 || o.Verdict != "APPROVE" || o.ReviewSHA != o.HeadSHA || backedOff || o.LastError == heldReason {
 		return false
 	}
 	p, err := g.forge.GetPR(ctx, o.Repo, o.PR)
@@ -197,7 +201,8 @@ func (g *Governor) aboutToMerge(ctx context.Context, o *Bead, base string) bool 
 }
 
 // gateWouldMerge says whether nothing known stops the merge gate from merging or queueing
-// o's approved PR, which is not in the queue, at once or when its running checks pass.
+// o's approved PR, which is not in the queue, at once or when its running checks and E2E
+// proof pass.
 func (g *Governor) gateWouldMerge(ctx context.Context, o *Bead, p *PRState) bool {
 	// One that was queued and no longer is has left the queue. "merge: " is a merge that
 	// GitHub refused.
@@ -207,8 +212,11 @@ func (g *Governor) gateWouldMerge(ctx context.Context, o *Bead, p *PRState) bool
 		return false
 	}
 	ci, err := g.forge.CIState(ctx, o.Repo, p.Base.Ref, p.Head.SHA)
-	if err != nil || (ci.State != "success" && ci.State != "pending") ||
-		(ci.Ungated && !ruledMerge(o, p.Head.SHA)) || g.missingProof(o.Repo, p.Labels, ci) != "" {
+	if err != nil || ci.State == "none" || (ci.Ungated && !ruledMerge(o, p.Head.SHA)) {
+		return false
+	}
+	gate, ok := g.checksMayPass(ctx, o, p, ci)
+	if !ok {
 		return false
 	}
 	switch {
@@ -217,6 +225,70 @@ func (g *Governor) gateWouldMerge(ctx context.Context, o *Bead, p *PRState) bool
 	case ci.HeadState != "failure":
 		return false
 	}
-	// A check that is red on the base too does not stop the gate.
-	return len(g.forge.notOnBase(ctx, o.Repo, p.Base.Ref, ci.HeadFailures)) == 0
+	// A check that is red on the base too does not stop the gate, nor does a proof that can
+	// still turn its own gate green.
+	red := slices.DeleteFunc(slices.Clone(ci.HeadFailures), func(c CheckRun) bool { return c.Name == gate })
+	return len(red) == 0 || len(g.forge.notOnBase(ctx, o.Repo, p.Base.Ref, red)) == 0
+}
+
+// checksMayPass says whether nothing at p's head rules out a merge: no check has failed,
+// and an E2E proof that the PR needs has passed or still can. gate names the proof's check
+// while it has not passed, and is "" otherwise.
+func (g *Governor) checksMayPass(ctx context.Context, o *Bead, p *PRState, ci CI) (gate string, ok bool) {
+	gate = g.missingProof(o.Repo, p.Labels, ci)
+	if ci.State == "failure" &&
+		(gate == "" || slices.ContainsFunc(ci.Failed, func(c CheckRun) bool { return c.Name != gate })) {
+		return gate, false
+	}
+	if gate == "" {
+		return "", true
+	}
+	reported, others := false, false
+	for _, c := range ci.Checks {
+		// A commit status is "completed" also while it is pending.
+		running := c.Status != "expected" && (c.Status != "completed" || c.Conclusion == "pending")
+		switch {
+		case c.Name != gate:
+			others = others || running
+		case running:
+			return gate, true
+		case c.Status != "expected":
+			reported = true
+		}
+	}
+	// A gate that has not reported can follow the other checks, or a head's first ones.
+	if !reported && (others || !anyReported(ci.Checks)) {
+		return gate, true
+	}
+	return gate, g.proofComes(ctx, o, p)
+}
+
+// proofComes says whether the configured E2E workflow can still turn the gate green at p's
+// head: a run of it has not finished, its green run is not yet in the description or the
+// gate has had no time to read it, or hive-lite has yet to dispatch it.
+func (g *Governor) proofComes(ctx context.Context, o *Bead, p *PRState) bool {
+	proof := g.cfg.e2eProof(o.Repo)
+	if proof == nil {
+		return false
+	}
+	runs, err := g.forge.RunsAt(ctx, o.Repo, proof.Workflow, p.Head.SHA)
+	if err != nil {
+		return false
+	}
+	var green []string
+	tested := false
+	for _, r := range runs {
+		switch {
+		case r.Status != "completed":
+			return true
+		case r.Conclusion == "success" && r.HTMLURL != "":
+			green = append(green, r.HTMLURL)
+		case r.Conclusion != "cancelled" && r.Conclusion != "skipped" || r.Event == "workflow_dispatch":
+			tested = true
+		}
+	}
+	if len(green) > 0 {
+		return proof.body(p.Body, green) != p.Body || o.BackoffUntil > time.Now().Unix()
+	}
+	return !tested && proof.Dispatch && p.Head.Repo != nil && strings.EqualFold(p.Head.Repo.FullName, o.Repo)
 }

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // rivals has n PRs that change README.md, all in the state that gateConflict leaves.
@@ -187,5 +190,112 @@ func TestHeldPRKeepsItsConflictTurn(t *testing.T) {
 	_, held := firstRound(t, r, prs)
 	if b := r.bead(t, 7+held[0]); !b.hasTurn(prs[held[0]].Number) {
 		t.Fatalf("the hold took its turn: %q", b.ConflictTurn)
+	}
+}
+
+// A PR with hive-lite's conflict mark gets a conflict round whatever GitHub says of it, so
+// it is in the same line as a dirty one, and the two never wait for each other.
+func TestAMarkedPRThatGitHubCallsMergeableStillGetsOneRound(t *testing.T) {
+	for _, state := range []string{"clean", "unstable", "blocked", "behind", "unknown"} {
+		for _, approved := range []bool{true, false} {
+			for _, marked := range []int{0, 1} {
+				t.Run(fmt.Sprintf("%s approved=%v PR %d", state, approved, marked), func(t *testing.T) {
+					r, prs := rivals(t, 2)
+					prs[marked].MergeableState = state
+					for i, pr := range prs {
+						r.fk.checks[pr.Head.SHA] = "success"
+						b := r.bead(t, 7+i)
+						// The other one had its round before, so it is checked without a mark's help.
+						b.ConflictTurn = turnMark(pr.Number, turnRuns, "old")
+						if approved {
+							b.Verdict, b.ReviewSHA, b.HeadSHA = "APPROVE", pr.Head.SHA, pr.Head.SHA
+						}
+						if err := r.a.store.Save(b); err != nil {
+							t.Fatal(err)
+						}
+					}
+					runs := roleRuns(t, r, "worker")
+					r.tick(t)
+					if got := moved(t, r, prs); len(got) != 1 || roleRuns(t, r, "worker") != runs+1 {
+						t.Fatalf("rounds for %v, want one: %+v %+v", got, r.bead(t, 7), r.bead(t, 8))
+					}
+				})
+			}
+		}
+	}
+}
+
+// After the first PR's round, the second one's round waits while the first one's E2E proof
+// can still pass, and starts once it cannot.
+func TestConflictTurnLastsWhileTheE2EProofCanPass(t *testing.T) {
+	green := CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "success"}
+	gate := func(status, conclusion string) CheckRun {
+		return CheckRun{ID: 2, Name: proofGateName, Status: status, Conclusion: conclusion}
+	}
+	other := CheckRun{ID: 3, Name: "slow", Status: "in_progress"}
+	workflow := func(r *rig) {
+		r.a.cfg.E2EProof = map[string]*E2EProof{"o/r": {Check: proofGateName, Workflow: "e2e.yml", Prefix: "E2E:"}}
+	}
+	run := func(r *rig, pr *fakePR, status, conclusion string) {
+		r.fk.runs = append(r.fk.runs, WorkflowRun{ID: 5, Status: status, Conclusion: conclusion,
+			HeadSHA: r.fk.prs[pr.Number].Head.SHA, Event: "workflow_dispatch", HTMLURL: "https://example/run/5"})
+	}
+	for name, c := range map[string]struct {
+		required []string
+		checks   []CheckRun
+		set      func(r *rig, pr *fakePR)
+		held     bool
+	}{
+		"the gate runs":                    {[]string{"test"}, []CheckRun{green, gate("in_progress", "")}, nil, true},
+		"the gate is queued":               {[]string{"test"}, []CheckRun{green, gate("queued", "")}, nil, true},
+		"a required gate runs":             {[]string{proofGateName}, []CheckRun{green, gate("in_progress", "")}, nil, true},
+		"the gate failed":                  {[]string{"test"}, []CheckRun{green, gate("completed", "failure")}, nil, false},
+		"the gate failed, others run":      {[]string{"test"}, []CheckRun{green, gate("completed", "failure"), other}, nil, false},
+		"the proof run runs":               {[]string{"test"}, []CheckRun{green, gate("completed", "failure")}, func(r *rig, pr *fakePR) { workflow(r); run(r, pr, "in_progress", "") }, true},
+		"the proof run of a required gate": {[]string{proofGateName}, []CheckRun{green, gate("completed", "failure")}, func(r *rig, pr *fakePR) { workflow(r); run(r, pr, "queued", "") }, true},
+		"the proof run is not yet written": {[]string{"test"}, []CheckRun{green, gate("completed", "failure")}, func(r *rig, pr *fakePR) { workflow(r); run(r, pr, "completed", "success") }, true},
+		"the proof run is yet to start":    {[]string{"test"}, []CheckRun{green, gate("completed", "failure")}, func(r *rig, pr *fakePR) { workflow(r); r.a.cfg.E2EProof["o/r"].Dispatch = true }, true},
+		"the written proof is settling": {[]string{"test"}, []CheckRun{green, gate("completed", "failure")}, func(r *rig, pr *fakePR) {
+			workflow(r)
+			run(r, pr, "completed", "success")
+			r.fk.prs[pr.Number].Body = "E2E: https://example/run/5"
+		}, true},
+		"nothing starts a proof run": {[]string{"test"}, []CheckRun{green, gate("completed", "failure")}, func(r *rig, pr *fakePR) { workflow(r) }, false},
+		"the gate has yet to report": {[]string{"test"}, []CheckRun{green, other}, func(r *rig, pr *fakePR) { workflow(r) }, true},
+		"another check failed too":   {[]string{"test"}, []CheckRun{{ID: 1, Name: "test", Status: "completed", Conclusion: "failure"}, gate("completed", "failure")}, func(r *rig, pr *fakePR) { workflow(r); run(r, pr, "in_progress", "") }, false},
+		"the proof run failed":       {[]string{"test"}, []CheckRun{green, gate("completed", "failure")}, func(r *rig, pr *fakePR) { workflow(r); run(r, pr, "completed", "failure") }, false},
+	} {
+		for _, approved := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s approved=%v", name, approved), func(t *testing.T) {
+				r, prs := rivals(t, 2)
+				first, held := firstRound(t, r, prs)
+				one, two := prs[first], prs[held[0]]
+				pushed(t, r, one)
+				head := r.fk.prs[one.Number].Head.SHA
+				r.fk.required = c.required
+				r.fk.checkRuns = map[string][]CheckRun{head: c.checks}
+				if c.set != nil {
+					c.set(r, one)
+				}
+				b := r.bead(t, 7+first)
+				b.Stage, b.HeadSHA, b.LastError = StPROpen, head, ""
+				// hive-lite backs an item off while its proof settles.
+				b.BackoffUntil = time.Now().Add(proofSettle).Unix()
+				if approved {
+					b.Stage, b.Verdict, b.ReviewSHA = StMergeReady, "APPROVE", head
+				}
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				waiting := r.bead(t, 7+held[0])
+				pr, err := r.a.gov.forge.GetPR(context.Background(), "o/r", two.Number)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := r.a.gov.conflictHold(context.Background(), waiting, pr) != nil; got != c.held {
+					t.Fatalf("held = %v, want %v", got, c.held)
+				}
+			})
+		}
 	}
 }
