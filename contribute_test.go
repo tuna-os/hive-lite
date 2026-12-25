@@ -411,6 +411,25 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	}
 }
 
+func TestContributeCIFixCarriesAnEarlyReview(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "contributor", "tok-a")
+	b := cr.ready(t, 7)
+	b.PR, b.Stage = 55, StPROpen
+	_ = cr.a.store.Save(b)
+	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',55)`)
+	pr := &PRState{PR: PR{Number: 55}}
+	pr.Head.SHA = strings.Repeat("a", 40)
+	a, _ := dial(t, cr.url, "tok-a")
+	if !cr.h.fix(context.Background(), b, pr, &Feedback{Why: "ci", Checks: []CheckRun{{Name: "test"}}, Verdict: "add a test"}) {
+		t.Fatal("not handled")
+	}
+	m := next(t, a)
+	if len(m.FixPRs) != 1 || len(m.FixPRs[0].FailingChecks) != 1 || len(m.FixPRs[0].ReviewAsks) != 1 || m.FixPRs[0].ReviewSummary != "add a test" {
+		t.Fatalf("fix-pr task: %+v", m)
+	}
+}
+
 func TestContributeRealRelay(t *testing.T) {
 	js := os.Getenv("HIVE_LITE_RELAY_JS")
 	node, err := exec.LookPath("node")

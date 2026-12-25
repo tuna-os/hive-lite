@@ -97,6 +97,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if err != nil {
 		return err
 	}
+	if d.Decision == "DIRECT" {
+		d.Direction += d.InputFiles.sources()
+	}
+	if strings.HasPrefix(b.DecideWhy, mergedStepWhy) {
+		return g.applyMergedStep(ctx, b, d, base)
+	}
 	var (
 		ci       CI
 		touched  bool
@@ -105,9 +111,6 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		blockers []blocker
 		closeNow = d.Decision != "CLOSE_ISSUE" || !g.store.Paused("close")
 	)
-	if d.Decision == "DIRECT" {
-		d.Direction += d.InputFiles.sources()
-	}
 	if d.Decision == "MERGE" {
 		if pr == nil {
 			return errors.New("MERGE without an open PR")
@@ -146,6 +149,17 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 	}
+	// An owner escalation is about the held steps only while their PR is ready:
+	// else it may name another obstacle, and the steps stay with the decider.
+	askForStep := false
+	if d.Decision == "ESCALATE" && d.who() == whoOwner && pr != nil && b.stepsToRule() != "" &&
+		b.Verdict == "APPROVE" && b.ReviewSHA == pr.Head.SHA {
+		now, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
+		if err != nil {
+			return err
+		}
+		askForStep = now.State == "success"
+	}
 	if closeNow {
 		var err error
 		if filed, err = g.fileFollowUps(ctx, b, d); err != nil {
@@ -162,9 +176,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	switch d.Decision {
 	case "MERGE":
 		b.moveSteps(stepAnswered, stepSettled)
-		b.dismissSteps()
+		b.dismissSteps(pr.Head.SHA)
 	case "DIRECT":
+		// The change is about to differ: its steps are ruled on afresh.
 		b.moveSteps(stepAnswered, "")
+		b.moveSteps(stepRuling, "")
 	}
 	rejectedBefore := b.LastError
 	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" && d.Decision != "RUN" && d.Decision != "WAIT_UNTIL" {
@@ -411,7 +427,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
 		why := deciderEscalated + d.Rationale
 		// A step it sends to the owner is asked for as one: only his answer releases it.
-		if step := b.openSteps(declaredStep.holds); pr != nil && d.who() == whoOwner && b.stepsToRule() != "" {
+		if step := b.openSteps(declaredStep.holds); askForStep {
 			why = b.askOwnerWhy(step, d.Rationale)
 			b.moveSteps(stepRuling, stepAsked)
 		}

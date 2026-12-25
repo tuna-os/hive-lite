@@ -47,6 +47,8 @@ The hours of two limits can overlap. Whether an open PR covers an issue that the
 
 `hive-lite reviews [-config hive.toml]` prints one line for each repo and UTC day of the last 21 days. A review round is the reviewer runs of an item on one head until its verdict is recorded, so quorum and security reviews are one round, and a later review of the same or a new head is another. Runs from before this command existed carry no head: they are one round until a worker run succeeds, so `LATER` and `ROUNDS/ITEM` read low and `FIRST` high for days that have them. Triage and scan runs are left out.
 
+`governor.early_review = true` is a trial, off by default: the reviewer starts while CI still runs on the head, instead of after it. Nothing is fixed or merged until CI finishes. If CI then fails, one fix round gets the failed checks and the review findings together; if it passes, the verdict is acted on as usual. A head whose CI fails is reviewed where it was not before, so compare `TOKENS` and `USD` as well as `FIRST REVIEW min`.
+
 | Column | Meaning |
 |---|---|
 | `ITEMS` | Items that had their first review that day. |
@@ -103,11 +105,16 @@ They use the decider's list of what only you can do (`ownerSteps` in `decider_pr
   change does not need the step (filing what comes after the merge), directs or files work for agents, or
   escalates to an operator or to you. Without a decider, or with its rulings used up, you are asked at once.
   A step that is yours waits for a comment by `governor.maintainer`; removing the label does not answer.
+  A step the decider dismissed holds again when a worker or reviewer reports it for a later head.
   A held PR is taken out of the merge queue, except in `advisory` mode.
   If GitHub refuses that, the PR is a draft until it is out.
 - `main` works without it: the PR merges, and the step gets its own issue. The decider rules on it before you are
   mentioned: an agent does it, an operator does it, or it is yours. Without a decider the issue is yours at once.
 - An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
+- A PR merged by hand does not show that its step is done. When `governor.maintainer` has commented since the
+  ask, the decider rules on that comment first, and only what is still left is filed. That ruling gets a free agent slot before other work. If there is
+  none within an hour (no slot, budget or agent), the step is filed as usual. It waits while the issue has the
+  hold label.
 
 Before a decider MERGE marks hive-lite's own draft ready, an experiment's title or a body with a "Do not merge"
 notice is replaced, each on its own, with text built from the branch. If that fails, the PR stays a draft.
