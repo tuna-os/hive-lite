@@ -9,6 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -305,33 +309,203 @@ func serveArtifacts(f *fakeGH, run int64, zips map[string][]byte) {
 	}
 }
 
-func TestArtifactOverTheUnpackedLimitIsNotRuledAgain(t *testing.T) {
-	log := filepath.Join(t.TempDir(), "prompts")
-	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log,
-		"DECISION_JSON="+directWith(`{"artifacts":[{"repo":"o/r","run_id":43,"names":["e2e"]}]}`)))
-	serveInputs(t, r)
-	serveArtifacts(r.fk, 43, map[string][]byte{"e2e": manyFiles(t, defaultInputLimits.files+1)})
-	inputWorker(t, r, "echo x >> README.md")
-	for range 8 {
-		r.tick(t)
-		r.clearBackoff(t)
+// declaredZip is an archive whose entry list declares a size that it does not hold.
+func declaredZip(t *testing.T, size int64) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	if _, err := zw.CreateRaw(&zip.FileHeader{Name: "a", Method: zip.Store, UncompressedSize64: uint64(size)}); err != nil {
+		t.Fatal(err)
 	}
-	b := r.bead(t, 7)
-	if b.Decisions != 1 {
-		t.Fatalf("%d rulings named the artifact and were accepted: %+v", b.Decisions, b)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if n := roleRuns(t, r, "worker"); n != 1 {
-		t.Fatalf("%d worker runs: %+v", n, b)
+	return buf.Bytes()
+}
+
+func TestArtifactsOverTheUnpackedLimitsAreRefusedAtTheRuling(t *testing.T) {
+	alone := []string{`"e2e" of run 43`, "alone is over", "rule without it or pick another one"}
+	for name, tc := range map[string]struct {
+		zips       map[string][]byte
+		names      string
+		want       []string
+		remembered int
+		releases   string
+	}{
+		"too many files": {map[string][]byte{"e2e": manyFiles(t, defaultInputLimits.files+1)}, `"e2e"`, alone, 1, ""},
+		"too many bytes": {map[string][]byte{"e2e": declaredZip(t, defaultInputLimits.bytes+1)}, `"e2e"`, alone, 1, ""},
+		"files together": {map[string][]byte{"a": manyFiles(t, 3000), "b": manyFiles(t, 3000)}, `"a","b"`, []string{`"b" of run 43`, "name fewer"}, 0, ""},
+		"bytes together": {map[string][]byte{"a": declaredZip(t, defaultInputLimits.bytes/2+1), "b": declaredZip(t, defaultInputLimits.bytes/2+1)}, `"a","b"`, []string{`"b" of run 43`, "name fewer"}, 0, ""},
+		"files with release assets": {map[string][]byte{"a": manyFiles(t, defaultInputLimits.files-1)}, `"a"`, []string{`"a" of run 43`, "name fewer"}, 0,
+			`,"releases":[{"repo":"o/r","tag":"baseline","patterns":["*.png","manifest.json"]}]`},
+		"bytes with release assets": {map[string][]byte{"a": declaredZip(t, defaultInputLimits.bytes)}, `"a"`, []string{`"a" of run 43`, "name fewer"}, 0,
+			`,"releases":[{"repo":"o/r","tag":"baseline","patterns":["*.png"]}]`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "prompts")
+			r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log,
+				"DECISION_JSON="+directWith(`{"artifacts":[{"repo":"o/r","run_id":43,"names":[`+tc.names+`]}]`+tc.releases+`}`)))
+			serveInputs(t, r)
+			serveArtifacts(r.fk, 43, tc.zips)
+			inputWorker(t, r, "echo x >> README.md")
+			for range 4 {
+				r.tick(t)
+				r.clearBackoff(t)
+			}
+			b := r.bead(t, 7)
+			if b.Decisions != 0 || b.Direction != "" {
+				t.Fatalf("%d rulings named the artifact and were accepted: %+v", b.Decisions, b)
+			}
+			if n := roleRuns(t, r, "worker"); n != 1 {
+				t.Fatalf("%d worker runs: %+v", n, b)
+			}
+			p := read(t, log)
+			last := p[strings.LastIndex(p, "You decide on behalf"):]
+			for _, want := range append([]string{"input_files were refused"}, tc.want...) {
+				if !strings.Contains(last, want) {
+					t.Errorf("the next ruling lacks %q", want)
+				}
+			}
+			var n int
+			if err := r.a.store.db.QueryRow(`SELECT COUNT(*) FROM over_limit_artifacts`).Scan(&n); err != nil || n != tc.remembered {
+				t.Errorf("%d artifacts are remembered, want %d: %v", n, tc.remembered, err)
+			}
+			if left, err := os.ReadDir(filepath.Join(r.a.cfg.DataDir, "inputs")); err != nil || len(left) != 0 {
+				t.Errorf("left behind: %v %v", left, err)
+			}
+		})
 	}
-	p := read(t, log)
-	last := p[strings.LastIndex(p, "You decide on behalf"):]
-	for _, want := range []string{"input_files were refused", `"e2e" of run 43`, "alone is over", "rule without it or pick another one"} {
-		if !strings.Contains(last, want) {
-			t.Errorf("the next ruling lacks %q", want)
+}
+
+// onDownload runs hook when an artifact's archive is asked for. The request is
+// answered as usual unless hook returns true.
+func onDownload(t *testing.T, r *rig, hook func(w http.ResponseWriter) bool) {
+	t.Helper()
+	target, err := url.Parse(r.a.gh.api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "/zip") && hook(w) {
+			return
 		}
+		proxy.ServeHTTP(w, req)
+	}))
+	t.Cleanup(srv.Close)
+	r.a.gh.api = srv.URL
+}
+
+func ruleOnShell(r *rig) error {
+	return r.a.forge.checkInputs(context.Background(), &Decision{Decision: "DIRECT", InputFiles: &InputSpec{
+		Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 42, Names: []string{"gtk-shell"}}}}})
+}
+
+func TestAFailedDownloadAtTheRulingIsAnOutage(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	serveInputs(t, r)
+	onDownload(t, r, func(w http.ResponseWriter) bool {
+		w.WriteHeader(http.StatusBadGateway)
+		return true
+	})
+	if err := ruleOnShell(r); !errors.Is(err, errForgeDown) || errors.Is(err, errInputs) {
+		t.Fatalf("err = %v, want errForgeDown", err)
 	}
-	if strings.Contains(last, "Name files that exist now") {
-		t.Error("the next ruling is told that the file is missing")
+}
+
+func TestALocalDiskErrorAtTheRulingIsAnInfraError(t *testing.T) {
+	for name, breaks := range map[string]func(t *testing.T, tmp string) error{
+		"the download cannot be opened": func(_ *testing.T, tmp string) error { return os.Remove(tmp) },
+		"the download cannot be read": func(_ *testing.T, tmp string) error {
+			return errors.Join(os.Remove(tmp), os.MkdirAll(filepath.Join(tmp, "x"), 0o755))
+		},
+		"the download cannot be removed": func(t *testing.T, tmp string) error {
+			if os.Getuid() == 0 {
+				t.Skip("root can remove it all the same")
+			}
+			dir := filepath.Dir(tmp)
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			return os.Chmod(dir, 0o500)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			serveInputs(t, r)
+			onDownload(t, r, func(http.ResponseWriter) bool {
+				tmp, err := filepath.Glob(filepath.Join(r.a.cfg.DataDir, "inputs", "check-*.zip"))
+				if err != nil || len(tmp) != 1 {
+					t.Errorf("the download's file: %v %v", tmp, err)
+				} else if err := breaks(t, tmp[0]); err != nil {
+					t.Error(err)
+				}
+				return false
+			})
+			if err := ruleOnShell(r); !errors.Is(err, errInfra) || errors.Is(err, errInputs) {
+				t.Fatalf("err = %v, want errInfra", err)
+			}
+		})
+	}
+	t.Run("no place for the download", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		serveInputs(t, r)
+		if err := os.WriteFile(filepath.Join(r.a.cfg.DataDir, "inputs"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := ruleOnShell(r); !errors.Is(err, errInfra) || errors.Is(err, errInputs) {
+			t.Fatalf("err = %v, want errInfra", err)
+		}
+	})
+}
+
+// A refusal stands, and is counted, also when the download then cannot be removed.
+func TestARefusalAtTheRulingOutlivesAFailedRemoval(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can remove it all the same")
+	}
+	r := newRig(t, "auto-merge")
+	serveInputs(t, r)
+	r.fk.blobs["/actions/artifacts/5/zip"] = makeZip(t)
+	dir := filepath.Join(r.a.cfg.DataDir, "inputs")
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	onDownload(t, r, func(http.ResponseWriter) bool {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Error(err)
+		}
+		return false
+	})
+	if err := ruleOnShell(r); !errors.Is(err, errInputs) || errors.Is(err, errInfra) {
+		t.Fatalf("err = %v, want a counted refusal", err)
+	}
+}
+
+func TestArchivesRefusedAtTheRuling(t *testing.T) {
+	lim := inputLimits{bytes: 1 << 20, files: 10, dirs: 10, zipped: 1 << 20}
+	small := makeZip(t, zipEntry{name: "a", body: "1"})
+	for name, tc := range map[string]struct {
+		zips [][]byte
+		lim  inputLimits
+		want string
+	}{
+		"an unsafe path":  {[][]byte{makeZip(t, zipEntry{name: "../a"})}, lim, "unsafe path"},
+		"a link":          {[][]byte{makeZip(t, zipEntry{name: "a", body: "b", mode: fs.ModeSymlink})}, lim, "link or a special file"},
+		"no files":        {[][]byte{makeZip(t)}, lim, "holds no files"},
+		"not an archive":  {[][]byte{[]byte("not a zip")}, lim, "cannot be read"},
+		"larger together": {[][]byte{small, small}, inputLimits{bytes: 1 << 20, files: 10, dirs: 10, zipped: int64(len(small)) + 1}, "compressed bytes in total"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			serveInputs(t, r)
+			var srcs []inputSource
+			for i, z := range tc.zips {
+				at := fmt.Sprintf("/actions/artifacts/%d/zip", 200+i)
+				r.fk.blobs[at] = z
+				srcs = append(srcs, inputSource{from: "it", zip: "/repos/o/r" + at})
+			}
+			err := r.a.forge.checkArchives(context.Background(), srcs, tc.lim)
+			if !errors.Is(err, errInputs) || errors.Is(err, errInfra) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want a refusal with %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -399,7 +573,14 @@ func TestAFailedRecordOfAnOverLimitArtifactIsAnInfraError(t *testing.T) {
 	lim := inputLimits{bytes: 10, files: 3, dirs: 3, zipped: 1 << 20}
 	_, err := r.a.forge.fetchInputs(context.Background(), spec, filepath.Join(t.TempDir(), "in"), lim)
 	if !errors.Is(err, errInfra) || errors.Is(err, errInputs) {
-		t.Fatalf("got %v", err)
+		t.Fatalf("the worker's download: got %v", err)
+	}
+	srcs, err := r.a.forge.resolveInputs(context.Background(), spec, lim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.a.forge.checkArchives(context.Background(), srcs, lim); !errors.Is(err, errInfra) || errors.Is(err, errInputs) {
+		t.Fatalf("at the ruling: got %v", err)
 	}
 }
 

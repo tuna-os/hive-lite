@@ -24,11 +24,20 @@ For each system and window it reports, over PRs the Apps authored:
   issue_to_merge_h_median  median hours from a closed issue opened to the merge
                 of the PR that closed it (PRs that only ref an issue not counted)
 
-Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--daily] [--weekly] [--backlog] [--ci [--sample N]] [--stages]
+Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--json-out FILE] [--daily] [--weekly] [--backlog] [--ci [--sample N]] [--stages]
 --daily prints one row per day and system: the trend. Reopens falling and
 human touches staying near zero is hive-lite getting better.
 --weekly is the same in rows of 7 days counted from --since; the last row may
 be shorter.
+--json-out FILE also writes the --json result to FILE, without reading GitHub
+again; it goes with the system report and with --stages.
+.github/workflows/speed.yml runs --weekly with --json-out over the four weeks
+before today every Monday, or by hand over a given window; the numbers are in
+the run's summary and `speed` artifact.
+.github/workflows/speed-report.yml does the same for --stages over the last 7
+days (by hand: `days`), with the JSON in the `speed-stages` artifact.
+A call GitHub rate-limits waits for the limit's reset (a secondary limit: a
+growing pause) and is retried; after 4 hours of waiting in all, the run fails.
 --split compares the full hive before it with hive-lite after it, the fair
 reading when one ran instead of the other. Without it, both systems are
 counted over the whole window.
@@ -97,7 +106,7 @@ final push), only fix_rounds can be measured. Commit statuses are not check runs
 "largest" wait is the stage with the highest median; the last line takes the
 medians over all PRs.
 """
-import argparse, json, re, statistics, subprocess, sys
+import argparse, json, re, statistics, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
@@ -108,28 +117,27 @@ Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:50,after
  pageInfo{hasNextPage endCursor}
  nodes{... on PullRequest{number headRefName body createdAt mergedAt closedAt merged additions deletions repository{nameWithOwner}
   commits(last:30){nodes{commit{author{user{login}} committer{user{login}}}}}
-  closingIssuesReferences(first:10){nodes{number createdAt repository{nameWithOwner}
-   timelineItems(last:20,itemTypes:[REOPENED_EVENT]){nodes{... on ReopenedEvent{createdAt}}}}}}}}}"""
+  closingIssuesReferences(first:10){nodes{id number createdAt repository{nameWithOwner}}}}}}}"""
+# Asked apart from Q: nested under each PR's issues they made a page cost 6
+# points, not 1, of the 1,000 an hour a workflow's GITHUB_TOKEN gets.
+REOPENS_Q = """query{nodes(ids:%s){... on Issue{id
+ timelineItems(last:20,itemTypes:[REOPENED_EVENT]){nodes{... on ReopenedEvent{createdAt}}}}}}"""
 
 
 def gql(q, after=None):
-    args = ["gh", "api", "graphql", "-f", "query=" + Q, "-f", "q=" + q]
+    args = ["graphql", "-f", "query=" + Q, "-f", "q=" + q]
     if after:
         args += ["-f", "after=" + after]
-    for _ in range(3):
-        r = subprocess.run(args, capture_output=True, text=True)
-        if r.returncode == 0:
-            return json.loads(r.stdout)["data"]["search"]
-    sys.exit("gh api graphql failed: " + r.stderr[:300])
+    return api(args)["data"]["search"]
 
 
-def prs(app, field, since, until):
-    """Every PR the App authored with `field` (created|closed) in the window.
-    Search returns at most 1000 per query, so the window is cut by day."""
+def prs(app, since, until):
+    """Every PR the App authored that was closed, merged or not, in the window:
+    all that measure() counts. Search returns at most 1000 per query, so the window is cut by day."""
     out, day = [], since
     while day < until:
         nxt = min(until, day + timedelta(days=1))
-        q = f"org:tuna-os is:pr author:app/{app} {field}:{day:%Y-%m-%dT%H:%M:%SZ}..{nxt:%Y-%m-%dT%H:%M:%SZ}"
+        q = f"org:tuna-os is:pr author:app/{app} closed:{day:%Y-%m-%dT%H:%M:%SZ}..{nxt:%Y-%m-%dT%H:%M:%SZ}"
         after = None
         while True:
             s = gql(q, after)
@@ -139,6 +147,22 @@ def prs(app, field, since, until):
             after = s["pageInfo"]["endCursor"]
         day = nxt
     return out
+
+
+def add_reopens(merged):
+    """Give every issue the merged PRs closed its reopen events."""
+    issues = {}
+    for p in merged:
+        for i in p["closingIssuesReferences"]["nodes"]:
+            issues.setdefault(i["id"], []).append(i)
+    ids = list(issues)
+    for at in range(0, len(ids), 100):
+        batch = ids[at:at + 100]
+        nodes = api(["graphql", "-f", "query=" + REOPENS_Q % json.dumps(batch)])["data"]["nodes"]
+        found = {n["id"]: n["timelineItems"] for n in nodes if n}
+        for key in batch:
+            for i in issues[key]:
+                i["timelineItems"] = found.get(key, {"nodes": []})
 
 
 def ts(s):
@@ -218,14 +242,41 @@ def stamp(t):
     return f"{t:%Y-%m-%dT%H:%M:%SZ}"
 
 
+RATE_LIMITED = re.compile(r"rate limit|HTTP 429|submitted too quickly", re.I)
+MAX_WAIT_S = 4 * 3600  # in all; below speed-report.yml's job timeout
+waited = 0
+
+
+def wait_for_limit(resource, pause, error):
+    """Sleep until resource's limit resets; pause seconds when it is not used up (a secondary limit)."""
+    global waited
+    r = subprocess.run(["gh", "api", "rate_limit"], capture_output=True, text=True)
+    limit = json.loads(r.stdout)["resources"][resource] if r.returncode == 0 else None
+    if limit and limit["remaining"] == 0:
+        delay = max(limit["reset"] - time.time(), 0) + 5
+    else:
+        delay, pause = pause, min(pause * 2, 900)
+    if waited + delay > MAX_WAIT_S:
+        sys.exit(f"gh api: rate limit still hit after waiting {waited:.0f}s: {error[:300]}")
+    print(f"gh api: {resource} rate limit, waiting {delay:.0f}s", file=sys.stderr, flush=True)
+    time.sleep(delay)
+    waited += delay
+    return pause
+
+
 def api(args, missing_ok=False):
     """`gh api` output as JSON; None for a 404 or 422 when missing_ok."""
-    for _ in range(3):
+    failures, pause = 0, 60
+    while failures < 3:
         r = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
         if r.returncode == 0:
             return json.loads(r.stdout)
         if missing_ok and ("HTTP 404" in r.stderr or "HTTP 422" in r.stderr):
             return None
+        if RATE_LIMITED.search(r.stderr):
+            pause = wait_for_limit("graphql" if args[0] == "graphql" else "core", pause, r.stderr)
+        else:
+            failures += 1
     sys.exit("gh api failed: " + r.stderr[:300])
 
 
@@ -453,14 +504,7 @@ def stages_measure(since, until):
 
 def open_backlog(repo):
     endpoint = f"repos/{repo}/issues?state=open&per_page=100"
-    r = subprocess.run(
-        ["gh", "api", "--paginate", "--slurp", endpoint],
-        capture_output=True, text=True,
-    )
-    if r.returncode != 0:
-        sys.exit("gh api failed: " + r.stderr[:300])
-    pages = json.loads(r.stdout)
-    items = [item for page in pages for item in page]
+    items = [item for page in api(["--paginate", "--slurp", endpoint]) for item in page]
     return (
         sum("pull_request" not in item for item in items),
         sum("pull_request" in item for item in items),
@@ -480,9 +524,12 @@ def main():
     ap.add_argument("--ci", action="store_true", help="per repository: heads and runner-minutes per merged PR, stale-base reruns")
     ap.add_argument("--sample", type=int, default=0, help="with --ci: measure at most N PRs per repository")
     ap.add_argument("--stages", action="store_true", help="per repository and week: median hours in each stage of a PR's life")
+    ap.add_argument("--json-out", metavar="FILE", help="also write what --json prints to FILE, from the same fetch")
     a = ap.parse_args()
+    if a.json_out and (a.backlog or a.ci):
+        ap.error("--json-out does not combine with --backlog or --ci")
     if a.stages and (a.split or a.daily or a.weekly or a.backlog or a.ci):
-        ap.error("--stages combines only with --since, --until and --json")
+        ap.error("--stages combines only with --since, --until, --json and --json-out")
     if a.ci and (a.split or a.daily or a.weekly or a.backlog):
         ap.error("--ci combines only with --since, --until, --json and --sample")
     if a.sample < 0 or (a.sample and not a.ci):
@@ -497,8 +544,12 @@ def main():
         return
     if a.stages:
         res = stages_measure(since, until)
+        report = json.dumps(res, indent=1)
+        if a.json_out:
+            with open(a.json_out, "w") as f:
+                print(report, file=f)
         if a.json:
-            print(json.dumps(res, indent=1))
+            print(report)
             return
         print(f"window {res['window']}, median hours (PRs measured/merged)")
         width = max([len("repository"), *(len(r["repository"]) for r in res["rows"])])
@@ -527,12 +578,24 @@ def main():
         return
     rows, seen = [], set()
     for app in APPS:
-        for field in ("created", "closed"):
-            for p in prs(app, field, since, until):
-                k = (p["repository"]["nameWithOwner"], p["number"])
-                if k not in seen:
-                    seen.add(k)
-                    rows.append(p)
+        for p in prs(app, since, until):
+            k = (p["repository"]["nameWithOwner"], p["number"])
+            if k not in seen:
+                seen.add(k)
+                rows.append(p)
+    add_reopens([p for p in rows if p["merged"] and since <= ts(p["mergedAt"]) < until])
+    split = ts(a.split) if a.split else None
+    res = {}
+    for name in ("hive", "hive-lite"):
+        mine = [p for p in rows if system(p) == name]
+        lo, hi = since, until
+        if split:
+            lo, hi = (since, split) if name == "hive" else (split, until)
+        res[name] = measure(mine, lo, hi)
+    report = json.dumps(res, indent=1)
+    if a.json_out:
+        with open(a.json_out, "w") as f:
+            print(report, file=f)
     if a.daily or a.weekly:
         cols = ["merged", "issues_closed", "reopened", "reopen_rate", "closed_unmerged", "human_touch", "cycle_h_median",
                 "linked_rate", "closing_rate", "issue_to_merge_h_median"]
@@ -547,16 +610,8 @@ def main():
                     print(f"{day:%Y-%m-%d}  {name:<10} " + "  ".join(str(m[c]) for c in cols))
             day = nxt
         return
-    split = ts(a.split) if a.split else None
-    res = {}
-    for name in ("hive", "hive-lite"):
-        mine = [p for p in rows if system(p) == name]
-        lo, hi = since, until
-        if split:
-            lo, hi = (since, split) if name == "hive" else (split, until)
-        res[name] = measure(mine, lo, hi)
     if a.json:
-        print(json.dumps(res, indent=1))
+        print(report)
         return
     cols = ["window", "days", "merged", "merged_per_day", "cycle_h_median", "cycle_h_p90", "pr_size_median", "closed_unmerged", "issues_closed", "issues_closed_per_day", "reopened", "reopen_rate", "human_touch",
             "linked_rate", "closing_rate", "issue_to_merge_h_median"]

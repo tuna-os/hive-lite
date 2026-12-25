@@ -112,6 +112,8 @@ func (f *Forge) CheckRuns(ctx context.Context, repo, sha string) ([]CheckRun, er
 	return append(all, CheckRun{Name: "(more check runs than hive-lite reads)", Status: "queued"}), nil
 }
 
+// latestRuns keeps the newest run of each check. A skipped run says nothing, so it never replaces one that ran or runs:
+// a label event starts a skipped twin of a check that has failed.
 func latestRuns(runs []CheckRun) []CheckRun {
 	idx := map[string]int{}
 	var out []CheckRun
@@ -121,7 +123,7 @@ func latestRuns(runs []CheckRun) []CheckRun {
 			k = r.App.Slug + "\x00" + r.Name
 		}
 		if i, ok := idx[k]; ok {
-			if r.ID > out[i].ID {
+			if a, b := r.Conclusion == "skipped", out[i].Conclusion == "skipped"; a != b && b || a == b && r.ID > out[i].ID {
 				out[i] = r
 			}
 			continue

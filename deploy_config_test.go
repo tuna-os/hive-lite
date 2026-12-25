@@ -205,3 +205,27 @@ func TestReefConfigLeavesJcodePilotOff(t *testing.T) {
 		t.Fatalf("reef roles changed: worker=%v reviewer=%v decider=%v", c.Roles.Worker, c.Roles.Reviewer, c.Roles.Decider)
 	}
 }
+
+func TestDeployConfigsE2EProofEscapeHatch(t *testing.T) {
+	var school, reef Config
+	if _, err := toml.DecodeFile("deploy/hive.toml.school", &school); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := toml.DecodeFile("deploy/hive.toml.reef", &reef); err != nil {
+		t.Fatal(err)
+	}
+	p := school.E2EProof["tuna-os/escape-hatch"]
+	if p == nil {
+		t.Fatal(`school has no [e2e_proof."tuna-os/escape-hatch"] section`)
+	}
+	want := E2EProof{Check: "e2e-proof-gate", Workflow: "windows-e2e-nightly.yml", Prefix: "E2E proof:", Dispatch: false}
+	if *p != want {
+		t.Errorf("school e2e_proof = %+v, want %+v", *p, want)
+	}
+	if err := p.validate(); err != nil {
+		t.Errorf("school e2e_proof: %v", err)
+	}
+	if reef.E2EProof["tuna-os/escape-hatch"] != nil {
+		t.Error("reef has an e2e_proof section for escape-hatch, which school works")
+	}
+}

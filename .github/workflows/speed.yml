@@ -1,7 +1,9 @@
 name: Speed measure
-# Run by hand: one run measures one window, to stay within the token's API limit.
+# Runs every Monday over the four weeks before that day, or by hand over a given window.
 # The token sees public repositories only.
 on:
+  schedule:
+    - cron: '17 6 * * 1'
   workflow_dispatch:
     inputs:
       since:
@@ -26,17 +28,32 @@ jobs:
         with:
           persist-credentials: false
       - name: Measure
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           SINCE: ${{ inputs.since }}
           UNTIL: ${{ inputs.until }}
         run: |
-          python3 scripts/speed.py --json --since "$SINCE" --until "$UNTIL" > speed.json
-          cat speed.json
-          { echo '```json'; cat speed.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # A scheduled run has no inputs.
+          since=${SINCE:-$(date -u -d '28 days ago' +%F)}
+          until=${UNTIL:-$(date -u +%F)} # midnight: four whole weeks, no stub row
+          # One fetch for both files: two do not fit in the token's hourly limit.
+          python3 scripts/speed.py --weekly --json-out speed.json --since "$since" --until "$until" > speed-weekly.txt
+          cat speed-weekly.txt speed.json
+          {
+            echo "GITHUB_TOKEN sees only public repositories (and this one), so private repositories may be missing."
+            echo '```'
+            cat speed-weekly.txt
+            echo '```'
+            echo '```json'
+            cat speed.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: speed-json
-          path: speed.json
+          name: speed
+          path: |
+            speed-weekly.txt
+            speed.json
           retention-days: 90
           if-no-files-found: error

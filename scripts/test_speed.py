@@ -149,6 +149,7 @@ class LinkageTests(unittest.TestCase):
         with (
             patch.object(sys, "argv", argv),
             patch.object(speed, "prs", return_value=rows),
+            patch.object(speed, "add_reopens"),  # the rows carry their events
             contextlib.redirect_stdout(output),
         ):
             speed.main()
@@ -217,6 +218,72 @@ def job(minutes, name="test", conclusion="success", runner_id=7, steps=({"number
 def diff(*lines):
     return {"files": [{"filename": "x.go", "status": "modified", "sha": "s",
                        "patch": "\n".join(("@@ -1 +1 @@",) + lines)}]}
+
+
+class FetchTests(unittest.TestCase):
+    """What a run costs: GITHUB_TOKEN gets 1,000 GraphQL points an hour."""
+
+    def run_main(self, rows, events, *argv):
+        queries = []
+
+        def gh(args, **_kwargs):
+            query = next(a for a in args if a.startswith("query="))
+            queries.append((query, args))
+            if "nodes(ids:" in query:
+                ids = json.loads(re.search(r"nodes\(ids:(\[.*?\])\)", query)[1])
+                data = {"nodes": [{"id": i, "timelineItems": {"nodes": events}} for i in ids]}
+            else:
+                data = {"search": {"pageInfo": {"hasNextPage": False}, "nodes": rows}}
+            return speed.subprocess.CompletedProcess(args, 0, json.dumps({"data": data}), "")
+
+        output = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["speed.py", "--since", "2026-12-01", "--until", "2026-12-03", *argv]),
+            patch.object(speed.subprocess, "run", side_effect=gh),
+            contextlib.redirect_stdout(output),
+        ):
+            speed.main()
+        return output.getvalue(), queries
+
+    def pr(self, number, issues, merged=True):
+        return {"number": number, "headRefName": "hive-lite/1", "body": "", "createdAt": "2026-12-01T00:00:00Z",
+                "mergedAt": "2026-12-01T12:00:00Z" if merged else None, "closedAt": "2026-12-01T12:00:00Z",
+                "merged": merged, "additions": 1, "deletions": 0, "repository": {"nameWithOwner": "tuna-os/a"},
+                "commits": {"nodes": []},
+                "closingIssuesReferences": {"nodes": [
+                    {"id": f"I_{i}", "createdAt": "2026-12-01T00:00:00Z"} for i in issues]}}
+
+    def test_reopens_are_looked_up_only_for_issues_merged_prs_closed(self):
+        rows = [self.pr(1, range(150)), self.pr(2, [999], merged=False)]
+        events = [{"createdAt": "2026-12-02T00:00:00Z"}]
+        out, queries = self.run_main(rows, events, "--json")
+        self.assertEqual(json.loads(out)["hive-lite"]["reopened"], 150)
+        lookups = [q for q, _ in queries if "nodes(ids:" in q]
+        self.assertEqual(len(lookups), 2)  # 100 issues a request
+        self.assertNotIn("I_999", "".join(lookups))
+        searches = [(q, a) for q, a in queries if "nodes(ids:" not in q]
+        # Events nested under every searched PR's issues cost 6 points a page.
+        self.assertFalse(any("timelineItems" in q for q, _ in searches))
+        # A PR counted in the window was closed in it: no search by creation.
+        self.assertFalse(any(" created:" in x for _, a in searches for x in a))
+
+    def test_json_out_writes_the_json_of_the_same_fetch(self):
+        rows = [self.pr(1, [1])]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "speed.json")
+            table, queries = self.run_main(rows, [], "--weekly", "--json-out", str(path))
+            written = path.read_text()
+        alone, once = self.run_main(rows, [], "--json")
+        self.assertEqual(written, alone)
+        self.assertIn("2026-12-01  hive-lite", table)
+        self.assertEqual(len(queries), len(once))
+
+    def test_json_out_does_not_combine_with_other_reports(self):
+        for mode in ("--ci", "--backlog"):
+            with self.subTest(mode), contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    self.run_main([], [], mode, "--json-out", "x")
+                self.assertIn("--json-out", err.getvalue())
 
 
 class CITests(unittest.TestCase):
@@ -601,13 +668,22 @@ class StageTests(unittest.TestCase):
         self.assertIn("-(0/1)", lines[3])
         self.assertTrue(lines[-1].startswith("largest observed wait: "))
 
+    def test_json_out_writes_the_json_of_the_same_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "stages.json")
+            out = self.stages([stage_node(1)], "--json-out", str(path))
+            written = json.loads(path.read_text())
+        self.assertIn("largest observed wait:", out)
+        self.assertEqual(written, json.loads(self.stages([stage_node(1)], "--json")))
+
     def test_stages_does_not_combine_with_other_reports(self):
         for other in ("--ci", "--daily", "--weekly", "--backlog"):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 self.stages([], other)
 
+
 class SpeedWorkflowTests(unittest.TestCase):
-    """The manually started runner of speed.py: .github/workflows/speed.yml."""
+    """The scheduled and manually started runner of speed.py: .github/workflows/speed.yml."""
 
     def run_step(self, stub):
         workflow = Path(__file__).parent.parent / ".github/workflows/speed.yml"
@@ -625,14 +701,141 @@ class SpeedWorkflowTests(unittest.TestCase):
             return r, summary.read_text() if summary.exists() else ""
 
     def test_prints_the_window_to_log_and_summary(self):
-        r, summary = self.run_step("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        r, summary = self.run_step(
+            "import json, pathlib, sys\n"
+            "pathlib.Path(sys.argv[sys.argv.index('--json-out') + 1]).write_text('the json\\n')\n"
+            "print(json.dumps(sys.argv[1:]))\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        args = ["--json", "--since", "2026-12-01", "--until", "$(echo no)"]
-        self.assertEqual(json.loads(r.stdout), args)
-        self.assertIn(json.dumps(args), summary)
+        args = ["--weekly", "--json-out", "speed.json", "--since", "2026-12-01", "--until", "$(echo no)"]
+        self.assertEqual(r.stdout, json.dumps(args) + "\nthe json\n")
+        for want in (json.dumps(args), "the json"):
+            self.assertIn(want, summary)
 
     def test_a_failed_script_fails_the_step(self):
         r, _ = self.run_step("raise SystemExit('gh api graphql failed')\n")
+        self.assertNotEqual(r.returncode, 0)
+
+
+class RateLimitTests(unittest.TestCase):
+    LIMITED = "gh: API rate limit exceeded for installation ID 1. (HTTP 403)"
+    SECONDARY = "gh: You have exceeded a secondary rate limit. (HTTP 403)"
+
+    def call(self, errors, remaining=0, args=("graphql",)):
+        """api() against a gh that fails with each of errors, then succeeds."""
+        errors, now = list(errors), 1_000_000
+        limits = {"resources": {k: {"remaining": remaining, "reset": now + 600} for k in ("core", "graphql")}}
+
+        def gh(cmd, **_kwargs):
+            if cmd[-1] == "rate_limit":
+                return speed.subprocess.CompletedProcess(cmd, 0, json.dumps(limits), "")
+            if errors:
+                return speed.subprocess.CompletedProcess(cmd, 1, "", errors.pop(0))
+            return speed.subprocess.CompletedProcess(cmd, 0, '{"ok": 1}', "")
+
+        log = io.StringIO()
+        with (
+            patch.object(speed.subprocess, "run", side_effect=gh),
+            patch.object(speed.time, "time", return_value=now),
+            patch.object(speed.time, "sleep") as sleep,
+            patch.object(speed, "waited", 0),
+            contextlib.redirect_stderr(log),
+        ):
+            try:
+                res = speed.api(list(args))
+            except SystemExit as e:
+                res = str(e)
+        return res, [c.args[0] for c in sleep.call_args_list], log.getvalue()
+
+    def test_waits_for_the_reset_and_retries(self):
+        for args in (("graphql",), ("repos/tuna-os/a/commits/x",)):
+            res, sleeps, log = self.call([self.LIMITED], args=args)
+            self.assertEqual((res, sleeps), ({"ok": 1}, [605]))
+            self.assertIn("rate limit", log)
+
+    def test_secondary_limit_backs_off(self):
+        res, sleeps, _ = self.call([self.SECONDARY] * 3, remaining=100)
+        self.assertEqual((res, sleeps), ({"ok": 1}, [60, 120, 240]))
+
+    def test_waits_do_not_use_up_the_ordinary_retries(self):
+        res, _, _ = self.call(["boom", self.LIMITED, self.LIMITED, self.LIMITED, "boom"])
+        self.assertEqual(res, {"ok": 1})
+        res, sleeps, _ = self.call(["boom"] * 3)
+        self.assertEqual((res, sleeps), ("gh api failed: boom", []))
+
+    def test_total_wait_is_bounded(self):
+        res, sleeps, _ = self.call([self.LIMITED] * 100)
+        self.assertIn("rate limit", res)
+        self.assertLessEqual(sum(sleeps), speed.MAX_WAIT_S)
+
+
+class StagesWorkflowTests(unittest.TestCase):
+    def run_step(self, days):
+        """Run the speed-report.yml measuring step against a stand-in speed.py."""
+        root = Path(__file__).resolve().parent.parent
+        text = (root / ".github/workflows/speed-report.yml").read_text()
+        script = textwrap.dedent(text.split("        run: |\n")[1].split("\n      - ")[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "scripts").mkdir()
+            Path(tmp, "scripts/speed.py").write_text("import sys\nprint(' '.join(sys.argv[1:]))\n")
+            env = {**os.environ, "DAYS": days, "GITHUB_STEP_SUMMARY": str(Path(tmp, "summary"))}
+            r = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=tmp, env=env,
+                               capture_output=True, text=True)
+            summary = Path(tmp, "summary")
+            return r, summary.read_text() if summary.exists() else ""
+
+    def test_window_is_whole_days_and_reaches_log_and_summary(self):
+        for days, want in (("", 7), ("2", 2)):  # a scheduled run has no input
+            before = datetime.now(timezone.utc).date()
+            r, summary = self.run_step(days)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            args = r.stdout.split()
+            since, until = (datetime.fromisoformat(args[args.index(a) + 1]).date() for a in ("--since", "--until"))
+            self.assertEqual((until - since).days, want)
+            self.assertGreaterEqual(until, before)
+            self.assertIn(r.stdout.strip(), summary)
+            self.assertIn("public", summary)
+
+    def test_days_must_be_a_positive_integer(self):
+        for days in ("0", "-1", "1.5", "7; echo no", "$(echo 7)"):
+            r, summary = self.run_step(days)
+            self.assertNotEqual(r.returncode, 0, days)
+            self.assertNotIn("--stages", r.stdout + summary)
+
+
+class WorkflowTests(unittest.TestCase):
+    def step(self, gh, after=""):
+        """Run the speed.yml measuring step against a fake gh."""
+        root = Path(__file__).resolve().parent.parent
+        text = (root / ".github/workflows/speed.yml").read_text()
+        script = textwrap.dedent(text.split("        run: |\n")[1].split("\n      - ")[0]) + "\n" + after
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "scripts").symlink_to(root / "scripts")
+            (tmp / "gh").write_text("#!/bin/sh\n" + gh + "\n")
+            (tmp / "gh").chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "GITHUB_STEP_SUMMARY": str(tmp / "summary")}
+            r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                               cwd=tmp, env=env, capture_output=True, text=True)
+            summary = tmp / "summary"
+            return r, summary.read_text() if summary.exists() else ""
+
+    def test_weekly_workflow_reports_both_outputs(self):
+        empty = {"data": {"search": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}
+        r, summary = self.step(f"echo '{json.dumps(empty)}'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('"days": 28.0,', r.stdout)  # no inputs: whole weeks only
+        for want in ("issue_to_merge_h_median", '"hive-lite"', "public repositories"):
+            self.assertIn(want, summary)
+        self.assertIn("issue_to_merge_h_median", r.stdout)
+        self.assertIn('"hive-lite"', r.stdout)
+
+    def test_weekly_workflow_fetches_each_day_once(self):
+        empty = {"data": {"search": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}
+        r, _ = self.step(f"echo x >> calls\necho '{json.dumps(empty)}'", after="wc -l < calls")
+        self.assertEqual(r.stdout.splitlines()[-1].strip(), str(28 * len(speed.APPS)))
+
+    def test_weekly_workflow_fails_when_the_measure_fails(self):
+        r, _ = self.step("exit 1")
         self.assertNotEqual(r.returncode, 0)
 
 

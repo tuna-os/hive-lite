@@ -87,7 +87,7 @@ The worker gets their paths, read-only and outside the checkout. It gets no toke
 - An artifact is unpacked. A release asset stays as it is, also when it is an archive.
 - It needs `sandbox.engine` `podman` or `kube`. `local` cannot keep the files read-only, so hive-lite refuses the ruling.
 - The limit for each ruling is 512 MiB, 5000 files and 5000 directories, counted unpacked. The artifact downloads have their own limit of 576 MiB compressed.
-- An artifact is named whole. When a worker finds one over the unpacked limits by itself, hive-lite remembers it and refuses every later ruling that names it.
+- An artifact is named whole. Before it accepts a ruling, hive-lite downloads the artifacts and refuses the ruling when the sizes and counts in their entry lists are over the unpacked limits. The worker's download applies the limits again, to the real bytes. When one artifact is over them by itself, hive-lite remembers it and refuses every later ruling that names it.
 - The files are deleted after the run. If that fails, the item gets no worker until they are gone.
 - Empty directories in an artifact are left out.
 - A change that adds an exact copy of an input file is refused, also when the file is empty. In a conflict round, files that the base branch brought in are allowed. A modified copy is not detected.
