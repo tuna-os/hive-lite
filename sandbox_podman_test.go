@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -15,11 +16,19 @@ import (
 )
 
 const (
-	podmanTestImage  = "public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028" // 1.37
 	requirePodmanEnv = "LITE_REQUIRE_PODMAN"
 )
 
-func needPodman(t *testing.T) {
+// podmanTestImages are the same image (busybox 1.37, by digest) in three registries: each limits
+// anonymous pulls per address, and GitHub's runners share theirs.
+var podmanTestImages = []string{
+	"mirror.gcr.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028",
+	"public.ecr.aws/docker/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028",
+	"docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028",
+}
+
+// needPodman returns the test image that podman has or can pull.
+func needPodman(t *testing.T) string {
 	t.Helper()
 	missing := t.Skipf
 	if os.Getenv(requirePodmanEnv) != "" {
@@ -30,12 +39,24 @@ func needPodman(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	if exec.CommandContext(ctx, "podman", "image", "exists", podmanTestImage).Run() == nil {
-		return
+	for _, image := range podmanTestImages {
+		if exec.CommandContext(ctx, "podman", "image", "exists", image).Run() == nil {
+			return image
+		}
 	}
-	if out, err := exec.CommandContext(ctx, "podman", "pull", "-q", podmanTestImage).CombinedOutput(); err != nil {
-		missing("the image %s is not available (%s=1 makes this a failure): %v: %s", podmanTestImage, requirePodmanEnv, err, out)
+	var errs []string
+	for _, image := range podmanTestImages {
+		// Podman retries for up to two minutes, so one bad registry must not use up the time.
+		pull, stop := context.WithTimeout(ctx, 50*time.Second)
+		out, err := exec.CommandContext(pull, "podman", "pull", "-q", image).CombinedOutput()
+		stop()
+		if err == nil {
+			return image
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v: %s", image, err, out))
 	}
+	missing("no registry has the test image (%s=1 makes this a failure):\n%s", requirePodmanEnv, strings.Join(errs, "\n"))
+	return ""
 }
 
 func treeOf(t *testing.T, root string) map[string]string {
@@ -69,7 +90,7 @@ func treeOf(t *testing.T, root string) map[string]string {
 
 // The kube mounts stay covered by their arguments only (TestReadOnlySessionMounts).
 func TestPodmanReadOnlyMountInRealContainer(t *testing.T) {
-	needPodman(t)
+	image := needPodman(t)
 	data := t.TempDir()
 	ws, home := filepath.Join(data, "work", "x"), filepath.Join(data, "homes", "x")
 	for _, d := range []string{filepath.Join(ws, "sub"), filepath.Join(ws, ".crux"), home} {
@@ -86,13 +107,13 @@ func TestPodmanReadOnlyMountInRealContainer(t *testing.T) {
 
 	var c Config
 	c.DataDir = data
-	c.Sandbox.Engine, c.Sandbox.Image = "podman", podmanTestImage
+	c.Sandbox.Engine, c.Sandbox.Image = "podman", image
 	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: home, readOnly: true}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	run := func(script string) (sandbox.Result, error) {
 		return l.Run(ctx, sandbox.LaunchSpec{
-			Image: podmanTestImage, Workspace: ws, NetworkMode: sandbox.NetworkModeNone,
+			Image: image, Workspace: ws, NetworkMode: sandbox.NetworkModeNone,
 			EnvAllowlist: podmanHostEnv, Command: []string{"/bin/sh", "-c", script},
 		})
 	}
