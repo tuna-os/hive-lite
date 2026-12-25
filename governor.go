@@ -34,6 +34,11 @@ type Governor struct {
 	tickDur            time.Duration
 	load               map[string]string
 	tickErr            string
+
+	// What this tick and the last saw of each repo's limits (caps.go).
+	seeing, capSeen map[string]*capSeen
+	capAt           time.Time
+	roomCovers      map[string]roomCover
 }
 
 const movedHeadWait = 30 * time.Second
@@ -48,7 +53,8 @@ type Job struct {
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
 		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{}, waitRead: map[string]time.Time{},
-		tune: newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
+		roomCovers: map[string]roomCover{},
+		tune:       newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
 	if g.tune != nil {
 		g.tuned = g.tune.limit
 	}
@@ -102,6 +108,9 @@ func (g *Governor) Tick(ctx context.Context) {
 	results := make([]result, len(g.cfg.Forge.Repos))
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
+	g.mu.Lock()
+	g.seeing = map[string]*capSeen{}
+	g.mu.Unlock()
 	for i, repo := range g.cfg.Forge.Repos {
 		wg.Add(1)
 		go func() {
@@ -145,10 +154,16 @@ func (g *Governor) Tick(ctx context.Context) {
 		if overBudget {
 			break
 		}
+		refused := g.unslotted
 		if g.dispatch(ctx, c, cands...) {
 			dispatched++
 		}
+		if g.unslotted > refused {
+			g.countRefused(c)
+		}
 	}
+	g.leaveOut(overBudget)
+	g.recordCaps(start, g.seeing)
 	if g.tuneCI != nil {
 		g.tuneCI.run(ctx, g.forge, time.Now())
 	}
@@ -272,6 +287,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		log.Printf("%s: leaves the queue: %s", b.ID, b.Stage)
+		g.store.unqueue(b.ID)
 		if err := g.store.Save(b); err != nil {
 			return nil, err
 		}
@@ -284,22 +300,35 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		named = namedByPRs(all)
 	}
 	stepped := map[string]bool{}
+	seen := &capSeen{}
+	var asks [2]int
+	hub := sync.OnceValue(g.contrib.canTake)
 	for i := range issues {
 		is := &issues[i]
-		if follows[is.Number] {
+		if follows[is.Number] || hasLabel(is.Labels, g.cfg.Labels.Hold) {
+			g.store.unqueue(beadID(repo, is.Number))
 			continue
 		}
-		if hasLabel(is.Labels, g.cfg.Labels.Hold) {
-			continue
-		}
-		if known, err := g.store.Bead(beadID(repo, is.Number)); err != nil {
+		known, err := g.store.Bead(beadID(repo, is.Number))
+		if err != nil {
 			return out, err
-		} else if known == nil {
+		}
+		if known == nil {
 			if g.cfg.parkedFor(is.Labels) {
 				continue
 			}
 			if room <= 0 {
 				waiting++
+				switch {
+				case mainBreakages[is.Number] != 0:
+				case prs[is.Number] != nil:
+					// It waits for the room to be looked after.
+					seen.queue++
+				case load == "drain" && !hub():
+					// The open-PR cap would still hold it.
+				case g.waitsForRoom(ctx, repo, is.Number, &asks):
+					seen.queue++
+				}
 				continue
 			}
 			if prs[is.Number] != nil || !cover.freesSlot(ctx, is.Number) {
@@ -310,20 +339,23 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		if err != nil {
 			return out, err
 		}
+		pr := prs[is.Number]
 		if g.running(b.ID) {
 			continue
 		}
-		pr := prs[is.Number]
 		if issue, ok := mainBreakages[is.Number]; ok {
 			g.parkForMainBreakage(ctx, b, is, issue)
+			g.store.unqueue(b.ID)
 			if err := g.store.Save(b); err != nil {
 				return out, err
 			}
 			continue
 		}
 		stepped[b.ID] = true
+		otherRole := false
 		if c, ok := g.step(ctx, b, is, pr, load); ok && !g.guardedBundle(ctx, c) {
 			c.covered = named[is.Number]
+			otherRole = c.role != "worker"
 			wait := false
 			if c.role == "worker" && c.pr == nil {
 				byPR, err := cover.ask(ctx, is.Number)
@@ -332,6 +364,17 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			if !wait {
 				out = append(out, c)
 			}
+		}
+		if b.heldByPRCap {
+			// Only what the cover check would let run waits for the cap.
+			if byPR, err := cover.ask(ctx, is.Number); !byPR && err == nil {
+				seen.openPRs++
+			}
+		}
+		if !otherRole && !cover.asked[is.Number].covered && g.awaitsWorker(b, pr) {
+			g.store.addQueued(b.ID)
+		} else {
+			g.store.unqueue(b.ID)
 		}
 		if err := g.store.Save(b); err != nil {
 			return out, err
@@ -352,6 +395,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	g.mu.Lock()
 	g.load[repo] = show
+	if g.seeing != nil {
+		g.seeing[repo] = seen
+	}
 	g.mu.Unlock()
 
 	open, err := g.store.Beads("repo = ? AND stage IN (?, ?, ?, ?, ?)", repo, StPROpen, StFixing, StMergeReady, StNeedsHuman, StWaiting)
@@ -407,6 +453,12 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		_ = g.store.Save(b)
 	}
 	return out, nil
+}
+
+// awaitsWorker says whether the item has no PR and nothing but a worker is next.
+func (g *Governor) awaitsWorker(b *Bead, pr *PRState) bool {
+	return pr == nil && b.PR == 0 && (b.Stage == StActionable || b.Stage == StClaimed) &&
+		!b.Escalated && b.DecideWhy == "" && b.Plumb == "" && !(g.contrib != nil && g.store.Leased(b.ID))
 }
 
 func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate) bool {
