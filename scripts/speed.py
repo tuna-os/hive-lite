@@ -110,6 +110,16 @@ is not known (more queue events than were read, or a queue event and no known
 final push), only fix_rounds can be measured. Commit statuses are not check runs and are not seen. The
 "largest" wait is the stage with the highest median; the last line takes the
 medians over all PRs.
+Long poles, per row and over all PRs: of the PRs with a measurable ci_run, the
+check run on the final head (as in ci_run) that completed last. The 3 check
+names most often last are kept, with:
+  last             PRs where it completed last
+  late start       median hours from the first check run's start to its start
+                   (a needs: chain or waiting for a runner)
+  run              median hours from its start to its completion
+  after queue/merge  those completed after the PR was queued or merged: the PR
+                   did not wait for them
+Over all PRs, checks of the same name in different repositories are one.
 """
 import argparse, json, re, statistics, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
@@ -484,6 +494,37 @@ def stage_hours(pr):
     return res
 
 
+def long_pole(pr):
+    """The check run on the final head that completed last, for a PR with a measurable ci_run; else None."""
+    if stage_hours(pr)["ci_run"] is None:
+        return None
+    merged = ts(pr["mergedAt"])
+    suites = pr["commits"]["nodes"][-1]["commit"]["checkSuites"]["nodes"]
+    pushed = min(ts(s["createdAt"]) for s in suites)
+    runs = check_runs([s for s in suites if ts(s["createdAt"]) <= merged], merged)
+    start = min(ts(r["startedAt"]) for r in runs if r["startedAt"])
+    last = max(runs, key=lambda r: ts(r["completedAt"]))
+    started, completed = ts(last["startedAt"]), ts(last["completedAt"])
+    queued = min((t for t in (ts(e["createdAt"]) for e in pr["timelineItems"]["nodes"])
+                  if pushed <= t <= merged), default=merged)
+    return {"name": last["name"],
+            "late_start_h": (started - start).total_seconds() / 3600 if started else None,
+            "duration_h": (completed - started).total_seconds() / 3600 if started else None,
+            "after": completed > queued}
+
+
+def long_poles(prs):
+    """The 3 check names that most often completed last."""
+    names = {}
+    for pole in filter(None, map(long_pole, prs)):
+        names.setdefault(pole["name"], []).append(pole)
+    return [{"name": name, "last": len(poles),
+             "late_start_h_median": median([p["late_start_h"] for p in poles if p["late_start_h"] is not None]),
+             "duration_h_median": median([p["duration_h"] for p in poles if p["duration_h"] is not None]),
+             "after_queue_or_merge": sum(p["after"] for p in poles)}
+            for name, poles in sorted(names.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:3]]
+
+
 def stage_summary(prs):
     hours = [stage_hours(p) for p in prs]
     stages = {}
@@ -494,7 +535,8 @@ def stage_summary(prs):
     seen = [n for n in STAGES if stages[n]["median_h"]]
     cycle = [(ts(p["mergedAt"]) - ts(p["createdAt"])).total_seconds() / 3600 for p in prs]
     return {"merged": len(prs), "cycle_h_median": round(statistics.median(cycle), 2) if cycle else None,
-            "stages": stages, "largest": max(seen, key=lambda n: stages[n]["median_h"]) if seen else None}
+            "stages": stages, "largest": max(seen, key=lambda n: stages[n]["median_h"]) if seen else None,
+            "long_poles": long_poles(prs)}
 
 
 def stages_measure(since, until):
@@ -503,10 +545,11 @@ def stages_measure(since, until):
     for p in merged:
         year, week, _ = ts(p["mergedAt"]).astimezone(timezone.utc).isocalendar()
         groups.setdefault((p["repository"]["nameWithOwner"], f"{year}-W{week:02d}"), []).append(p)
+    total = stage_summary(merged)
     return {"window": f"{since:%Y-%m-%dT%H:%MZ}..{until:%Y-%m-%dT%H:%MZ}",
             "rows": [{"repository": repo, "week": week, **stage_summary(prs)}
                      for (repo, week), prs in sorted(groups.items())],
-            "largest": stage_summary(merged)["largest"]}
+            "largest": total["largest"], "long_poles": total["long_poles"]}
 
 
 def open_backlog(repo):
@@ -572,6 +615,13 @@ def main():
                       for s in r["stages"].values()]
             print(f"{r['repository']:<{width}}  {r['week']}  " + "  ".join(f"{c!s:>15}" for c in cells)
                   + f"  {r['largest'] or '-'}")
+        print("long poles (check runs that completed last on the final head), median hours")
+        groups = [(f"{r['repository']} {r['week']}", r["long_poles"]) for r in res["rows"]]
+        for group, poles in [*groups, ("all", res["long_poles"])]:
+            for p in poles:
+                late, run = ("-" if h is None else h for h in (p["late_start_h_median"], p["duration_h_median"]))
+                print(f"  {group}: {p['name']}: last on {p['last']}, late start {late}, run {run}, "
+                      f"after queue/merge {p['after_queue_or_merge']}")
         print(f"largest observed wait: {res['largest'] or '-'}")
         return
     if a.ci:
