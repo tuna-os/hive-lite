@@ -69,6 +69,103 @@ var (
 	inputSlugRE = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 )
 
+// A direction needs input files when it holds an item of the list that sources
+// writes, or when a clause tells the worker to work with the artifacts of a run.
+// The second is a guess from the wording, kept narrow: the verb is an instruction
+// ("use", "and compare", "the worker must check", a leading "using"), is not
+// negated, and takes the artifacts directly or through "from", "with", "in" and
+// the like. Only words for the things worked on may stand in between, so "fix the
+// crash seen in" and "handle the error in" stay remarks.
+const (
+	inputName = `[\w./*-]+`
+	inputVerb = `(?:use|reuse|compare|diff|take|copy|extract|unpack|unzip|fetch|get|grab|pull|download|read|inspect|examine|analy[sz]e|parse|load|` +
+		`open|view|look|review|check|verify|validate|apply|update|replace|refresh|restore|rebuild|recreate|regenerate|generate|write)`
+	inputRun  = `(?:(?:failed|failing|latest|last|previous)\s+)?(?:(?:GitHub|CI|workflow|Actions)\s+){0,2}runs?(?:\s+ID)?\s+#?\d+`
+	inputMade = `(?:produced|uploaded|made|generated|saved|published)`
+	// A word that may stand between the verb and the preposition: a file or a
+	// hyphenated name, a word for what a run leaves, or one that joins them.
+	inputObject = `(?:[\w*]+(?:[-_./][\w*]+)+|the|a|an|its|this|that|these|those|both|all|each|every|and|or|of|with|against|to|into|` +
+		`new|old|current|rendered|generated|existing|committed|proposed|expected|actual|reference|failing|agrees?|match(?:es)?|` +
+		`baselines?|entry|entries|files?|images?|pictures?|shots?|screenshots?|snapshots?|renders?|pngs?|logs?|reports?|` +
+		`outputs?|results?|values?|hashes|metrics|data|contents?|diffs?)`
+	// The start of a clause, up to its verb.
+	inputLead = `^\s*(?:[-*]\s+|\d+\)\s*)?(?:(?:and|then|also|first|next|now|please|so|just|only|carefully|(?:make|be)\s+sure\s+to|` +
+		`(?:you|(?:the\s+)?(?:worker|agent))\s+(?:must|should|will|needs?\s+to|has\s+to|have\s+to))\s+)*`
+	listItem = `(?:(?:the|a|an|its)\s+)?[\w./*'-]+(?:\s+[\w./*'-]+){0,2}?`
+)
+
+var (
+	listedInputRE = regexp.MustCompile(`(?m)^\s*- (?:artifact "[^"\n]+" of run \d+ in |files matching \[.*\] of release ")`)
+
+	mdLinkRE       = regexp.MustCompile(`\[([^\]\n]*)\]\([^)\n]*\)`)
+	linkedRunRE    = regexp.MustCompile(`<?https?://github\.com/[\w.-]+/[\w.-]+/actions/runs/(\d+)(/artifacts/\d+)?(?:[/?#][\w/?#=&%-]*)?>?`)
+	mdMarkRE       = regexp.MustCompile("`|\"|\\*\\*")
+	commaListRE    = regexp.MustCompile(`(?i)(?:,[ \t]*` + listItem + `)+,?[ \t]+(and|or)[ \t]`)
+	rulingClauseRE = regexp.MustCompile(`[;:,!?\n—]|\.(?:\s|$)|\s-\s`)
+	inputVerbRE    = regexp.MustCompile(`(?i)(?:` + inputLead + `(?:` + inputVerb + `|using)|\b(?:and|then)\s+` + inputVerb + `)\b`)
+	negatedRE      = regexp.MustCompile(`(?i)\b(?:not|never|no|without|stop|stops|can|could|would|cannot|(?:fail|fails|failed|unable|tries|tried)\s+to)\b|n['’]t\b`)
+	runArtifactsRE = regexp.MustCompile(`(?i)^(?:(?:\s+` + inputObject + `){0,10}?(?:\s+(?:from|with|against|in|at|out\s+of|using)|(\s*\()))??` +
+		`(?:\s*(?:the|those|these|that|its|both|all))?(?:` +
+		// "the gtk-shell artifacts of run 42", "artifacts that run 42 produced"
+		`(?:\s+(` + inputName + `)(?:\s+and\s+(?:the\s+)?` + inputName + `)?)??\s+artifacts?(?:\s+(` + inputName + `))??(?:` +
+		`(?:\s*\(\s*(?:(?:of|from)\s+)?|\s+(?:(?:(?:that|which)\s+(?:were|was)\s+)?` + inputMade + `\s+)?(?:of|from|for|in|by)\s+(?:the\s+)?)` + inputRun +
+		`|\s+(?:(?:that|which)\s+)?` + inputRun + `\s+` + inputMade + `\b)` +
+		// "run 42's artifacts", "the run 42 artifacts"
+		`|\s*` + inputRun + `(?:['’]s)?(?:\s+` + inputName + `)??\s+artifacts?\b(?:\s+(` + inputName + `))?)`)
+	// Between the verb and the run, these make it a remark, not an input.
+	remarkRE = regexp.MustCompile(`(?i)\b(?:when|whenever|while|if|after|because|since|why|whether|how)\b|` +
+		`^\s+that\s+(?:(?:the|its|both|all)\s+(?:` + inputName + `\s+)?artifacts?\b|(?:the\s+)?` + inputRun + `\s)`)
+	// Words that make "artifact" part of another thing: "the artifact upload".
+	notAnArtifact = []string{"step", "upload", "uploads", "job", "log", "logs", "action", "name", "names", "no"}
+	// A comma before one of these starts a new clause, not another item of a list.
+	clauseWordRE = regexp.MustCompile(`(?i)\b(?:` + inputVerb + `|using|and|then|so|but|since|because|which|when|while|if|not|never|no|do|don['’]t|fix|leave|is|are|was|were)\b`)
+)
+
+// joinLists drops the middle of "shots, logs and baseline", so that the comma
+// does not part the verb from what follows the list.
+func joinLists(text string) string {
+	return commaListRE.ReplaceAllStringFunc(text, func(list string) string {
+		words := strings.Fields(list)
+		conj := words[len(words)-1]
+		if clauseWordRE.MatchString(strings.Join(words[:len(words)-1], " ")) {
+			return list
+		}
+		return " " + conj + " "
+	})
+}
+
+// runURLsAsWords writes a run's URL as "run N", before its colon parts a clause.
+func runURLsAsWords(text string) string {
+	return linkedRunRE.ReplaceAllStringFunc(text, func(u string) string {
+		m := linkedRunRE.FindStringSubmatch(u)
+		out := "run " + m[1]
+		if m[2] != "" {
+			out = "the artifacts of " + out
+		}
+		return out
+	})
+}
+
+func usesRunArtifacts(direction string) bool {
+	text := runURLsAsWords(mdLinkRE.ReplaceAllString(direction, "$1"))
+	text = joinLists(mdMarkRE.ReplaceAllString(text, ""))
+	for _, clause := range rulingClauseRE.Split(text, -1) {
+		for _, v := range inputVerbRE.FindAllStringIndex(clause, -1) {
+			if negatedRE.MatchString(clause[:v[1]]) {
+				continue
+			}
+			rest := clause[v[1]:]
+			m := runArtifactsRE.FindStringSubmatch(rest)
+			// A bracket that goes on after the artifacts is an aside about them.
+			if m != nil && !remarkRE.MatchString(m[0]) && (m[1] == "" || strings.HasPrefix(rest[len(m[0]):], ")")) &&
+				!slices.ContainsFunc(m[2:], func(w string) bool { return slices.Contains(notAnArtifact, strings.ToLower(w)) }) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func refuseInputs(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{errInputs}, args...)...)
 }
@@ -153,6 +250,10 @@ func (f *Forge) inputErr(err error, what string) error {
 
 func (f *Forge) checkInputs(ctx context.Context, d *Decision) error {
 	if d.InputFiles.empty() {
+		if d.Decision == "DIRECT" && (listedInputRE.MatchString(d.Direction) || usesRunArtifacts(d.Direction)) {
+			return refuseInputs("the direction names files of a CI run or a release as input, but input_files is empty, so the worker would not get them: " +
+				"each ruling replaces the previous list. Name them in input_files, or leave them out of the direction")
+		}
 		return nil
 	}
 	if d.Decision != "DIRECT" {

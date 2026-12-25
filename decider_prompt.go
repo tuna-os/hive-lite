@@ -156,7 +156,8 @@ Rule exactly one way:
   hive-lite downloads them before each worker run and gives the worker their paths, read-only and
   outside the checkout: each artifact unpacked in its own directory, and the assets of a release
   as they are, in one directory. Say in "direction" what to do with them. They can never be
-  committed to the PR. Artifacts expire (often after 14 days), so name a recent finished run; the
+  committed to the PR. Each ruling replaces the previous list: name the files again in every DIRECT
+  that needs them; naming them in "direction" alone attaches nothing. Artifacts expire (often after 14 days), so name a recent finished run; the
   ruling comes back to you with the reason when one is missing, expired, unsafe or too large.
   Never tell the worker to download such files, and never ESCALATE because it lacks them, unless
   hive-lite refused input_files because its sandbox engine cannot keep them read-only.
@@ -303,6 +304,7 @@ type deciderInput struct {
 	FailLogs                                string
 	VerdictBody, ReviewSHA, Diff, Commits   string
 	Now                                     time.Time
+	DirectionInputs                         string
 }
 
 const deciderBudget = 800 << 10
@@ -381,6 +383,9 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	section("why")
 	if in.Direction != "" {
 		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", trunc(in.Direction, lim.direction))
+		if in.DirectionInputs != "" {
+			s.WriteString("The input files of that ruling are not carried over: a DIRECT that needs them must name them again in \"input_files\".\n")
+		}
 	}
 	section("direction")
 	s.WriteString(trunc(rejectedNote(in.LastError), lim.lastErr))

@@ -26,6 +26,8 @@ type Roles struct {
 	slots  map[string]chan struct{}
 
 	wf wfGate
+
+	probes sync.WaitGroup // probes that Tick started and that still run
 }
 
 type push struct {

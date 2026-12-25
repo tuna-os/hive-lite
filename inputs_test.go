@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -1097,4 +1098,185 @@ func TestDeciderIsToldAboutInputFiles(t *testing.T) {
 	if !strings.Contains(string(deciderSchema), `"input_files"`) || strings.Count(deciderRules, `"input_files"`) < 2 {
 		t.Fatal("the ruling step is not told about input_files")
 	}
+}
+
+func TestDirectNamingArtifactsWithoutInputFilesIsRefused(t *testing.T) {
+	for name, direction := range map[string]string{
+		"the generated list":  "Compare the shots.\n\nInput files for this work:\n- artifact \"gtk-shell\" of run 42 in o/r",
+		"a release list":      "Compare the shots.\n\nInput files for this work:\n- files matching [\"*.png\"] of release \"baseline\" of o/r",
+		"a generated line":    `Look at artifact "gtk-shell" of run 42 in o/r.`,
+		"prose":               "Compare the baseline with the artifacts of run 51620566429.",
+		"a named artifact":    "Update baseline.json from the `gtk-shell` artifact of CI run 42.",
+		"run with in":         "Use the artifacts in run 51620566429 to update baseline.json.",
+		"of the run":          "Use the artifacts of the run 51620566429.",
+		"run's artifacts":     "Using run 51620566429's artifacts, update baseline.json.",
+		"run in parentheses":  "Download artifact gtk-shell (run 42) and compare.",
+		"a markdown link":     "Use the `gtk-shell` artifact of [run 42](https://github.com/o/r/actions/runs/42).",
+		"two names":           "Use the gtk-shell and gtk-dialog artifacts of run 42.",
+		"a later verb":        "Fix the test, then compare the shots with the artifacts of workflow run 42.",
+		"a list item":         "Do this:\n1. Take the PNGs out of the artifacts of run 42.",
+		"look at":             "Look at the **gtk-shell** artifact from CI run #42.",
+		"verify against":      "Verify the baseline entries against the artifacts of run 51620566429.",
+		"check against":       "Check baseline.json against the artifacts of run 42.",
+		"fetch":               "Fetch the artifacts of run 42.",
+		"get":                 "Get the artifacts of run 42.",
+		"review":              "Review the artifacts of run 42.",
+		"view":                "View the artifacts of run 42.",
+		"extract":             "Extract baseline.proposed.json from the artifacts of run 42.",
+		"replace":             "Replace baseline.json with baseline.proposed.json from the artifacts of run 42.",
+		"regenerate":          "Regenerate the baseline from the artifacts of run 42.",
+		"analyze":             "Analyze the artifacts of run 42.",
+		"unpack":              "Unpack the artifacts of run 42 and diff them.",
+		"write using":         "Write the new entries using run 42's artifacts.",
+		"that agrees":         "Verify that baseline.json agrees with the artifacts of run 42.",
+		"failing shots":       "Compare the failing shots with the artifacts of run 42.",
+		"the worker must":     "The worker must use the artifacts of run 42.",
+		"the agent should":    "The agent should first compare with the artifacts of run 42.",
+		"worker needs to":     "Worker needs to download the artifacts of run 42.",
+		"and using":           "Fix baseline.json, and using run 42's artifacts, update the shots.",
+		"a comma list":        "Use the shots, logs and baseline from the artifacts of run 42.",
+		"a serial comma":      "Use the shots, the reference images, the logs, and the baseline from the artifacts of run 42.",
+		"the #3085 files":     "Compare baseline.proposed.json, the reference images and the logs with the artifacts of run 51620566429.",
+		"a long object":       "Verify the baseline against the reference images, the logs and baseline.proposed.json in the artifacts of run 42.",
+		"carefully":           "Please carefully review the artifacts of run 42.",
+		"make sure to":        "Make sure to use the artifacts of run 42.",
+		"three names":         "Use the gtk-shell, gtk-dialog and gtk-menu artifacts of run 42.",
+		"run before the noun": "Use the run 51620566429 artifacts to update baseline.json.",
+		"run noun aside":      "Copy the entries of baseline.proposed.json (CI run 51620566429 artifacts) into baseline.json.",
+		"GitHub Actions run":  "Use the artifacts of GitHub Actions run 42.",
+		"GitHub run":          "Use the artifacts of GitHub run 42.",
+		"run ID":              "Use the artifacts of run ID 42.",
+		"a bare run URL":      "Use the artifacts from https://github.com/o/r/actions/runs/42.",
+		"a URL in brackets":   "Use the artifacts of <https://github.com/o/r/actions/runs/42/attempts/2>.",
+		"an artifact URL":     "Download https://github.com/o/r/actions/runs/42/artifacts/7 and compare.",
+		"that a run produced": "Use the screenshot artifacts that run 42 produced.",
+		"produced by a run":   "Use the screenshot artifacts produced by run 42.",
+		"from in brackets":    "Use the screenshot artifacts (from run 42).",
+		"were produced by":    "Use the artifacts that were produced by run 42.",
+		"rendered output":     "Compare the rendered output with the artifacts of run 42.",
+		"the failed run":      "Use the artifacts from the failed run 42.",
+		"the latest CI run":   "Use the artifacts from the latest CI run 42.",
+		"a hyphenated object": "Compare the gtk-shell shots with the artifacts of run 42.",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			d := &Decision{Decision: "DIRECT", Direction: direction}
+			err := r.a.forge.checkInputs(context.Background(), d)
+			if !errors.Is(err, errInputs) {
+				t.Fatalf("accepted: %v", err)
+			}
+			if note := rejectedNote("claude: " + err.Error()); !strings.Contains(note, "input_files is empty") {
+				t.Errorf("the next decider is not told why: %q", note)
+			}
+		})
+	}
+}
+
+func TestDirectMentioningARunInPassingIsAccepted(t *testing.T) {
+	for _, direction := range []string{
+		"CI run 123 failed in step X: fix the step.",
+		"Fix the artifact upload that failed in run 123.",
+		"The artifacts of run 123 have expired; regenerate the baseline in the test.",
+		"Use a retry. The artifacts of run 123 show the timeout.",
+		"Compare the shots that the test writes.",
+		"The failure is from the artifact step of run 123.",
+		"Read the log of the failed job: the artifacts of run 123 were never uploaded. Fix the upload path.",
+		"Read the failed log, since the artifact upload for run 123 broke.",
+		"The log from the test shows no artifact of run 123 was made: fix the upload step.",
+		"Change the workflow so it can download the artifacts from run 12",
+		"Do not download the artifacts of run 123; regenerate them with just baseline.",
+		"Don't use the artifacts of run 123.",
+		"Never compare against the artifacts of run 123, and regenerate the baseline.",
+		"Fix the job without using the artifacts of run 123.",
+		"The test must stop using run 123's artifacts.",
+		"Update the upload step for the artifacts of run 123.",
+		"Read why the artifact of run 123 is missing.",
+		"Read the artifact upload log of run 123.",
+		"Open an issue about the artifact step in run 123.",
+		"The job would fetch and use the artifacts of run 123.",
+		"Update the comment on the artifacts of run 123.",
+		"Use the artifact names from run 123 in the workflow.",
+		"Use no artifacts of run 123.",
+		"The step crashed when using the artifacts of run 42: fix the parser.",
+		"Fix the script. CI failed while using the artifacts of run 42.",
+		"The job failed using the artifacts of run 42; fix the parser.",
+		"Add a test for the crash seen when using the artifacts of run 42.",
+		"Check the crash seen when using the artifacts of run 42.",
+		"Read how the parser fails with the artifacts of run 42.",
+		"Check the step that crashed using the artifacts of run 42.",
+		"The step failed to download and verify the artifacts of run 42: fix it.",
+		"Check why the artifact upload of run 42 failed.",
+		"Check whether the artifacts of run 42 were uploaded.",
+		"Verify that the artifacts of run 42 exist before the step.",
+		"Review the artifact upload of run 42.",
+		"Get the artifact step of run 42 to pass.",
+		"Regenerate the baseline, since the artifacts of run 42 expired.",
+		"Fix the parser, the logs and artifacts of run 42 show the crash.",
+		"The worker must not use the artifacts of run 42.",
+		"Do not use the shots, logs and baseline from the artifacts of run 42.",
+		"Fix the step, check the config and leave the artifacts of run 42 alone.",
+		"Review the diff and fix the error shown in the artifacts of run 42.",
+		"Read AGENTS.md and fix the flake seen in the artifacts of run 42.",
+		"Update the test to handle the empty file seen in the artifacts of run 42.",
+		"Update the README and fix the typo visible in the screenshot artifacts of run 42.",
+		"Apply the reviewer's fix for the crash reported in the artifacts of run 42.",
+		"Write the fix for the leak found in the artifacts of run 42.",
+		"Load the config lazily to avoid the timeout seen in the artifacts of run 42.",
+		"Update the parser for the error in the artifacts of run 42.",
+		"Check the fix for the crash in run 42's artifacts.",
+		"Review the run 42 artifact upload.",
+		"Get the run 42 artifact step to pass.",
+		"Check whether the run 42 artifacts exist.",
+		"Verify that run 42 artifacts were uploaded.",
+		"Update the baseline (the run 42 artifacts show why).",
+		"Read https://github.com/o/r/actions/runs/42 and fix the step.",
+		"Do not use the artifacts from https://github.com/o/r/actions/runs/42.",
+		"Fix the parser for the artifacts that run 42 produced.",
+		"Update the test for the failing results in the artifacts of run 42.",
+	} {
+		r := newRig(t, "auto-merge")
+		if err := r.a.forge.checkInputs(context.Background(), &Decision{Decision: "DIRECT", Direction: direction}); err != nil {
+			t.Errorf("%q refused: %v", direction, err)
+		}
+	}
+}
+
+func TestDirectWithoutItsInputFilesStartsNoWorker(t *testing.T) {
+	direction := `"Compare the shots.\n\nInput files for this work:\n- artifact \"gtk-shell\" of run 42 in o/r"`
+	answer := strings.Replace(directWith("{}"), `"Compare the shots."`, direction, 1)
+	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+answer))
+	serveInputs(t, r)
+	dir := inputWorker(t, r, "echo compared >> README.md")
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Direction != "" || b.PR != 0 || !strings.Contains(b.LastError, "input_files is empty") {
+		t.Fatalf("the ruling was not refused: %+v", b)
+	}
+	if prompt := read(t, dir, "prompt"); strings.Contains(prompt, "Maintainer's ruling") {
+		t.Fatalf("a worker got the ruling:\n%s", prompt)
+	}
+}
+
+func TestDeciderIsToldInputFilesAreNotCarriedOver(t *testing.T) {
+	cfg := newRig(t, "auto-merge").a.cfg
+	in := deciderInput{Repo: "o/r", Issue: &Issue{Number: 7}, Direction: "Compare." + mustSpec(t, goodInputs).sources(), DirectionInputs: goodInputs}
+	const want = "not carried over"
+	if p := deciderPrompt(cfg, in); !strings.Contains(p, want) || !strings.Contains(p, `name them again in "input_files"`) {
+		t.Error("the decider is not told to name the input files again")
+	}
+	in.DirectionInputs = ""
+	if p := deciderPrompt(cfg, in); strings.Contains(p, want) {
+		t.Error("told about input files that the previous ruling did not have")
+	}
+}
+
+func mustSpec(t *testing.T, s string) *InputSpec {
+	t.Helper()
+	var spec InputSpec
+	if err := json.Unmarshal([]byte(s), &spec); err != nil {
+		t.Fatal(err)
+	}
+	return &spec
 }
