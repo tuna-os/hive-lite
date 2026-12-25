@@ -551,7 +551,7 @@ func (g *Governor) baseMergedLoop(ctx context.Context, b *Bead, pr *PRState) boo
 }
 
 const (
-	maxMergedOpenRounds = 8
+	maxMergedOpenRounds = 30
 	mergedOpenMark      = "merged, issue still open: PR #"
 	nextPartMark        = "next part after PR #"
 )
