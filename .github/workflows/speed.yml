@@ -1,12 +1,23 @@
-name: speed
+name: Speed measure
+# Runs every Monday over the last 28 days, or by hand over a given window.
+# The token sees public repositories only.
 on:
   schedule:
     - cron: '17 6 * * 1'
   workflow_dispatch:
+    inputs:
+      since:
+        description: Window start, UTC (e.g. 2026-12-01 or 2026-12-01T00:00Z)
+        type: string
+        required: true
+      until:
+        description: Window end, UTC, not included
+        type: string
+        required: true
 permissions:
   contents: read
-  issues: read
   pull-requests: read
+  issues: read
 jobs:
   speed:
     name: speed
@@ -16,14 +27,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Measure the last 28 days
+      - name: Measure
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SINCE: ${{ inputs.since }}
+          UNTIL: ${{ inputs.until }}
         run: |
-          since=$(date -u -d '28 days ago' +%F)
-          python3 scripts/speed.py --since "$since" --weekly > speed-weekly.txt
-          python3 scripts/speed.py --since "$since" --json > speed.json
+          # A scheduled run has no inputs.
+          since=${SINCE:-$(date -u -d '28 days ago' +%F)}
+          until=${UNTIL:-$(date -u +%FT%TZ)}
+          python3 scripts/speed.py --weekly --since "$since" --until "$until" > speed-weekly.txt
+          python3 scripts/speed.py --json --since "$since" --until "$until" > speed.json
           cat speed-weekly.txt speed.json
           {
             echo "GITHUB_TOKEN sees only public repositories (and this one), so private repositories may be missing."
@@ -41,3 +56,4 @@ jobs:
             speed-weekly.txt
             speed.json
           retention-days: 90
+          if-no-files-found: error
