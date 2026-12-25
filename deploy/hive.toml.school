@@ -116,8 +116,10 @@ enabled   = false
 listen    = "100.64.0.10:3111"
 hive_name = "school"
 
-# [e2e_proof."tuna-os/escape-hatch"]
-# check    = "e2e-proof-gate"
-# workflow = "<E2E workflow file name in escape-hatch>"
-# prefix   = "E2E proof:"
-# dispatch = false
+# With dispatch = false, hive-lite does not start the E2E run. It adds the proof line only when the
+# proof gate is all that holds a PR and a green run of the workflow already exists at that PR's head.
+[e2e_proof."tuna-os/escape-hatch"]
+check    = "e2e-proof-gate"
+workflow = "windows-e2e-nightly.yml"
+prefix   = "E2E proof:"
+dispatch = false
