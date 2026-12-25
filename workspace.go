@@ -423,7 +423,7 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 			}
 			// Commit would record the base as merged while its changes are gone.
 			if _, err := w.g.run(ctx, w.Dir, "merge-base", "--is-ancestor", w.mergeParent, "HEAD"); err != nil {
-				return files, errors.New("merge was not resolved: the agent ended it")
+				return files, refusedChange{errors.New("merge was not resolved: the agent ended it")}
 			}
 		}
 	}
@@ -453,13 +453,13 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 			if w.sumConflicts() == w.conflictSum {
 				err = fmt.Errorf("%w: %w", err, errNoChange)
 			}
-			return files, err
+			return files, refusedChange{err}
 		}
 	}
 	for _, f := range check {
 		for _, d := range deny {
 			if strings.HasPrefix(f, d) {
-				return files, fmt.Errorf("the agent changed a denied path: %s", f)
+				return files, refusedChange{fmt.Errorf("the agent changed a denied path: %s", f)}
 			}
 		}
 	}

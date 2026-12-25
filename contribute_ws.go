@@ -513,7 +513,7 @@ func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 		b.PR, b.HeadSHA = pr, p.Head.SHA
 		b.clearVerdict()
 	}
-	b.Stage, b.AuthorAgent, b.LastError = StPROpen, "contributor:"+c.Login, ""
+	b.Stage, b.AuthorAgent, b.LastError, b.RefusedChange = StPROpen, "contributor:"+c.Login, "", ""
 	_ = h.store.Save(b)
 	h.stamp(ctx, b.Repo, pr, s.auth)
 	_ = h.forge.AddLabel(ctx, "", b.Repo, pr, "author/clanker")

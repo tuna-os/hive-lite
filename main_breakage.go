@@ -254,6 +254,7 @@ func (g *Governor) parkForMainBreakage(ctx context.Context, b *Bead, is *Issue, 
 	b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
 	b.WaitThen = fmt.Sprintf("%s%d", mainBreakageWaitMark, issue)
 	b.DecideWhy = ""
+	b.forgetVerifyRefusal()
 	b.LastError = fmt.Sprintf("waiting for main-wide breakage issue #%d to close", issue)
 	g.status(ctx, "", b, fmt.Sprintf("This item shares a required-check failure with the default branch. The main-wide breakage is tracked in issue #%d; this item waits for it to close.", issue), "")
 }

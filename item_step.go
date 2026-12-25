@@ -317,6 +317,7 @@ func (s *itemStep) recheckParkedGate(ctx context.Context) *outcome {
 				log.Printf("%s: parked PR #%d passes the merge gate now: back in the pipeline", b.ID, pr.Number)
 				b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
 				b.Stage, s.needsHuman = StPROpen, false
+				b.forgetVerifyRefusal()
 				dropBlocker(b, pr)
 				g.status(ctx, "", b, fmt.Sprintf(
 					"🐝 hive-lite: the required checks pass now on %s, so this PR goes back into the pipeline (review, then the merge gate). It was parked because: %s", short(pr.Head.SHA), why), "")
@@ -335,7 +336,7 @@ func (s *itemStep) restartReleased(ctx context.Context) *outcome {
 		b.MergedOpenRounds = 0
 		b.moveSteps(stepAsked, "")
 		g.store.ForgetConflicts(b.ID)
-		b.Direction, b.DirectionPending = "", false
+		b.Direction, b.DirectionPending, b.RefusedChange = "", false, ""
 		if assigned(is, g.cfg.Governor.Maintainer) {
 			g.queue(ctx, b, "", false)
 		}
@@ -390,7 +391,7 @@ func (s *itemStep) continueAfterMerge(ctx context.Context) *outcome {
 			}
 			b.RunsUsed, b.RunsLastSpec = 0, ""
 			b.PR, b.HeadSHA = 0, ""
-			b.Direction, b.DirectionPending = "", false
+			b.Direction, b.DirectionPending, b.RefusedChange = "", false, ""
 			return decided(g.park(ctx, b, is, nil, fmt.Sprintf("PR #%d merged and the issue is still open: is anything left to do (DIRECT), something to run or wait for, or is it done (CLOSE_ISSUE)?", merged)))
 		}
 		log.Printf("%s: PR #%d merged and the issue is still open: next part", b.ID, b.PR)
@@ -437,6 +438,10 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 		}
 		if b.Stage != StActionable && b.Stage != StClaimed {
 			b.Stage = StActionable
+			// With no PR to lose this is the same work, after a wait or a park.
+			if b.PR != 0 {
+				b.RefusedChange = ""
+			}
 			b.PR, b.HeadSHA = 0, ""
 			b.clearVerdict()
 			g.endPRSteps(b)
