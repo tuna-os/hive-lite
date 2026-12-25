@@ -527,6 +527,11 @@ func (f *Forge) BodyEdits(ctx context.Context, repo string, pr int) (bodyEdits, 
 
 var errConflict = errors.New("the PR has merge conflicts with its base")
 
+// queueRefusal is why GitHub did not take a PR into the merge queue.
+type queueRefusal string
+
+func (e queueRefusal) Error() string { return "merge queue: " + string(e) }
+
 func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method string) error {
 	if f.store != nil && f.store.Paused("merge") {
 		return errPaused
@@ -565,7 +570,7 @@ func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method stri
 		return fmt.Errorf("merge queue: %w", err)
 	}
 	if len(out.Errors) > 0 && !strings.Contains(strings.ToLower(out.Errors[0].Message), "already") {
-		return fmt.Errorf("merge queue: %s", out.Errors[0].Message)
+		return queueRefusal(out.Errors[0].Message)
 	}
 	return errQueued
 }
@@ -656,15 +661,19 @@ func (f *Forge) CreateIssue(ctx context.Context, runID, repo, title, body string
 
 // BaseChanges lists the files that the base changed since the head branched off
 // it. GitHub gives at most 300 files: complete is false when there may be more.
-func (f *Forge) BaseChanges(ctx context.Context, repo, base, head string) (files []string, complete bool, err error) {
+// mergeBase is the base commit that the head was built on.
+func (f *Forge) BaseChanges(ctx context.Context, repo, base, head string) (files []string, mergeBase string, complete bool, err error) {
 	var c struct {
+		MergeBase struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
 		Files []struct {
 			Filename string `json:"filename"`
 			Previous string `json:"previous_filename"`
 		} `json:"files"`
 	}
 	if err := f.gh.Do(ctx, "GET", fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(head), url.PathEscape(base)), nil, &c); err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	for _, x := range c.Files {
 		files = append(files, x.Filename)
@@ -672,5 +681,5 @@ func (f *Forge) BaseChanges(ctx context.Context, repo, base, head string) (files
 			files = append(files, x.Previous)
 		}
 	}
-	return files, len(c.Files) < 300, nil
+	return files, c.MergeBase.SHA, len(c.Files) < 300, nil
 }

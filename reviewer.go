@@ -153,6 +153,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		res, runID := r.step(ctx, b, "reviewer", r.cfg.Agents[name], wt.Dir, s.String(), reviewerSchema)
 		var v verdict
 		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.void()) {
+			r.store.VoidRun(runID)
 			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
 		}
 		if res.Err != nil {
@@ -160,6 +161,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
+		r.store.ReviewedRun(runID, pr.Head.SHA)
 		if err := r.reportStep(ctx, b, byReviewer, name, pr, v.OwnerStep); err != nil {
 			return err
 		}
@@ -178,6 +180,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			body += "\n\n---\n" + strings.Replace(formatVerdict(*sv, sname), "hive-lite review", "hive-lite workflow security review", 1)
 		}
 		b.ReviewSHA, b.Verdict, b.VerdictBody, b.ReviewNeeds = pr.Head.SHA, v.Verdict, body, needs
+		r.store.VerdictRecorded(b.ID)
 		if r.cfg.Governor.PostReviews == "all" || v.Verdict == "APPROVE" {
 			if err := r.forge.PostReview(ctx, runID, b.Repo, pr.Number, pr.Head.SHA, b.VerdictBody); err != nil {
 				log.Printf("%s: post review: %v", b.ID, err)
@@ -203,9 +206,10 @@ func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, d
 		if name == b.AuthorAgent || r.cooling(name) {
 			continue
 		}
-		res, _ := r.step(ctx, b, "reviewer", r.cfg.Agents[name], dir, s.String(), reviewerSchema)
+		res, runID := r.step(ctx, b, "reviewer", r.cfg.Agents[name], dir, s.String(), reviewerSchema)
 		var v verdict
 		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.void()) {
+			r.store.VoidRun(runID)
 			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
 		}
 		if res.Err != nil {
@@ -213,6 +217,7 @@ func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, d
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
+		r.store.ReviewedRun(runID, pr.Head.SHA)
 		log.Printf("%s: workflow security review %s: %s", b.ID, name, v.Verdict)
 		return &v, name, nil
 	}

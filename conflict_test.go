@@ -1178,9 +1178,8 @@ func TestConflictOnAGreenUnreviewedHeadIsFixedBeforeTheReview(t *testing.T) {
 
 func TestReviewStartsWhenNoConflictIsKnown(t *testing.T) {
 	for name, set := range map[string]func(r *rig, pr *fakePR){
-		"unknown state": func(r *rig, pr *fakePR) { pr.MergeableState = "unknown" },
-		"empty state":   func(r *rig, pr *fakePR) { pr.MergeableState = "" },
-		"failed GetPR":  func(r *rig, pr *fakePR) { r.fk.prErr = pr.Number },
+		"empty state":  func(r *rig, pr *fakePR) { pr.MergeableState = "" },
+		"failed GetPR": func(r *rig, pr *fakePR) { r.fk.prErr = pr.Number },
 		"failed compare": func(r *rig, pr *fakePR) {
 			r.fk.conflict, r.fk.behind, r.fk.compareFail = true, 1, true
 		},
@@ -1195,6 +1194,84 @@ func TestReviewStartsWhenNoConflictIsKnown(t *testing.T) {
 				t.Fatalf("want a review and no conflict round: %+v", b)
 			}
 		})
+	}
+}
+
+func TestReviewWaitsForGitHubToComputeAConflict(t *testing.T) {
+	for name, guarded := range map[string]bool{"one review": false, "review quorum": true} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge)
+			reviews := 1
+			if guarded {
+				r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+				reviews = 2
+			}
+			pr := openedPR(t, r)
+			oldHead := pr.Head.SHA
+			mainTip := r.pushToMain(t, "README.md", "a line someone else landed")
+			r.fk.conflict, r.fk.behind, r.fk.unknown = true, 1, 1
+			out := &syncBuf{}
+			log.SetOutput(out)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			r.tick(t)
+			if b := r.bead(t, 7); roleRuns(t, r, "reviewer") != 0 || b.ConflictTotal != 0 || b.Retries != 0 || b.LastError != "" {
+				t.Fatalf("want a wait that costs nothing: %+v\n%s", b, out)
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			if s := out.String(); !strings.Contains(s, "mergeability is unknown") || !strings.Contains(s, "before its review: conflict round") || roleRuns(t, r, "reviewer") != 0 {
+				t.Fatalf("want a conflict round and no review:\n%s", s)
+			}
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[0] != oldHead || ps[1] != mainTip {
+				t.Fatalf("want a merge commit of %s and %s, got parents %v", oldHead, mainTip, ps)
+			}
+			if b := r.bead(t, 7); b.ConflictRounds != 1 || b.ConflictTotal != 1 {
+				t.Fatalf("want one conflict round counted: %+v", b)
+			}
+			r.fk.conflict, r.fk.behind = false, 0
+			r.fk.syncHeads(t, r.remote, "success")
+			drive(t, r, pr, 6)
+			if n := strings.Count(out.String(), "dispatch reviewer"); !pr.Merged || n != 1 || roleRuns(t, r, "reviewer") != reviews {
+				t.Fatalf("merged %v, %d review dispatches, %d review runs:\n%s", pr.Merged, n, roleRuns(t, r, "reviewer"), out)
+			}
+		})
+	}
+}
+
+func TestReviewStartsWhenTheStateStaysUnknown(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := openedPR(t, r)
+	pr.MergeableState = "unknown"
+	out := &syncBuf{}
+	log.SetOutput(out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	for i := range unknownAsks {
+		r.fk.behind = i // a moving base does not restart the bound
+		r.tick(t)
+		r.tick(t) // within the wait: GitHub is not asked again
+		if b := r.bead(t, 7); b.ReviewSHA != "" || b.Retries != 0 || b.LastError != "" || b.ConflictTotal != 0 {
+			t.Fatalf("ask %d: want a wait that costs nothing: %+v", i+1, b)
+		}
+		r.clearBackoff(t)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA || b.ConflictTotal != 0 {
+		t.Fatalf("want the review once the bound ends: %+v\n%s", b, out)
+	}
+	if s := out.String(); strings.Count(s, "waiting before the review") != unknownAsks || !strings.Contains(s, "reviewing anyway") {
+		t.Fatalf("waits and giving up are not logged:\n%s", s)
+	}
+}
+
+func TestUnknownStateKeepsTheCountOfFailedReviews(t *testing.T) {
+	r := newRig(t, "auto-merge", "VERDICT_JSON={}")
+	pr := openedPR(t, r)
+	r.tick(t)
+	pr.MergeableState = "unknown"
+	r.clearBackoff(t)
+	r.tick(t)
+	if n := reviewFails(r.bead(t, 7).LastError); n != 1 {
+		t.Fatalf("%d failed reviews after a wait, want 1", n)
 	}
 }
 

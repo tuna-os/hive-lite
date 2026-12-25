@@ -253,17 +253,23 @@ var requiredCheckRefusalRE = regexp.MustCompile(`(?i)required status check "([^"
 
 func refusedRequiredChecks(err error) []string {
 	var he *HTTPError
-	if !errors.As(err, &he) || (he.Status != 405 && he.Status != 422) {
+	var qr queueRefusal
+	var msg string
+	switch {
+	case errors.As(err, &qr):
+		msg = string(qr)
+	case errors.As(err, &he) && (he.Status == 405 || he.Status == 422):
+		msg = he.Body
+		var body struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(he.Body), &body) == nil && body.Message != "" {
+			msg = body.Message
+		} else {
+			msg = strings.ReplaceAll(msg, `\"`, `"`)
+		}
+	default:
 		return nil
-	}
-	msg := he.Body
-	var body struct {
-		Message string `json:"message"`
-	}
-	if json.Unmarshal([]byte(he.Body), &body) == nil && body.Message != "" {
-		msg = body.Message
-	} else {
-		msg = strings.ReplaceAll(msg, `\"`, `"`)
 	}
 	var names []string
 	seen := map[string]bool{}

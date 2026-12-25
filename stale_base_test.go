@@ -158,6 +158,36 @@ func TestStaleBranchUpdatedBeforeCIFixRound(t *testing.T) {
 			}
 		})
 	}
+	// The log names a file only the PR changes: the check on the merge base decides.
+	for _, tc := range []struct {
+		name, onMergeBase, unreadable string
+		update                        bool
+	}{
+		{"check also failed on the merge base", "failure", "", true},
+		{"check passed on the merge base", "success", "", false},
+		{"merge base checks cannot be read", "success", "/commits/mergebase/check-runs", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			r.fk.issues[8] = &Issue{Number: 8, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			r.fk.behind, r.fk.baseFiles, r.fk.checkText = 3, []string{"go.mod"}, "FAIL README.md:3: bad link"
+			r.fk.failPath = tc.unreadable
+			r.fk.checkRuns = map[string][]CheckRun{
+				"mergebase": {{ID: 1, Name: "build", Status: "completed", Conclusion: tc.onMergeBase}},
+				"main":      {{ID: 2, Name: "build", Status: "completed", Conclusion: "success"}},
+			}
+			r.fk.syncHeads(t, r.remote, "build-red")
+			r.tick(t)
+			wantUpdates, wantFix := 0, 1
+			if tc.update {
+				wantUpdates, wantFix = 1, 0
+			}
+			if b := r.bead(t, 8); updates(r) != wantUpdates || b.Retries != wantFix {
+				t.Fatalf("want %d updates and %d fix rounds: writes %v bead %+v", wantUpdates, wantFix, r.fk.writes, b)
+			}
+		})
+	}
 }
 
 func baseFilesN(n int) []string {

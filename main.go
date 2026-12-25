@@ -37,6 +37,7 @@ const usage = `hive-lite — deterministic AI software factory
   hive-lite tune   [-config hive.toml]  what each limit on agents at once got done
   hive-lite caps   [-config hive.toml] [-window 168h]  per repo, how long each limit held work back
   hive-lite footprint [-config hive.toml]  memory and CPU of agent runs, by day and agent
+  hive-lite reviews [-config hive.toml]  per repo and day, time to first review and what review rounds cost
   hive-lite review -repo o/r -sha <commit> -checklist <path> -exclude claude,gemini
                                      independent security review of a commit; JSON on stdout
   hive-lite review-file -report <review.json> -gate <issue> -private-from low|medium|high|critical
@@ -90,6 +91,8 @@ func main() {
 		err = cmdCaps(*cfgPath, *window)
 	case "footprint":
 		err = cmdFootprint(*cfgPath)
+	case "reviews":
+		err = cmdReviews(*cfgPath)
 	case "review":
 		rq.Exclude = strings.Split(*exclude, ",")
 		err = cmdReview(*cfgPath, rq, os.Stdout)
