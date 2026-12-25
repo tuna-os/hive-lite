@@ -1,5 +1,5 @@
 name: Speed measure
-# Runs every Monday over the last 28 days, or by hand over a given window.
+# Runs every Monday over the four weeks before that day, or by hand over a given window.
 # The token sees public repositories only.
 on:
   schedule:
@@ -36,9 +36,9 @@ jobs:
         run: |
           # A scheduled run has no inputs.
           since=${SINCE:-$(date -u -d '28 days ago' +%F)}
-          until=${UNTIL:-$(date -u +%FT%TZ)}
-          python3 scripts/speed.py --weekly --since "$since" --until "$until" > speed-weekly.txt
-          python3 scripts/speed.py --json --since "$since" --until "$until" > speed.json
+          until=${UNTIL:-$(date -u +%F)} # midnight: four whole weeks, no stub row
+          # One fetch for both files: two do not fit in the token's hourly limit.
+          python3 scripts/speed.py --weekly --json-out speed.json --since "$since" --until "$until" > speed-weekly.txt
           cat speed-weekly.txt speed.json
           {
             echo "GITHUB_TOKEN sees only public repositories (and this one), so private repositories may be missing."
