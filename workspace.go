@@ -166,6 +166,7 @@ type Worktree struct {
 	Conflicts   []string
 	conflictSum string
 	mergedTip   string // the base's tip that MergeIn found already merged in
+	inputsNote  string // the prompt's list of the input files downloaded for this checkout
 }
 
 var errForgeDown = fmt.Errorf("%w: the forge is unreachable", errInfra)
@@ -224,6 +225,31 @@ func (g *Git) PRRef(ctx context.Context, repo string, pr *PRState) (string, erro
 		return "", fmt.Errorf("%w: fetch %s: %w", errForgeDown, ref, err)
 	}
 	return ref, nil
+}
+
+type prCommit struct{ Subject, Body string }
+
+func (g *Git) PRChange(ctx context.Context, repo string, pr *PRState) (files []string, commits []prCommit, err error) {
+	mirror, err := g.mirror(ctx, repo)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
+	}
+	base, head := "refs/heads/"+pr.Base.Ref, pr.Head.SHA
+	out, err := g.run(ctx, mirror, "diff", "--name-only", "-z", "--no-renames", base+"..."+head)
+	if err != nil {
+		return nil, nil, err
+	}
+	files = strings.FieldsFunc(out, func(r rune) bool { return r == 0 })
+	args := []string{"--literal-pathspecs", "log", "--no-merges", "--full-history", "--format=%s%x1f%b%x1e", base + ".." + head, "--"}
+	if out, err = g.run(ctx, mirror, append(args, files[:min(len(files), 500)]...)...); err != nil {
+		return nil, nil, err
+	}
+	for _, c := range strings.Split(out, "\x1e") {
+		if subject, body, ok := strings.Cut(c, "\x1f"); ok {
+			commits = append(commits, prCommit{strings.TrimSpace(subject), strings.TrimSpace(body)})
+		}
+	}
+	return files, commits, nil
 }
 
 func (w *Worktree) Remove() {

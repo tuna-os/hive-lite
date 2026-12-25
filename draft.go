@@ -5,21 +5,23 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 )
 
 const readyChecksWait = 2 * time.Minute
 
-func (g *Governor) readyOwnDraft(ctx context.Context, b *Bead, pr *PRState) error {
+func (g *Governor) readyOwnDraft(ctx context.Context, d *Decision, b *Bead, pr *PRState) error {
 	b.Stage = StPROpen
-	if pr.Head.Repo == nil || !strings.EqualFold(pr.Head.Repo.FullName, b.Repo) || pr.Head.Ref != branchFor(b.Issue) {
+	if !g.roles.ownPR(b, pr) {
 		return fmt.Errorf("PR #%d is a draft that hive-lite does not own: its author marks it ready", pr.Number)
+	}
+	if err := g.refreshDraftPRText(ctx, d.RunID, b, pr, d.KeepOpen); err != nil {
+		return fmt.Errorf("refresh the text of draft PR #%d: %w", pr.Number, err)
 	}
 	if err := g.forge.MarkReady(ctx, b.Repo, pr.NodeID); err != nil {
 		return fmt.Errorf("mark draft PR #%d ready: %w", pr.Number, err)
 	}
-	b.LastError, b.BackoffUntil = "", time.Now().Add(readyChecksWait).Unix()
+	b.LastError, b.BackoffUntil = "", max(b.BackoffUntil, time.Now().Add(readyChecksWait).Unix())
 	log.Printf("%s: decider ruled MERGE: marked draft PR #%d ready", b.ID, pr.Number)
 	return nil
 }

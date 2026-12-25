@@ -22,6 +22,7 @@ type evalCase struct {
 	Repo      string    `json:"repo"`
 	Source    string    `json:"source"`
 	Pattern   string    `json:"pattern"`
+	Missing   string    `json:"missing"`
 	Issue     Issue     `json:"issue"`
 	Comments  []Comment `json:"comments"`
 	Why       string    `json:"why"`
@@ -30,6 +31,7 @@ type evalCase struct {
 		Number   int        `json:"number"`
 		Title    string     `json:"title"`
 		Body     string     `json:"body"`
+		Draft    bool       `json:"draft"`
 		HeadRef  string     `json:"head_ref"`
 		BaseRef  string     `json:"base_ref"`
 		CIState  string     `json:"ci_state"`
@@ -80,7 +82,7 @@ func (c evalCase) prompt() string {
 		Decisions: c.DecisionsMade, RunsUsed: c.RunsUsed, LastError: c.LastError, Base: "main", Now: time.Now()}
 	if p := c.PR; p != nil {
 		pr := &PRState{State: "open"}
-		pr.Number, pr.Title, pr.Body, pr.Head.Ref, pr.Base.Ref = p.Number, p.Title, p.Body, p.HeadRef, p.BaseRef
+		pr.Number, pr.Title, pr.Body, pr.Draft, pr.Head.Ref, pr.Base.Ref = p.Number, p.Title, p.Body, p.Draft, p.HeadRef, p.BaseRef
 		ci := CI{State: p.CIState, Checks: p.Checks}
 		for _, ch := range p.Checks {
 			if ch.Conclusion == "failure" {
@@ -172,6 +174,9 @@ func TestDeciderEvalFixtures(t *testing.T) {
 			followUps++
 		}
 		p := c.prompt()
+		if c.PR != nil && !strings.Contains(p, fmt.Sprintf("\nDraft: %t\n", c.PR.Draft)) {
+			t.Errorf("%s: the prompt lacks the PR's draft state", c.Name)
+		}
 		for _, want := range []string{
 			"Waiting is never a reason to ESCALATE",
 			"Never ESCALATE\n  because another managed repository must be edited",
@@ -208,6 +213,18 @@ func TestDeciderEvalFixtures(t *testing.T) {
 	}
 	if got := byName["spindle-1163"].Expect.Decisions; !slices.Equal(got, []string{"DIRECT"}) {
 		t.Errorf("spindle-1163 expects %v, want DIRECT", got)
+	}
+	draft := byName["ohio-152"]
+	if draft.PR == nil || !draft.PR.Draft || !slices.Contains(draft.Expect.Decisions, "MERGE") {
+		t.Fatal("ohio-152: want a MERGE ruling on a draft PR")
+	}
+	for _, fact := range []string{draft.Issue.Title, draft.PR.Title, draft.PR.Body} {
+		if !strings.Contains(draft.prompt(), fact) {
+			t.Errorf("ohio-152: the prompt lacks %q", fact)
+		}
+	}
+	if got := byName["tunaos-packages-1259"].Expect.Decisions; !slices.Equal(got, []string{"DIRECT"}) {
+		t.Errorf("tunaos-packages-1259 expects %v, want DIRECT", got)
 	}
 	ohio := byName["ohio-224"]
 	if why := ohio.grade(&Decision{Decision: "WAIT_UNTIL", WaitsOn: []string{"#223"}}); why != "" {

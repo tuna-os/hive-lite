@@ -23,6 +23,26 @@ go build -o hive-lite .
 
 `init` writes `hive.toml`. `./hive-lite` lists every command.
 
+## Which limit holds work back
+
+`hive-lite caps [-config hive.toml] [-window 168h]` prints one line for each repo, for the chosen window (30 days are kept):
+
+| Column | Meaning |
+|---|---|
+| `PR CAP`, `QUEUE CAP` | The configured limits. When `[tune] open_prs` holds the first one lower, it shows as `10 (now 7)`. |
+| `WATCHED H` | Hours the daemon watched the repo. |
+| `OPEN-PR CAP H` | Hours in which the open-PR cap held back new work. |
+| `QUEUE CAP H` | Hours in which the queue cap kept issues out. |
+| `SLOTS H` | Hours in which the limit on agents at once refused a run of the repo that an agent could have taken. It is one limit for all repos: `[governor] max_parallel`, or, with `[tune] enabled`, the limit the tuner holds. The first line of the report says which. |
+| `WAITING` | Mean number of items held back by these three. |
+| `MERGED/DAY` | Merges seen per day, over the part of the window since recording began. Each part of an issue counts, and a bundle counts once for each issue. |
+| `QUEUE WAIT`, `ITEMS` | Median time from when an item last began to wait for a worker to its first worker run, and the number of items it is from. The wait starts again after time under a PR (its own or a covering one), with a person or the decider, on hold, closed or unlabelled, bundled into another item's PR, or leased to a contributor. It does not include the time the queue cap kept an issue out. |
+| `BOUND BY` | The limit with the most hours, or `-`. |
+
+An item counts for a cap only if a higher cap would let it run. It does not count while an open PR covers it, while the daily budget is spent, or while no worker agent can take it (each is cooling down or at its own `max_parallel`, or no agent slot is free, in which case `max_parallel` comes first). An idle contributor can still take what the queue cap keeps out. While the repo is in `drain`, an issue over the queue cap with no PR of its own does not count, as the open-PR cap would still hold it.
+
+The hours of two limits can overlap. Whether an open PR covers an issue that the queue cap keeps out is asked once an hour, for up to 10 new issues of a repo in each tick, so `QUEUE CAP H` and `WAITING` can read low just after a restart. Before you raise a cap, check that CI and review can take more.
+
 ## Your queue
 
 Items labelled `needs_human` wait for you:
@@ -72,6 +92,9 @@ They use the decider's list of what only you can do (`ownerSteps` in `decider_pr
 - `main` works without it: the PR merges, and the step gets its own issue. The decider rules on it before you are
   mentioned: an agent does it, an operator does it, or it is yours. Without a decider the issue is yours at once.
 - An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
+
+Before a decider MERGE marks hive-lite's own draft ready, an experiment's title or a body with a "Do not merge"
+notice is replaced, each on its own, with text built from the branch. If that fails, the PR stays a draft.
 
 ## Another base branch
 

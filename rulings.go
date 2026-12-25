@@ -254,7 +254,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			unpark()
 			b.Verdict, b.ReviewSHA, b.DecideWhy = "APPROVE", pr.Head.SHA, ""
 			if pr.Draft && b.openSteps(declaredStep.holds) == "" {
-				return g.readyOwnDraft(ctx, b, pr)
+				return g.readyOwnDraft(ctx, d, b, pr)
 			}
 			if ci.State != "success" {
 				b.Stage = StPROpen
@@ -301,7 +301,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		statusBody = body
 		unpark()
 		if pr.Draft && b.openSteps(declaredStep.holds) == "" {
-			return g.readyOwnDraft(ctx, b, pr)
+			return g.readyOwnDraft(ctx, d, b, pr)
 		}
 		if ci.State == "pending" {
 			b.Stage = StPROpen

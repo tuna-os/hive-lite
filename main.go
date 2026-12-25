@@ -35,6 +35,7 @@ const usage = `hive-lite — deterministic AI software factory
   hive-lite release <owner/repo#N>   remove it
   hive-lite audit  [-tail 50]        proxy and forge-write audit log
   hive-lite tune   [-config hive.toml]  what each limit on agents at once got done
+  hive-lite caps   [-config hive.toml] [-window 168h]  per repo, how long each limit held work back
   hive-lite footprint [-config hive.toml]  memory and CPU of agent runs, by day and agent
   hive-lite review -repo o/r -sha <commit> -checklist <path> -exclude claude,gemini
                                      independent security review of a commit; JSON on stdout
@@ -69,6 +70,7 @@ func main() {
 	report := fs.String("report", "", "review-file: the saved report of a review")
 	gate := fs.Int("gate", 0, "review-file: the gate issue's number")
 	bar := fs.String("private-from", "", "review-file: the repository's blocking bar; findings of this severity or more are filed privately")
+	window := fs.Duration("window", capWindow, "caps: how far back to report")
 	_ = fs.Parse(args)
 	var err error
 	switch cmd {
@@ -84,6 +86,8 @@ func main() {
 		err = cmdAudit(*cfgPath, *n)
 	case "tune":
 		err = cmdTune(*cfgPath)
+	case "caps":
+		err = cmdCaps(*cfgPath, *window)
 	case "footprint":
 		err = cmdFootprint(*cfgPath)
 	case "review":

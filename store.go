@@ -280,6 +280,8 @@ type Bead struct {
 	EditWait                         string
 	BaseMerged                       string
 	ConflictHold                     string
+
+	heldByPRCap bool // this tick only, not stored
 }
 
 func (b *Bead) countConflict(pushed bool) {
@@ -349,8 +351,14 @@ func openStore(path string) (*Store, error) {
 	if _, err := db.Exec(overLimitSchema); err != nil {
 		return nil, fmt.Errorf("store: artifacts over the limit: %w", err)
 	}
+	if _, err := db.Exec(capSchema); err != nil {
+		return nil, fmt.Errorf("store: caps: %w", err)
+	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
+	}
+	if _, err := db.Exec(mergeSeenSchema); err != nil {
+		return nil, fmt.Errorf("store: merges: %w", err)
 	}
 	for _, c := range [][3]string{
 		{"triage", "category", `TEXT NOT NULL DEFAULT ''`},

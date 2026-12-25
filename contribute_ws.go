@@ -392,6 +392,7 @@ func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 			_ = h.forge.Comment(ctx, "", b.Repo, b.Issue, fmt.Sprintf("<!-- hive:claim who=%s kind=contributor at=%s until=%s -->\nClaimed by `%s` (a contributor's agent) until %s.",
 				c.Login, now.UTC().Format(time.RFC3339), until, c.Login, until))
 		}
+		h.store.unqueue(b.ID)
 		log.Printf("contribute: %s leased %s", c.Login, b.ID)
 		return &wsMsg{Type: "task_assign", TaskID: id, TaskGen: 1, Kind: "issue", Repo: b.Repo, Number: b.Issue, Title: title,
 			URL: fmt.Sprintf("https://github.com/%s/issues/%d", b.Repo, b.Issue), Forge: "github", Host: "github.com", Labels: labels,

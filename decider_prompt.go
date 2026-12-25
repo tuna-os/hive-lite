@@ -394,7 +394,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
 	}
 	if pr := in.PR; pr != nil {
-		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\nRUN may use only the default branch `%s` or this exact PR head ref `%s`.\n<untrusted>\n%s\n</untrusted>\n", pr.Number, trunc(pr.Title, 500), pr.Head.Ref, in.Base, pr.Base.Ref, in.Base, pr.Head.Ref, trunc(pr.Body, lim.pr))
+		fmt.Fprintf(&s, "\n## Open PR #%d: %s\nHead branch: %s (a RUN on this PR's head uses exactly this ref; the default branch is %s; the PR's base is %s)\nDraft: %t\nRUN may use only the default branch `%s` or this exact PR head ref `%s`.\n<untrusted>\n%s\n</untrusted>\n", pr.Number, trunc(pr.Title, 500), pr.Head.Ref, in.Base, pr.Base.Ref, pr.Draft, in.Base, pr.Head.Ref, trunc(pr.Body, lim.pr))
 		section("pr")
 		if in.CI != nil {
 			s.WriteString(ciNote(*in.CI))
