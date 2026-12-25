@@ -505,7 +505,7 @@ func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 	}
 	_, _ = h.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES (?,?,?,?)
 		ON CONFLICT(bead) DO UPDATE SET contributor=excluded.contributor, login=excluded.login, pr=excluded.pr, adopted=0`, b.ID, c.ID, c.Login, pr)
-	b.PR, b.HeadSHA, b.Stage, b.AuthorAgent, b.LastError = pr, p.Head.SHA, StPROpen, "contributor:"+c.Login, ""
+	b.PR, b.HeadSHA, b.Stage, b.AuthorAgent, b.LastError, b.RefusedChange = pr, p.Head.SHA, StPROpen, "contributor:"+c.Login, "", ""
 	_ = h.store.Save(b)
 	h.stamp(ctx, b.Repo, pr, s.auth)
 	_ = h.forge.AddLabel(ctx, "", b.Repo, pr, "author/clanker")

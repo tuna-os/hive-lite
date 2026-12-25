@@ -891,7 +891,7 @@ func (w *Worktree) copiedInput(ctx context.Context, inputs string) error {
 			return err
 		}
 		if name, ok := changed[sum]; ok {
-			return fmt.Errorf("the agent copied the input file %s into the change as %s", filepath.Base(p), name)
+			return refusedChange{fmt.Errorf("the agent copied the input file %s into the change as %s", filepath.Base(p), name)}
 		}
 		return nil
 	})

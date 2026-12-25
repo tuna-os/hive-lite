@@ -116,6 +116,38 @@ type Feedback struct {
 
 var errBaseMoved = errors.New("the base moved during the run")
 
+// refusedChange is a change that hive-lite's own checks refused after a run. Its
+// reason goes to whoever acts next, who would else make the same change again.
+type refusedChange struct{ error }
+
+func (e refusedChange) Unwrap() error { return e.error }
+
+// noteRefusal keeps the reason of err on b when err refuses a worker's change.
+func noteRefusal(b *Bead, err error) {
+	var refused refusedChange
+	if errors.As(err, &refused) && !errors.Is(err, errNoChange) {
+		b.RefusedChange = trunc(refused.Error(), 1500)
+	}
+}
+
+const verifyExited = "verify exited"
+
+// forgetVerifyRefusal drops a refusal by verify where the failure it shows is
+// explained: main was broken, or the checks have passed since.
+func (b *Bead) forgetVerifyRefusal() {
+	if strings.HasPrefix(b.RefusedChange, verifyExited) {
+		b.RefusedChange = ""
+	}
+}
+
+// refusedNote gives reason as data: it holds file names and verify output.
+func refusedNote(reason string, max int) string {
+	if reason == "" {
+		return ""
+	}
+	return "\n## A worker's change was refused\nhive-lite's own checks refused and discarded the change of an earlier worker run. The same change will be refused again. If the task cannot be done without it, say so.\n<untrusted>\n" + inUntrusted(trunc(reason, max)) + "\n</untrusted>\n"
+}
+
 // maxBaseMoves bounds how often one round merges a base that keeps moving.
 const maxBaseMoves = 5
 
@@ -167,6 +199,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if err := r.verify(ctx, b.Repo, wt.Dir); err != nil {
 				return err
 			}
+			b.RefusedChange = ""
 			return r.publish(ctx, b, issue, pr, fb, wt, "hive-lite", "",
 				workerAnswer{Summary: fmt.Sprintf("Merged `%s` into the branch; git resolved it without conflicts.", pr.Base.Ref)})
 		}
@@ -213,7 +246,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if err != nil {
 			return err
 		}
-		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt+offer, schema)
+		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt+offer+refusedNote(b.RefusedChange, 1500), schema)
 		if !acquired {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -259,7 +292,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 						b.HumanReviewID = fb.Human.ID
 					}
 					b.Verdict, b.ReviewSHA, b.VerdictBody, b.ReviewNeeds = "", "", "", ""
-					b.Stage, b.LastError = StPROpen, ""
+					b.Stage, b.LastError, b.RefusedChange = StPROpen, "", ""
 					return nil
 				}
 			}
@@ -282,6 +315,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			res.Err = r.verify(ctx, b.Repo, wt.Dir)
 		}
 		if res.Err != nil {
+			noteRefusal(b, res.Err)
 			errs = append(errs, name+": "+res.Err.Error())
 			limited = limited && errors.Is(res.Err, errLimit)
 			log.Printf("%s: worker %s: %v", b.ID, name, res.Err)
@@ -300,6 +334,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if ans.Summary == "" {
 			ans.Summary, ans.Partial = "(the agent gave no summary)", true
 		}
+		b.RefusedChange = ""
 		return r.publish(ctx, b, issue, pr, fb, wt, a.Name, runID, ans)
 	}
 	if len(errs) == 0 && capacityBlocked {
@@ -360,6 +395,10 @@ func (r *Roles) followBase(ctx context.Context, b *Bead, issue *Issue, pr *PRSta
 				return nil, afterBaseMoved(err)
 			}
 		} else if err := r.verify(ctx, b.Repo, wt.Dir); err != nil {
+			// A conflict round that git resolved alone ran no worker.
+			if fb.Why != "conflict" || len(fb.Conflicts) > 0 {
+				noteRefusal(b, err)
+			}
 			return nil, afterBaseMoved(err)
 		}
 		if err := wt.CommitMerge(ctx, mergeMessage(b, pr, agent)); err != nil {
@@ -415,7 +454,7 @@ func (r *Roles) resolveMoved(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		if prompt, err = r.addStopNotes(prompt, b, &Feedback{Why: "conflict"}); err != nil {
 			return "", nil, err
 		}
-		res, _, acquired := r.tryStep(ctx, b, "worker", r.cfg.Agents[name], wt.Dir, prompt, schema)
+		res, _, acquired := r.tryStep(ctx, b, "worker", r.cfg.Agents[name], wt.Dir, prompt+refusedNote(b.RefusedChange, 1500), schema)
 		if err := ctx.Err(); err != nil {
 			return "", nil, err
 		}
@@ -435,8 +474,10 @@ func (r *Roles) resolveMoved(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		if res.Err == nil {
 			var ans workerAnswer
 			_ = json.Unmarshal(res.Answer, &ans)
+			b.RefusedChange = ""
 			return name, ans.OwnerStep, nil
 		}
+		noteRefusal(b, res.Err)
 		errs = append(errs, name+": "+res.Err.Error())
 		limited = limited && errors.Is(res.Err, errLimit)
 		log.Printf("%s: worker %s: %v", b.ID, name, res.Err)
@@ -680,7 +721,7 @@ func (r *Roles) verify(ctx context.Context, repo, dir string) error {
 	res, err := l.Run(ctx, sandbox.LaunchSpec{Image: r.cfg.Sandbox.Image, Workspace: dir, Command: argv,
 		NetworkMode: r.cfg.Sandbox.Network, EnvAllowlist: podmanHostEnv, Env: env})
 	if err == nil && res.ExitCode != 0 {
-		err = fmt.Errorf("verify exited %d: %s", res.ExitCode, tail(res.Stdout+res.Stderr, 600))
+		err = refusedChange{fmt.Errorf(verifyExited+" %d: %s", res.ExitCode, tail(res.Stdout+res.Stderr, 600))}
 	}
 	return err
 }
