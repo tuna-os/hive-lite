@@ -66,6 +66,7 @@ type fakeGH struct {
 	queueEvents                                []map[string]any
 	queueEventsErr                             bool
 	failPath                                   string            // GETs of paths ending so answer 502
+	issueErr                                   map[int]HTTPError // reads of these issues fail so
 	messages                                   map[string]string // commit messages by SHA
 	prCommits                                  map[int][]string  // the messages of each PR's commits
 	dequeueErr, draftErr, readyErr             bool
@@ -497,6 +498,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		*ls = keep
 		out(ls)
 	case len(seg) == 2 && seg[0] == "issues" && r.Method == "GET":
+		if e, ok := f.issueErr[num(1)]; ok {
+			w.Header().Set("X-RateLimit-Remaining", "4999") // else a 403 reads as spent quota
+			http.Error(w, e.Body, e.Status)
+			return
+		}
 		is, ok := f.issues[num(1)]
 		if !ok {
 			http.Error(w, `{"message":"Not Found"}`, 404)
