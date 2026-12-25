@@ -542,7 +542,8 @@ var errRerunRefused = errors.New("GitHub refused the re-run")
 // waitedRuns looks at the dispatched runs of the same workflow and ref that
 // other items of the repo wait for. same is one with the same inputs. others are
 // the runs with other inputs, which GitHub's list does not tell apart; certain
-// is false when the ID of such a run is not known yet.
+// is false when the ID of such a run is not known yet. Of several runs with the
+// same inputs, same is the newest.
 func (g *Governor) waitedRuns(b *Bead, s RunSpec) (same *plumbing, others map[int64]bool, certain bool) {
 	beads, err := g.store.Beads("repo = ? AND id != ? AND plumb != ''", b.Repo, b.ID)
 	if err != nil {
@@ -558,7 +559,9 @@ func (g *Governor) waitedRuns(b *Bead, s RunSpec) (same *plumbing, others map[in
 		}
 		switch {
 		case maps.Equal(q.Inputs, s.Inputs):
-			same = &q
+			if same == nil || q.Since > same.Since {
+				same = &q
+			}
 		case q.RunID != 0:
 			others[q.RunID] = true
 		default:
@@ -619,6 +622,17 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 		} else if run != nil {
 			p.RunID, p.Reused = run.ID, reusedNote(run, p.Ref, head)
 			log.Printf("%s: RUN %s: reuse run %d (%s)", b.ID, p.Workflow, run.ID, run.Status)
+		}
+	} else if p.Dispatch {
+		// Asked again: the run whose result the item has is no answer, but one
+		// that another item started after it is as good as a new one.
+		if v, ok := g.lastWait.Load(b.ID); ok {
+			last := v.(plumbing)
+			same, _, _ := g.waitedRuns(b, p.RunSpec)
+			if same != nil && same.Since > last.Since && (same.RunID == 0 || same.RunID != last.RunID) {
+				p.RunID, p.Since, p.Reused = same.RunID, same.Since, sharedNote(same)
+				log.Printf("%s: RUN %s: share the newer run that another item started at %s", b.ID, p.Workflow, time.Unix(same.Since, 0).UTC().Format(time.RFC3339))
+			}
 		}
 	}
 	if p.Dispatch && p.RunID == 0 && p.Reused == "" {
@@ -785,6 +799,7 @@ func (g *Governor) followRun(ctx context.Context, b *Bead, is *Issue, pr *PRStat
 	why := fmt.Sprintf("the %s run you asked for (RUN on %s): %s", p.Workflow, p.Ref, result)
 	log.Printf("%s: RUN %s done: %s", b.ID, p.Workflow, firstLine(result))
 	b.Plumb, b.BackoffUntil = "", 0
+	g.lastWait.Store(b.ID, p)
 	specKey := runSpecKey(p.RunSpec)
 	repeatedSpec := specKey != "" && specKey == b.RunsLastSpec
 	switch {
