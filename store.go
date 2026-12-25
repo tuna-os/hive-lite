@@ -624,6 +624,12 @@ func (s *Store) Ensure(repo string, issue int, title, ref string) (*Bead, error)
 	return s.Bead(id)
 }
 
+// SetPlumb saves only what an item waits for, ahead of its Save.
+func (s *Store) SetPlumb(id, plumb string) error {
+	_, err := s.db.Exec("UPDATE beads SET plumb = ? WHERE id = ?", plumb, id)
+	return err
+}
+
 func (s *Store) Save(b *Bead) error {
 	b.Updated = time.Now().Unix()
 	var role any
