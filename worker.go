@@ -138,6 +138,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	}
 	defer wt.Remove()
 	wt.Target = base
+	start := wt.Base // before any base merge
 	inputs := r.cfg.inputsDir(wt.Dir)
 	if err := removeTree(inputs); err != nil {
 		return fmt.Errorf("the worker did not start: clear the input files of an earlier run: %w", err)
@@ -208,7 +209,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if prompt, err = r.addStopNotes(prompt, b, fb); err != nil {
 			return err
 		}
-		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt, schema)
+		offer, err := r.unfinishedNote(ctx, b, wt, start)
+		if err != nil {
+			return err
+		}
+		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt+offer, schema)
 		if !acquired {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -284,6 +289,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			errs = append(errs, name+": "+res.Err.Error())
 			limited = limited && errors.Is(res.Err, errLimit)
 			log.Printf("%s: worker %s: %v", b.ID, name, res.Err)
+			if res.Status == api.StepTimeout || res.Idle {
+				r.keepUnfinished(ctx, b, wt, start)
+			}
 			wt.Reset(ctx)
 			if res.Idle || res.NotStarted {
 				return res.Err

@@ -134,6 +134,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
     reason TEXT NOT NULL
 );
 
+-- The edits of a stopped worker run, for the next attempt (unfinished.go).
+CREATE TABLE IF NOT EXISTS unfinished (
+    bead_id TEXT PRIMARY KEY,
+    head TEXT NOT NULL,              -- the commit the run's checkout started from
+    patch BLOB NOT NULL              -- untrusted: for a worker's prompt only
+);
+
 -- The tuner (tune.go): each change of the limit, and each hour measured.
 CREATE TABLE IF NOT EXISTS tune_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
