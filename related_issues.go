@@ -8,6 +8,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,7 +17,10 @@ import (
 	"strings"
 )
 
-const maxRelated = 10
+const (
+	maxRelated = 10
+	maxHandled = 5
+)
 
 type itemRef struct {
 	repo string
@@ -77,6 +81,8 @@ type relatedIssue struct {
 	ref         itemRef
 	title, body string
 	asked       string // why it waits for the owner, if it does
+	state       string // of a follow-up that agents handle
+	ruling      string // the decider's latest one on it
 }
 
 // relatedIssues are what there is beside the item under ruling.
@@ -86,12 +92,15 @@ type relatedIssues struct {
 	stepText          *relatedIssue
 	stepAsks          bool // the step's source waits for the owner
 	waiting           []relatedIssue
+	handled           []relatedIssue // follow-ups that agents work on or have finished
+	idle              int            // handled ones over maxHandled
 	unreadable        []string
 	omitted, unlisted int // waiting and unreadable issues over maxRelated
 }
 
 // relatedNote looks up the issue that left b's step after a merge, and the
-// issues of the same item that wait for the owner already.
+// issues of the same item that wait for the owner already, and b's follow-ups
+// that agents handle: the step may be theirs already (#469).
 func (r *Roles) relatedNote(ctx context.Context, b *Bead) (relatedIssues, error) {
 	var out relatedIssues
 	self := itemRef{b.Repo, b.Issue}
@@ -101,10 +110,14 @@ func (r *Roles) relatedNote(ctx context.Context, b *Bead) (relatedIssues, error)
 	}
 	// The sources themselves, then what they and b filed.
 	family := slices.Clone(sources)
+	var own []itemRef
 	for _, src := range append(slices.Clone(sources), self) {
 		filed, err := r.store.followUpsOf(src)
 		if err != nil {
 			return out, err
+		}
+		if src.is(self) {
+			own = filed
 		}
 		for _, f := range filed {
 			if !f.is(self) && !slices.ContainsFunc(family, f.is) {
@@ -148,13 +161,66 @@ func (r *Roles) relatedNote(ctx context.Context, b *Bead) (relatedIssues, error)
 				out.stepState = "open"
 			}
 		case !asks:
+			if slices.ContainsFunc(own, ref.is) {
+				if err := r.addHandled(&out, entry, is); err != nil {
+					return out, fmt.Errorf("reading the record of %s: %w", ref, err)
+				}
+			}
 		case len(out.waiting) < maxRelated:
 			out.waiting = append(out.waiting, entry)
 		default:
 			out.omitted++
 		}
 	}
+	// Open ones first, then the newest: those are the ones to wait on.
+	slices.SortStableFunc(out.handled, func(a, b relatedIssue) int {
+		// "open…" sorts after "closed…".
+		return cmp.Or(cmp.Compare(b.state[:1], a.state[:1]), cmp.Compare(b.ref.n, a.ref.n))
+	})
+	if n := len(out.handled); n > maxHandled {
+		out.handled, out.idle = out.handled[:maxHandled], n-maxHandled
+	}
 	return out, nil
+}
+
+// addHandled lists the follow-up e if agents have finished it or work on it.
+func (r *Roles) addHandled(out *relatedIssues, e relatedIssue, is *Issue) error {
+	// follow_ups lowercases repositories, a bead's ID does not.
+	beads, err := r.store.Beads("lower(repo) = ? AND issue = ?", strings.ToLower(e.ref.repo), e.ref.n)
+	if err != nil {
+		return err
+	}
+	queued := slices.ContainsFunc(r.cfg.admissionLabels(), func(l string) bool { return hasLabel(is.Labels, l) })
+	switch {
+	case is.State == "closed":
+		e.state = "closed"
+		if is.StateReason == "not_planned" {
+			e.state = "closed as not planned"
+		}
+	case r.cfg.parkedFor(is.Labels) || hasLabel(is.Labels, r.cfg.Labels.Hold) || len(beads) == 0 && !queued:
+		return nil
+	default:
+		e.state = "open, agents are working on it"
+	}
+	if len(beads) > 0 {
+		if beads[0].PR > 0 {
+			e.state += fmt.Sprintf(", PR #%d", beads[0].PR)
+		}
+		if e.ruling, err = r.store.lastRuling(beads[0].ID); err != nil {
+			return err
+		}
+	}
+	out.handled = append(out.handled, e)
+	return nil
+}
+
+// lastRuling is the text of the decider's latest ruling on the item.
+func (s *Store) lastRuling(bead string) (text string, err error) {
+	err = s.db.QueryRow(`SELECT posted FROM runs WHERE bead_id = ? AND role = 'decider' AND posted != '' AND private = 0 ORDER BY started_at DESC, rowid DESC LIMIT 1`, bead).Scan(&text)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return text, err
 }
 
 // askedOf is why ref waits for the owner: the question is often in the
@@ -208,6 +274,14 @@ func cutText(s string, n int) string {
 		mid += strings.TrimSuffix(kept.String(), "\n") + gap
 	}
 	return strings.ToValidUTF8(s[:head]+mid+s[end:], "")
+}
+
+// head is what hive-lite says of the entry, ahead of its untrusted text.
+func (e relatedIssue) head() string {
+	if e.state == "" {
+		return e.ref.String()
+	}
+	return fmt.Sprintf("%s (%s)", e.ref, e.state)
 }
 
 // entryOverhead is what an entry takes beside its title, question, body and
@@ -265,6 +339,13 @@ func (in relatedIssues) note(limit, full int) string {
 			"if one of them already asks for all that is left here, rule CLOSE_ISSUE on this issue as its duplicate; if it asks for part of it, rule WAIT_UNTIL with it in \"waits_on\". " +
 			"If you still ESCALATE, name in the rationale the one issue where the owner should answer.\n")
 	}
+	if len(in.handled) > 0 {
+		s.WriteString("\nFollow-ups of this issue that agents are working on or have finished are below, with their latest rulings and PRs. Read them before you ESCALATE to the owner: " +
+			"if an open one does the step, rule WAIT_UNTIL with it in \"waits_on\"; do not ask the owner for what a finished one has done.\n")
+	}
+	if in.idle > 0 {
+		fmt.Fprintf(&s, "%d more follow-ups that agents handle are not shown.\n", in.idle)
+	}
 	if in.omitted > 0 {
 		fmt.Fprintf(&s, "%d more that wait for the owner are not shown.\n", in.omitted)
 	}
@@ -275,19 +356,19 @@ func (in relatedIssues) note(limit, full int) string {
 		}
 		s.WriteString(".\n")
 	}
-	entries := in.waiting
+	entries := slices.Concat(in.waiting, in.handled)
 	if in.stepText != nil {
 		entries = append([]relatedIssue{*in.stepText}, entries...)
 	}
 	want := make([]int, len(entries))
 	for i, e := range entries {
-		e.title, e.body, e.asked = inUntrusted(e.title), inUntrusted(e.body), inUntrusted(e.asked)
+		e.title, e.body, e.asked = inUntrusted(e.title), inUntrusted(e.body), inUntrusted(cmp.Or(e.ruling, e.asked))
 		entries[i] = e
-		want[i] = entryOverhead + len(e.ref.String()) + min(500, len(e.title)) + min(full, len(e.body)) + min(full, len(e.asked))
+		want[i] = entryOverhead + len(e.head()) + min(500, len(e.title)) + min(full, len(e.body)) + min(full, len(e.asked))
 	}
 	room := rooms(want, limit-s.Len(), in.stepText != nil)
 	for i, e := range entries {
-		left := max(0, room[i]-entryOverhead-len(e.ref.String()))
+		left := max(0, room[i]-entryOverhead-len(e.head()))
 		// The title has a third, and more if the rest does not need it.
 		title := trunc(e.title, min(500, max(left/3, left-len(e.asked)-len(e.body))))
 		left = max(0, left-len(title))
@@ -295,9 +376,13 @@ func (in relatedIssues) note(limit, full int) string {
 		asked := cutText(e.asked, min(full, max(left/2, left-len(e.body))))
 		body := cutText(e.body, min(full, left-len(asked)))
 		if asked != "" {
-			asked = "Asked of the owner: " + asked + "\n\n"
+			label := "Asked of the owner: "
+			if e.state != "" {
+				label = "Latest ruling: "
+			}
+			asked = label + asked + "\n\n"
 		}
-		fmt.Fprintf(&s, "\n- %s\n<untrusted>\nTitle: %s\n\n%s%s\n</untrusted>\n", e.ref, title, asked, body)
+		fmt.Fprintf(&s, "\n- %s\n<untrusted>\nTitle: %s\n\n%s%s\n</untrusted>\n", e.head(), title, asked, body)
 	}
 	if s.Len() == 0 {
 		return ""
