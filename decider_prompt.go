@@ -305,19 +305,20 @@ type deciderInput struct {
 	VerdictBody, ReviewSHA, Diff, Commits   string
 	Now                                     time.Time
 	DirectionInputs                         string
+	Related                                 relatedIssues
 }
 
 const deciderBudget = 800 << 10
 
 type deciderLimits struct {
-	facts, issue, why, pr, review, diff, commits, comment, comments, direction, lastErr int
+	facts, issue, why, pr, review, diff, commits, comment, comments, direction, lastErr, related int
 }
 
 var deciderStages = []deciderLimits{
-	{facts: 40000, issue: 12000, why: 4000, pr: 4000, review: 6000, diff: 60000, commits: commitLogBytes, comment: 4000, comments: 30, direction: 6000, lastErr: 4000},
-	{facts: 20000, issue: 12000, why: 4000, pr: 4000, review: 6000, diff: 20000, commits: 8000, comment: 2000, comments: 20, direction: 4000, lastErr: 2000},
-	{facts: 8000, issue: 8000, why: 2000, pr: 2000, review: 3000, diff: 0, commits: 2000, comment: 1000, comments: 12, direction: 2000, lastErr: 1000},
-	{facts: 2000, issue: 4000, why: 1000, pr: 1000, review: 1500, diff: 0, commits: 0, comment: 500, comments: 8, direction: 1000, lastErr: 500},
+	{facts: 40000, issue: 12000, why: 4000, pr: 4000, review: 6000, diff: 60000, commits: commitLogBytes, comment: 4000, comments: 30, direction: 6000, lastErr: 4000, related: 40000},
+	{facts: 20000, issue: 12000, why: 4000, pr: 4000, review: 6000, diff: 20000, commits: 8000, comment: 2000, comments: 20, direction: 4000, lastErr: 2000, related: 20000},
+	{facts: 8000, issue: 8000, why: 2000, pr: 2000, review: 3000, diff: 0, commits: 2000, comment: 1000, comments: 12, direction: 2000, lastErr: 1000, related: 8000},
+	{facts: 2000, issue: 4000, why: 1000, pr: 1000, review: 1500, diff: 0, commits: 0, comment: 500, comments: 8, direction: 1000, lastErr: 500, related: 4000},
 }
 
 func deciderPrompt(cfg *Config, in deciderInput) string {
@@ -381,6 +382,8 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		fmt.Fprintf(&s, "\n## Base branch\nThe item cannot start: its base branch `%s` no longer exists here. This checkout is of the default branch `%s`. DIRECT with a \"base\" that exists, or with `%s`, if the work is still wanted.\n", in.BaseGone, in.Base, in.Base)
 	}
 	section("why")
+	s.WriteString(in.Related.note(lim.related, lim.issue))
+	section("related")
 	if in.Direction != "" {
 		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", trunc(in.Direction, lim.direction))
 		if in.DirectionInputs != "" {
