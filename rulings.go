@@ -126,7 +126,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 		// A person may have merged meanwhile. A ruling made without knowing that
-		// approves nothing: reconcile takes the item on to merged.
+		// approves nothing: the item goes on as a merged one.
 		merged, err := keepIfMerged(ctx, g.forge, b)
 		if err != nil {
 			return err
@@ -145,6 +145,20 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			}
 			b.moveSteps(stepAnswered, stepSettled)
 			b.DecideWhy, b.Direction, b.DirectionPending = "", "", false
+			if b.Escalated || (is != nil && g.cfg.parkedFor(is.Labels)) {
+				if err := g.unlabel(ctx, d.RunID, b, is); err != nil {
+					return err
+				}
+				g.queue(ctx, b, "", false)
+				b.Escalated = false
+			}
+			// Left parked without a reason, it would be ruled on again at once.
+			// Where the owner steps cannot be read, reconcile tries again.
+			b.PR, b.Stage, b.WaitUntil, b.WaitThen = pr.Number, StPROpen, 0, ""
+			if g.stepsBeforeMerged(b) {
+				b.Stage = StMerged
+			}
+			b.resetConflicts()
 			log.Printf("%s: PR #%d merged while the decider ran: its MERGE ruling is dropped", b.ID, pr.Number)
 			return nil
 		}
@@ -173,7 +187,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 	}
 	if d.Decision == "DIRECT" {
-		b.MergedFindings = strings.TrimPrefix(b.MergedFindings, judgedMark) // it overrules the worker
+		b.unjudge() // it overrules the worker
 	}
 	if d.Decision == "CLOSE_ISSUE" {
 		// A person may have merged while the decider ran.

@@ -85,6 +85,7 @@ func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
 	if b.PR == n {
 		return nil
 	}
+	b.unjudge()
 	if _, err := keepIfMerged(ctx, forge, b); err != nil {
 		return err
 	}
@@ -111,6 +112,10 @@ func (b *Bead) judgeFindings() {
 }
 
 func (b *Bead) judged() bool { return strings.HasPrefix(b.MergedFindings, judgedMark) }
+
+// unjudge takes the worker's "none applies" off the findings: a ruling overruled
+// it, or a later PR made it stale.
+func (b *Bead) unjudge() { b.MergedFindings = strings.TrimPrefix(b.MergedFindings, judgedMark) }
 
 // workOnFindings makes b's merged findings the next worker round. It is no
 // ruling, so it counts against neither Decisions nor MergedOpenRounds.
@@ -193,7 +198,7 @@ func findingsFollowUp(repo, title, intro, findings string) FollowUp {
 		Repo:  repo,
 		Title: title,
 		Body: intro + " Check which of these findings still apply, and fix those.\n\n## Findings\n\n" +
-			noMentions(trunc(findings, maxFindings)),
+			trunc(inert(findings), maxFindings),
 		Actionable: true,
 	}
 }
@@ -215,4 +220,8 @@ func findingsNote(findings string) string {
 		inUntrusted(trunc(findings, maxFindings)) + "\n</untrusted>\n"
 }
 
-func noMentions(s string) string { return mentionRE.ReplaceAllString(s, "$1@\u200b$2") }
+// inert keeps quoted text from mentioning people, forging hive-lite's markers,
+// or hiding what follows it in an HTML comment.
+func inert(s string) string {
+	return mentionRE.ReplaceAllString(strings.ReplaceAll(s, "<!--", "<\u200b!--"), "$1@\u200b$2")
+}

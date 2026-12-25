@@ -690,6 +690,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
 	b.clearVerdict()
+	b.unjudge()
 	b.setOwnerSteps(b.carried())
 	b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)

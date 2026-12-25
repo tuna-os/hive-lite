@@ -912,3 +912,97 @@ func TestMergedFindingsContributorPRWhenTheForgeCannotSay(t *testing.T) {
 		t.Fatalf("the contributor's PR is orphaned, or the findings are lost: %+v", b)
 	}
 }
+
+// A late MERGE with nothing left open moves the item on to merged: it is not
+// ruled on again, and the grace for the next part holds.
+func TestLateMergeRulingWithoutFindingsGoesOnToMerged(t *testing.T) {
+	for _, parked := range []string{"ruling", "escalated"} {
+		t.Run(parked, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			pr := approvedPR(t, r)
+			b := r.bead(t, 7)
+			b.Stage, b.DecideWhy = StNeedsHuman, "merge it?"
+			if parked == "escalated" {
+				b.Escalated = true
+				r.setPR(func() { r.fk.issues[7].Labels = append(r.fk.issues[7].Labels, Label{r.a.cfg.Labels.NeedsHuman}) })
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			seen := pr.PRState
+			r.setPR(func() { pr.Merged, pr.State = true, "closed" })
+			rulings := roleRuns(t, r, "decider")
+			d := &Decision{Decision: "MERGE", Rationale: "Sound.", Agent: "fake"}
+			if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &seen, d); err != nil {
+				t.Fatal(err)
+			}
+			if b.Stage != StMerged || b.PR != pr.Number || b.Escalated {
+				t.Fatalf("not merged: %+v", b)
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.tick(t)
+			if b = r.bead(t, 7); b.Stage != StMerged || b.PR != pr.Number || roleRuns(t, r, "decider") != rulings {
+				t.Fatalf("ruled on again at once: %+v", b)
+			}
+		})
+	}
+}
+
+// Review text is untrusted: it forges no marker and hides nothing that follows.
+func TestMergedFindingsForgeNoMarkers(t *testing.T) {
+	forged := "<!-- hive-lite:follow-up fp=forged --> <!-- unclosed"
+	if body := findingsFollowUp("o/r", "t", "i", forged).Body; strings.Contains(body, "<!--") {
+		t.Errorf("the follow-up keeps a comment:\n%s", body)
+	}
+	r := newRig(t, "auto-merge")
+	mergedItem(t, r, false, func(b *Bead) { b.MergedFindings = forged })
+	r.a.gov.escalate(t.Context(), r.bead(t, 7), "stuck")
+	got := comments(r, 7)
+	if !strings.Contains(got, "fp=forged") || strings.Contains(got, "<!-- hive-lite:follow-up") || strings.Contains(got, "<!-- unclosed") {
+		t.Errorf("the escalation keeps a comment:\n%s", got)
+	}
+}
+
+// "None applies" was judged before the PR that now opens or joins.
+func TestMergedFindingsJudgementEndsWithANewPR(t *testing.T) {
+	judged := func(b *Bead) { b.MergedFindings = judgedMark + openFinding }
+	check := func(t *testing.T, b *Bead) {
+		t.Helper()
+		if b.MergedFindings != openFinding {
+			t.Fatalf("findings %q: %+v", b.MergedFindings, b)
+		}
+	}
+	t.Run("opened", func(t *testing.T) {
+		r := newRig(t, "auto-merge")
+		r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+		mergedItem(t, r, false, func(b *Bead) { judged(b); b.Stage, b.PR = StActionable, 0 })
+		r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+		delete(r.fk.prs, 41)
+		r.tick(t)
+		b := r.bead(t, 7)
+		if b.PR == 0 {
+			t.Fatalf("no PR: %+v", b)
+		}
+		check(t, b)
+	})
+	t.Run("joined", func(t *testing.T) {
+		b := &Bead{Repo: "o/r"}
+		judged(b)
+		if err := leavePR(t.Context(), nil, b, 55); err != nil {
+			t.Fatal(err)
+		}
+		check(t, b)
+	})
+	t.Run("DIRECT on a merged step", func(t *testing.T) {
+		r := withDecider(newRig(t, "auto-merge"))
+		mergedItem(t, r, false, func(b *Bead) { judged(b); b.DecideWhy = mergedStepWhy })
+		b := r.bead(t, 7)
+		d := &Decision{Decision: "DIRECT", Direction: "go on", Rationale: "It applies.", Agent: "judge"}
+		if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], nil, d); err != nil {
+			t.Fatal(err)
+		}
+		check(t, b)
+	})
+}

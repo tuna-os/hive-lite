@@ -801,6 +801,7 @@ func (g *Governor) applyMergedStep(ctx context.Context, b *Bead, d *Decision, ba
 	// issue stays open for now, but closes later without another ruling.
 	closes := false
 	if d.Decision == "DIRECT" {
+		b.unjudge() // it overrules the worker
 		if d.KeepOpen && is.State != "closed" {
 			if err := g.forge.KeepIssueOpen(ctx, d.RunID, b.Repo, b.PR, b.Issue); err != nil {
 				return err
@@ -824,9 +825,7 @@ func (g *Governor) applyMergedStep(ctx context.Context, b *Bead, d *Decision, ba
 	paused := d.Decision == "CLOSE_ISSUE" && g.store.Paused("close")
 	followUps := slices.Clone(d.FollowUps)
 	// quoted keeps the ruling's text from mentioning people or forging markers.
-	quoted := func(text string) string {
-		return mentionRE.ReplaceAllString(inUntrusted(strings.ReplaceAll(text, "<!--", "<\u200b!--")), "$1@\u200b$2")
-	}
+	quoted := func(text string) string { return inert(inUntrusted(text)) }
 	switch {
 	case d.Decision == "ESCALATE":
 		label, mention := g.cfg.Labels.NeedsHuman, ""
