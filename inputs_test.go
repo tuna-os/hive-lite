@@ -783,6 +783,135 @@ func TestInputsAreMountedReadOnly(t *testing.T) {
 	}
 }
 
+// recordingWorker replaces the worker by one that keeps the prompt of each run
+// and what it can read in the input directories that the prompt lists.
+func recordingWorker(t *testing.T, r *rig, work string) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "worker.sh")
+	if err := os.WriteFile(script, []byte(fmt.Sprintf(`#!/bin/sh
+echo >> '%[1]s/runs'
+n=$(($(wc -l < '%[1]s/runs')))
+cat > "%[1]s/prompt.$n"
+sed -n 's/^- \(.*\) ([0-9]* files\{0,1\}): .*/\1/p' "%[1]s/prompt.$n" | while read -r d; do (cd "$d" && find . -type f | sort | while read -r f; do echo "$f=$(cat "$f")"; done); done > "%[1]s/seen.$n"
+%[2]s
+echo '{"summary":"Compared them."}'
+`, dir, work)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w := *r.a.cfg.Agents["fake"]
+	w.Name, w.Cmd = "recorder", []string{script}
+	r.a.cfg.Agents["recorder"] = &w
+	r.a.cfg.Roles.Worker = []string{"recorder"}
+	return dir
+}
+
+const servedInputs = "./shots/a.png=PNG-new\n./a.png=PNG-old\n./manifest.json={}\n"
+
+func gotInputs(t *testing.T, dir string, run int) {
+	t.Helper()
+	if p := read(t, dir, fmt.Sprintf("prompt.%d", run)); !strings.Contains(p, "## Input files") {
+		t.Errorf("the prompt of worker run %d lists no input files", run)
+	}
+	if got := read(t, dir, fmt.Sprintf("seen.%d", run)); got != servedInputs {
+		t.Errorf("worker run %d saw\n%s\nwant\n%s", run, got, servedInputs)
+	}
+}
+
+// ruledPR opens a PR and has the decider rule on it with input files.
+func ruledPR(t *testing.T, r *rig) *fakePR {
+	t.Helper()
+	pr := openedPR(t, r)
+	b := r.bead(t, 7)
+	b.Stage, b.DecideWhy = StNeedsHuman, "what now?"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); !b.DirectionPending || b.DirectionInputs == "" {
+		t.Fatalf("no ruling with input files: %+v", b)
+	}
+	return pr
+}
+
+func TestRulingInputsReachTheFixRound(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+	serveInputs(t, r)
+	pr := ruledPR(t, r)
+	dir := recordingWorker(t, r, "echo compared >> README.md")
+	r.tick(t)
+	gotInputs(t, dir, 1)
+	if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now == pr.Head.SHA {
+		t.Fatalf("the fix round pushed nothing: %+v", r.bead(t, 7))
+	}
+}
+
+func TestRulingInputsReachTheWorkerThatResolvesAMovedBase(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file string
+		runs int
+	}{
+		"after a worker run": {"README.md", 2},
+		// The round's own merge needs no worker, so nothing was downloaded for it.
+		"after a merge without a worker": {"README.md", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+directWith(goodInputs)))
+			serveInputs(t, r)
+			var dir string
+			var pr *fakePR
+			if tc.runs == 2 {
+				pr = ruledPR(t, r)
+				move, _ := baseMovesDuringRun(t, r, tc.file, "hello\nmoved line\n", 1)
+				dir = recordingWorker(t, r, move+keepBothSides+"\necho compared >> README.md")
+			} else {
+				pr = openedPR(t, r)
+				b := r.bead(t, 7)
+				b.Direction, b.DirectionInputs = "Compare the shots.", goodInputs
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				r.fk.syncHeads(t, r.remote, "")
+				delete(r.fk.checks, pr.Head.SHA)
+				r.pushToMain(t, "OTHER.md", "landed before the round")
+				move, _ := baseMovesDuringRun(t, r, tc.file, "hello\nmoved line\n", 1)
+				r.a.cfg.Verify = map[string][]string{"o/r": {"sh", "-c", move}}
+				dir = recordingWorker(t, r, keepBothSides)
+				r.fk.conflict = true
+			}
+			r.tick(t)
+			if n := strings.Count(read(t, dir, "runs"), "\n"); n != tc.runs {
+				t.Fatalf("%d worker runs, want %d: %+v", n, tc.runs, r.bead(t, 7))
+			}
+			for run := 1; run <= tc.runs; run++ {
+				gotInputs(t, dir, run)
+			}
+		})
+	}
+}
+
+func TestFixRoundWithoutItsInputsGoesBackToTheDecider(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log, "DECISION_JSON="+directWith(goodInputs)))
+	serveInputs(t, r)
+	ruledPR(t, r)
+	r.fk.artifacts[42][0]["expired"] = true
+	dir := recordingWorker(t, r, "echo compared >> README.md")
+	r.tick(t)
+	if _, err := os.Stat(filepath.Join(dir, "runs")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a worker started without its input files: %v", err)
+	}
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !strings.Contains(b.DecideWhy, `"gtk-shell"`) {
+		t.Fatalf("not back to the ruling step: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	p := read(t, log)
+	if last := p[strings.LastIndex(p, "You decide on behalf"):]; !strings.Contains(last, "input_files were refused") || !strings.Contains(last, `"gtk-shell"`) {
+		t.Fatal("the next ruling was not told why")
+	}
+}
+
 func TestDeciderIsToldAboutInputFiles(t *testing.T) {
 	if !strings.Contains(string(deciderSchema), `"input_files"`) || strings.Count(deciderRules, `"input_files"`) < 2 {
 		t.Fatal("the ruling step is not told about input_files")
