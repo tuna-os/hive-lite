@@ -641,12 +641,24 @@ func (g *Governor) fileOwnerSteps(ctx context.Context) {
 			if g.running(b.ID) || g.ruleOnAnswer(ctx, b) {
 				continue
 			}
-			if err := g.fileSteps(ctx, b); err != nil {
+			if err := g.fileSteps(ctx, b, ""); err != nil {
 				log.Printf("%s: filing the steps left by PR #%d: %v", b.ID, b.PR, err)
 				continue
 			}
-			if strings.HasPrefix(b.DecideWhy, mergedStepWhy) { // the decider never ruled
-				b.DecideWhy, b.Retries, b.BackoffUntil = "", 0, 0
+			// The decider had the answer and never ruled: the step is with
+			// its new issue now, so this one asks no more.
+			if strings.HasPrefix(b.DecideWhy, mergedStepWhy) {
+				is, err := g.forge.GetIssue(ctx, b.Repo, b.Issue)
+				if err == nil && hasLabel(is.Labels, g.cfg.Labels.Hold) {
+					continue // its labels are left alone until the hold is gone
+				}
+				if err == nil {
+					err = g.endStepWait(ctx, "", b, is)
+				}
+				if err != nil {
+					log.Printf("%s: end the wait for the step of PR #%d: %v", b.ID, b.PR, err)
+					continue
+				}
 			}
 			b.OwnerSteps = ""
 			if err := g.store.Save(b); err != nil {
@@ -656,9 +668,14 @@ func (g *Governor) fileOwnerSteps(ctx context.Context) {
 	}
 }
 
-// fileSteps files the steps on b's record, which it leaves as it is.
-func (g *Governor) fileSteps(ctx context.Context, b *Bead) error {
-	filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: g.stepFollowUps(b)})
+// fileSteps files the steps on b's record, which it leaves as it is. suffix
+// tells the issues apart from others filed for the same PR.
+func (g *Governor) fileSteps(ctx context.Context, b *Bead, suffix string) error {
+	fus := g.stepFollowUps(b)
+	for i := range fus {
+		fus[i].Fingerprint += suffix
+	}
+	filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: fus})
 	if err != nil {
 		return err
 	}
@@ -712,19 +729,26 @@ func (g *Governor) ruleOnAnswer(ctx context.Context, b *Bead) bool {
 	rest, keep := *b, b.ownerSteps()
 	rest.setOwnerSteps(slices.DeleteFunc(b.ownerSteps(), func(d declaredStep) bool { return given[strings.ToLower(d.Step)] }))
 	if rest.OwnerSteps != "" {
-		if err := g.fileSteps(ctx, &rest); err != nil {
+		if err := g.fileSteps(ctx, &rest, "-unasked"); err != nil {
 			log.Printf("%s: filing the steps left by PR #%d: %v", b.ID, b.PR, err)
 			return true
 		}
 		b.setOwnerSteps(slices.DeleteFunc(keep, func(d declaredStep) bool { return !given[strings.ToLower(d.Step)] }))
 	}
+	// No agent acts on a held issue: the answer is ruled on once the label is gone.
+	if hasLabel(is.Labels, g.cfg.Labels.Hold) {
+		if err := g.store.Save(b); err != nil {
+			log.Printf("%s: save: %v", b.ID, err)
+		}
+		return true
+	}
 	if !handed {
-		b.Retries, b.Decisions, b.BackoffUntil, b.LastError = 0, 0, 0, ""
+		b.Retries, b.Decisions, b.BackoffUntil = 0, 0, 0
 	}
 	b.DecideWhy = fmt.Sprintf(mergedStepWhy+" (%s, issuecomment-%d). PR #%d waited for this owner step: %s\n"+
-		"The PR is merged, so MERGE is not possible. When the step, or part of it, is still left, or the answer does not say that it is done, "+
-		"ESCALATE and name only what is left in the rationale: hive-lite files that as a new issue. When none of it is left, "+
-		"CLOSE_ISSUE if the issue is done, or DIRECT the work that remains. Rule on that answer:\n%s",
+		"The PR is merged, so rule ESCALATE, CLOSE_ISSUE or DIRECT: nothing else is carried out. When the step, or part of it, is still left, "+
+		"or the answer does not say that it is done, ESCALATE and name only what is left in the rationale: hive-lite files that as a new issue. "+
+		"When none of it is left, CLOSE_ISSUE if the issue is done, or DIRECT the work that remains. Rule on that answer:\n%s",
 		answer.User.Login, answer.ID, b.PR, inUntrusted(trunc(step, 800)), trunc(answer.Body, 3000))
 	if err := g.store.Save(b); err != nil {
 		log.Printf("%s: save: %v", b.ID, err)
@@ -736,42 +760,107 @@ func (g *Governor) ruleOnAnswer(ctx context.Context, b *Bead) bool {
 	return true
 }
 
-// settleMergedStep ends the wait for a step whose PR merged, now that the
-// decider has ruled on the owner's answer: what is still left is in the ruling.
-// An ESCALATE becomes an issue of its own, as the merge may have closed b's.
-func (g *Governor) settleMergedStep(ctx context.Context, b *Bead, is *Issue, d *Decision, filed []filedFollowUp) error {
-	if err := g.unlabel(ctx, d.RunID, b, is); err != nil {
+// applyMergedStep carries out a ruling on the owner's answer for a step whose PR
+// merged: only what is still left is filed. The steps stay on record until all
+// of it has worked, so a failure is ruled on again or filed by fileOwnerSteps.
+// The item stays merged, and goes on as any merged one does.
+func (g *Governor) applyMergedStep(ctx context.Context, b *Bead, d *Decision) error {
+	if d.Decision != "ESCALATE" && d.Decision != "CLOSE_ISSUE" && d.Decision != "DIRECT" {
+		return fmt.Errorf("%s refused: PR #%d is merged, so only ESCALATE, CLOSE_ISSUE or DIRECT apply", d.Decision, b.PR)
+	}
+	// The decider may have run for long: read the issue again.
+	is, err := g.forge.GetIssue(ctx, b.Repo, b.Issue)
+	if err != nil {
 		return err
 	}
-	if d.Decision == "ESCALATE" {
+	if hasLabel(is.Labels, g.cfg.Labels.Hold) {
+		return nil
+	}
+	// A PR into another branch closes its issue only here, and the work a
+	// DIRECT names must not go with it unseen.
+	if d.Decision == "DIRECT" {
+		if err := g.closeAfterMerge(ctx, b); err != nil && !errors.Is(err, errPaused) {
+			return err
+		}
+		if is, err = g.forge.GetIssue(ctx, b.Repo, b.Issue); err != nil {
+			return err
+		}
+	}
+	paused := d.Decision == "CLOSE_ISSUE" && g.store.Paused("close")
+	followUps := slices.Clone(d.FollowUps)
+	// quoted keeps the ruling's text from mentioning people or forging markers.
+	quoted := func(text string) string {
+		return mentionRE.ReplaceAllString(inUntrusted(strings.ReplaceAll(text, "<!--", "<\u200b!--")), "$1@\u200b$2")
+	}
+	switch {
+	case d.Decision == "ESCALATE":
 		label, mention := g.cfg.Labels.NeedsHuman, ""
 		if d.who() == whoOperator {
 			label = g.cfg.Labels.Operator
 		} else if m := g.cfg.Governor.Maintainer; m != "" {
 			mention = fmt.Sprintf("@%s 🙋 ", m)
 		}
-		left, err := g.fileFollowUps(ctx, b, &Decision{RunID: d.RunID, Agent: d.Agent, FollowUps: []FollowUp{{
-			Repo: b.Repo, Title: fmt.Sprintf("Step left after PR #%d: %s", b.PR, trunc(firstLine(d.Rationale), 120)),
-			Body:        fmt.Sprintf("%sPR #%d merged, and this is still left of its step:\n\n%s\n\nClose this issue when it is done.", mention, b.PR, d.Rationale),
-			Fingerprint: fmt.Sprintf("%s-%d-step-left-%d", b.Repo, b.Issue, b.PR), labels: []string{label}}}})
-		if err != nil {
+		followUps = append(followUps, FollowUp{Repo: b.Repo, Title: fmt.Sprintf("Step left after PR #%d: %s", b.PR, trunc(firstLine(quoted(d.Rationale)), 120)),
+			Body:        fmt.Sprintf("%sPR #%d merged, and this is still left of its step:\n\n%s\n\nClose this issue when it is done.", mention, b.PR, quoted(d.Rationale)),
+			Fingerprint: fmt.Sprintf("%s-%d-step-left-%d", b.Repo, b.Issue, b.PR), labels: []string{label}})
+	case d.Decision == "DIRECT" && is.State == "closed":
+		followUps = append(followUps, FollowUp{Repo: b.Repo, Actionable: true, Title: fmt.Sprintf("Work left after PR #%d of #%d", b.PR, b.Issue),
+			Body:        fmt.Sprintf("PR #%d merged and closed #%d, and this work is left:\n\n%s", b.PR, b.Issue, quoted(d.Direction+d.InputFiles.sources())),
+			Fingerprint: fmt.Sprintf("%s-%d-work-left-%d", b.Repo, b.Issue, b.PR)})
+	}
+	var filed []filedFollowUp
+	if !paused {
+		if filed, err = g.fileFollowUps(ctx, b, &Decision{RunID: d.RunID, Agent: d.Agent, FollowUps: followUps}); err != nil {
 			return err
 		}
-		body := strings.TrimSpace(formatFollowUps(append(filed, left...)))
-		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
-		g.store.SetRunPosted(d.RunID, body)
+	}
+	stage := b.Stage
+	if d.Decision == "CLOSE_ISSUE" && !paused && is.State != "closed" {
+		reason := d.CloseReason
+		if reason != "completed" {
+			reason = "not_planned"
+		}
+		if err := g.forge.CloseIssue(ctx, d.RunID, b.Repo, b.Issue, reason); err != nil {
+			return err
+		}
+		stage = StClosed
+	}
+	pr := b.PR
+	if err := g.endStepWait(ctx, d.RunID, b, is); err != nil {
+		return err
+	}
+	b.Stage = stage
+	b.Decisions++
+	what := map[string]string{"ESCALATE": "a part of it is left", "CLOSE_ISSUE": "none of it is left, close", "DIRECT": "none of it is left, and there is more work"}[d.Decision]
+	if paused {
+		what = "none of it is left (closes are paused)"
+	}
+	body := fmt.Sprintf("🐝 **hive-lite ruled on the answer about the step of PR #%d: %s.** %s", pr, what, d.Rationale)
+	if ev := formatEvidence(d.Evidence); ev != "" {
+		body += "\n\n" + ev
+	}
+	if d.Decision == "DIRECT" {
+		body += "\n\n<details><summary>the work that remains</summary>\n\n" + quoted(d.Direction) + "\n</details>"
+	}
+	body += formatFollowUps(filed)
+	_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+	g.store.SetRunPosted(d.RunID, body)
+	return nil
+}
+
+// endStepWait takes b, whose PR merged, off the owner's queue once its steps
+// are dealt with.
+func (g *Governor) endStepWait(ctx context.Context, runID string, b *Bead, is *Issue) error {
+	if err := g.unlabel(ctx, runID, b, is); err != nil {
+		return err
 	}
 	if err := g.store.clearTriageSteps(b); err != nil {
 		return err
 	}
 	g.queue(ctx, b, "", false)
 	g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
-	b.OwnerSteps, b.Escalated, b.DoneProbe, b.LastError, b.Retries, b.BackoffUntil = "", false, "", "", 0, 0
-	// These go on without the merged PR, else the item would read as merged again.
-	if d.Decision == "DIRECT" || d.Decision == "RUN" || d.Decision == "WAIT_UNTIL" {
-		b.PR, b.HeadSHA = 0, ""
-		b.resetConflicts()
-	}
+	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
+	b.OwnerSteps, b.DecideWhy, b.Escalated, b.DoneProbe, b.LastError, b.Retries, b.BackoffUntil = "", "", false, "", "", 0, 0
 	return nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1939,7 +1940,7 @@ func TestOwnerStepAnsweredAfterTheOwnerMerged(t *testing.T) {
 			r, log := merged(t, closeRuling)
 			if closed {
 				r.fk.mu.Lock()
-				r.fk.issues[7].State, r.fk.issues[7].Labels = "closed", []Label{{"needs-human"}}
+				r.fk.closed[7] = "completed"
 				r.fk.mu.Unlock()
 			}
 			r.says(t, "boss", "OWNER", "The rollout step is done, and the PR is merged.")
@@ -1954,7 +1955,11 @@ func TestOwnerStepAnsweredAfterTheOwnerMerged(t *testing.T) {
 					t.Fatalf("the decider did not get %q: %+v", want, r.bead(t, 7))
 				}
 			}
-			if b := r.bead(t, 7); b.Stage != StClosed || b.OwnerSteps != "" || hasLabel(r.fk.issues[7].Labels, "needs-human") {
+			want := StClosed
+			if closed {
+				want = StMerged // the merge closed it, hive-lite did not
+			}
+			if b := r.bead(t, 7); b.Stage != want || b.OwnerSteps != "" || b.Escalated || r.fk.closed[7] != "completed" || hasLabel(r.fk.issues[7].Labels, "needs-human") {
 				t.Fatalf("not closed as ruled: %+v %+v", b, r.fk.issues[7].Labels)
 			}
 		})
@@ -1980,15 +1985,146 @@ func TestOwnerStepAnsweredAfterTheOwnerMerged(t *testing.T) {
 			t.Fatalf("want the step filed, got %d: %+v", len(got), r.bead(t, 7))
 		}
 	})
-	t.Run("the decider cannot rule", func(t *testing.T) {
+	// asksNoMore asserts that the source issue asks no more.
+	asksNoMore := func(t *testing.T, r *rig) {
+		t.Helper()
+		b := r.bead(t, 7)
+		if b.Escalated || b.Stage == StNeedsHuman || b.OwnerSteps != "" ||
+			hasLabel(r.fk.issues[7].Labels, "needs-human") || hasLabel(r.fk.issues[7].Labels, "hive-lite/needs-operator") {
+			t.Fatalf("the source still asks: %+v %+v", b, r.fk.issues[7].Labels)
+		}
+	}
+	// ticks runs on with every wait in place, such as the grace after a merge.
+	ticks := func(t *testing.T, r *rig) {
+		t.Helper()
+		for range 4 {
+			r.tick(t)
+		}
+	}
+	// untilFiled lets the decider fail until want issues are filed.
+	untilFiled := func(t *testing.T, r *rig, want int) {
+		t.Helper()
+		for i := 0; i < 8 && len(others(r)) < want; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		ticks(t, r)
+		if got := others(r); len(got) != want {
+			t.Fatalf("want %d issues filed in the end, got %d: %+v", want, len(got), r.bead(t, 7))
+		}
+	}
+	for name, ruling := range map[string]string{
+		"an invalid ruling":    `{"decision":"NONSENSE"}`,
+		"a run of a merged PR": `{"decision":"RUN","rationale":"Run it.","run":{"workflow":"sign.yml","ref":"main","rerun":true},` + ev + `}`,
+		"a wait":               `{"decision":"WAIT_UNTIL","rationale":"Later.","until":"2030-01-01T00:00:00Z","then":"look",` + ev + `}`,
+	} {
+		for where, closed := range map[string]bool{"open": false, "closed": true} {
+			t.Run("the decider cannot rule: "+name+", issue "+where, func(t *testing.T) {
+				r, _ := merged(t, ruling)
+				if closed {
+					r.fk.closed[7] = "completed"
+				}
+				r.says(t, "boss", "OWNER", "Done.")
+				untilFiled(t, r, 1)
+				asksNoMore(t, r)
+			})
+		}
+	}
+	t.Run("the decider cannot rule: answered before the merge", func(t *testing.T) {
 		r, _ := merged(t, `{"decision":"NONSENSE"}`)
 		r.says(t, "boss", "OWNER", "Done.")
+		b := r.bead(t, 7)
+		b.moveSteps(stepAsked, stepAnswered)
+		b.Escalated, b.LastError, b.DecideWhy = false, answeredWhy+" (boss)", answeredWhy+" (boss)"
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+		untilFiled(t, r, 1)
+		asksNoMore(t, r)
+	})
+	t.Run("direct, the issue is open", func(t *testing.T) {
+		r, _ := merged(t, `{"decision":"DIRECT","rationale":"Done; docs remain.","direction":"Write the docs.",`+ev+`}`)
+		r.says(t, "boss", "OWNER", "Done.")
+		ticks(t, r)
+		if got := others(r); len(got) != 0 {
+			t.Fatalf("filed %+v", got[0])
+		}
+		asksNoMore(t, r)
+	})
+	t.Run("direct, the merge closed the issue", func(t *testing.T) {
+		r, _ := merged(t, `{"decision":"DIRECT","rationale":"Done; docs remain.","direction":"Write the docs.",`+ev+`}`)
+		r.fk.closed[7] = "completed"
+		r.says(t, "boss", "OWNER", "Done.")
+		r.tick(t)
 		r.settle(t)
-		if got := r.ownerIssues(); len(got) != 1 {
-			t.Fatalf("want the step filed in the end, got %d: %+v", len(got), r.bead(t, 7))
+		got := others(r)
+		if len(got) != 1 || !strings.Contains(got[0].Body, "Write the docs.") || strings.Contains(got[0].Body, moveSecret) {
+			t.Fatalf("want the remaining work filed: %+v %+v", got, r.bead(t, 7))
 		}
-		if b := r.bead(t, 7); b.Escalated || hasLabel(r.fk.issues[7].Labels, "needs-human") {
-			t.Fatalf("the source still asks: %+v", b)
+		asksNoMore(t, r)
+	})
+	t.Run("held after the decider gave up", func(t *testing.T) {
+		r, _ := merged(t, closeRuling)
+		r.says(t, "boss", "OWNER", "Done.")
+		b := r.bead(t, 7)
+		b.DecideWhy, b.Retries = mergedStepWhy, maxDeciderRejections
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
 		}
+		r.fk.issues[7].Labels = append(r.fk.issues[7].Labels, Label{r.a.cfg.Labels.Hold})
+		r.settle(t)
+		if !hasLabel(r.fk.issues[7].Labels, "needs-human") || r.bead(t, 7).OwnerSteps == "" {
+			t.Fatalf("changed a held issue: %+v %+v", r.bead(t, 7), r.fk.issues[7].Labels)
+		}
+	})
+	t.Run("closes are paused", func(t *testing.T) {
+		r, _ := merged(t, closeRuling)
+		if err := r.a.store.Pause("close", "test"); err != nil {
+			t.Fatal(err)
+		}
+		r.says(t, "boss", "OWNER", "Done.")
+		r.tick(t)
+		ticks(t, r)
+		if _, closed := r.fk.closed[7]; closed || len(others(r)) != 0 {
+			t.Fatalf("closed or filed: %+v", r.bead(t, 7))
+		}
+		asksNoMore(t, r)
+	})
+	t.Run("the issue is held", func(t *testing.T) {
+		r, log := merged(t, closeRuling)
+		r.fk.issues[7].Labels = append(r.fk.issues[7].Labels, Label{r.a.cfg.Labels.Hold})
+		r.says(t, "boss", "OWNER", "Done.")
+		r.settle(t)
+		prompts, _ := os.ReadFile(log)
+		if _, closed := r.fk.closed[7]; closed || len(prompts) != 0 || len(others(r)) != 0 {
+			t.Fatalf("acted on a held issue: %+v\n%s", r.bead(t, 7), prompts)
+		}
+		r.fk.mu.Lock()
+		r.fk.issues[7].Labels = slices.DeleteFunc(r.fk.issues[7].Labels, func(l Label) bool { return l.Name == r.a.cfg.Labels.Hold })
+		r.fk.mu.Unlock()
+		r.settle(t)
+		if _, closed := r.fk.closed[7]; !closed || len(others(r)) != 0 {
+			t.Fatalf("not ruled on after the hold: %+v", r.bead(t, 7))
+		}
+	})
+	t.Run("another step holds too, and the decider cannot rule", func(t *testing.T) {
+		const other = "Rotate the other key."
+		r, _ := merged(t, `{"decision":"NONSENSE"}`)
+		b := r.bead(t, 7)
+		b.setOwnerSteps(append(b.ownerSteps(), declaredStep{ownerStep: ownerStep{Step: other}, By: byReviewer, Voice: "x", Head: b.HeadSHA}))
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.says(t, "boss", "OWNER", "Done.")
+		untilFiled(t, r, 2)
+		var bodies string
+		for _, is := range others(r) {
+			bodies += is.Body
+		}
+		if !strings.Contains(bodies, moveSecret) || !strings.Contains(bodies, other) {
+			t.Fatalf("want both steps filed, got %d: %s", len(others(r)), bodies)
+		}
+		asksNoMore(t, r)
 	})
 }

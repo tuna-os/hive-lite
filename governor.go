@@ -553,7 +553,6 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			log.Printf("%s: %s interrupted by shutdown", b.ID, c.kind())
 		} else if err != nil && c.role == "decider" && strings.HasPrefix(b.DecideWhy, mergedStepWhy) {
 			// No escalation: the steps are still on record, and are filed when this goes on failing (ruleOnAnswer).
-			// LastError stays: it says that the item waited for the step, so filing it takes the item off the queue.
 			b.BackoffUntil = time.Now().Add(5 * time.Minute).Unix()
 			if !errors.Is(err, errInfra) && !errors.Is(err, errQuota) && !errors.Is(err, errLimit) {
 				b.Retries++
