@@ -368,7 +368,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 		unpark()
-		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending = StClosed, "", "", false
+		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending, b.RefusedChange = StClosed, "", "", false, ""
 	case "RUN":
 		b.Decisions--
 		b.RunsUsed, b.RunsTotal = b.RunsUsed+1, b.RunsTotal+1
@@ -382,6 +382,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			}
 			return err
 		}
+		b.RefusedChange = ""
 		statusBody = body
 		unpark()
 	case "WAIT_UNTIL":
@@ -430,8 +431,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		statusBody = body
 		unpark()
 		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError, b.MalformedNoChange = d.Direction, "", 0, 0, "", 0
-		b.DirectionInputs = d.InputFiles.encode()
-		b.RefusedChange = ""
+		b.DirectionInputs, b.RefusedChange = d.InputFiles.encode(), ""
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage, b.DirectionPending = StPROpen, true

@@ -188,6 +188,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if err := r.verify(ctx, b.Repo, wt.Dir); err != nil {
 				return err
 			}
+			b.RefusedChange = ""
 			return r.publish(ctx, b, issue, pr, fb, wt, "hive-lite", "",
 				workerAnswer{Summary: fmt.Sprintf("Merged `%s` into the branch; git resolved it without conflicts.", pr.Base.Ref)})
 		}
@@ -376,6 +377,10 @@ func (r *Roles) followBase(ctx context.Context, b *Bead, issue *Issue, pr *PRSta
 				return nil, afterBaseMoved(err)
 			}
 		} else if err := r.verify(ctx, b.Repo, wt.Dir); err != nil {
+			// A conflict round that git resolved alone ran no worker.
+			if fb.Why != "conflict" || len(fb.Conflicts) > 0 {
+				noteRefusal(b, err)
+			}
 			return nil, afterBaseMoved(err)
 		}
 		if err := wt.CommitMerge(ctx, mergeMessage(b, pr, agent)); err != nil {

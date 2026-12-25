@@ -324,7 +324,7 @@ func (g *Governor) releaseWithdrawn(ctx context.Context, b *Bead, is *Issue) boo
 	log.Printf("%s: the owner step of PR #%d was withdrawn: back in the pipeline", b.ID, b.PR)
 	_ = g.store.RestartStage(b.ID) // else the stall sweep counts the time it was parked
 	b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
-	b.Stage = StPROpen
+	b.Stage, b.RefusedChange = StPROpen, ""
 	// That escalation is over: the same step, reported again, asks him again.
 	g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
 	g.queue(ctx, b, "", false)
