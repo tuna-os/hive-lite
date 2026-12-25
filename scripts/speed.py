@@ -24,11 +24,16 @@ For each system and window it reports, over PRs the Apps authored:
   issue_to_merge_h_median  median hours from a closed issue opened to the merge
                 of the PR that closed it (PRs that only ref an issue not counted)
 
-Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--daily] [--weekly] [--backlog] [--ci [--sample N]] [--stages]
+Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--json-out FILE] [--daily] [--weekly] [--backlog] [--ci [--sample N]] [--stages]
 --daily prints one row per day and system: the trend. Reopens falling and
 human touches staying near zero is hive-lite getting better.
 --weekly is the same in rows of 7 days counted from --since; the last row may
 be shorter.
+--json-out FILE also writes the --json result to FILE, without reading GitHub
+again.
+.github/workflows/speed.yml runs --weekly with --json-out over the four weeks
+before today every Monday, or by hand over a given window; the numbers are in
+the run's summary and `speed` artifact.
 --split compares the full hive before it with hive-lite after it, the fair
 reading when one ran instead of the other. Without it, both systems are
 counted over the whole window.
@@ -108,8 +113,11 @@ Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:50,after
  pageInfo{hasNextPage endCursor}
  nodes{... on PullRequest{number headRefName body createdAt mergedAt closedAt merged additions deletions repository{nameWithOwner}
   commits(last:30){nodes{commit{author{user{login}} committer{user{login}}}}}
-  closingIssuesReferences(first:10){nodes{number createdAt repository{nameWithOwner}
-   timelineItems(last:20,itemTypes:[REOPENED_EVENT]){nodes{... on ReopenedEvent{createdAt}}}}}}}}}"""
+  closingIssuesReferences(first:10){nodes{id number createdAt repository{nameWithOwner}}}}}}}"""
+# Asked apart from Q: nested under each PR's issues they made a page cost 6
+# points, not 1, of the 1,000 an hour a workflow's GITHUB_TOKEN gets.
+REOPENS_Q = """query{nodes(ids:%s){... on Issue{id
+ timelineItems(last:20,itemTypes:[REOPENED_EVENT]){nodes{... on ReopenedEvent{createdAt}}}}}}"""
 
 
 def gql(q, after=None):
@@ -123,13 +131,13 @@ def gql(q, after=None):
     sys.exit("gh api graphql failed: " + r.stderr[:300])
 
 
-def prs(app, field, since, until):
-    """Every PR the App authored with `field` (created|closed) in the window.
-    Search returns at most 1000 per query, so the window is cut by day."""
+def prs(app, since, until):
+    """Every PR the App authored that was closed, merged or not, in the window:
+    all that measure() counts. Search returns at most 1000 per query, so the window is cut by day."""
     out, day = [], since
     while day < until:
         nxt = min(until, day + timedelta(days=1))
-        q = f"org:tuna-os is:pr author:app/{app} {field}:{day:%Y-%m-%dT%H:%M:%SZ}..{nxt:%Y-%m-%dT%H:%M:%SZ}"
+        q = f"org:tuna-os is:pr author:app/{app} closed:{day:%Y-%m-%dT%H:%M:%SZ}..{nxt:%Y-%m-%dT%H:%M:%SZ}"
         after = None
         while True:
             s = gql(q, after)
@@ -139,6 +147,22 @@ def prs(app, field, since, until):
             after = s["pageInfo"]["endCursor"]
         day = nxt
     return out
+
+
+def add_reopens(merged):
+    """Give every issue the merged PRs closed its reopen events."""
+    issues = {}
+    for p in merged:
+        for i in p["closingIssuesReferences"]["nodes"]:
+            issues.setdefault(i["id"], []).append(i)
+    ids = list(issues)
+    for at in range(0, len(ids), 100):
+        batch = ids[at:at + 100]
+        nodes = api(["graphql", "-f", "query=" + REOPENS_Q % json.dumps(batch)])["data"]["nodes"]
+        found = {n["id"]: n["timelineItems"] for n in nodes if n}
+        for key in batch:
+            for i in issues[key]:
+                i["timelineItems"] = found.get(key, {"nodes": []})
 
 
 def ts(s):
@@ -480,7 +504,10 @@ def main():
     ap.add_argument("--ci", action="store_true", help="per repository: heads and runner-minutes per merged PR, stale-base reruns")
     ap.add_argument("--sample", type=int, default=0, help="with --ci: measure at most N PRs per repository")
     ap.add_argument("--stages", action="store_true", help="per repository and week: median hours in each stage of a PR's life")
+    ap.add_argument("--json-out", metavar="FILE", help="also write what --json prints to FILE, from the same fetch")
     a = ap.parse_args()
+    if a.json_out and (a.backlog or a.ci or a.stages):
+        ap.error("--json-out does not combine with --backlog, --ci or --stages")
     if a.stages and (a.split or a.daily or a.weekly or a.backlog or a.ci):
         ap.error("--stages combines only with --since, --until and --json")
     if a.ci and (a.split or a.daily or a.weekly or a.backlog):
@@ -527,12 +554,24 @@ def main():
         return
     rows, seen = [], set()
     for app in APPS:
-        for field in ("created", "closed"):
-            for p in prs(app, field, since, until):
-                k = (p["repository"]["nameWithOwner"], p["number"])
-                if k not in seen:
-                    seen.add(k)
-                    rows.append(p)
+        for p in prs(app, since, until):
+            k = (p["repository"]["nameWithOwner"], p["number"])
+            if k not in seen:
+                seen.add(k)
+                rows.append(p)
+    add_reopens([p for p in rows if p["merged"] and since <= ts(p["mergedAt"]) < until])
+    split = ts(a.split) if a.split else None
+    res = {}
+    for name in ("hive", "hive-lite"):
+        mine = [p for p in rows if system(p) == name]
+        lo, hi = since, until
+        if split:
+            lo, hi = (since, split) if name == "hive" else (split, until)
+        res[name] = measure(mine, lo, hi)
+    report = json.dumps(res, indent=1)
+    if a.json_out:
+        with open(a.json_out, "w") as f:
+            print(report, file=f)
     if a.daily or a.weekly:
         cols = ["merged", "issues_closed", "reopened", "reopen_rate", "closed_unmerged", "human_touch", "cycle_h_median",
                 "linked_rate", "closing_rate", "issue_to_merge_h_median"]
@@ -547,16 +586,8 @@ def main():
                     print(f"{day:%Y-%m-%d}  {name:<10} " + "  ".join(str(m[c]) for c in cols))
             day = nxt
         return
-    split = ts(a.split) if a.split else None
-    res = {}
-    for name in ("hive", "hive-lite"):
-        mine = [p for p in rows if system(p) == name]
-        lo, hi = since, until
-        if split:
-            lo, hi = (since, split) if name == "hive" else (split, until)
-        res[name] = measure(mine, lo, hi)
     if a.json:
-        print(json.dumps(res, indent=1))
+        print(report)
         return
     cols = ["window", "days", "merged", "merged_per_day", "cycle_h_median", "cycle_h_p90", "pr_size_median", "closed_unmerged", "issues_closed", "issues_closed_per_day", "reopened", "reopen_rate", "human_touch",
             "linked_rate", "closing_rate", "issue_to_merge_h_median"]
