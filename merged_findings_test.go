@@ -1006,3 +1006,52 @@ func TestMergedFindingsJudgementEndsWithANewPR(t *testing.T) {
 		check(t, b)
 	})
 }
+
+// The item still points at an older PR that merged over its review, and the
+// MERGE ruling is about another, open one: that one is merged, not recorded as
+// merged already.
+func TestMergeRulingOnAnotherPRThanTheMergedOne(t *testing.T) {
+	setup := func(t *testing.T) (*rig, *Bead, *fakePR) {
+		t.Helper()
+		r := withDecider(newRig(t, "auto-merge"))
+		pr := approvedPR(t, r)
+		old := &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "closed", Merged: true}}
+		old.Head.SHA, old.Base.Ref = "abc1234", "main"
+		r.setPR(func() { r.fk.prs[41] = old })
+		b := r.bead(t, 7)
+		b.Stage, b.DecideWhy = StNeedsHuman, "merge it?"
+		b.PR, b.HeadSHA = 41, old.Head.SHA
+		b.Verdict, b.ReviewSHA, b.VerdictBody = "REQUEST_CHANGES", old.Head.SHA, openFinding
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		return r, b, pr
+	}
+	rule := func(t *testing.T, r *rig, b *Bead, pr *fakePR) error {
+		seen := pr.PRState
+		d := &Decision{Decision: "MERGE", Rationale: "Sound.", Agent: "fake"}
+		return r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &seen, d)
+	}
+	t.Run("merged as ruled", func(t *testing.T) {
+		r, b, pr := setup(t)
+		if err := rule(t, r, b, pr); err != nil {
+			t.Fatal(err)
+		}
+		if !pr.Merged || b.PR != pr.Number || b.HeadSHA != pr.Head.SHA {
+			t.Fatalf("merged = %v: %+v", pr.Merged, b)
+		}
+		if !strings.Contains(b.MergedFindings, "PR #41 ") || !strings.Contains(b.MergedFindings, openFinding) {
+			t.Fatalf("the old findings are lost: %+v", b)
+		}
+	})
+	t.Run("the forge cannot say", func(t *testing.T) {
+		r, b, pr := setup(t)
+		r.fk.failPath = "/pulls/41"
+		if err := rule(t, r, b, pr); err == nil {
+			t.Fatal("the ruling was applied")
+		}
+		if pr.Merged || b.PR != 41 || b.Verdict != "REQUEST_CHANGES" || b.VerdictBody != openFinding || b.MergedFindings != "" {
+			t.Fatalf("merged = %v: %+v", pr.Merged, b)
+		}
+	})
+}

@@ -125,6 +125,15 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if err != nil {
 			return err
 		}
+		// The ruling is about pr: an older PR of the item may have merged, and
+		// its verdict is not pr's.
+		if pr.Number != b.PR {
+			if err := leavePR(ctx, g.forge, b, pr.Number); err != nil {
+				return err
+			}
+			b.clearVerdict()
+			b.PR, b.HeadSHA = pr.Number, pr.Head.SHA
+		}
 		// A person may have merged meanwhile. A ruling made without knowing that
 		// approves nothing: the item goes on as a merged one.
 		merged, err := keepIfMerged(ctx, g.forge, b)
