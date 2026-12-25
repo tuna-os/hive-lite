@@ -1032,9 +1032,9 @@ p=$(cat)
 case "$p" in
 *"You decide on behalf of the maintainer"*)
    case "$p" in
-   *"The previous decider's RUN was refused by hive-lite"*) [ -n "$DECISION_RETRY_JSON" ] && { echo "$DECISION_RETRY_JSON"; exit 0; } ;;
+   *"The previous decider's RUN was refused by hive-lite"*) [ -n "$DECISION_RETRY_JSON" ] && { printf '%s\n' "$DECISION_RETRY_JSON"; exit 0; } ;;
    esac
-   if [ -n "$DECISION_JSON" ]; then echo "$DECISION_JSON"; else echo '{"decision":"DIRECT","direction":"Append one line to README.md; that is the whole task.","rationale":"Small, reversible: ship the first slice.","evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}'; fi ;;
+   if [ -n "$DECISION_JSON" ]; then printf '%s\n' "$DECISION_JSON"; else echo '{"decision":"DIRECT","direction":"Append one line to README.md; that is the whole task.","rationale":"Small, reversible: ship the first slice.","evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}'; fi ;;
 *"You triage issue"*) echo "$TRIAGE_JSON" ;;
 *"You are hive-lite's plumber"*) echo "$PLUMBER_JSON" ;;
 *"You scan "*) echo "$SCAN_JSON" ;;
