@@ -28,9 +28,9 @@ func (g *Governor) holdConflict(ctx context.Context, b *Bead, pr *PRState) bool 
 
 // conflictHold is the hold that the conflict round at pr's head can take, or nil: a round
 // now would have to be repeated while another PR that changes the same files is about to
-// merge. Only calling it records and logs the hold, so a caller that starts a round after
-// all leaves no trace of one. ConflictHold keeps the head, when its wait began, and the PR
-// it waits for.
+// merge, or that is ahead of it in line. Only calling it records and logs the hold, so a
+// caller that starts a round after all leaves no trace of one. ConflictHold keeps the head,
+// when its wait began, and the PR it waits for.
 func (g *Governor) conflictHold(ctx context.Context, b *Bead, pr *PRState) (hold func()) {
 	var head string
 	var since int64
@@ -53,8 +53,12 @@ func (g *Governor) conflictHold(ctx context.Context, b *Bead, pr *PRState) (hold
 			}
 		}
 		if blocker != on {
-			log.Printf("%s: PR #%d conflicts with its base: its conflict round waits for PR #%d, which changes the same files and is about to merge (at most until %s)",
+			log.Printf("%s: PR #%d conflicts with its base: its conflict round waits for PR #%d, which changes the same files and is ahead of it (at most until %s)",
 				b.ID, pr.Number, blocker, time.Unix(since, 0).Add(conflictHoldMax).UTC().Format(time.RFC3339))
+		}
+		// A round of its own that failed earlier no longer takes it out of the line.
+		if !b.hasTurn(pr.Number) {
+			b.ConflictTurn = ""
 		}
 		b.ConflictHold = fmt.Sprintf("%s %d %d", pr.Head.SHA, since, blocker)
 	}
@@ -68,14 +72,28 @@ func (b *Bead) heldFor() (pr int) {
 	return pr
 }
 
-// overtakes is the number of a PR that is about to merge into pr's base and changes a
+// turnMark is the ConflictTurn of a PR whose conflict round started, or failed, at head.
+func turnMark(pr int, state, head string) string { return fmt.Sprintf("%d %s %s", pr, state, head) }
+
+const (
+	turnRuns   = "round"
+	turnFailed = "failed"
+)
+
+// hasTurn says whether a conflict round of b's PR started and did not fail since. Such a PR
+// stays ahead of those that still wait, also while its new head has CI and a review.
+func (b *Bead) hasTurn(pr int) bool {
+	return strings.HasPrefix(b.ConflictTurn, fmt.Sprintf("%d %s ", pr, turnRuns))
+}
+
+// overtakes is the number of a PR that is ahead of pr, on the same base, and changes a
 // file that pr changes, or 0. It prefers last. Whatever cannot be read holds nothing.
 func (g *Governor) overtakes(ctx context.Context, b *Bead, pr *PRState, last int) int {
-	ready, err := g.store.Beads("repo = ? AND stage = ? AND id != ?", b.Repo, StMergeReady, b.ID)
+	others, err := g.store.Beads("repo = ? AND stage IN (?, ?, ?) AND pr_number > 0 AND id != ?", b.Repo, StPROpen, StFixing, StMergeReady, b.ID)
 	if err != nil {
 		return 0
 	}
-	slices.SortStableFunc(ready, func(x, y *Bead) int {
+	slices.SortStableFunc(others, func(x, y *Bead) int {
 		switch last {
 		case x.PR:
 			return -1
@@ -85,8 +103,8 @@ func (g *Governor) overtakes(ctx context.Context, b *Bead, pr *PRState, last int
 		return 0
 	})
 	var mine []string
-	for _, o := range ready {
-		if !g.aboutToMerge(ctx, o, pr.Base.Ref) {
+	for _, o := range others {
+		if !g.ahead(ctx, o, b, pr) {
 			continue
 		}
 		if mine == nil {
@@ -106,9 +124,62 @@ func (g *Governor) overtakes(ctx context.Context, b *Bead, pr *PRState, last int
 	return 0
 }
 
-// aboutToMerge says whether the merge-ready item o is approved or queued, and nothing
-// known keeps its PR from merging into base. A dirty PR never is, so two PRs that both
-// conflict never wait for each other.
+// ahead says whether the conflict round of b's PR waits for o's PR. A PR without a conflict
+// is ahead when it is about to merge, or has its turn and nothing known stops it. Among PRs
+// that conflict the order is strict (a turn, then an approval, then the number), so two PRs
+// never wait for each other.
+func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
+	p, err := g.forge.GetPR(ctx, o.Repo, o.PR)
+	if err != nil || p.State != "open" || p.Draft || p.Base.Ref != pr.Base.Ref || hasHold(g.cfg, p.Labels) {
+		return false
+	}
+	head := p.Head.SHA
+	approved := o.Verdict == "APPROVE" && o.ReviewSHA == head
+	dirty := p.MergeableState == "dirty" || (p.MergeableState == "unknown" && conflicted(o, head))
+	if approved && !dirty {
+		return g.aboutToMerge(ctx, o, pr.Base.Ref)
+	}
+	if !dirty && !o.hasTurn(o.PR) {
+		return false
+	}
+	if g.cfg.mode() == "advisory" || g.store.Paused("merge") || o.openSteps(declaredStep.holds) != "" ||
+		o.DirectionPending || (o.ReviewSHA == head && o.Verdict == "REQUEST_CHANGES") {
+		return false
+	}
+	if is, err := g.forge.GetIssue(ctx, o.Repo, o.Issue); err != nil || is.State == "closed" ||
+		hasLabel(is.Labels, g.cfg.Labels.Hold) || g.cfg.parkedFor(is.Labels) {
+		return false
+	}
+	if hr, err := g.forge.HumanChangesRequest(ctx, o.Repo, o.PR); err != nil || (hr != nil && hr.ID != o.HumanReviewID) {
+		return false
+	}
+	if !dirty {
+		if len(refusedChecks(o, head)) > 0 {
+			return false
+		}
+		ci, err := g.forge.CIState(ctx, o.Repo, p.Base.Ref, head)
+		return err == nil && ci.State != "failure" && (ci.State != "success" || g.missingProof(o.Repo, p.Labels, ci) == "")
+	}
+	// Its own round must be able to run.
+	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, o.Repo) ||
+		o.ConflictTurn == turnMark(o.PR, turnFailed, head) || conflictNoChange(o, head) || g.conflictCap(o, head) != "" {
+		return false
+	}
+	// A parked PR holds nothing, so it goes last.
+	if b.Stage == StNeedsHuman {
+		return true
+	}
+	if theirs, ours := o.hasTurn(o.PR), b.hasTurn(pr.Number); theirs != ours {
+		return theirs
+	}
+	if ours := b.Verdict == "APPROVE" && b.ReviewSHA == pr.Head.SHA; approved != ours {
+		return approved
+	}
+	return o.PR < pr.Number
+}
+
+// aboutToMerge says whether o's PR is approved or queued, and nothing known keeps it from
+// merging into base. A dirty PR never is: ahead orders those.
 func (g *Governor) aboutToMerge(ctx context.Context, o *Bead, base string) bool {
 	if o.PR == 0 || o.Verdict != "APPROVE" || o.ReviewSHA != o.HeadSHA || o.BackoffUntil > time.Now().Unix() || o.LastError == heldReason {
 		return false
@@ -126,7 +197,7 @@ func (g *Governor) aboutToMerge(ctx context.Context, o *Bead, base string) bool 
 }
 
 // gateWouldMerge says whether nothing known stops the merge gate from merging or queueing
-// o's approved PR, which is not in the queue. The gate leaves some such items merge-ready.
+// o's approved PR, which is not in the queue, at once or when its running checks pass.
 func (g *Governor) gateWouldMerge(ctx context.Context, o *Bead, p *PRState) bool {
 	// One that was queued and no longer is has left the queue. "merge: " is a merge that
 	// GitHub refused.
@@ -136,12 +207,12 @@ func (g *Governor) gateWouldMerge(ctx context.Context, o *Bead, p *PRState) bool
 		return false
 	}
 	ci, err := g.forge.CIState(ctx, o.Repo, p.Base.Ref, p.Head.SHA)
-	if err != nil || ci.State != "success" || (rerunTried(o, p.Head.SHA) && !ci.Idle) ||
+	if err != nil || (ci.State != "success" && ci.State != "pending") ||
 		(ci.Ungated && !ruledMerge(o, p.Head.SHA)) || g.missingProof(o.Repo, p.Labels, ci) != "" {
 		return false
 	}
 	switch {
-	case g.cfg.requiredChecksOnly(o.Repo) || ci.HeadState == "success":
+	case g.cfg.requiredChecksOnly(o.Repo) || ci.HeadState == "success" || ci.HeadState == "pending":
 		return true
 	case ci.HeadState != "failure":
 		return false

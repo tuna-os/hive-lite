@@ -69,12 +69,19 @@ pushes to the PR, and hive-lite does not merge it. Reopen or label the issue aga
 
 ## Conflict rounds
 
-A conflict round waits while another PR of the repository changes one of the same files and is about to merge:
-it is approved or in the merge queue, and it has no conflict itself. A round before that merge would have to be
-repeated. The wait ends when that PR merges, closes, leaves the queue, is parked or gets a hold label, and after
-2 hours for one head at the latest. When a file list cannot be read, or has 300 files, the round does not wait.
-A PR outside the queue counts only while the merge gate could merge it: its checks and E2E proof pass, merges are
-not paused, and GitHub has not refused the merge.
+A conflict round waits while another PR of the repository, on the same base, changes one of the same files and
+is ahead of it. A round before that PR merges would have to be repeated. A PR is ahead when:
+
+- it has no conflict, and it is approved or in the merge queue;
+- it had its conflict round, and its new head still has CI or a review to pass;
+- it conflicts too and comes first: a PR whose round already started, then an approved one, then the lower number.
+  This order is strict, so two PRs never wait for each other.
+
+The wait ends when that PR merges, closes, leaves the queue, is parked or put on hold, fails its checks, gets
+changes requested, or its round fails or changes nothing, and after 2 hours for one head at the latest. When a
+file list cannot be read, or has 300 files, the round does not wait. An approved PR outside the queue counts only
+while the merge gate could merge it, now or when its running checks pass: its E2E proof passes, merges are not
+paused, and GitHub has not refused the merge.
 
 The wait delays only the conflict round. A person's change request, a ruling or a review that asks for changes
 starts its fix round at once, and that round merges the base in. Failed checks start the conflict round at once.
