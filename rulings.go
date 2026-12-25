@@ -97,6 +97,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if err != nil {
 		return err
 	}
+	if d.Decision == "DIRECT" {
+		d.Direction += d.InputFiles.sources()
+	}
+	if strings.HasPrefix(b.DecideWhy, mergedStepWhy) {
+		return g.applyMergedStep(ctx, b, d, base)
+	}
 	var (
 		ci       CI
 		touched  bool
@@ -105,9 +111,6 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		blockers []blocker
 		closeNow = d.Decision != "CLOSE_ISSUE" || !g.store.Paused("close")
 	)
-	if d.Decision == "DIRECT" {
-		d.Direction += d.InputFiles.sources()
-	}
 	if d.Decision == "MERGE" {
 		if pr == nil {
 			return errors.New("MERGE without an open PR")

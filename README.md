@@ -106,6 +106,10 @@ They use the decider's list of what only you can do (`ownerSteps` in `decider_pr
 - `main` works without it: the PR merges, and the step gets its own issue. The decider rules on it before you are
   mentioned: an agent does it, an operator does it, or it is yours. Without a decider the issue is yours at once.
 - An empty `step` withdraws the reporter's own step. Reviewers of one head cannot withdraw each other's.
+- A PR merged by hand does not show that its step is done. When `governor.maintainer` has commented since the
+  ask, the decider rules on that comment first, and only what is still left is filed. That ruling gets a free agent slot before other work. If there is
+  none within an hour (no slot, budget or agent), the step is filed as usual. It waits while the issue has the
+  hold label.
 
 Before a decider MERGE marks hive-lite's own draft ready, an experiment's title or a body with a "Do not merge"
 notice is replaced, each on its own, with text built from the branch. If that fails, the PR stays a draft.
