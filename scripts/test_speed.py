@@ -15,6 +15,95 @@ from unittest.mock import patch
 import speed
 
 
+class JobTimingTests(unittest.TestCase):
+    """--jobs: tuna-desktop's check, check-scripts and ci-gate around a split."""
+
+    def run_jobs(self, *argv):
+        def job(name, start, end, conclusion="success", steps=()):
+            return {"name": name, "conclusion": conclusion, "started_at": start, "completed_at": end,
+                    "steps": [{"name": n, "conclusion": "success", "started_at": a, "completed_at": b}
+                              for n, a, b in steps]}
+
+        def jobs(day, check_min):
+            t = f"2026-12-{day}T10:"
+            return [job("check", t + "06:00Z", t + f"{6 + check_min}:00Z",
+                        steps=[("Set up job", t + "06:00Z", t + "07:00Z"),
+                               ("Test", t + "07:00Z", t + f"{6 + check_min}:00Z")]),
+                    job("check-scripts", t + "03:00Z", t + "09:00Z"),
+                    job("ci-gate", t + "30:00Z", t + "30:00Z"),
+                    job("lint", t + "01:00Z", t + "50:00Z"),
+                    # kept from an earlier attempt: its times are not this attempt's
+                    job("check", "2026-12-01T00:00:00Z", "2026-12-01T01:00:00Z")]
+
+        runs = {1: ("pull_request", "24", 20), 2: ("merge_group", "24", 18), 3: ("pull_request", "26", 10),
+                4: ("merge_group", "26", 8), 5: ("pull_request", "25", 40)}
+
+        def pr(merged):
+            return {"number": 1, "createdAt": "2026-12-20T00:00:00Z", "mergedAt": merged,
+                    "repository": {"nameWithOwner": "tuna-os/tuna-desktop"}, "reviews": {"nodes": []},
+                    "timelineItems": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                    "commits": {"nodes": [{"commit": {"oid": "a", "checkSuites": None}}]}}
+
+        def gh_response(args, **_kwargs):
+            path = args[-1]
+            if args[2] == "graphql":
+                data = {"data": {"search": {"issueCount": 2, "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                            "nodes": [pr("2026-12-24T00:00:00Z"), pr("2026-12-26T00:00:00Z")]}}}
+            elif "/jobs?" in path:
+                _, day, check_min = runs[int(path.split("/runs/")[1].split("/")[0])]
+                data = [{"jobs": jobs(day, check_min)}]
+            else:
+                found = [{"id": i, "run_started_at": f"2026-12-{day}T10:00:00Z"}
+                         for i, (event, day, _) in runs.items() if f"event={event}&" in path
+                         and path.split("created=")[1][:10] <= f"2026-12-{day}" <= path.split("..")[1][:10]]
+                data = [{"total_count": len(found), "workflow_runs": found}]
+            return speed.subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+
+        output = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["speed.py", "--jobs", *argv]),
+            patch.object(speed.subprocess, "run", side_effect=gh_response) as run,
+            contextlib.redirect_stdout(output),
+        ):
+            speed.main()
+        return output.getvalue(), [" ".join(c.args[0]) for c in run.call_args_list]
+
+    def test_jobs_are_split_by_period_and_event(self):
+        output, commands = self.run_jobs("--split", "2026-12-25T00:00Z..2026-12-25T23:00Z", "--json",
+                                         "--since", "2026-12-20", "--until", "2026-12-28")
+        res = json.loads(output)
+        before, after = res["periods"]["before"], res["periods"]["after"]
+        self.assertEqual(before["window"], "2026-12-20T00:00Z..2026-12-25T00:00Z")
+        self.assertEqual(after["window"], "2026-12-25T23:00Z..2026-12-28T00:00Z")
+        # run 5, between the two merges, is in neither period
+        check = before["events"]["pull_request"]["jobs"]["check"]
+        self.assertEqual(check, {"measured": 1, "duration_min_median": 20, "start_delay_min_median": 6})
+        self.assertEqual(after["events"]["merge_group"]["jobs"]["check"]["duration_min_median"], 8)
+        self.assertEqual(after["events"]["pull_request"]["jobs"]["ci-gate"]["start_delay_min_median"], 30)
+        self.assertEqual(before["events"]["pull_request"]["check_steps"],
+                         [{"name": "Test", "measured": 1, "duration_min_median": 19},
+                          {"name": "Set up job", "measured": 1, "duration_min_median": 1}])
+        self.assertEqual(before["stages"]["merged"], 1)
+        self.assertEqual(before["stages"]["cycle_h_median"], 96)
+        self.assertEqual(before["stages"]["merge_queue"], {"median_h": 0, "available": 1})
+        self.assertEqual(after["stages"]["ci_run"], {"median_h": None, "available": 0})
+        self.assertTrue(any("repo:tuna-os/tuna-desktop is:pr" in c for c in commands))
+        self.assertTrue(all("workflows/ci.yml/runs?" in c and "status=success" in c
+                            for c in commands if "event=" in c))
+
+    def test_jobs_text_shows_w52_and_defaults_the_window_around_the_split(self):
+        output, _ = self.run_jobs("--split", "2026-12-25T12:00Z")
+        self.assertIn("before 2026-12-18T12:00Z..2026-12-25T12:00Z", output)
+        for metric, w52 in (("ci_run", "0.24"), ("merge_queue", "0.27"), ("cycle_h", "1.25")):
+            self.assertRegex(output, rf"\n{metric}\s+{w52}\s")
+        self.assertRegex(output, r"pull_request\s+check-scripts\s")
+        self.assertIn("Test", output)
+
+    def test_jobs_needs_a_split(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.run_jobs()
+
+
 class BacklogTests(unittest.TestCase):
     def test_backlog_counts_open_issues_and_prs_for_both_repositories(self):
         fixed_now = datetime(2026, 12, 21, 17, 20, tzinfo=timezone.utc)
