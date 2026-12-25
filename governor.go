@@ -22,6 +22,8 @@ type Governor struct {
 	mu   sync.Mutex
 	jobs map[string]*Job
 
+	runLocks sync.Map // a *sync.Mutex for each repo, workflow and ref (startRun)
+
 	tune      *tuner
 	tuneCI    *ciTuner
 	tuned     int
@@ -459,6 +461,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
+			b.RefusedChange = ""
 			g.endPRSteps(b)
 		}
 		_ = g.store.Save(b)

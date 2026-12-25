@@ -237,7 +237,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	switch d.Decision {
 	case "MERGE":
 		baseMerged := strings.HasPrefix(b.LastError, errBaseMerged)
-		b.Direction, b.DirectionPending, b.BackoffUntil = "", false, 0
+		b.Direction, b.DirectionPending, b.BackoffUntil, b.RefusedChange = "", false, 0, ""
 		if !baseMerged {
 			b.Retries = 0
 		}
@@ -371,7 +371,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 		unpark()
-		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending = StClosed, "", "", false
+		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending, b.RefusedChange = StClosed, "", "", false, ""
 	case "RUN":
 		b.Decisions--
 		b.RunsUsed, b.RunsTotal = b.RunsUsed+1, b.RunsTotal+1
@@ -433,7 +433,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		statusBody = body
 		unpark()
 		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError, b.MalformedNoChange = d.Direction, "", 0, 0, "", 0
-		b.DirectionInputs = d.InputFiles.encode()
+		b.DirectionInputs, b.RefusedChange = d.InputFiles.encode(), ""
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage, b.DirectionPending = StPROpen, true

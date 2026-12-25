@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -593,6 +594,15 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 		}
 		p.RunID, p.Attempt = run.ID, run.RunAttempt+1
 	}
+	if p.Dispatch {
+		// Items ask at the same time: from the look for a run to share until
+		// this item's wait is saved, no other one may look.
+		l, _ := g.runLocks.LoadOrStore([3]string{b.Repo, p.Workflow, p.Ref}, &sync.Mutex{})
+		mu := l.(*sync.Mutex)
+		mu.Lock()
+		defer mu.Unlock()
+		p.Since = time.Now().Unix()
+	}
 	if p.Dispatch && runSpecKey(p.RunSpec) != b.RunsLastSpec {
 		same, others, certain := g.waitedRuns(b, p.RunSpec)
 		var run *WorkflowRun
@@ -619,6 +629,12 @@ func (g *Governor) startRun(ctx context.Context, b *Bead, d *Decision) error {
 	j, _ := json.Marshal(p)
 	b.Plumb, b.DecideWhy, b.Stage, b.BackoffUntil = string(j), "", StNeedsHuman, time.Now().Add(time.Minute).Unix()
 	b.LastError = "waiting for a run of " + p.Workflow
+	if p.Dispatch {
+		// The caller saves the item only after the rest of the ruling.
+		if err := g.store.SetPlumb(b.ID, b.Plumb); err != nil {
+			log.Printf("%s: RUN %s: other items do not see this wait yet: %v", b.ID, p.Workflow, err)
+		}
+	}
 	log.Printf("%s: RUN %s on %s (dispatch %v)", b.ID, p.Workflow, p.Ref, p.Dispatch)
 	return nil
 }
