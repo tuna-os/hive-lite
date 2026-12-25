@@ -165,7 +165,7 @@ func TestWorkflowSecurityReviewBlocks(t *testing.T) {
 	}
 }
 
-func securityReviewBlocks(t *testing.T, answer string) {
+func securityRig(t *testing.T, answer string) *rig {
 	t.Helper()
 	r := withDecider(newRig(t, "auto-merge"))
 	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
@@ -180,6 +180,26 @@ esac`}
 	r.tick(t)
 	r.fk.syncHeads(t, r.remote, "success")
 	r.tick(t)
+	return r
+}
+
+func TestReviewReportSecurityReview(t *testing.T) {
+	r := securityRig(t, `{"verdict":"REQUEST_CHANGES","summary":"timeout removed"}`)
+	wantRounds(t, r, 1, 0, 0)
+	reviewAgain(t, r)
+	wantRounds(t, r, 1, 1, 0)
+}
+
+func TestReviewReportVoidSecurityReview(t *testing.T) {
+	r := securityRig(t, `{"verdict":"REQUEST_CHANGES","summary":" "}`)
+	// No security verdict, so no review was recorded: the reviewer's approval
+	// is a round that is still open, and the security run is void.
+	wantRounds(t, r, 1, 0, 1)
+}
+
+func securityReviewBlocks(t *testing.T, answer string) {
+	t.Helper()
+	r := securityRig(t, answer)
 	if b := r.bead(t, 7); b.Verdict != "REQUEST_CHANGES" || !strings.Contains(b.VerdictBody, "workflow security review") || b.Stage == StMerged {
 		t.Fatalf("the security review's objection did not block: %+v", b)
 	} else if blocker := strings.Contains(answer, "needs"); (neededAt(b, b.ReviewSHA) != nil) != blocker {
