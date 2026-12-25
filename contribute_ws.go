@@ -619,6 +619,9 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		for _, c := range fb.Checks {
 			fp.FailingChecks = append(fp.FailingChecks, c.Name)
 		}
+		if fb.Verdict != "" {
+			fp.ReviewAsks, fp.ReviewSummary = []string{trunc(fb.Verdict, 4000)}, trunc(fb.Verdict, 4000)
+		}
 		b.CIHandledSHA = pr.Head.SHA
 	case "review", "metadata":
 		fp.ReviewAsks, fp.ReviewSummary = []string{trunc(fb.Verdict, 4000)}, trunc(fb.Verdict, 4000)

@@ -123,6 +123,15 @@ func (s *itemStep) pendingWork(ctx context.Context) (fb *Feedback, now bool) {
 	case neededAt(b, pr.Head.SHA) != nil:
 		return nil, true
 	}
+	// An early review is of a head whose CI may still run: its findings wait.
+	if g.cfg.Governor.EarlyReview {
+		switch ci, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA); {
+		case err != nil:
+			return nil, true
+		case ci.State == "pending":
+			return nil, false
+		}
+	}
 	return &Feedback{Why: "review", Verdict: b.VerdictBody}, false
 }
 
@@ -158,5 +167,10 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	// it need not be required.
 	head, _ := g.cfg.proofGate(b.Repo, s.ci.HeadFailures).split(s.ci.HeadFailures)
 	behind := g.forge.behindGate(ctx, b.Repo, pr.Base.Ref, gating, head)
-	return s.fix(ctx, &Feedback{Why: "ci", Checks: failed, Behind: behind})
+	fb := &Feedback{Why: "ci", Checks: failed, Behind: behind}
+	// An early review of this head goes with the failed checks: one push answers both.
+	if g.cfg.Governor.EarlyReview && b.ReviewSHA == pr.Head.SHA && b.Verdict == "REQUEST_CHANGES" {
+		fb.Verdict = b.VerdictBody
+	}
+	return s.fix(ctx, fb)
 }

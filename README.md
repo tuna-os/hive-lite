@@ -47,6 +47,8 @@ The hours of two limits can overlap. Whether an open PR covers an issue that the
 
 `hive-lite reviews [-config hive.toml]` prints one line for each repo and UTC day of the last 21 days. A review round is the reviewer runs of an item on one head until its verdict is recorded, so quorum and security reviews are one round, and a later review of the same or a new head is another. Runs from before this command existed carry no head: they are one round until a worker run succeeds, so `LATER` and `ROUNDS/ITEM` read low and `FIRST` high for days that have them. Triage and scan runs are left out.
 
+`governor.early_review = true` is a trial, off by default: the reviewer starts while CI still runs on the head, instead of after it. Nothing is fixed or merged until CI finishes. If CI then fails, one fix round gets the failed checks and the review findings together; if it passes, the verdict is acted on as usual. A head whose CI fails is reviewed where it was not before, so compare `TOKENS` and `USD` as well as `FIRST REVIEW min`.
+
 | Column | Meaning |
 |---|---|
 | `ITEMS` | Items that had their first review that day. |
