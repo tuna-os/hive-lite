@@ -398,11 +398,20 @@ APPROVAL = "\u2705 **hive-lite review: APPROVE** (reviewer `x`)\n\nok"
 
 def stage_node(number, repo="tuna-os/a", created="01:00", merged="11:00", pushed="03:00",
                checks=(("03:30", "05:00"),), approved="06:00", queued="10:00", review=None,
-               more_suites=False, more_runs=False, more_queued=False):
-    runs = [{"startedAt": at(a), "completedAt": at(b), "conclusion": "SUCCESS"} for a, b in checks]
+               more_suites=False, more_runs=False, more_queued=False, later_suites=()):
+    def check_runs(checks):
+        # A check is (started, completed) or (started, completed, name).
+        return [{"name": name[0] if name else f"check{i}", "startedAt": at(a), "completedAt": at(b),
+                 "conclusion": "SUCCESS"} for i, (a, b, *name) in enumerate(checks)]
+
+    runs = check_runs(checks)
     suites = [] if pushed is None else [{
-        "createdAt": at(pushed),
+        "createdAt": at(pushed), "status": "COMPLETED", "workflowRun": {"id": "w"},
         "checkRuns": {"pageInfo": {"hasNextPage": more_runs}, "nodes": runs}}]
+    # A later suite is (created, status, is an Actions workflow, checks).
+    suites += [{"createdAt": at(created_at), "status": status, "workflowRun": {"id": "w2"} if actions else None,
+                "checkRuns": {"pageInfo": {"hasNextPage": False}, "nodes": check_runs(found)}}
+               for created_at, status, actions, found in later_suites]
     reviews = []
     if approved:
         reviews = [{"state": "COMMENTED", "body": APPROVAL, "submittedAt": at(approved),
@@ -471,10 +480,64 @@ class StageTests(unittest.TestCase):
         got = self.one(queued=None)
         self.assertEqual((got["ready_idle"], got["merge_queue"]), (5.0, 0.0))
 
+    def ci(self, **kwargs):
+        got = self.one(**kwargs)
+        return got["ci_run"], got["review_after_ci"], got["ready_idle"], got["merge_queue"]
+
     def test_later_events_do_not_run_past_the_queue_or_the_merge(self):
-        got = self.one(checks=(("03:30", "05:00"), ("03:30", "12:00"), ("11:30", "11:45")))
-        self.assertEqual((got["ci_run"], got["review_after_ci"], got["ready_idle"], got["merge_queue"]),
-                         (6.5, 0.0, 0.0, 1.0))
+        got = self.ci(checks=(("03:30", "05:00"), ("03:30", "12:00")))
+        self.assertEqual(got, (6.5, 0.0, 0.0, 1.0))
+
+    def test_check_run_starting_after_the_merge_means_ci_was_still_going(self):
+        # A later `needs:` job or a slow optional check.
+        checks = (("03:30", "05:00"), ("11:30", "11:45"))
+        self.assertEqual(self.ci(checks=checks), (6.5, 0.0, 0.0, 1.0))
+        got = self.one(queued=None, checks=checks)
+        self.assertEqual((got["ci_run"], got["ready_idle"]), (7.5, 0.0))
+
+    def test_only_check_runs_after_the_merge_cut_the_ci_queue_there(self):
+        got = self.one(queued=None, checks=(("11:30", "11:45"),))
+        self.assertEqual((got["ci_queue"], got["ci_run"], got["ready_idle"]), (8.0, 0.0, 0.0))
+
+    def test_check_run_that_has_not_started_leaves_ci_end_unknown(self):
+        got = self.one(checks=(("03:30", "05:00"), (None, None)))
+        self.assertEqual(got["ci_queue"], 0.5)
+        self.assertEqual((got["ci_run"], got["review_after_ci"], got["ready_idle"]), (None, None, None))
+
+    def test_unfinished_check_run_started_after_the_merge_leaves_ci_end_unknown(self):
+        self.assertEqual(self.ci(checks=(("03:30", "05:00"), ("11:30", None)))[:3], (None, None, None))
+
+    def test_re_run_after_the_merge_of_a_finished_check_is_ignored(self):
+        for again in (("11:30", "11:45", "test"), ("11:30", None, "test")):
+            got = self.ci(checks=(("03:30", "05:00", "test"), again))
+            self.assertEqual(got, (1.5, 1.0, 4.0, 1.0), again)
+
+    def test_re_run_before_the_merge_counts(self):
+        got = self.one(checks=(("03:30", "05:00", "test"), ("07:00", "08:00", "test")))
+        self.assertEqual((got["ci_run"], got["ready_idle"]), (4.5, 2.0))
+
+    def test_same_check_name_in_another_workflow_is_not_a_re_run(self):
+        later = [("03:00", "COMPLETED", True, (("11:30", "11:45", "test"),))]
+        got = self.ci(checks=(("03:30", "05:00", "test"),), later_suites=later)
+        self.assertEqual(got, (6.5, 0.0, 0.0, 1.0))
+
+    def test_workflow_triggered_after_the_merge_is_not_the_prs_ci(self):
+        # Such as one on `pull_request: closed`.
+        for found in ((("11:30", "11:45"),), ((None, None),), ()):
+            got = self.ci(later_suites=[("11:01", "QUEUED", True, found)])
+            self.assertEqual(got, (1.5, 1.0, 4.0, 1.0), found)
+
+    def test_workflow_without_check_runs_yet_leaves_ci_end_unknown(self):
+        got = self.ci(later_suites=[("03:00", "QUEUED", True, ())])
+        self.assertEqual(got[:3], (None, None, None))
+        # An app that never reports leaves its suite queued for good.
+        for status, actions in (("QUEUED", False), ("COMPLETED", True)):
+            got = self.ci(later_suites=[("03:00", status, actions, ())])
+            self.assertEqual(got, (1.5, 1.0, 4.0, 1.0), (status, actions))
+
+    def test_query_asks_what_tells_check_runs_apart(self):
+        for field in ("status workflowRun{id}", "name startedAt completedAt conclusion"):
+            self.assertIn(field, speed.STAGES_Q)
 
     def test_only_an_approval_of_the_final_head_counts(self):
         stale = {"commit": {"oid": "old"}}

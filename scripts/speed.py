@@ -74,7 +74,10 @@ merged. The stages follow each other from PR opened to merged:
   fix_rounds       opened to the final head's push (its first check suite); 0
                    when the PR was opened with its final head
   ci_queue         to the first check run starting on the final head
-  ci_run           to the last check run on it completing
+  ci_run           to the last check run on it completing, required or not.
+                   Left out: skipped runs, check suites made after the merge, and
+                   runs that started after the merge when the same check in the
+                   same suite had completed before it (a re-run)
   review_after_ci  to the first approval of the final head; 0 when it came before
                    CI finished. An approval is a GitHub APPROVED review, or a
                    bot's review that begins with hive-lite's APPROVE or review
@@ -84,8 +87,9 @@ merged. The stages follow each other from PR opened to merged:
   ready_idle       CI finished and approved, until queued or merged
   merge_queue      first queued (on the final head) to merged; 0 if never queued
 A stage that ends after the PR was queued or merged is cut there. A boundary
-GitHub does not give (no check suite, no finished check run or one still
-unfinished, no approval, a list too long to read whole) makes the stages that
+GitHub does not give (no check suite, no finished check run, one still
+unfinished or not yet started, an unfinished Actions workflow with no check run,
+no approval before the merge, a list too long to read whole) makes the stages that
 need it unavailable for that PR: they are left out of the median, never
 estimated, so compare the counts before comparing medians. When the queue time
 is not known (more queue events than were read, or a queue event and no known
@@ -346,8 +350,8 @@ STAGES_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:2
   reviews(first:100){nodes{state body submittedAt author{__typename} commit{oid}}}
   timelineItems(first:50,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT]){pageInfo{hasNextPage} nodes{... on AddedToMergeQueueEvent{createdAt}}}
   commits(last:1){nodes{commit{oid checkSuites(first:50){pageInfo{hasNextPage}
-   nodes{createdAt checkRuns(first:50,filterBy:{checkType:ALL}){pageInfo{hasNextPage}
-    nodes{startedAt completedAt conclusion}}}}}}}}}}}"""
+   nodes{createdAt status workflowRun{id} checkRuns(first:50,filterBy:{checkType:ALL}){pageInfo{hasNextPage}
+    nodes{name startedAt completedAt conclusion}}}}}}}}}}}"""
 STAGES = ("fix_rounds", "ci_queue", "ci_run", "review_after_ci", "ready_idle", "merge_queue")
 # The first words of the reviews hive-lite posts (reviewer.go, quorum.go).
 APPROVE_LINES = ("\u2705 **hive-lite review: APPROVE**", "\U0001f510 **hive-lite review quorum: APPROVE**")
@@ -363,6 +367,19 @@ def approves(review):
             and SECURITY_REJECTED not in body)
 
 
+def check_runs(suites, merged):
+    """The check runs that are the PR's CI: not skipped, and not a re-run after
+    the merge of a check that had finished before it."""
+    out = []
+    for s in suites:
+        runs = [r for r in s["checkRuns"]["nodes"] if r["conclusion"] != "SKIPPED"]
+        # A re-run stays in its check suite, under the same name.
+        finished = {r["name"] for r in runs if r["completedAt"] and ts(r["completedAt"]) <= merged}
+        out += [r for r in runs
+                if not (r["name"] in finished and r["startedAt"] and ts(r["startedAt"]) > merged)]
+    return out
+
+
 def stage_hours(pr):
     """Hours the merged PR spent in each stage; None where GitHub does not say."""
     opened, merged = ts(pr["createdAt"]), ts(pr["mergedAt"])
@@ -375,10 +392,15 @@ def stage_hours(pr):
         pushed = None
     start = done = None
     if pushed and all(s["checkRuns"] and not s["checkRuns"]["pageInfo"]["hasNextPage"] for s in suites):
-        runs = [r for s in suites for r in s["checkRuns"]["nodes"]
-                if r["conclusion"] != "SKIPPED" and r["startedAt"] and ts(r["startedAt"]) <= merged]
-        start = min((ts(r["startedAt"]) for r in runs), default=None)
-        if all(r["completedAt"] for r in runs):
+        # A suite made after the merge (a workflow on the PR closing) is not its CI.
+        before = [s for s in suites if ts(s["createdAt"]) <= merged]
+        runs = check_runs(before, merged)
+        start = min((ts(r["startedAt"]) for r in runs if r["startedAt"]), default=None)
+        # A workflow with no check run yet has not finished. Other apps leave
+        # empty suites queued for good, so only Actions workflows count.
+        waiting = any(s["workflowRun"] and s["status"] != "COMPLETED" and not s["checkRuns"]["nodes"]
+                      for s in before)
+        if not waiting and all(r["completedAt"] for r in runs):
             done = max((ts(r["completedAt"]) for r in runs), default=None)
     approved = min((ts(r["submittedAt"]) for r in pr["reviews"]["nodes"]
                     if (r["commit"] or {}).get("oid") == head["oid"] and r["submittedAt"]
