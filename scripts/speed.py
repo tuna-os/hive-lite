@@ -29,6 +29,8 @@ Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00
 human touches staying near zero is hive-lite getting better.
 --weekly is the same in rows of 7 days counted from --since; the last row may
 be shorter.
+.github/workflows/speed.yml runs --weekly and --json over the last 28 days every
+Monday (or by hand); the numbers are in the run's summary and `speed` artifact.
 --split compares the full hive before it with hive-lite after it, the fair
 reading when one ran instead of the other. Without it, both systems are
 counted over the whole window.

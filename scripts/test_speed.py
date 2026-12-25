@@ -1,9 +1,14 @@
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
+import tempfile
+import textwrap
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import speed
@@ -599,6 +604,37 @@ class StageTests(unittest.TestCase):
         for other in ("--ci", "--daily", "--weekly", "--backlog"):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 self.stages([], other)
+
+
+class WorkflowTests(unittest.TestCase):
+    def step(self, gh):
+        """Run the speed.yml measuring step against a fake gh."""
+        root = Path(__file__).resolve().parent.parent
+        text = (root / ".github/workflows/speed.yml").read_text()
+        script = textwrap.dedent(text.split("        run: |\n")[1].split("\n      - ")[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "scripts").symlink_to(root / "scripts")
+            (tmp / "gh").write_text("#!/bin/sh\n" + gh + "\n")
+            (tmp / "gh").chmod(0o755)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "GITHUB_STEP_SUMMARY": str(tmp / "summary")}
+            r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                               cwd=tmp, env=env, capture_output=True, text=True)
+            summary = tmp / "summary"
+            return r, summary.read_text() if summary.exists() else ""
+
+    def test_weekly_workflow_reports_both_outputs(self):
+        empty = {"data": {"search": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}
+        r, summary = self.step(f"echo '{json.dumps(empty)}'")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for want in ("issue_to_merge_h_median", '"hive-lite"', "public repositories"):
+            self.assertIn(want, summary)
+        self.assertIn("issue_to_merge_h_median", r.stdout)
+        self.assertIn('"hive-lite"', r.stdout)
+
+    def test_weekly_workflow_fails_when_the_measure_fails(self):
+        r, _ = self.step("exit 1")
+        self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":
