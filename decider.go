@@ -99,6 +99,9 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 		in.FailLogs += r.queueFailLogs(ctx, b)
 	}
+	if in.Related, err = r.relatedNote(ctx, b); err != nil {
+		return nil, fmt.Errorf("%w: related issues: %w", errInfra, err)
+	}
 	prompt := deciderPrompt(r.cfg, in)
 	var errs []string
 	infra := true
