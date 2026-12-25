@@ -702,6 +702,7 @@ idle_timeout_sec = 120
 max_retries      = 3
 budget_usd_daily = 25.0
 post_reviews     = "final"        # final | all
+early_review     = false          # trial: review while CI still runs; findings wait for CI to finish
 carry_on_after   = "48h"          # outside advisory mode: a person's PR that names an issue and is untouched this long is continued by hive-lite and CLOSED; "off" leaves it alone
 
 [roles]

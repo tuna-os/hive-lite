@@ -114,6 +114,11 @@ func (s *itemStep) actOnCI(ctx context.Context) *outcome {
 				return s.conflictRound(ctx, fmt.Sprintf(" and %q never reported", name))
 			}
 			g.escalate(ctx, b, fmt.Sprintf("%s %q never reported on %s while every other check finished; the branch rule may name a check no workflow runs any more", parkNoRequired, name, short(pr.Head.SHA)))
+			return rest()
+		}
+		// Only the review starts early: what it says waits for CI to finish.
+		if g.cfg.Governor.EarlyReview && b.ReviewSHA != pr.Head.SHA {
+			return s.review(ctx)
 		}
 		return rest()
 	case "failure":
