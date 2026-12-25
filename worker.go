@@ -633,6 +633,8 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		return err
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
+	b.clearVerdict()
+	b.MergedFindings = ""
 	b.setOwnerSteps(b.carried())
 	b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
@@ -775,7 +777,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			fmt.Fprintf(&s, "\n## Base branch\nThis checkout is of the branch `%s`, not of the default branch: the PR merges into `%s`. Judge what is already done, and what fits, by this checkout.\n", base, base)
 		}
 		s.WriteString("\n## Objective\nResolve the issue.\n")
-		if n := nextPartAfter(b); n != 0 {
+		if b.MergedFindings != "" {
+			fmt.Fprintf(&s, "An earlier PR for this issue merged with review findings left open. Check which of them still apply to this checkout, and fix those first. Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change and say so.\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(trunc(b.MergedFindings, 8000)))
+		} else if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}
 		if r.store != nil {

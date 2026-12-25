@@ -67,6 +67,12 @@ Items labelled `needs_human` wait for you:
 When you close an issue or take its actionable label off while its PR is open, the item is parked: no agent
 pushes to the PR, and hive-lite does not merge it. Reopen or label the issue again to go on.
 
+## Merges over a review
+
+A person may merge a PR whose last review requested changes. hive-lite leaves the PR in the merge queue and keeps
+the findings: while the issue is open, the next worker round gets them, without a ruling. If the merge closed the
+issue, hive-lite files them as one actionable follow-up issue.
+
 ## Conflict rounds
 
 A conflict round waits while another PR of the repository changes one of the same files and is about to merge:

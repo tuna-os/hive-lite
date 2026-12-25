@@ -378,6 +378,10 @@ func (s *itemStep) continueAfterMerge(ctx context.Context) *outcome {
 		if time.Now().Unix() < b.BackoffUntil {
 			return rest()
 		}
+		if b.keepMergedFindings(); b.MergedFindings != "" {
+			g.workOnFindings(b)
+			return nil
+		}
 		if g.deciderOn() {
 			merged := b.PR
 			if b.MergedOpenRounds < maxMergedOpenRounds {

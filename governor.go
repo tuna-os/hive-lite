@@ -182,6 +182,7 @@ func (g *Governor) Tick(ctx context.Context) {
 	}
 	g.mergeGate(ctx)
 	g.fileOwnerSteps(ctx)
+	g.fileMergedFindings(ctx)
 	g.mu.Lock()
 	g.lastTick, g.tickDur = start, time.Since(start)
 	g.tickErr = ""

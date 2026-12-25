@@ -114,6 +114,7 @@ func (g *Governor) mergedNote(ctx context.Context, b *Bead, open *PRState) (stri
 
 func (b *Bead) dropMergedPR(note string) string {
 	if note != "" {
+		b.keepMergedFindings()
 		b.PR, b.HeadSHA = 0, ""
 		b.resetConflicts()
 	}
