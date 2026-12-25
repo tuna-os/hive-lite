@@ -183,7 +183,14 @@ func (f *Forge) checkArchives(ctx context.Context, srcs []inputSource, lim input
 		return fmt.Errorf("%w: %w", errInfra, err)
 	}
 	tmp := w.Name()
-	defer func() { err = errors.Join(err, os.Remove(tmp)) }()
+	defer func() {
+		rmErr := os.Remove(tmp)
+		// A refusal stays one, and is counted, also when the removal fails.
+		if rmErr != nil && err == nil {
+			rmErr = fmt.Errorf("%w: %w", errInfra, rmErr)
+		}
+		err = errors.Join(err, rmErr)
+	}()
 	if err := w.Close(); err != nil {
 		return fmt.Errorf("%w: %w", errInfra, err)
 	}
@@ -623,12 +630,15 @@ func newDirs(seen map[string]bool, dir string, most int) int {
 func unzipInput(src, dst string, lim inputLimits, left *inputLimits) (int, error) {
 	f, err := os.Open(src)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("%w: %w", errInfra, err)
 	}
 	defer f.Close()
 	zr, err := openZip(f, left.files+left.dirs)
+	var pe *fs.PathError
 	if errors.Is(err, errTooLarge) {
 		return 0, overEntries(lim)
+	} else if errors.As(err, &pe) {
+		return 0, fmt.Errorf("%w: %w", errInfra, err)
 	} else if err != nil {
 		return 0, refuseInputs("the archive cannot be read: %v", err)
 	}
