@@ -23,6 +23,7 @@ type Governor struct {
 	jobs map[string]*Job
 
 	runLocks sync.Map // a *sync.Mutex for each repo, workflow and ref (startRun)
+	lastWait sync.Map // the plumbing of the last run each item got a result of, by item ID (startRun)
 
 	tune      *tuner
 	tuneCI    *ciTuner
