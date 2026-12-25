@@ -305,6 +305,7 @@ type deciderInput struct {
 	VerdictBody, ReviewSHA, Diff, Commits   string
 	Now                                     time.Time
 	DirectionInputs                         string
+	RefusedChange                           string
 }
 
 const deciderBudget = 800 << 10
@@ -390,6 +391,8 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	section("direction")
 	s.WriteString(trunc(rejectedNote(in.LastError), lim.lastErr))
 	section("last_error")
+	s.WriteString(refusedNote(in.RefusedChange, lim.lastErr))
+	section("refused_change")
 	if cfg.Governor.AllowPublish {
 		s.WriteString("\nThe maintainer allows publishing without their approval: a RUN may dispatch a run that publishes. Prefer a testing or pre-release target to a release, and never treat \"needs an owner-approved publish\" as a reason to ESCALATE.\n")
 	}

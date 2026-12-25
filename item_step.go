@@ -335,7 +335,7 @@ func (s *itemStep) restartReleased(ctx context.Context) *outcome {
 		b.MergedOpenRounds = 0
 		b.moveSteps(stepAsked, "")
 		g.store.ForgetConflicts(b.ID)
-		b.Direction, b.DirectionPending = "", false
+		b.Direction, b.DirectionPending, b.RefusedChange = "", false, ""
 		if assigned(is, g.cfg.Governor.Maintainer) {
 			g.queue(ctx, b, "", false)
 		}

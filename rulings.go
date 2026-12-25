@@ -234,7 +234,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	switch d.Decision {
 	case "MERGE":
 		baseMerged := strings.HasPrefix(b.LastError, errBaseMerged)
-		b.Direction, b.DirectionPending, b.BackoffUntil = "", false, 0
+		b.Direction, b.DirectionPending, b.BackoffUntil, b.RefusedChange = "", false, 0, ""
 		if !baseMerged {
 			b.Retries = 0
 		}
@@ -402,7 +402,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if len(d.WaitsOn) > 0 {
 			b.WaitThen += "\n(waits on " + strings.Join(d.WaitsOn, ", ") + ")"
 		}
-		b.DecideWhy, b.Direction, b.DirectionPending, b.BackoffUntil = "", "", false, 0
+		b.DecideWhy, b.Direction, b.DirectionPending, b.BackoffUntil, b.RefusedChange = "", "", false, 0, ""
 		b.LastError = "waiting until " + until.UTC().Format("2006-01-02 15:04 UTC") + ": " + trunc(b.WaitThen, 120)
 		log.Printf("%s: WAIT_UNTIL %s", b.ID, until.UTC().Format(time.RFC3339))
 	case "ESCALATE":
@@ -431,6 +431,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		unpark()
 		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError, b.MalformedNoChange = d.Direction, "", 0, 0, "", 0
 		b.DirectionInputs = d.InputFiles.encode()
+		b.RefusedChange = ""
 		b.Stage = StActionable
 		if pr != nil {
 			b.Stage, b.DirectionPending = StPROpen, true
