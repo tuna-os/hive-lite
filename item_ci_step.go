@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"time"
@@ -187,20 +188,51 @@ func (s *itemStep) supplyMissingNeeds(ctx context.Context) *outcome {
 	return nil
 }
 
+// GitHub computes mergeability in the background, after the first read that asks for it: an
+// "unknown" state is asked about unknownAsks more times per head, unknownWait apart.
+const (
+	unknownAsks = 3
+	unknownWait = 30 * time.Second
+)
+
 // conflictsBeforeReview takes GitHub's "dirty" for stale when the head already holds its base's
 // tip: a round could merge nothing, so it would only delay the review. In advisory mode a round
-// could push nothing.
-func (s *itemStep) conflictsBeforeReview(ctx context.Context) bool {
+// could push nothing. wait says to ask again later, before any review is sent.
+func (s *itemStep) conflictsBeforeReview(ctx context.Context) (conflicts, wait bool) {
 	g, b, pr := s.g, s.b, s.pr
 	if g.cfg.mode() == "advisory" {
-		return false
+		return false, false
 	}
 	p, err := g.forge.GetPR(ctx, b.Repo, pr.Number)
-	if err != nil || p.Head.SHA != pr.Head.SHA || p.MergeableState != "dirty" {
-		return false
+	if err != nil || p.Head.SHA != pr.Head.SHA {
+		return false, false
+	}
+	if p.MergeableState == "unknown" {
+		return false, b.askAgain(pr.Head.SHA)
+	}
+	if p.MergeableState != "dirty" {
+		return false, false
 	}
 	behind, err := g.forge.BehindBy(ctx, b.Repo, p.Base.Ref, p.Head.SHA)
-	return err == nil && behind > 0
+	return err == nil && behind > 0, false
+}
+
+// askAgain counts the waits by head alone, so a moving base cannot restart them.
+func (b *Bead) askAgain(sha string) bool {
+	var head string
+	var n int
+	_, _ = fmt.Sscan(b.UnknownAsks, &head, &n)
+	if head != sha {
+		n = 0
+	}
+	if n >= unknownAsks {
+		log.Printf("%s: mergeability is still unknown at %s after %d asks: reviewing anyway", b.ID, short(sha), n)
+		return false
+	}
+	b.UnknownAsks = fmt.Sprintf("%s %d", sha, n+1)
+	b.BackoffUntil = time.Now().Add(unknownWait).Unix()
+	log.Printf("%s: mergeability is unknown at %s: waiting before the review (%d of %d)", b.ID, short(sha), n+1, unknownAsks)
+	return true
 }
 
 func (s *itemStep) review(ctx context.Context) *outcome {
@@ -210,7 +242,11 @@ func (s *itemStep) review(ctx context.Context) *outcome {
 		if n := reviewFails(b.LastError); n >= g.cfg.Governor.MaxRetries {
 			return decided(g.park(ctx, b, is, pr, "the review did not complete: "+b.LastError))
 		}
-		if s.conflictsBeforeReview(ctx) {
+		conflicts, wait := s.conflictsBeforeReview(ctx)
+		if wait {
+			return rest()
+		}
+		if conflicts {
 			if strings.HasPrefix(b.LastError, errBaseMerged) {
 				b.LastError = "" // the base has moved since, so conflictRound must not park for it
 			}
