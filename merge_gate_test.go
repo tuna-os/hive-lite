@@ -642,7 +642,7 @@ func TestRefusedMergeWaitsBeforeRetrying(t *testing.T) {
 	}
 }
 
-// A newer skipped run of the same name hides the failed one from hive-lite, but
+// A newer neutral run of the same name hides the failed one from hive-lite, but
 // not from GitHub, whose merge queue refuses the PR.
 func TestCheckThatTheMergeQueueRefusesIsFixed(t *testing.T) {
 	r := newRig(t, "auto-merge")
@@ -654,7 +654,7 @@ func TestCheckThatTheMergeQueueRefusesIsFixed(t *testing.T) {
 	r.fk.mu.Lock()
 	r.fk.checkRuns = map[string][]CheckRun{head: {
 		{ID: 1, Name: "Ratchet", Status: "completed", Conclusion: "failure"},
-		{ID: 2, Name: "Ratchet", Status: "completed", Conclusion: "skipped"},
+		{ID: 2, Name: "Ratchet", Status: "completed", Conclusion: "neutral"},
 	}}
 	r.fk.enqueueRefuse = `Pull request has failing required statuses and Pull request Required status check "Ratchet" is failing.`
 	r.fk.mu.Unlock()
