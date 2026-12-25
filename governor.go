@@ -21,6 +21,8 @@ type Governor struct {
 	mu   sync.Mutex
 	jobs map[string]*Job
 
+	runLocks sync.Map // a *sync.Mutex for each repo, workflow and ref (startRun)
+
 	tune      *tuner
 	tuneCI    *ciTuner
 	tuned     int
