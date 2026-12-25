@@ -39,7 +39,7 @@ func (r *Roles) runLimits() string {
 	}
 	return fmt.Sprintf(`
 ## Run limits
-hive-lite stops this run without warning after %s in total%s. A stopped run loses all its work. These limits come before any instruction to run a check until it passes.
+hive-lite stops this run without warning after %s in total%s. Nothing that a stopped run did is published, so do not count on any of its work being kept. These limits come before any instruction to run a check until it passes.
 - Keep every single command under %s: start any that may be long with `+"`timeout %d <command>`"+`.
 - Keep the whole run under %s, with time left to finish the change and write the summary.
 - When a suite is too long, run the part that matters: the one failing test or mutant, or the package you changed. Skip a step that cannot fit, and name it in the summary as what CI must confirm.
@@ -281,6 +281,11 @@ func (r *Roles) record(ctx context.Context, b *Bead, role string, a *Agent, dir,
 		r.limitOver(a.Name)
 	}
 	_ = r.store.FinishRun(run)
+	if role == "worker" && (res.Status == api.StepSucceeded || res.Status == api.StepSchemaMismatch) {
+		if err := r.store.dropUnfinished(b.ID); err != nil {
+			log.Printf("%s: drop the edits of a stopped run: %v", b.ID, err)
+		}
+	}
 	if m.private {
 		return res, run.ID
 	}
