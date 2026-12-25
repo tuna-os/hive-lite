@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -787,4 +788,81 @@ func TestDeciderIsToldAboutInputFiles(t *testing.T) {
 	if !strings.Contains(string(deciderSchema), `"input_files"`) || strings.Count(deciderRules, `"input_files"`) < 2 {
 		t.Fatal("the ruling step is not told about input_files")
 	}
+}
+
+func TestDirectNamingArtifactsWithoutInputFilesIsRefused(t *testing.T) {
+	for name, direction := range map[string]string{
+		"the generated list": "Compare the shots.\n\nInput files for this work:\n- artifact \"gtk-shell\" of run 42 in o/r",
+		"a release list":     "Compare the shots.\n\nInput files for this work:\n- files matching [\"*.png\"] of release \"baseline\" of o/r",
+		"a generated line":   `Look at artifact "gtk-shell" of run 42 in o/r.`,
+		"prose":              "Compare the baseline with the artifacts of run 51620566429.",
+		"a named artifact":   "Update baseline.json from the `gtk-shell` artifact of CI run 42.",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			d := &Decision{Decision: "DIRECT", Direction: direction}
+			err := r.a.forge.checkInputs(context.Background(), d)
+			if !errors.Is(err, errInputs) {
+				t.Fatalf("accepted: %v", err)
+			}
+			if note := rejectedNote("claude: " + err.Error()); !strings.Contains(note, "input_files is empty") {
+				t.Errorf("the next decider is not told why: %q", note)
+			}
+		})
+	}
+}
+
+func TestDirectMentioningARunInPassingIsAccepted(t *testing.T) {
+	for _, direction := range []string{
+		"CI run 123 failed in step X: fix the step.",
+		"Fix the artifact upload that failed in run 123.",
+		"The artifacts of run 123 have expired; regenerate the baseline in the test.",
+		"Use a retry. The artifacts of run 123 show the timeout.",
+		"Compare the shots that the test writes.",
+	} {
+		r := newRig(t, "auto-merge")
+		if err := r.a.forge.checkInputs(context.Background(), &Decision{Decision: "DIRECT", Direction: direction}); err != nil {
+			t.Errorf("%q refused: %v", direction, err)
+		}
+	}
+}
+
+func TestDirectWithoutItsInputFilesStartsNoWorker(t *testing.T) {
+	direction := `"Compare the shots.\n\nInput files for this work:\n- artifact \"gtk-shell\" of run 42 in o/r"`
+	answer := strings.Replace(directWith("{}"), `"Compare the shots."`, direction, 1)
+	r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+answer))
+	serveInputs(t, r)
+	dir := inputWorker(t, r, "echo compared >> README.md")
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.Direction != "" || b.PR != 0 || !strings.Contains(b.LastError, "input_files is empty") {
+		t.Fatalf("the ruling was not refused: %+v", b)
+	}
+	if prompt := read(t, dir, "prompt"); strings.Contains(prompt, "Maintainer's ruling") {
+		t.Fatalf("a worker got the ruling:\n%s", prompt)
+	}
+}
+
+func TestDeciderIsToldInputFilesAreNotCarriedOver(t *testing.T) {
+	cfg := newRig(t, "auto-merge").a.cfg
+	in := deciderInput{Repo: "o/r", Issue: &Issue{Number: 7}, Direction: "Compare." + mustSpec(t, goodInputs).sources(), DirectionInputs: goodInputs}
+	const want = "not carried over"
+	if p := deciderPrompt(cfg, in); !strings.Contains(p, want) || !strings.Contains(p, `name them again in "input_files"`) {
+		t.Error("the decider is not told to name the input files again")
+	}
+	in.DirectionInputs = ""
+	if p := deciderPrompt(cfg, in); strings.Contains(p, want) {
+		t.Error("told about input files that the previous ruling did not have")
+	}
+}
+
+func mustSpec(t *testing.T, s string) *InputSpec {
+	t.Helper()
+	var spec InputSpec
+	if err := json.Unmarshal([]byte(s), &spec); err != nil {
+		t.Fatal(err)
+	}
+	return &spec
 }

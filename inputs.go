@@ -67,6 +67,12 @@ var (
 	errInputs   = errors.New("input files refused")
 	errTooLarge = errors.New("larger than the limit")
 	inputSlugRE = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
+	// A direction that needs input files: an item of the list that sources writes,
+	// or a sentence that works with the artifacts "of", "from" or "for" a run.
+	listedInputRE = regexp.MustCompile(`(?m)^\s*- (?:artifact "[^"\n]+" of run \d+ in |files matching \[.*\] of release ")`)
+	usedInputRE   = regexp.MustCompile("(?i)\\b(?:use|using|compare|take|copy|read|inspect|open|apply|update|download|look at|from|against)\\b" +
+		`(?:[^.;\n]|\.\S){0,80}?\bartifacts?\b(?:\s+[^\s.;]+)?\s+(?:of|from|for)\s+(?:CI\s+)?run\s+\d+`)
 )
 
 func refuseInputs(format string, args ...any) error {
@@ -153,6 +159,10 @@ func (f *Forge) inputErr(err error, what string) error {
 
 func (f *Forge) checkInputs(ctx context.Context, d *Decision) error {
 	if d.InputFiles.empty() {
+		if d.Decision == "DIRECT" && (listedInputRE.MatchString(d.Direction) || usedInputRE.MatchString(d.Direction)) {
+			return refuseInputs("the direction names files of a CI run or a release as input, but input_files is empty, so the worker would not get them: " +
+				"each ruling replaces the previous list. Name them in input_files, or leave them out of the direction")
+		}
 		return nil
 	}
 	if d.Decision != "DIRECT" {
