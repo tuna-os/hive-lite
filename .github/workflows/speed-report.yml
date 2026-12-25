@@ -1,0 +1,52 @@
+name: Speed stages report
+# Where PR age accumulates (speed.py --stages): every Monday over the 7 days before, or by hand.
+# Starts hours before speed.yml, which draws on the same hourly API limit.
+on:
+  schedule:
+    - cron: '17 0 * * 1'
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Whole UTC days before today to report on
+        type: string
+        default: '7'
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+concurrency:
+  group: speed-report
+jobs:
+  stages:
+    name: speed-stages
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          # A scheduled run has no inputs.
+          days=${DAYS:-7}
+          if ! [[ $days =~ ^[1-9][0-9]*$ ]]; then echo "days must be a positive integer"; exit 1; fi
+          since=$(date -u -d "$days days ago" +%F)
+          until=$(date -u +%F)
+          python3 scripts/speed.py --stages --json-out speed-stages.json --since "$since" --until "$until" > speed-stages.txt
+          cat speed-stages.txt
+          {
+            echo "Only repositories readable by GITHUB_TOKEN (the public ones) are counted."
+            echo '```'
+            cat speed-stages.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: speed-stages
+          path: speed-stages.json
+          retention-days: 90
+          if-no-files-found: error
