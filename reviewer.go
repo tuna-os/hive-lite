@@ -153,6 +153,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		res, runID := r.step(ctx, b, "reviewer", r.cfg.Agents[name], wt.Dir, s.String(), reviewerSchema)
 		var v verdict
 		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.void()) {
+			r.store.VoidRun(runID)
 			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
 		}
 		if res.Err != nil {
@@ -203,9 +204,10 @@ func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, d
 		if name == b.AuthorAgent || r.cooling(name) {
 			continue
 		}
-		res, _ := r.step(ctx, b, "reviewer", r.cfg.Agents[name], dir, s.String(), reviewerSchema)
+		res, runID := r.step(ctx, b, "reviewer", r.cfg.Agents[name], dir, s.String(), reviewerSchema)
 		var v verdict
 		if res.Err == nil && (res.Status != "succeeded" || json.Unmarshal(res.Answer, &v) != nil || v.void()) {
+			r.store.VoidRun(runID)
 			res.Err = fmt.Errorf("no valid verdict (%s)", res.Status)
 		}
 		if res.Err != nil {

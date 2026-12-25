@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 )
 
 func TestVoidRequestChangesIsAFailedReview(t *testing.T) {
@@ -18,6 +19,10 @@ func TestVoidRequestChangesIsAFailedReview(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.Retries != 0 {
 		t.Fatalf("an empty REQUEST_CHANGES counted as a review: %+v", b)
+	}
+	days, err := r.a.store.ReviewDays(time.Now())
+	if err != nil || len(days) != 1 || days[0].Void != 1 || days[0].First.Rounds != 1 {
+		t.Fatalf("report of a void review and a good one: %+v, %v", days, err)
 	}
 }
 
