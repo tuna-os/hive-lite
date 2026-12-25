@@ -87,6 +87,24 @@ func TestEarlyReviewThenFailedCIFixesBoth(t *testing.T) {
 	}
 }
 
+// A review that only has needs found no defect: a push cannot answer it, so the CI round leaves it out.
+func TestEarlyReviewNeedsStayOutOfTheCIRound(t *testing.T) {
+	for _, needs := range []string{"rerun", "proof", "metadata"} {
+		t.Run(needs, func(t *testing.T) {
+			r, plog := earlyRig(t, true, `{"verdict":"REQUEST_CHANGES","needs":"`+needs+`","checks":["test"],"summary":"`+earlyFinding+`"}`)
+			if b := r.bead(t, 7); neededAt(b, r.fk.onlyPR().Head.SHA) == nil {
+				t.Fatalf("not a needs-only review: %+v", b)
+			}
+			r.fk.syncHeads(t, r.remote, "failure")
+			r.tick(t)
+			p := promptsWith(t, plog, "### Failing CI")
+			if len(p) != 1 || !strings.Contains(p[0], "#### test (failure)") || strings.Contains(p[0], earlyFinding) {
+				t.Fatalf("CI prompt after a needs-only review: %q", p)
+			}
+		})
+	}
+}
+
 func TestEarlyReviewThenGreenCIStartsAReviewFix(t *testing.T) {
 	r, plog := earlyRig(t, true, earlyChanges)
 	r.fk.syncHeads(t, r.remote, "success")

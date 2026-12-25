@@ -169,7 +169,8 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	behind := g.forge.behindGate(ctx, b.Repo, pr.Base.Ref, gating, head)
 	fb := &Feedback{Why: "ci", Checks: failed, Behind: behind}
 	// An early review of this head goes with the failed checks: one push answers both.
-	if g.cfg.Governor.EarlyReview && b.ReviewSHA == pr.Head.SHA && b.Verdict == "REQUEST_CHANGES" {
+	// One that only has needs asks for what no push can supply.
+	if g.cfg.Governor.EarlyReview && b.ReviewSHA == pr.Head.SHA && b.Verdict == "REQUEST_CHANGES" && neededAt(b, pr.Head.SHA) == nil {
 		fb.Verdict = b.VerdictBody
 	}
 	return s.fix(ctx, fb)
