@@ -399,6 +399,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.Stage = StWaiting
 		b.WaitUntil = until.Unix()
 		b.WaitThen = strings.TrimSpace(d.Then)
+		if len(d.WaitsOn) > 0 {
+			b.WaitThen += "\n(waits on " + strings.Join(d.WaitsOn, ", ") + ")"
+		}
 		b.DecideWhy, b.Direction, b.DirectionPending, b.BackoffUntil = "", "", false, 0
 		b.LastError = "waiting until " + until.UTC().Format("2006-01-02 15:04 UTC") + ": " + trunc(b.WaitThen, 120)
 		log.Printf("%s: WAIT_UNTIL %s", b.ID, until.UTC().Format(time.RFC3339))
