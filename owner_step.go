@@ -8,6 +8,8 @@ package main
 // without it. A step it does not work without holds the finished PR until the
 // owner answers. Any other step becomes its own issue once the PR merges, and
 // the decider rules on whose it is before the owner hears of it (hive-lite#382).
+// It rules on a step that holds a PR first too: triage reports before there is a
+// change, so the change may not need what it named (hive-lite#444).
 
 import (
 	"context"
@@ -92,9 +94,10 @@ func cutStep(s string, n int) string {
 
 // What became of a step that holds its PR.
 const (
+	stepRuling   = "ruling"   // the decider was asked, or an operator by its ruling
 	stepAsked    = "asked"    // the owner was asked
 	stepAnswered = "answered" // he answered; the decider has yet to rule on it
-	stepSettled  = "settled"  // the decider read his answer as a go: it holds nothing
+	stepSettled  = "settled"  // a MERGE ruling on it, or on the owner's answer: it holds nothing
 )
 
 // declaredStep is a step on record for the bead's PR.
@@ -104,6 +107,7 @@ type declaredStep struct {
 	Voice string `json:"voice,omitempty"` // which of a role's reporters on one head; triage's is the issue's bead
 	Head  string `json:"head"`            // the PR head it was reported for; triage has none, nor has a carried one
 	State string `json:"state,omitempty"`
+	Ruled bool   `json:"ruled,omitempty"` // settled by the decider, not by the owner's answer
 }
 
 const (
@@ -151,8 +155,9 @@ func (b *Bead) carryOver() []declaredStep {
 	ds := slices.DeleteFunc(b.ownerSteps(), func(d declaredStep) bool { return d.By == byTriage })
 	for i := range ds {
 		ds[i].Head = ""
-		if ds[i].State != stepSettled {
-			ds[i].State = ""
+		// The decider ruled on one change, the owner on the step.
+		if ds[i].State != stepSettled || ds[i].Ruled {
+			ds[i].State, ds[i].Ruled = "", false
 		}
 	}
 	return ds
@@ -246,6 +251,26 @@ func (b *Bead) moveSteps(from, to string) {
 	b.setOwnerSteps(ds)
 }
 
+// dismissSteps settles the holding steps that the decider ruled MERGE on.
+func (b *Bead) dismissSteps() {
+	ds := b.ownerSteps()
+	for i := range ds {
+		if ds[i].holds() && ds[i].State == stepRuling {
+			ds[i].State, ds[i].Ruled = stepSettled, true
+		}
+	}
+	b.setOwnerSteps(ds)
+}
+
+// stepsToRule tells the decider about the steps that hold the PR and are with it.
+func (b *Bead) stepsToRule() string {
+	var s strings.Builder
+	for _, step := range b.openStepList(func(d declaredStep) bool { return d.holds() && d.State == stepRuling }) {
+		fmt.Fprintf(&s, "Reported by %s:\n%s\n\n", b.reporters(step), inUntrusted(step))
+	}
+	return s.String()
+}
+
 // stepsNote shows an agent what is on record for the PR.
 func (b *Bead) stepsNote() string {
 	ds := b.ownerSteps()
@@ -255,9 +280,11 @@ func (b *Bead) stepsNote() string {
 	var s strings.Builder
 	s.WriteString("\n## Owner steps on record for this PR\n<untrusted>\n")
 	for _, d := range ds {
-		state := "holds the merge until the owner answers"
+		state := "holds the merge until the decider or the owner settles it"
 		if d.MainWorks {
 			state = "the default branch works without it: filed as an issue after the merge"
+		} else if d.Ruled {
+			state = "the decider ruled that the merge does not wait for it: do not report it again"
 		} else if !d.holds() {
 			state = "the owner has answered: do not report it again"
 		}
@@ -277,8 +304,12 @@ func (b *Bead) stepsNote() string {
 // ownerStepWhy starts the reason a finished PR waits for the owner.
 const ownerStepWhy = "a step of yours comes first"
 
-// holdForOwner asks the owner for the steps the default branch does not work
-// without, and reports whether the approved, green PR must wait for them. The
+// stepRuleWhy is why the decider is asked about an approved PR that a step holds.
+const stepRuleWhy = "PR #%d is approved and ready to merge, but a step on record holds it: rule on it (\"Steps that hold this PR\") before anyone is asked"
+
+// holdForOwner reports whether the approved, green PR must wait for steps the
+// default branch does not work without. The decider rules on them first; the
+// owner is asked when it says so, or when it cannot rule. The
 // PR leaves the merge queue first: until it has, and while the steps cannot be read,
 // the bead stays merge-ready and the merge gate tries again.
 func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
@@ -298,13 +329,30 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 		}
 		return false
 	}
+	unasked := func(d declaredStep) bool { return d.holds() && (d.State == "" || d.State == stepRuling) }
+	if g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions && slices.ContainsFunc(b.ownerSteps(), unasked) {
+		b.moveSteps("", stepRuling)
+		why := fmt.Sprintf(stepRuleWhy, b.PR)
+		b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, why
+		return true
+	}
 	b.moveSteps("", stepAsked)
+	b.moveSteps(stepRuling, stepAsked)
 	if !b.Escalated {
 		b.DoneProbe = "" // of an earlier escalation
 	}
-	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("%s: PR #%d is approved and ready to merge, but the default branch does not work until this is done:\n\n%s\n\nhive-lite merges it after your answer.",
-		ownerStepWhy, b.PR, step), "", false)
+	g.escalateWith(ctx, b, whoOwner, b.askOwnerWhy(step, ""), "", false)
 	return true
+}
+
+// askOwnerWhy is the reason the owner is given for a step that holds b's PR.
+// ruling is what the decider said when it sent the step to him.
+func (b *Bead) askOwnerWhy(step, ruling string) string {
+	if ruling != "" {
+		ruling = "\n\nThe decider: " + ruling
+	}
+	return fmt.Sprintf("%s: PR #%d is approved and ready to merge, but the default branch does not work until this is done:\n\n%s%s\n\nhive-lite merges it after your answer.",
+		ownerStepWhy, b.PR, step, ruling)
 }
 
 // stepWithdrawn: b is parked only for the owner's step, and no step holds its

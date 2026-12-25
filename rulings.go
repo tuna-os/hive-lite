@@ -162,6 +162,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	switch d.Decision {
 	case "MERGE":
 		b.moveSteps(stepAnswered, stepSettled)
+		b.dismissSteps()
 	case "DIRECT":
 		b.moveSteps(stepAnswered, "")
 	}
@@ -409,6 +410,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.Decisions = g.cfg.Governor.MaxDecisions
 		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
 		why := deciderEscalated + d.Rationale
+		// A step it sends to the owner is asked for as one: only his answer releases it.
+		if step := b.openSteps(declaredStep.holds); pr != nil && d.who() == whoOwner && b.stepsToRule() != "" {
+			why = b.askOwnerWhy(step, d.Rationale)
+			b.moveSteps(stepRuling, stepAsked)
+		}
 		if pr != nil && d.who() == whoOwner && strings.HasSuffix(b.DecideWhy, guardedAsk) {
 			why += "\n\nThe PR is approved and changes a guarded path: " + ownerMerges
 		}

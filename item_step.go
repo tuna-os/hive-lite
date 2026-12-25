@@ -206,6 +206,7 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			g.store.ForgetConflicts(b.ID)
 			if g.answersStep(c.User.Login) {
 				b.moveSteps(stepAsked, stepAnswered)
+				b.moveSteps(stepRuling, stepAnswered)
 			}
 			b.DecideWhy = fmt.Sprintf(answeredWhy+" (%s, issuecomment-%d); %srule on that answer:\n%s", c.User.Login, c.ID, b.answeredStepNote(), trunc(c.Body, 3000)) + b.dropMergedPR(note)
 			b.LastError = b.DecideWhy
