@@ -192,7 +192,8 @@ func parkedThenMerged(t *testing.T, r *rig, pr *fakePR, ruling string) {
 	t.Helper()
 	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = ruling
 	b := r.bead(t, 7)
-	b.Stage, b.DecideWhy = StNeedsHuman, "the fix rounds ran out"
+	// A person's answer is still ruled on.
+	b.Stage, b.DecideWhy = StNeedsHuman, answeredWhy+": is it done?"
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
@@ -581,8 +582,11 @@ func TestMergedFindingsSurviveAMergeRulingAfterTheMerge(t *testing.T) {
 						r.fk.closed[7] = "completed"
 					}
 				})
-				decisions := b.Decisions
-				if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &seen, &Decision{Decision: "MERGE", Rationale: "Sound.", Agent: "fake"}); err != nil {
+				decisions, rulings := b.Decisions, roleRuns(t, r, "decider")
+				more := FollowUp{Repo: "o/r", Title: "Also worth doing", Body: "MORE-WORK", Actionable: true}
+				d := &Decision{Decision: "MERGE", Rationale: "Sound.", Agent: "fake", KeepOpen: true, FollowUps: []FollowUp{more}}
+				r.setPR(func() { pr.Body = "Closes #7" })
+				if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &seen, d); err != nil {
 					t.Fatal(err)
 				}
 				if b.Verdict == "APPROVE" || b.ReviewSHA != "" || b.VerdictBody != "" || b.Decisions != decisions ||
@@ -599,7 +603,24 @@ func TestMergedFindingsSurviveAMergeRulingAfterTheMerge(t *testing.T) {
 						break
 					}
 				}
-				filed := followUpIssues(r)
+				if n := roleRuns(t, r, "decider") - rulings; n != 0 {
+					t.Fatalf("%d decider runs after the dropped ruling: %+v", n, b)
+				}
+				if !closed && pr.Body != "Refs #7" {
+					t.Fatalf("keep_open is lost: %q", pr.Body)
+				}
+				var filed []*Issue
+				asked := 0
+				for _, is := range followUpIssues(r) {
+					if strings.Contains(is.Body, "MORE-WORK") {
+						asked++
+					} else {
+						filed = append(filed, is)
+					}
+				}
+				if asked != 1 {
+					t.Fatalf("%d issues for the ruling's follow_ups, want 1", asked)
+				}
 				if closed {
 					if len(filed) != 1 || !strings.Contains(filed[0].Body, openFinding) {
 						t.Fatalf("%d follow-up issues, want 1 with the findings: %+v", len(filed), b)
@@ -769,5 +790,125 @@ func TestMergedFindingsReleaseAnEscalatedFollowUpMergedUnreviewed(t *testing.T) 
 	}
 	if b.Escalated || b.PR == next.Number || !strings.Contains(b.MergedFindings, openFinding) {
 		t.Fatalf("still parked, or the findings are gone: %+v", b)
+	}
+}
+
+// A merge over findings makes them the next round, whatever was about to ask for a ruling.
+func TestMergedFindingsAskNoRuling(t *testing.T) {
+	for name, park := range map[string]func(*Governor, *Bead){
+		"a ruling is pending": func(_ *Governor, b *Bead) {
+			b.Stage, b.DecideWhy = StNeedsHuman, "the fix rounds ran out"
+		},
+		"parked without a reason to rule on": func(_ *Governor, b *Bead) {
+			b.Stage, b.LastError = StNeedsHuman, "stuck"
+		},
+		"a wait ends with the rulings used up": func(g *Governor, b *Bead) {
+			b.Stage, b.WaitThen, b.WaitUntil = StWaiting, "look again", time.Now().Unix()-1
+			b.Decisions = g.cfg.Governor.MaxDecisions
+		},
+		"an operator retry is due": func(_ *Governor, b *Bead) {
+			b.Stage, b.DecideWhy = StNeedsHuman, unansweredWhy+"; rule again"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+			b := r.bead(t, 7)
+			park(r.a.gov, b)
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			rulings := roleRuns(t, r, "decider")
+			r.setPR(func() { pr.Merged, pr.State = true, "closed" })
+			for range 5 {
+				r.clearBackoff(t)
+				r.tick(t)
+				if b = r.bead(t, 7); b.PR != 0 && b.PR != pr.Number {
+					break
+				}
+			}
+			if n := roleRuns(t, r, "decider") - rulings; n != 0 || b.Decisions != 0 {
+				t.Fatalf("decider runs %d, decisions %d", n, b.Decisions)
+			}
+			if b.PR == 0 || b.PR == pr.Number || b.Escalated || strings.Contains(comments(r, 7), escalationMarker) {
+				t.Fatalf("no findings round: %+v\n%s", b, comments(r, 7))
+			}
+		})
+	}
+}
+
+// The probe of a parked item passes after its PR merged over findings.
+func TestMergedFindingsAskNoRulingAfterAProbe(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	mergedItem(t, r, false, func(b *Bead) {
+		b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, "wait for #41"
+		b.Verdict, b.VerdictBody, b.ReviewSHA = "REQUEST_CHANGES", openFinding, "abc"
+		b.DoneProbe = `{"kind":"pr_merged","repo":"o/r","number":41}`
+	})
+	r.fk.issues[7].Labels = []Label{{r.a.cfg.Labels.NeedsHuman}}
+	b := r.bead(t, 7)
+	if why := r.a.gov.probeReleased(t.Context(), b, r.fk.issues[7], nil); why != "" || b.Stage != StMerged || b.Decisions != 0 {
+		t.Fatalf("a ruling is asked: %q %+v", why, b)
+	}
+}
+
+// Nothing that is told of the findings, or files them, cuts a long review short.
+func TestMergedFindingsAreNotCutShort(t *testing.T) {
+	long := strings.Repeat("an earlier finding. ", 1500) + openFinding
+	for name, text := range map[string]string{
+		"the worker":    findingsNote(long),
+		"the reviewer":  findingsReview(long),
+		"the follow-up": findingsFollowUp("o/r", "t", "i", long).Body,
+		"the decider":   deciderPrompt(&Config{}, deciderInput{Repo: "o/r", Issue: &Issue{Number: 1}, MergedFindings: long, Now: time.Now()}),
+	} {
+		if !strings.Contains(text, openFinding) {
+			t.Errorf("%s does not see a finding past byte %d", name, len(long)-len(openFinding))
+		}
+	}
+	if n := len(findingsFollowUp("o/r", "t", "i", strings.Repeat("x", 200000)).Body); n > 65000 {
+		t.Errorf("the follow-up is %d long, which GitHub refuses", n)
+	}
+}
+
+// The ruling on an owner step of a merged PR closes the issue: its findings are filed.
+func TestMergedFindingsFiledWhenAMergedStepRulingCloses(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	mergedItem(t, r, false, func(b *Bead) {
+		b.Verdict, b.VerdictBody, b.ReviewSHA, b.DecideWhy = "REQUEST_CHANGES", openFinding, "abc", mergedStepWhy
+	})
+	b := r.bead(t, 7)
+	d := &Decision{Decision: "CLOSE_ISSUE", CloseReason: "completed", Rationale: "Done.", Agent: "judge"}
+	if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], nil, d); err != nil {
+		t.Fatal(err)
+	}
+	filed := followUpIssues(r)
+	if len(filed) != 1 || !strings.Contains(filed[0].Body, openFinding) || b.Stage != StClosed || b.MergedFindings != "" {
+		t.Fatalf("%d follow-up issues, want 1 with the findings: %+v", len(filed), b)
+	}
+}
+
+// The forge cannot say whether the PR before merged when a contributor's PR takes its place.
+func TestMergedFindingsContributorPRWhenTheForgeCannotSay(t *testing.T) {
+	cr := newContribRig(t)
+	cr.contributor(t, "alice", "contributor", "tok-a")
+	cr.ready(t, 7)
+	pr := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "fix: the thing"}, State: "open"}}
+	pr.Head.SHA, pr.Head.Ref, pr.Base.Ref = "abc1234", "alice:fix-7", "main"
+	cr.fk.prs[55] = pr
+	cr.fk.prAuthor = map[int]string{55: "alice"}
+	a, _ := dial(t, cr.url, "tok-a")
+	_ = a.WriteJSON(wsMsg{Type: "ready"})
+	task := next(t, a)
+	b := cr.bead(t, 7)
+	b.PR, b.Verdict, b.VerdictBody, b.ReviewSHA = 41, "REQUEST_CHANGES", openFinding, "def"
+	if err := cr.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	cr.fk.failPath = "/pulls/41"
+	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: task.TaskID, TaskGen: 1, PRURL: "https://github.com/o/r/pull/55", Verdict: "shipped"})
+	for deadline := time.Now().Add(10 * time.Second); cr.bead(t, 7).Stage != StPROpen && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if b := cr.bead(t, 7); b.PR != 55 || b.Verdict != "" || !strings.Contains(b.MergedFindings, openFinding) {
+		t.Fatalf("the contributor's PR is orphaned, or the findings are lost: %+v", b)
 	}
 }

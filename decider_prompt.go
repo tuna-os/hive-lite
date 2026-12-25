@@ -396,7 +396,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	s.WriteString(trunc(rejectedNote(in.LastError), lim.lastErr))
 	section("last_error")
 	if in.MergedFindings != "" {
-		fmt.Fprintf(&s, "\n## Review findings left open by a merged PR\nCheck which still apply before you rule. They stay until an approved PR merges. CLOSE_ISSUE files them as a follow-up issue.\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(trunc(in.MergedFindings, lim.review)))
+		fmt.Fprintf(&s, "\n## Review findings left open by a merged PR\nCheck which still apply before you rule. They stay until an approved PR merges. CLOSE_ISSUE files them as a follow-up issue.\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(trunc(in.MergedFindings, maxFindings)))
 	}
 	section("merged_findings")
 	s.WriteString(refusedNote(in.RefusedChange, lim.lastErr))

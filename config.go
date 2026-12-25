@@ -62,6 +62,7 @@ type Config struct {
 		BudgetUSDDaily        float64        `toml:"budget_usd_daily"`
 		MergeMethod           string         `toml:"merge_method"`
 		PostReviews           string         `toml:"post_reviews"`
+		EarlyReview           bool           `toml:"early_review"`
 		ProbeAfter            string         `toml:"probe_after"`
 		CarryOnAfter          string         `toml:"carry_on_after"`
 	} `toml:"governor"`

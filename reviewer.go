@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -87,6 +88,24 @@ Rules:
   {"verdict": "APPROVE" | "REQUEST_CHANGES", "summary": "<markdown>", "needs": "rerun" | "proof" | "metadata" (only as above), "checks": ["<check name>"], "owner_step": {...} (only as above), "comments": [{"path": "...", "line": 0, "body": "..."}]}
 `
 
+const ciRunningNote = "\n## CI is still running on this head\nSome checks have not completed. An unfinished check is not by itself a reason to request changes.\n"
+
+// runningNote tells a reviewer of an early review that CI has not finished.
+func (r *Roles) runningNote(ctx context.Context, repo string, pr *PRState) string {
+	if !r.cfg.Governor.EarlyReview {
+		return ""
+	}
+	ci, err := r.forge.CIState(ctx, repo, pr.Base.Ref, pr.Head.SHA)
+	if err != nil {
+		return ""
+	}
+	unfinished := func(c CheckRun) bool { return c.Status != "completed" || c.Conclusion == "pending" }
+	if ci.State != "pending" && !slices.ContainsFunc(ci.Checks, unfinished) {
+		return ""
+	}
+	return ciRunningNote
+}
+
 func earlierReview(b *Bead, head string) string {
 	if b.Verdict != "REQUEST_CHANGES" || b.VerdictBody == "" || b.ReviewSHA == "" || b.ReviewSHA == head {
 		return ""
@@ -132,6 +151,8 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 		s.WriteString(notPassedNote(latestRuns(runs)))
 	}
+	running := r.runningNote(ctx, b.Repo, pr)
+	s.WriteString(running)
 	s.WriteString(b.stepsNote())
 	if !quorum {
 		s.WriteString(earlierReview(b, pr.Head.SHA))
@@ -169,7 +190,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		needs := v.settle(pr)
 		body := formatVerdict(v, name)
 		if touched && v.Verdict == "APPROVE" {
-			sv, sname, err := r.securityReview(ctx, b, pr, wt.Dir, diff)
+			sv, sname, err := r.securityReview(ctx, b, pr, wt.Dir, diff, running)
 			if err != nil {
 				return err
 			}
@@ -195,10 +216,11 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	return limitedErr(errs, limited, "every reviewer agent is cooling down")
 }
 
-func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, diff string) (*verdict, string, error) {
+func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, diff, running string) (*verdict, string, error) {
 	var s strings.Builder
 	fmt.Fprintf(&s, securityRules, b.Repo)
 	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 4000))
+	s.WriteString(running)
 	s.WriteString(b.stepsNote())
 	fmt.Fprintf(&s, "\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", pr.Base.Ref, fence(trunc(diff, 80000)))
 	var errs []string

@@ -97,6 +97,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if err != nil {
 		return err
 	}
+	if d.Decision == "DIRECT" {
+		d.Direction += d.InputFiles.sources()
+	}
+	if strings.HasPrefix(b.DecideWhy, mergedStepWhy) {
+		return g.applyMergedStep(ctx, b, d, base)
+	}
 	var (
 		ci       CI
 		touched  bool
@@ -105,9 +111,6 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		blockers []blocker
 		closeNow = d.Decision != "CLOSE_ISSUE" || !g.store.Paused("close")
 	)
-	if d.Decision == "DIRECT" {
-		d.Direction += d.InputFiles.sources()
-	}
 	if d.Decision == "MERGE" {
 		if pr == nil {
 			return errors.New("MERGE without an open PR")
@@ -131,6 +134,16 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if merged || now.Merged {
 			b.mergedHead(now)
 			b.keepMergedFindings()
+			// The rest of the ruling still holds.
+			if _, err := g.fileFollowUps(ctx, b, d); err != nil {
+				return err
+			}
+			if d.KeepOpen {
+				if err := g.forge.KeepIssueOpen(ctx, d.RunID, b.Repo, pr.Number, b.Issue); err != nil {
+					log.Printf("%s: keep issue open: %v", b.ID, err)
+				}
+			}
+			b.moveSteps(stepAnswered, stepSettled)
 			b.DecideWhy, b.Direction, b.DirectionPending = "", "", false
 			log.Printf("%s: PR #%d merged while the decider ran: its MERGE ruling is dropped", b.ID, pr.Number)
 			return nil

@@ -157,6 +157,10 @@ func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
 			}
 			why := fmt.Sprintf("the wait until %s %s; check what you noted:\n%s",
 				time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), ended, b.WaitThen)
+			// Before the used-up rulings escalate it.
+			if g.handOverFindings(ctx, b, s.pr) {
+				return rest()
+			}
 			b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
 			log.Printf("%s: wait ended: back to the decider", b.ID)
 			if b.Decisions >= g.cfg.Governor.MaxDecisions || !g.deciderOn() {

@@ -505,14 +505,16 @@ func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 	}
 	_, _ = h.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES (?,?,?,?)
 		ON CONFLICT(bead) DO UPDATE SET contributor=excluded.contributor, login=excluded.login, pr=excluded.pr, adopted=0`, b.ID, c.ID, c.Login, pr)
-	// When the forge cannot say whether the PR before merged, the governor takes
-	// this one up on a later tick.
+	// Nothing would take this PR up later, so it joins now. When the forge cannot
+	// say whether the PR before merged, its findings are kept all the same.
 	if err := leavePR(ctx, h.forge, b, pr); err != nil {
-		log.Printf("%s: contributor's PR #%d waits: %v", b.ID, pr, err)
-	} else {
-		b.PR, b.HeadSHA = pr, p.Head.SHA
-		b.clearVerdict()
+		log.Printf("%s: contributor's PR #%d: %v", b.ID, pr, err)
+		if b.openFindings() {
+			b.moveFindings("may have merged (hive-lite could not tell) while")
+		}
 	}
+	b.PR, b.HeadSHA = pr, p.Head.SHA
+	b.clearVerdict()
 	b.Stage, b.AuthorAgent, b.LastError, b.RefusedChange = StPROpen, "contributor:"+c.Login, "", ""
 	_ = h.store.Save(b)
 	h.stamp(ctx, b.Repo, pr, s.auth)
@@ -626,6 +628,9 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		}
 		for _, c := range fb.Checks {
 			fp.FailingChecks = append(fp.FailingChecks, c.Name)
+		}
+		if fb.Verdict != "" {
+			fp.ReviewAsks, fp.ReviewSummary = []string{trunc(fb.Verdict, 4000)}, trunc(fb.Verdict, 4000)
 		}
 		b.CIHandledSHA = pr.Head.SHA
 	case "review", "metadata":

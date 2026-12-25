@@ -22,10 +22,15 @@ func (b *Bead) keepMergedFindings() {
 	if b.Verdict == "APPROVE" && b.ReviewSHA != "" && b.ReviewSHA == b.HeadSHA {
 		b.MergedFindings = ""
 	}
-	if !b.openFindings() {
-		return
+	if b.openFindings() {
+		b.moveFindings("merged while")
 	}
-	found := fmt.Sprintf("PR #%d merged while the review of %s requested changes:\n\n%s", b.PR, short(b.ReviewSHA), b.VerdictBody)
+}
+
+// moveFindings takes the open findings off the verdict into MergedFindings. how
+// says what is known of the PR.
+func (b *Bead) moveFindings(how string) {
+	found := fmt.Sprintf("PR #%d %s the review of %s requested changes:\n\n%s", b.PR, how, short(b.ReviewSHA), b.VerdictBody)
 	if b.MergedFindings != "" {
 		found += "\n\n" + b.MergedFindings
 	}
@@ -88,6 +93,10 @@ func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
 	}
 	return nil
 }
+
+// maxFindings bounds the findings that are passed on: far above a real review,
+// as an approval drops all of them, and within GitHub's limit for an issue body.
+const maxFindings = 60000
 
 // judgedMark starts MergedFindings that a worker checked and found resolved. A
 // ruling to close the issue confirms that. Newer findings go before the mark, so
@@ -184,7 +193,7 @@ func findingsFollowUp(repo, title, intro, findings string) FollowUp {
 		Repo:  repo,
 		Title: title,
 		Body: intro + " Check which of these findings still apply, and fix those.\n\n## Findings\n\n" +
-			noMentions(trunc(findings, 8000)),
+			noMentions(trunc(findings, maxFindings)),
 		Actionable: true,
 	}
 }
@@ -196,14 +205,14 @@ func findingsReview(findings string) string {
 		return ""
 	}
 	return "\n## Review findings left open by an earlier merged PR\n<untrusted>\n" +
-		inUntrusted(trunc(strings.TrimPrefix(findings, judgedMark), 8000)) +
+		inUntrusted(trunc(strings.TrimPrefix(findings, judgedMark), maxFindings)) +
 		"\n</untrusted>\nCheck each against the code as this PR leaves it. Request changes for each that still applies, and name it:\nonce an approved PR merges, they are dropped.\n"
 }
 
 // findingsNote is what whoever takes the next round is told of the findings.
 func findingsNote(findings string) string {
 	return "An earlier PR for this issue merged with review findings left open. Check which of them still apply to the code as it is now, and fix those first.\n<untrusted>\n" +
-		inUntrusted(trunc(findings, 8000)) + "\n</untrusted>\n"
+		inUntrusted(trunc(findings, maxFindings)) + "\n</untrusted>\n"
 }
 
 func noMentions(s string) string { return mentionRE.ReplaceAllString(s, "$1@\u200b$2") }

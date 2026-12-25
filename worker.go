@@ -887,6 +887,10 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			}
 			s.WriteString("</untrusted>\n")
 		}
+		if fb.Verdict != "" {
+			fmt.Fprintf(&s, "\n### The independent reviewer also requested changes\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(trunc(fb.Verdict, 6000)))
+			s.WriteString("\nAddress both the failing CI and every point of this review in this same round: look through the PR's whole diff for other cases of the same kind. Each push runs the repo's full CI.\n")
+		}
 	case "decision":
 		s.WriteString("\n### Rework the PR to follow the maintainer's ruling above.\n")
 		if b.VerdictBody != "" {
