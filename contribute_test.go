@@ -28,7 +28,11 @@ type contribRig struct {
 
 func newContribRig(t *testing.T) *contribRig {
 	t.Helper()
-	r := newRig(t, "auto-merge")
+	return withHub(t, newRig(t, "auto-merge"))
+}
+
+func withHub(t *testing.T, r *rig) *contribRig {
+	t.Helper()
 	r.a.cfg.Contribute.Enabled = true
 	h := newContributeHub(r.a.cfg, r.a.store, r.a.forge, r.a.gh, r.a.roles.git)
 	r.a.gov.contrib, h.kick, h.busy = h, r.a.gov.Poke, r.a.gov.running

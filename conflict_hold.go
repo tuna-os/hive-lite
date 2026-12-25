@@ -128,8 +128,8 @@ func (g *Governor) overtakes(ctx context.Context, b *Bead, pr *PRState, last int
 
 // ahead says whether the conflict round of b's PR waits for o's PR. A PR without a conflict
 // is ahead when it is about to merge, or has its turn and nothing known stops it. Among PRs
-// that conflict the order is strict (a turn, then an approval, then the number), so two PRs
-// never wait for each other.
+// that conflict, a running round comes first, and the others are in a strict order (a turn,
+// then an approval, then the number), so two PRs never wait for each other.
 func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 	p, err := g.forge.GetPR(ctx, o.Repo, o.PR)
 	if err != nil || p.State != "open" || p.Draft || p.Base.Ref != pr.Base.Ref || hasHold(g.cfg, p.Labels) {
@@ -158,21 +158,52 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 		return ok
 	}
 	// Its own round must be able to run.
-	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, o.Repo) ||
-		o.ConflictTurn == turnMark(o.PR, turnFailed, head) || conflictNoChange(o, head) || g.conflictCap(o, head) != "" {
+	if o.ConflictTurn == turnMark(o.PR, turnFailed, head) || conflictNoChange(o, head) || g.conflictCap(o, head) != "" {
 		return false
 	}
-	// A parked PR holds nothing, so it goes last.
-	if b.Stage == StNeedsHuman {
+	if g.authors(o.ID, o.PR) {
+		// The author's round runs only while its task is leased: hive-lite may be waiting
+		// for them, and a retry of a round that pushed nothing holds nothing either.
+		return g.store.ConflictLeased(o.ID) && g.store.ConflictUnpushed(o.ID, o.PR, head) == 0
+	}
+	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, o.Repo) {
+		return false
+	}
+	// A running round is ahead, whatever the other PR had before.
+	if g.conflictRunning(o.ID) {
 		return true
 	}
-	if theirs, ours := o.hasTurn(o.PR), b.hasTurn(pr.Number); theirs != ours {
+	// A parked PR holds nothing, and neither does one whose author's round at this head
+	// pushed nothing, so they go last.
+	if b.Stage == StNeedsHuman || g.authors(b.ID, pr.Number) && g.store.ConflictUnpushed(b.ID, pr.Number, pr.Head.SHA) > 0 {
+		return true
+	}
+	// An author's PR whose round is not running holds nothing, so its earlier turn does
+	// not put it before one that has started.
+	if theirs, ours := o.hasTurn(o.PR), b.hasTurn(pr.Number) && !g.authors(b.ID, pr.Number); theirs != ours {
 		return theirs
 	}
 	if ours := b.Verdict == "APPROVE" && b.ReviewSHA == pr.Head.SHA; approved != ours {
 		return approved
 	}
 	return o.PR < pr.Number
+}
+
+// conflictRunning says whether a worker runs a conflict round for bead.
+func (g *Governor) conflictRunning(bead string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	j := g.jobs[bead]
+	return j != nil && j.Why == "conflict"
+}
+
+// authors says whether the fix rounds of bead's PR go to the contributor who wrote it.
+func (g *Governor) authors(bead string, pr int) bool {
+	if g.contrib == nil {
+		return false
+	}
+	_, _, n, adopted, ok := g.store.ContribPR(bead)
+	return ok && !adopted && n == pr
 }
 
 // stopped says whether o's issue or a person keeps hive-lite from taking o's PR to a

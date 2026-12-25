@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // rivals has n PRs that change README.md, all in the state that gateConflict leaves.
@@ -413,5 +417,210 @@ func TestABundleCompanionHoldsNothing(t *testing.T) {
 	}
 	if holds(t, r, prs[held[0]], held[0]) {
 		t.Fatal("held behind the companion of a lead that waits for a ruling")
+	}
+}
+
+// contributed gives the lower-numbered of two rivals to a contributor, who has its branch
+// in head and was active just now.
+func contributed(t *testing.T, head string) (cr *contribRig, prs []*fakePR, theirs, ours int) {
+	t.Helper()
+	r, prs := rivals(t, 2)
+	cr = withHub(t, r)
+	if prs[1].Number < prs[0].Number {
+		theirs = 1
+	}
+	cr.contributor(t, "alice", "trusted", "tok-a")
+	prs[theirs].Head.Repo.FullName = head
+	if _, err := r.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES (?,'c_alice','alice',?)`,
+		beadID("o/r", 7+theirs), prs[theirs].Number); err != nil {
+		t.Fatal(err)
+	}
+	return cr, prs, theirs, 1 - theirs
+}
+
+// authorFirst ticks while the other PR's issue is on hold, so the author's round starts.
+func authorFirst(t *testing.T, cr *contribRig, theirs, ours int) {
+	t.Helper()
+	is := cr.fk.issues[7+ours]
+	labels := is.Labels
+	is.Labels = append(slices.Clone(labels), Label{cr.a.cfg.Labels.Hold})
+	cr.tick(t)
+	is.Labels = labels
+	if !cr.a.store.Leased(beadID("o/r", 7+theirs)) {
+		t.Fatalf("no round for the author: %+v", cr.bead(t, 7+theirs))
+	}
+}
+
+// taskEnds answers the conflict task that the session got and waits until the hub took it.
+func taskEnds(t *testing.T, cr *contribRig, a *websocket.Conn, how string) {
+	t.Helper()
+	m := next(t, a)
+	for m.Type != "task_assign" {
+		m = next(t, a)
+	}
+	if m.Kind != "fix-pr" || m.FixPRs[0].ConflictDetail == "" {
+		t.Fatalf("want a conflict round, got %+v", m)
+	}
+	_ = a.WriteJSON(wsMsg{Type: how, TaskID: m.TaskID, TaskGen: 1})
+	for range 200 {
+		if !cr.busy() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the task did not end")
+}
+
+func TestAContributorsConflictRoundTakesItsTurn(t *testing.T) {
+	cr, prs, theirs, ours := contributed(t, "alice/r")
+	r, one, two := cr.rig, prs[theirs], prs[ours]
+	a, _ := dial(t, cr.url, "tok-a")
+	runs := roleRuns(t, r, "worker")
+	still := func(when string) {
+		t.Helper()
+		r.clearBackoff(t)
+		r.tick(t)
+		if remoteHead(t, r, two) != two.Head.SHA || roleRuns(t, r, "worker") != runs {
+			t.Fatalf("a round started %s: %+v", when, r.bead(t, 7+theirs))
+		}
+		noRoundCounted(t, r.bead(t, 7+ours))
+	}
+	authorFirst(t, cr, theirs, ours)
+	still("while the author works")
+	// The author pushes the resolution, and the new head's checks run.
+	dir := filepath.Join(t.TempDir(), "w")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", "-b", one.Head.Ref, r.remote, dir)
+	sh(t, dir, "git", "-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "--allow-empty", "-m", "merge main")
+	sh(t, dir, "git", "push", "-q", "origin", one.Head.Ref)
+	pushed(t, r, one)
+	r.fk.checks[r.fk.prs[one.Number].Head.SHA] = "pending"
+	taskEnds(t, cr, a, "task_complete")
+	still("while the author's new head is in CI")
+	still("while the author's new head is in CI")
+}
+
+func TestAContributorsRoundThatDoesNotRunHoldsNothing(t *testing.T) {
+	for _, head := range []string{"o/r", "alice/r"} {
+		t.Run(head+" the author has no session", func(t *testing.T) {
+			cr, prs, _, ours := contributed(t, head)
+			cr.tick(t)
+			if got := moved(t, cr.rig, prs); len(got) != 1 || got[0] != ours {
+				t.Fatalf("rounds for %v, want %d: %+v", got, ours, cr.bead(t, 7+ours))
+			}
+		})
+		for _, how := range []string{"task_declined", "task_complete"} {
+			t.Run(head+" "+how+" without a push", func(t *testing.T) {
+				cr, prs, theirs, ours := contributed(t, head)
+				a, _ := dial(t, cr.url, "tok-a")
+				authorFirst(t, cr, theirs, ours)
+				if !holds(t, cr.rig, prs[ours], ours) {
+					t.Fatal("not held while the author works")
+				}
+				taskEnds(t, cr, a, how)
+				cr.clearBackoff(t)
+				cr.tick(t)
+				// The author's retry goes behind, so it does not run beside the other round.
+				if got := moved(t, cr.rig, prs); len(got) != 1 || got[0] != ours || cr.a.store.Leased(beadID("o/r", 7+theirs)) {
+					t.Fatalf("rounds for %v, want only %d: %+v", got, ours, cr.bead(t, 7+theirs))
+				}
+			})
+		}
+	}
+}
+
+// Both PRs had a round before. Whichever item is stepped first, one round starts.
+func TestAnAuthorsEarlierTurnStartsNoSecondRound(t *testing.T) {
+	for theirs := range 2 {
+		for _, session := range []bool{false, true} {
+			t.Run(fmt.Sprintf("author of %d session=%v", theirs, session), func(t *testing.T) {
+				r, prs := rivals(t, 2)
+				cr := withHub(t, r)
+				cr.contributor(t, "alice", "trusted", "tok-a")
+				if _, err := r.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES (?,'c_alice','alice',?)`,
+					beadID("o/r", 7+theirs), prs[theirs].Number); err != nil {
+					t.Fatal(err)
+				}
+				for i, pr := range prs {
+					save(t, r, i, func(b *Bead) { b.ConflictTurn = turnMark(pr.Number, turnRuns, "old") })
+				}
+				if session {
+					dial(t, cr.url, "tok-a")
+				}
+				runs := roleRuns(t, r, "worker")
+				r.tick(t)
+				rounds := roleRuns(t, r, "worker") - runs
+				if r.a.store.Leased(beadID("o/r", 7+theirs)) {
+					rounds++
+				}
+				if rounds != 1 {
+					t.Fatalf("%d rounds: %+v %+v", rounds, r.bead(t, 7), r.bead(t, 8))
+				}
+			})
+		}
+	}
+}
+
+// A running round is ahead of a PR that had its round before and would come first.
+func TestARunningRoundHoldsAnEarlierTurn(t *testing.T) {
+	for _, author := range []bool{false, true} {
+		t.Run(fmt.Sprintf("author=%v", author), func(t *testing.T) {
+			r, prs := rivals(t, 2)
+			low := 0
+			if prs[1].Number < prs[0].Number {
+				low = 1
+			}
+			high := 1 - low
+			for i, pr := range prs {
+				save(t, r, i, func(b *Bead) { b.ConflictTurn = turnMark(pr.Number, turnRuns, "old") })
+			}
+			if holds(t, r, prs[low], low) {
+				t.Fatal("held with no round running")
+			}
+			id := beadID("o/r", 7+high)
+			if author {
+				withHub(t, r)
+				if _, err := r.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES (?,'c_alice','alice',?)`, id, prs[high].Number); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.a.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at, conflict_head)
+					VALUES ('t',1,'c_alice',?,'fix-pr',0,0,?)`, id, prs[high].Head.SHA); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				r.a.gov.mu.Lock()
+				r.a.gov.jobs[id] = &Job{Bead: id, Role: "worker", Why: "conflict"}
+				r.a.gov.mu.Unlock()
+				defer func() {
+					r.a.gov.mu.Lock()
+					delete(r.a.gov.jobs, id)
+					r.a.gov.mu.Unlock()
+				}()
+			}
+			if !holds(t, r, prs[low], low) {
+				t.Fatal("not held while the other PR's round runs")
+			}
+		})
+	}
+}
+
+// The author's fix round for anything else ends the PR's turn, as a worker's does.
+func TestAnAuthorsFixRoundEndsTheTurn(t *testing.T) {
+	for _, why := range []string{"ci", "review", "human", "decision", "metadata"} {
+		t.Run(why, func(t *testing.T) {
+			cr, prs, theirs, _ := contributed(t, "alice/r")
+			a, _ := dial(t, cr.url, "tok-a")
+			p, err := cr.a.gov.forge.GetPR(context.Background(), "o/r", prs[theirs].Number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := cr.bead(t, 7+theirs)
+			b.ConflictTurn = turnMark(p.Number, turnRuns, p.Head.SHA)
+			if !cr.h.fix(context.Background(), b, p, &Feedback{Why: why}) || next(t, a).Type != "task_assign" {
+				t.Fatal("no round")
+			}
+			if b.ConflictTurn != "" {
+				t.Fatalf("the turn goes on: %q", b.ConflictTurn)
+			}
+		})
 	}
 }

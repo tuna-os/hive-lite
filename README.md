@@ -89,6 +89,11 @@ checks pass: merges are not paused, and GitHub has not refused the merge. An E2E
 passed, or still be able to: its gate is queued or runs, or has yet to report while other checks run, or hive-lite
 can still get it a green run.
 
+A contributor's PR takes the same turn when its author gets the conflict round. While it still conflicts, others
+wait only as long as that task is leased: not while hive-lite waits for the author to be free. Once a task at this
+head ended without a push, a retry holds nothing and waits behind the PRs whose rounds can run. A round that is
+running, a worker's or an author's, is ahead of every PR that still conflicts and waits.
+
 The wait delays only the conflict round. A person's change request, a ruling or a review that asks for changes
 starts its fix round at once, and that round merges the base in. Failed checks start the conflict round at once.
 

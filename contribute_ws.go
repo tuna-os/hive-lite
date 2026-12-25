@@ -655,7 +655,11 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 		_, _ = h.store.db.Exec(`UPDATE contrib_tasks SET state = 'declined', conflict_head = '' WHERE task_id = ?`, id)
 		return true
 	}
-	if fb.Why != "conflict" {
+	// The author's rounds take and end the PR's conflict turn as a worker's do.
+	if fb.Why == "conflict" {
+		b.ConflictTurn = turnMark(n, turnRuns, pr.Head.SHA)
+	} else {
+		b.ConflictTurn = ""
 		b.Retries++
 	}
 	if s.send(*t) != nil {
