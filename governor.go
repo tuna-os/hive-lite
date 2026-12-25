@@ -454,6 +454,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		} else if p.State == "closed" || p.Head.SHA == "" {
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
 			g.endPRSteps(b)
+			b.clearVerdict()
 		}
 		_ = g.store.Save(b)
 	}

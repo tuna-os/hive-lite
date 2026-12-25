@@ -33,6 +33,32 @@ func (b *Bead) clearVerdict() {
 	b.Verdict, b.ReviewSHA, b.VerdictBody, b.ReviewNeeds = "", "", "", ""
 }
 
+// keepIfMerged is called before the verdict is dropped or replaced: a person may
+// have merged the PR meanwhile, and its findings are then still open. They are
+// kept too when the forge cannot say.
+func keepIfMerged(ctx context.Context, forge *Forge, b *Bead) {
+	if b.PR == 0 || !b.openFindings() {
+		return
+	}
+	if p, err := forge.GetPR(ctx, b.Repo, b.PR); !isNotFound(err) && (err != nil || p.Merged) {
+		b.keepMergedFindings()
+	}
+}
+
+// judgedMark starts MergedFindings that a worker checked and found resolved. A
+// ruling to close the issue confirms that. Newer findings go before the mark, so
+// it no longer starts them.
+const judgedMark = "A worker checked these findings against the code and reported that none applies. CLOSE_ISSUE confirms that and drops them; DIRECT if one still applies.\n\n"
+
+// judgeFindings records the worker's report that none of the findings applies.
+func (b *Bead) judgeFindings() {
+	if b.MergedFindings != "" && !b.judged() {
+		b.MergedFindings = judgedMark + b.MergedFindings
+	}
+}
+
+func (b *Bead) judged() bool { return strings.HasPrefix(b.MergedFindings, judgedMark) }
+
 // workOnFindings makes b's merged findings the next worker round. It is no
 // ruling, so it counts against neither Decisions nor MergedOpenRounds.
 func (g *Governor) workOnFindings(b *Bead) {
@@ -59,7 +85,7 @@ func (g *Governor) fileMergedFindings(ctx context.Context) {
 			continue
 		}
 		for _, b := range merged {
-			if !b.openFindings() || g.running(b.ID) {
+			if !b.openFindings() && (b.MergedFindings == "" || b.judged()) || g.running(b.ID) {
 				continue
 			}
 			if err := g.fileFindings(ctx, b); err != nil {
@@ -78,9 +104,11 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 	if err != nil {
 		return err
 	}
+	// Those of this PR's review, and those an earlier merge left.
+	b.keepMergedFindings()
 	f := findingsFollowUp(b.Repo, fmt.Sprintf("Review findings left open when PR #%d merged", b.PR),
-		fmt.Sprintf("%s merged while hive-lite's review of %s requested changes, and the merge closed #%d.", p.HTMLURL, short(b.ReviewSHA), b.Issue),
-		b.VerdictBody)
+		fmt.Sprintf("%s merged and closed #%d, and review findings of a merged PR for it were still open.", p.HTMLURL, b.Issue),
+		b.MergedFindings)
 	filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: []FollowUp{f}})
 	if err != nil {
 		return err
@@ -88,7 +116,7 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 	for _, n := range filed {
 		log.Printf("%s: PR #%d merged with open review findings and closed the issue: follow-up %s#%d", b.ID, b.PR, n.Repo, n.Number)
 	}
-	b.clearVerdict()
+	b.MergedFindings = ""
 	return g.store.Save(b)
 }
 

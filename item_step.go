@@ -438,6 +438,7 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 		if b.Stage != StActionable && b.Stage != StClaimed {
 			b.Stage = StActionable
 			b.PR, b.HeadSHA = 0, ""
+			b.clearVerdict()
 			g.endPRSteps(b)
 		}
 		malformedReport := b.MalformedNoChange == 1
@@ -475,6 +476,11 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 
 func (s *itemStep) followHead(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
+	if b.PR != pr.Number && b.openFindings() {
+		// The verdict is of another PR, which may have merged unnoticed.
+		keepIfMerged(ctx, g.forge, b)
+		b.clearVerdict()
+	}
 	b.PR = pr.Number
 	if g.roles.headLags(b.ID, pr.Head.SHA) {
 		return rest()

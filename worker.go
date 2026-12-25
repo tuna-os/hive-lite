@@ -253,7 +253,8 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 					if fb.Why == "human" && fb.Human != nil {
 						b.HumanReviewID = fb.Human.ID
 					}
-					b.Verdict, b.ReviewSHA, b.VerdictBody, b.ReviewNeeds = "", "", "", ""
+					keepIfMerged(ctx, r.forge, b)
+					b.clearVerdict()
 					b.Stage, b.LastError = StPROpen, ""
 					return nil
 				}
@@ -267,6 +268,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if errors.Is(res.Err, errNoChange) && ans.Summary != "" {
 				res.Err = fmt.Errorf("%w; the agent said: %s", res.Err, trunc(ans.Summary, 1500))
 				if ans.AlreadyDone {
+					if fb == nil {
+						b.judgeFindings()
+					}
 					res.Err = fmt.Errorf("%w; %s", res.Err, alreadyDoneMark)
 				} else if (fb == nil || fb.Why != "metadata") && malformedNoChangeSummary(ans.Summary) {
 					res.Err = fmt.Errorf("%w; %w", res.Err, errMalformedNoChange)
@@ -778,7 +782,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		}
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if b.MergedFindings != "" {
-			s.WriteString(findingsNote(b.MergedFindings) + "Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change and say so.\n")
+			s.WriteString(findingsNote(b.MergedFindings) + "Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change, set \"already_done\": true and say why for each finding.\n")
 		} else if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}

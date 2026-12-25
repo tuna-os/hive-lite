@@ -146,7 +146,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 	}
-	if closeNow && d.Decision == "CLOSE_ISSUE" && b.MergedFindings != "" {
+	if d.Decision == "DIRECT" {
+		b.MergedFindings = strings.TrimPrefix(b.MergedFindings, judgedMark) // it overrules the worker
+	}
+	if d.Decision == "CLOSE_ISSUE" || d.Decision == "MERGE" {
+		keepIfMerged(ctx, g.forge, b) // a person may have merged while the decider ran
+	}
+	if closeNow && d.Decision == "CLOSE_ISSUE" && b.MergedFindings != "" && !b.judged() {
 		d.FollowUps = append(d.FollowUps, closingFindings(b))
 	}
 	if closeNow {

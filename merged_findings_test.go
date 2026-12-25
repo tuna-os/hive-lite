@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -341,5 +342,187 @@ func TestKeepMergedFindings(t *testing.T) {
 	b.keepMergedFindings()
 	if i, j := strings.Index(b.MergedFindings, "newer"), strings.Index(b.MergedFindings, "older"); i < 0 || j < i || b.Verdict != "" {
 		t.Fatalf("earlier findings are lost: %+v", b)
+	}
+}
+
+// mergedItem is a saved item of issue #7, closed or not, with its PR #41 merged.
+func mergedItem(t *testing.T, r *rig, closed bool, set func(*Bead)) {
+	t.Helper()
+	r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41, HTMLURL: "https://github.com/o/r/pull/41"}, State: "closed", Merged: true}}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "issue", Body: "x", State: "open"}
+	if closed {
+		r.fk.closed[7] = "completed"
+	}
+	b, err := r.a.store.Ensure("o/r", 7, "issue", beadID("o/r", 7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Stage, b.PR = StMerged, 41
+	set(b)
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMergedFindingsFiledWhenALaterMergeCloses(t *testing.T) {
+	for name, c := range map[string]struct {
+		verdict, body string
+		want          []string
+	}{
+		"the later PR was approved":             {"APPROVE", "fine", []string{"OLDER-FINDING"}},
+		"the later PR was not reviewed":         {"", "", []string{"OLDER-FINDING"}},
+		"the later PR merged over findings too": {"REQUEST_CHANGES", "NEWER-FINDING", []string{"OLDER-FINDING", "NEWER-FINDING"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			mergedItem(t, r, true, func(b *Bead) {
+				b.MergedFindings, b.Verdict, b.VerdictBody, b.ReviewSHA = "OLDER-FINDING", c.verdict, c.body, "abc"
+			})
+			r.tick(t)
+			r.tick(t)
+			filed := followUpIssues(r)
+			if len(filed) != 1 {
+				t.Fatalf("%d follow-up issues, want 1: %+v", len(filed), r.bead(t, 7))
+			}
+			for _, want := range c.want {
+				if !strings.Contains(filed[0].Body, want) {
+					t.Fatalf("the follow-up lacks %q:\n%s", want, filed[0].Body)
+				}
+			}
+			if b := r.bead(t, 7); b.MergedFindings != "" || b.openFindings() {
+				t.Fatalf("the findings stay: %+v", b)
+			}
+		})
+	}
+}
+
+func TestMergedFindingsSurviveBundles(t *testing.T) {
+	b := &Bead{ID: "x", Stage: StActionable, MergedFindings: openFinding}
+	r := newRig(t, "auto-merge")
+	if bundleable(r.a.cfg, b, &Issue{Number: 7, Title: "fix: a typo", Body: "x"}) {
+		t.Fatal("an item with findings is bundled, and its companions' PR does not get them")
+	}
+	freeBead(b)
+	if b.MergedFindings != openFinding {
+		t.Fatalf("freeing the item erased its findings: %+v", b)
+	}
+}
+
+func TestMergedFindingsOfAnEditRoundAfterTheMerge(t *testing.T) {
+	for _, merged := range []bool{true, false} {
+		t.Run(fmt.Sprint("merged=", merged), func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			mergedItem(t, r, false, func(b *Bead) {
+				b.Verdict, b.VerdictBody, b.ReviewSHA = "REQUEST_CHANGES", openFinding, "abc"
+			})
+			r.fk.prs[41].Merged = merged
+			b := r.bead(t, 7)
+			keepIfMerged(t.Context(), r.a.roles.forge, b)
+			if kept := strings.Contains(b.MergedFindings, openFinding); kept != merged {
+				t.Fatalf("kept = %v: %+v", kept, b)
+			}
+		})
+	}
+}
+
+// A person merges while a fix round runs that only edits the PR's description.
+func TestMergedFindingsAfterAnEditRound(t *testing.T) {
+	r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+	r.a.cfg.Agents["fake"].Env["WORKER_ANSWER"] = `{"summary":"A better description.","title":"docs: better","edit_pr":true}`
+	stale := pr.PRState // as the round saw it
+	r.setPR(func() { pr.Merged, pr.State = true, "closed" })
+	b := r.bead(t, 7)
+	is, err := r.a.forge.GetIssue(t.Context(), "o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.Merged, stale.State = false, "open"
+	if err := r.a.roles.Work(t.Context(), b, is, &stale, &Feedback{Why: "review", Verdict: b.VerdictBody}); err != nil {
+		t.Fatal(err)
+	}
+	if b.Verdict != "" || !strings.Contains(b.MergedFindings, openFinding) {
+		t.Fatalf("the findings are lost: %+v", b)
+	}
+}
+
+// The verdict of a PR that was closed without a merge is not the next PR's.
+func TestMergedFindingsNotFromAClosedPR(t *testing.T) {
+	r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+	r.a.cfg.Agents["fake"].Env["WORKER_FAIL"] = "boom" // no next PR, whose opening would clear the verdict too
+	r.setPR(func() { pr.State = "closed" })
+	r.tick(t)
+	if b := r.bead(t, 7); b.Verdict != "" || b.VerdictBody != "" || b.MergedFindings != "" {
+		t.Fatalf("the closed PR's verdict stays: %+v", b)
+	}
+}
+
+// A second PR joins before the merge of the first is noticed.
+func TestMergedFindingsWhenAnotherPRJoins(t *testing.T) {
+	for _, merged := range []bool{true, false} {
+		t.Run(fmt.Sprint("merged=", merged), func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			mergedItem(t, r, false, func(b *Bead) {
+				b.Stage, b.Verdict, b.VerdictBody, b.ReviewSHA = StPROpen, "REQUEST_CHANGES", openFinding, "abc"
+			})
+			r.fk.prs[41].Merged = merged
+			b := r.bead(t, 7)
+			next := &PRState{PR: PR{Number: 55}, State: "open"}
+			next.Head.SHA = "def"
+			(&itemStep{g: r.a.gov, b: b, pr: next}).followHead(t.Context())
+			if kept := strings.Contains(b.MergedFindings, openFinding); b.PR != 55 || b.Verdict != "" || kept != merged {
+				t.Fatalf("kept = %v: %+v", kept, b)
+			}
+		})
+	}
+}
+
+func TestMergedFindingsJudgedByTheWorker(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+plog, "WORKER_NOCHANGE=1", "WORKER_ALREADY_DONE=1"))
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = closeRuling
+	r.fk.issues[7] = &Issue{Number: 7, Title: "issue", Body: "x", State: "open", Labels: []Label{{"hive/actionable"}}}
+	b, err := r.a.store.Ensure("o/r", 7, "issue", beadID("o/r", 7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Stage, b.MergedFindings = StActionable, openFinding
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompts), judgedMark) {
+		t.Fatalf("the decider is not told of the worker's judgement:\n%s", prompts)
+	}
+	if b := r.bead(t, 7); b.Stage != StClosed || b.MergedFindings != "" {
+		t.Fatalf("not closed: %+v", b)
+	}
+	if f := followUpIssues(r); len(f) != 0 {
+		t.Fatalf("a follow-up for findings judged resolved: %+v", f[0])
+	}
+}
+
+// DIRECT says a finding still applies: a later close files them after all.
+func TestMergedFindingsDirectOverrulesTheWorker(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge", "WORKER_FAIL=boom"))
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"DIRECT","direction":"Fix the finding.","rationale":"It still applies.","evidence":[{"kind":"file","ref":"README.md","claim":"the line is missing"}]}`
+	r.fk.issues[7] = &Issue{Number: 7, Title: "issue", Body: "x", State: "open", Labels: []Label{{"hive/actionable"}}}
+	b, err := r.a.store.Ensure("o/r", 7, "issue", beadID("o/r", 7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Stage, b.DecideWhy, b.MergedFindings = StNeedsHuman, alreadyDoneWhy, judgedMark+openFinding
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); b.Direction == "" || b.MergedFindings != openFinding {
+		t.Fatalf("the worker's judgement outlives the ruling: %+v", b)
 	}
 }
