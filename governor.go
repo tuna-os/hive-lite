@@ -145,12 +145,6 @@ func (g *Governor) Tick(ctx context.Context) {
 	rank(cands, since, g.cfg.Labels.First)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
 	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
-	if overBudget {
-		// Nothing runs, whatever the caps.
-		for _, s := range g.seeing {
-			*s = capSeen{}
-		}
-	}
 	g.mu.Lock()
 	g.unslotted = 0
 	g.mu.Unlock()
@@ -163,10 +157,11 @@ func (g *Governor) Tick(ctx context.Context) {
 		if g.dispatch(ctx, c, cands...) {
 			dispatched++
 		}
-		if s := g.seeing[c.bead.Repo]; s != nil {
-			s.slots += g.unslotted - refused
+		if g.unslotted > refused {
+			g.countRefused(c)
 		}
 	}
+	g.leaveOut(overBudget)
 	g.recordCaps(start, g.seeing)
 	if g.tuneCI != nil {
 		g.tuneCI.run(ctx, g.forge, time.Now())
@@ -291,6 +286,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			continue
 		}
 		log.Printf("%s: leaves the queue: %s", b.ID, b.Stage)
+		g.store.unqueue(b.ID)
 		if err := g.store.Save(b); err != nil {
 			return nil, err
 		}
@@ -304,13 +300,12 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 	}
 	stepped := map[string]bool{}
 	seen := &capSeen{}
-	asks := 0
+	var asks [2]int
+	hub := sync.OnceValue(g.contrib.canTake)
 	for i := range issues {
 		is := &issues[i]
-		if follows[is.Number] {
-			continue
-		}
-		if hasLabel(is.Labels, g.cfg.Labels.Hold) {
+		if follows[is.Number] || hasLabel(is.Labels, g.cfg.Labels.Hold) {
+			g.store.unqueue(beadID(repo, is.Number))
 			continue
 		}
 		known, err := g.store.Bead(beadID(repo, is.Number))
@@ -323,8 +318,14 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			}
 			if room <= 0 {
 				waiting++
-				// An issue with its own PR waits for the room to be looked after.
-				if mainBreakages[is.Number] == 0 && (prs[is.Number] != nil || g.waitsForRoom(ctx, repo, is.Number, &asks)) {
+				switch {
+				case mainBreakages[is.Number] != 0:
+				case prs[is.Number] != nil:
+					// It waits for the room to be looked after.
+					seen.queue++
+				case load == "drain" && !hub():
+					// The open-PR cap would still hold it.
+				case g.waitsForRoom(ctx, repo, is.Number, &asks):
 					seen.queue++
 				}
 				continue
@@ -338,29 +339,26 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			return out, err
 		}
 		pr := prs[is.Number]
-		if known == nil && pr == nil {
-			g.store.addQueued(b.ID)
-		}
 		if g.running(b.ID) {
 			continue
 		}
 		if issue, ok := mainBreakages[is.Number]; ok {
 			g.parkForMainBreakage(ctx, b, is, issue)
+			g.store.unqueue(b.ID)
 			if err := g.store.Save(b); err != nil {
 				return out, err
 			}
 			continue
 		}
 		stepped[b.ID] = true
+		otherRole := false
 		if c, ok := g.step(ctx, b, is, pr, load); ok && !g.guardedBundle(ctx, c) {
 			c.covered = named[is.Number]
+			otherRole = c.role != "worker"
 			wait := false
 			if c.role == "worker" && c.pr == nil {
 				byPR, err := cover.ask(ctx, is.Number)
 				wait = byPR || err != nil
-				if byPR {
-					g.store.restartQueued(b.ID)
-				}
 			}
 			if !wait {
 				out = append(out, c)
@@ -368,12 +366,14 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		}
 		if b.heldByPRCap {
 			// Only what the cover check would let run waits for the cap.
-			switch byPR, err := cover.ask(ctx, is.Number); {
-			case byPR:
-				g.store.restartQueued(b.ID)
-			case err == nil:
+			if byPR, err := cover.ask(ctx, is.Number); !byPR && err == nil {
 				seen.openPRs++
 			}
+		}
+		if !otherRole && !cover.asked[is.Number].covered && g.awaitsWorker(b, pr) {
+			g.store.addQueued(b.ID)
+		} else {
+			g.store.unqueue(b.ID)
 		}
 		if err := g.store.Save(b); err != nil {
 			return out, err
@@ -452,6 +452,12 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		_ = g.store.Save(b)
 	}
 	return out, nil
+}
+
+// awaitsWorker says whether the item has no PR and nothing but a worker is next.
+func (g *Governor) awaitsWorker(b *Bead, pr *PRState) bool {
+	return pr == nil && b.PR == 0 && (b.Stage == StActionable || b.Stage == StClaimed) &&
+		!b.Escalated && b.DecideWhy == "" && b.Plumb == "" && !(g.contrib != nil && g.store.Leased(b.ID))
 }
 
 func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate) bool {

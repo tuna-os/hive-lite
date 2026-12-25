@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -246,5 +247,197 @@ func TestCapsNamesTheLimitsTuningHolds(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "10 (now 7)") {
 		t.Errorf("printed:\n%s", out.String())
+	}
+}
+
+// capsAfter drops what was recorded and reports the next tick, held for a minute.
+func capsAfter(t *testing.T, r *rig) capRow {
+	t.Helper()
+	if _, err := r.a.store.db.Exec(`DELETE FROM cap_time`); err != nil {
+		t.Fatal(err)
+	}
+	r.a.gov.capAt = time.Time{}
+	return capRowAfterAMinute(t, r)
+}
+
+// drainRig has an open PR at the open-PR cap of one, and issue 2 held by it.
+func drainRig(t *testing.T) *rig {
+	t.Helper()
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Governor.MaxOpenPRs = 1
+	r.fk.issues[1] = &Issue{Number: 1, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "pending")
+	r.fk.issues[2] = &Issue{Number: 2, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	return r
+}
+
+func TestCapsDoesNotChargeTheQueueCapInDrain(t *testing.T) {
+	r := drainRig(t)
+	r.a.cfg.Governor.MaxQueued = 1
+	r.tick(t)
+	r.fk.issues[3] = &Issue{Number: 3, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	if got := capsAfter(t, r); got.OpenPRs == 0 || got.Queue != 0 || got.Waiting < 0.9 || got.Waiting > 1.1 {
+		t.Errorf("the open-PR cap would still hold issue 3: %+v", got)
+	}
+}
+
+func TestCapsLeavesOutWhatNoAgentCanRun(t *testing.T) {
+	cooled := func(r *rig) {
+		// Short of probe_after, so no probe clears it.
+		r.a.roles.limitHit("fake", time.Now().Add(time.Minute), time.Now())
+	}
+	slotsFull := func(r *rig) {
+		r.a.cfg.Governor.MaxParallel = 1
+		r.a.gov.jobs["o/r#99"] = &Job{}
+	}
+	agentFull := func(r *rig) {
+		r.a.cfg.Agents["fake"].MaxParallel = 1
+		r.a.roles.agentSlot(r.a.cfg.Agents["fake"]) <- struct{}{}
+	}
+	for _, tc := range []struct {
+		name  string
+		block func(r *rig)
+	}{
+		{"usage limit", cooled},
+		{"no free slot", slotsFull},
+		{"every worker agent full", agentFull},
+		{"usage limit and no free slot", func(r *rig) { cooled(r); slotsFull(r) }},
+	} {
+		// The open-PR cap holds the item, then the queue cap, then neither.
+		for _, caps := range [][2]int{{1, 5}, {5, 0}, {5, 5}} {
+			// With a slot free and neither cap holding it, it is just dispatched.
+			// With every slot full that is SLOTS H, tested above.
+			if caps == [2]int{5, 5} && tc.name != "usage limit and no free slot" {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, caps %v", tc.name, caps), func(t *testing.T) {
+				r := drainRig(t)
+				r.a.cfg.Governor.MaxOpenPRs, r.a.cfg.Governor.MaxQueued = caps[0], caps[1]
+				tc.block(r)
+				r.a.gov.Tick(t.Context())
+				r.a.gov.capAt = r.a.gov.capAt.Add(-time.Minute)
+				r.a.gov.Tick(t.Context())
+				now := time.Now()
+				rows, err := r.a.store.capReport(r.a.cfg, now.Add(-24*time.Hour), now.Add(time.Second))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := rows[0]; got.OpenPRs+got.Queue+got.Slots != 0 || got.Waiting != 0 {
+					t.Errorf("counted: %+v", got)
+				}
+				r.a.gov.mu.Lock()
+				delete(r.a.gov.jobs, "o/r#99")
+				r.a.gov.mu.Unlock()
+				for len(r.a.gov.Jobs()) > 0 {
+					time.Sleep(10 * time.Millisecond)
+				}
+			})
+		}
+	}
+}
+
+func TestCapsCountsAQueueCapAContributorWouldServe(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Contribute.Enabled = true
+	h := newContributeHub(r.a.cfg, r.a.store, r.a.forge, r.a.gh, r.a.roles.git)
+	r.a.gov.contrib = h
+	h.sessions["s"] = &contribSession{h: h, c: &Contributor{ID: "c1", Login: "ann", Tier: "contributor"}}
+	r.a.cfg.Governor.MaxQueued = 0
+	r.a.roles.limitHit("fake", time.Now().Add(time.Minute), time.Now())
+	r.fk.issues[1] = &Issue{Number: 1, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	if got := capRowAfterAMinute(t, r); got.Queue == 0 {
+		t.Errorf("an idle contributor would take it: %+v", got)
+	}
+}
+
+func queuedRows(t *testing.T, r *rig) (n int) {
+	t.Helper()
+	if err := r.a.store.db.QueryRow(`SELECT COUNT(*) FROM queued`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestCapsQueueWaitEndsWhenTheItemStopsWaitingForAWorker(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		leave func(t *testing.T, r *rig)
+	}{
+		{"a PR on its branch", func(t *testing.T, r *rig) {
+			pr := &fakePR{}
+			pr.Number, pr.State = 50, "open"
+			pr.Head.Ref, pr.Head.SHA = branchFor(2), "sha50"
+			pr.Head.Repo = &struct {
+				FullName string `json:"full_name"`
+			}{"o/r"}
+			r.fk.prs[50] = pr
+		}},
+		{"held by label", func(t *testing.T, r *rig) {
+			r.fk.issues[2].Labels = append(r.fk.issues[2].Labels, Label{r.a.cfg.Labels.Hold})
+		}},
+		{"parked by label", func(t *testing.T, r *rig) {
+			r.fk.issues[2].Labels = append(r.fk.issues[2].Labels, Label{r.a.cfg.Labels.NeedsHuman})
+		}},
+		{"closed", func(t *testing.T, r *rig) {
+			r.fk.issues[2].Labels = nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := drainRig(t)
+			r.tick(t)
+			if n := queuedRows(t, r); n != 2 {
+				t.Fatalf("queued %d, want the run one and the held one", n)
+			}
+			tc.leave(t, r)
+			r.tick(t)
+			if n := queuedRows(t, r); n != 1 {
+				t.Errorf("queued %d, want only the item a worker ran", n)
+			}
+		})
+	}
+}
+
+func TestCapsQueueWaitEndsAtAContributorLease(t *testing.T) {
+	r := drainRig(t)
+	r.tick(t)
+	r.a.cfg.Contribute.Enabled = true
+	h := newContributeHub(r.a.cfg, r.a.store, r.a.forge, r.a.gh, r.a.roles.git)
+	if m := h.lease(&Contributor{ID: "c1", Login: "ann", Tier: "contributor"}); m == nil {
+		t.Fatal("no task")
+	}
+	if n := queuedRows(t, r); n != 1 {
+		t.Errorf("queued %d, want only the item a worker ran", n)
+	}
+}
+
+func TestCapsAsksAFailedCoverCheckOnceAnHour(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Intake.CoveredStaleDays = 0
+	r.fk.failPath = "/timeline"
+	var asks [2]int
+	// Two ticks, each with its own asks.
+	for _, want := range [][2]int{{coverAsks, 0}, {}} {
+		asks = [2]int{}
+		for n := 1; n <= coverAsks; n++ {
+			if r.a.gov.waitsForRoom(t.Context(), "o/r", n, &asks) {
+				t.Fatal("unknown is not counted")
+			}
+		}
+		if asks != want {
+			t.Errorf("asked %v, want %v", asks, want)
+		}
+	}
+	// Known answers due again do not use up the asks of issues never asked about.
+	for id, a := range r.a.gov.roomCovers {
+		a.at = a.at.Add(-coverEvery)
+		r.a.gov.roomCovers[id] = a
+	}
+	asks = [2]int{}
+	for n := 1; n <= coverAsks+1; n++ {
+		r.a.gov.waitsForRoom(t.Context(), "o/r", n, &asks)
+	}
+	if asks != [2]int{1, coverAsks} {
+		t.Errorf("asked %v", asks)
 	}
 }

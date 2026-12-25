@@ -67,30 +67,96 @@ const (
 )
 
 type roomCover struct {
-	at      time.Time
-	covered bool
+	at               time.Time
+	covered, unknown bool // unknown: the check failed, so it is not counted
 }
 
 // waitsForRoom says whether only the queue cap keeps the issue out: no open PR
 // covers it. An issue not asked about yet, or whose check fails, is not counted.
-func (g *Governor) waitsForRoom(ctx context.Context, repo string, issue int, asks *int) bool {
+// asks counts this tick's checks of new issues and, apart, of answers due again,
+// so that the second never use up the first.
+func (g *Governor) waitsForRoom(ctx context.Context, repo string, issue int, asks *[2]int) bool {
 	id := beadID(repo, issue)
 	g.mu.Lock()
 	a, known := g.roomCovers[id]
 	g.mu.Unlock()
-	if (!known || time.Since(a.at) >= coverEvery) && *asks < coverAsks {
-		*asks++
+	kind := 0
+	if known {
+		kind = 1
+	}
+	if (!known || time.Since(a.at) >= coverEvery) && asks[kind] < coverAsks {
+		asks[kind]++
 		covered, err := g.forge.OpenPRCovers(ctx, repo, issue)
 		if err != nil {
 			log.Printf("%s: caps: does an open PR cover it: %v", id, err)
-			return false
 		}
-		a, known = roomCover{time.Now(), covered}, true
+		a, known = roomCover{time.Now(), covered, err != nil}, true
 		g.mu.Lock()
 		g.roomCovers[id] = a
 		g.mu.Unlock()
 	}
-	return known && !a.covered
+	return known && !a.covered && !a.unknown
+}
+
+// canRun says whether an agent of the role can take a run now: one is ready,
+// not cooling down and below its own max_parallel.
+func (r *Roles) canRun(role string, names []string) bool {
+	return slices.ContainsFunc(r.order(role, names), func(n string) bool { return !r.agentFull(r.cfg.Agents[n]) })
+}
+
+// canTake says whether a connected contributor is idle and may take an item.
+// Contributors are not held by the open-PR cap or the limit on agents at once.
+func (h *ContributeHub) canTake() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	var idle []*contribSession
+	for _, s := range h.sessions {
+		if s.c != nil && s.cur() == nil {
+			idle = append(idle, s)
+		}
+	}
+	h.mu.Unlock()
+	return slices.ContainsFunc(idle, func(s *contribSession) bool {
+		ok, _ := mayTake(h.store, s.c)
+		return ok && !h.heldUntil(s.c.ID).After(time.Now())
+	})
+}
+
+// leaveOut drops what a higher cap would not run: no worker agent or slot can
+// take it. A contributor can still take what the queue cap keeps out.
+func (g *Governor) leaveOut(overBudget bool) {
+	g.mu.Lock()
+	free := len(g.jobs) < g.maxParallel()
+	g.mu.Unlock()
+	local := free && g.roles.canRun("worker", g.cfg.Roles.Worker)
+	hub := g.contrib.canTake()
+	for _, s := range g.seeing {
+		switch {
+		case overBudget:
+			*s = capSeen{}
+		case !local:
+			s.openPRs = 0
+			if !hub {
+				s.queue = 0
+			}
+		}
+	}
+}
+
+// countRefused counts a run max_parallel refused, if an agent could have taken it.
+func (g *Governor) countRefused(c candidate) {
+	names := g.cfg.Roles.Worker
+	switch c.role {
+	case "reviewer":
+		names = g.cfg.Roles.Reviewer
+	case "decider":
+		names = g.cfg.Roles.Decider
+	}
+	if s := g.seeing[c.bead.Repo]; s != nil && g.roles.canRun(c.role, names) {
+		s.slots++
+	}
 }
 
 // capSeen is what one tick saw of a repo: the items each limit held back.
@@ -139,17 +205,20 @@ func (s *Store) addCapTime(now time.Time, dt time.Duration, seen map[string]*cap
 	return tx.Commit()
 }
 
+// An item's row in queued lasts while it waits for a worker, so the wait starts
+// again when the item comes back from a PR, a person, a hold or a contributor.
+// The row of an item that has had a worker run stays as it was.
+const noWorkerRun = `NOT EXISTS (SELECT 1 FROM runs WHERE runs.bead_id = ? AND role = 'worker')`
+
 func (s *Store) addQueued(bead string) {
-	if _, err := s.db.Exec(`INSERT INTO queued (bead_id, at) VALUES (?, ?) ON CONFLICT(bead_id) DO NOTHING`, bead, time.Now().Unix()); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO queued (bead_id, at) SELECT ?, ? WHERE `+noWorkerRun+`
+		ON CONFLICT(bead_id) DO NOTHING`, bead, time.Now().Unix(), bead); err != nil {
 		log.Printf("%s: caps: %v", bead, err)
 	}
 }
 
-// restartQueued starts the queue wait again: an item that an open PR covers is
-// not waiting for a worker. An item that has had one keeps its time.
-func (s *Store) restartQueued(bead string) {
-	if _, err := s.db.Exec(`UPDATE queued SET at = ? WHERE bead_id = ?
-		AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.bead_id = queued.bead_id AND role = 'worker')`, time.Now().Unix(), bead); err != nil {
+func (s *Store) unqueue(bead string) {
+	if _, err := s.db.Exec(`DELETE FROM queued WHERE bead_id = ? AND `+noWorkerRun, bead, bead); err != nil {
 		log.Printf("%s: caps: %v", bead, err)
 	}
 }
