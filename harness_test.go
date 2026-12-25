@@ -638,7 +638,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		for _, name := range f.baseFiles {
 			changed = append(changed, map[string]string{"filename": name})
 		}
-		out(map[string]any{"behind_by": f.behind, "ahead_by": ahead, "files": changed})
+		out(map[string]any{"behind_by": f.behind, "ahead_by": ahead, "files": changed,
+			"merge_base_commit": map[string]any{"sha": "mergebase"}})
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "update-branch" && r.Method == "PUT":
 		if f.updateFail != nil {
 			http.Error(w, f.updateFail.Body, f.updateFail.Status)

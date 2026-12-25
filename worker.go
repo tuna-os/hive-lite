@@ -205,6 +205,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if r.cooling(name) {
 			continue
 		}
+		if prompt, err = r.addStopNotes(prompt, b, fb); err != nil {
+			return err
+		}
 		res, runID, acquired := r.tryStep(ctx, b, "worker", a, wt.Dir, prompt, schema)
 		if !acquired {
 			if err := ctx.Err(); err != nil {
@@ -400,6 +403,9 @@ func (r *Roles) resolveMoved(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	for _, name := range order {
 		if r.cooling(name) {
 			continue
+		}
+		if prompt, err = r.addStopNotes(prompt, b, &Feedback{Why: "conflict"}); err != nil {
+			return "", nil, err
 		}
 		res, _, acquired := r.tryStep(ctx, b, "worker", r.cfg.Agents[name], wt.Dir, prompt, schema)
 		if err := ctx.Err(); err != nil {
@@ -685,17 +691,51 @@ func (r *Roles) lastWorkerRuns(b *Bead) (map[string]ItemRun, error) {
 	return last, nil
 }
 
-func (r *Roles) workerTimedOut(b *Bead) (bool, error) {
-	last, err := r.lastWorkerRuns(b)
+// stopNotes tells the next attempt which run limits stopped a worker on b that
+// has not succeeded since.
+func (r *Roles) stopNotes(b *Bead, fb *Feedback) ([]string, error) {
+	runs, err := r.store.ItemRuns(b.ID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	for _, run := range last {
-		if run.Status == api.StepTimeout {
-			return true, nil
+	timedOut, idle := map[string]bool{}, map[string]bool{}
+	for _, run := range runs {
+		switch {
+		case run.Role != "worker":
+		case run.Status == api.StepSucceeded || run.Status == api.StepSchemaMismatch:
+			delete(timedOut, run.Agent)
+			delete(idle, run.Agent)
+		case run.Status == api.StepTimeout:
+			timedOut[run.Agent] = true
+		case run.Watchdog:
+			idle[run.Agent] = true
 		}
 	}
-	return false, nil
+	var notes []string
+	if len(timedOut) > 0 {
+		advice := "Take a smaller slice of the issue, make a focused change, and mark the result partial if more work remains. Do not retry the same oversized approach."
+		if fb != nil && fb.Why == "conflict" {
+			advice = "Do not retry the same oversized approach: resolve the conflicts and run only short checks."
+		} else if fb != nil {
+			advice = "Do not retry the same oversized approach: address the feedback with a focused change, run only the checks that cover it, and name in the summary what CI must confirm."
+		}
+		notes = append(notes, "\nThe previous attempt hit the run timeout. "+advice+"\n")
+	}
+	if len(idle) > 0 {
+		notes = append(notes, "\nA previous attempt was stopped by the run limits: it made no model request within the idle limit, as happens while one long command runs. Bound every long command with `timeout`, and do not run the same one unbounded again.\n")
+	}
+	return notes, nil
+}
+
+// addStopNotes adds to prompt what a run since it was built was stopped for.
+func (r *Roles) addStopNotes(prompt string, b *Bead, fb *Feedback) (string, error) {
+	notes, err := r.stopNotes(b, fb)
+	for _, n := range notes {
+		if !strings.Contains(prompt, n) {
+			prompt += n
+		}
+	}
+	return prompt, err
 }
 
 func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, dir string) (string, error) {
@@ -721,15 +761,11 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	if err := r.bundleText(ctx, &s, b, bundleObjective); err != nil {
 		return "", err
 	}
-	timedOut, err := r.workerTimedOut(b)
+	notes, err := r.stopNotes(b, fb)
 	if err != nil {
 		return "", err
 	}
-	if timedOut && fb != nil && fb.Why == "conflict" {
-		s.WriteString("\nThe previous attempt hit the run timeout. Do not retry the same oversized approach: resolve the conflicts and run only short checks.\n")
-	} else if timedOut {
-		s.WriteString("\nThe previous attempt hit the run timeout. Take a smaller slice of the issue, make a focused change, and mark the result partial if more work remains. Do not retry the same oversized approach.\n")
-	}
+	s.WriteString(strings.Join(notes, ""))
 	if fb == nil {
 		base, err := r.store.Base(b.ID)
 		if err != nil {

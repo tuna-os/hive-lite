@@ -43,6 +43,18 @@ An item counts for a cap only if a higher cap would let it run. It does not coun
 
 The hours of two limits can overlap. Whether an open PR covers an issue that the queue cap keeps out is asked once an hour, for up to 10 new issues of a repo in each tick, so `QUEUE CAP H` and `WAITING` can read low just after a restart. Before you raise a cap, check that CI and review can take more.
 
+## What review costs
+
+`hive-lite reviews [-config hive.toml]` prints one line for each repo and UTC day of the last 21 days. A review round is the reviewer runs of an item on one head until its verdict is recorded, so quorum and security reviews are one round, and a later review of the same or a new head is another. Runs from before this command existed carry no head: they are one round until a worker run succeeds, so `LATER` and `ROUNDS/ITEM` read low and `FIRST` high for days that have them. Triage and scan runs are left out.
+
+| Column | Meaning |
+|---|---|
+| `ITEMS` | Items that had their first review that day. |
+| `FIRST REVIEW min` | Median time from the end of the successful worker run before the first review to the end of that review, for those items. 0 when none had a worker run. |
+| `ROUNDS/ITEM` | Mean number of review rounds those items have had up to now. |
+| `FIRST`, `LATER` | First reviews, and re-reviews, that started that day. The `s`, `TOKENS` and `USD` after each are the median duration, tokens (cached ones included) and estimated cost of a round. |
+| `FAILED`, `VOID` | Reviewer runs that failed, or ended with no usable verdict. They are in no round. Void runs from before this command existed count as reviews. |
+
 ## Your queue
 
 Items labelled `needs_human` wait for you:

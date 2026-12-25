@@ -1,9 +1,15 @@
 import contextlib
 import io
 import json
+import os
+import re
+import subprocess
 import sys
+import tempfile
+import textwrap
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import speed
@@ -599,6 +605,35 @@ class StageTests(unittest.TestCase):
         for other in ("--ci", "--daily", "--weekly", "--backlog"):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 self.stages([], other)
+
+class SpeedWorkflowTests(unittest.TestCase):
+    """The manually started runner of speed.py: .github/workflows/speed.yml."""
+
+    def run_step(self, stub):
+        workflow = Path(__file__).parent.parent / ".github/workflows/speed.yml"
+        block = re.search(r"\n( +)run: \|\n((?:\1 .*\n|\n)+)", workflow.read_text())
+        script = textwrap.dedent(block[2])
+        self.assertNotIn("${{", script)
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "scripts").mkdir()
+            Path(d, "scripts/speed.py").write_text(stub)
+            env = dict(os.environ, SINCE="2026-12-01", UNTIL="$(echo no)",
+                       GITHUB_STEP_SUMMARY=str(Path(d, "summary")))
+            # The flags GitHub runs a `run:` block with by default.
+            r = subprocess.run(["bash", "-e", "-c", script], cwd=d, env=env, capture_output=True, text=True)
+            summary = Path(d, "summary")
+            return r, summary.read_text() if summary.exists() else ""
+
+    def test_prints_the_window_to_log_and_summary(self):
+        r, summary = self.run_step("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        args = ["--json", "--since", "2026-12-01", "--until", "$(echo no)"]
+        self.assertEqual(json.loads(r.stdout), args)
+        self.assertIn(json.dumps(args), summary)
+
+    def test_a_failed_script_fails_the_step(self):
+        r, _ = self.run_step("raise SystemExit('gh api graphql failed')\n")
+        self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":
