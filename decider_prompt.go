@@ -305,7 +305,7 @@ type deciderInput struct {
 	VerdictBody, ReviewSHA, Diff, Commits   string
 	Now                                     time.Time
 	DirectionInputs                         string
-	Related                                 string // relatedNote
+	Related                                 relatedIssues
 }
 
 const deciderBudget = 800 << 10
@@ -382,7 +382,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		fmt.Fprintf(&s, "\n## Base branch\nThe item cannot start: its base branch `%s` no longer exists here. This checkout is of the default branch `%s`. DIRECT with a \"base\" that exists, or with `%s`, if the work is still wanted.\n", in.BaseGone, in.Base, in.Base)
 	}
 	section("why")
-	s.WriteString(trunc(in.Related, lim.related))
+	s.WriteString(in.Related.note(lim.related))
 	section("related")
 	if in.Direction != "" {
 		fmt.Fprintf(&s, "\nYour previous ruling (it did not get the work through; rule differently or more concretely):\n%s\n", trunc(in.Direction, lim.direction))
