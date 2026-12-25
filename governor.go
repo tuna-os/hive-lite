@@ -446,7 +446,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 				continue
 			}
 			// Steps on record are filed from StMerged; step then puts the item back in the queue.
-			if b.OwnerSteps == "" && b.Stage == StNeedsHuman && b.Escalated && listed[b.Issue] != nil && !g.waitsForMergeOnly(b) {
+			if b.OwnerSteps == "" && b.Stage == StNeedsHuman && b.Escalated && listed[b.Issue] != nil && !g.waitsForMergeOnly(b) && !b.leavesFindings() {
 				continue
 			}
 			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""

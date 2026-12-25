@@ -505,9 +505,15 @@ func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 	}
 	_, _ = h.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES (?,?,?,?)
 		ON CONFLICT(bead) DO UPDATE SET contributor=excluded.contributor, login=excluded.login, pr=excluded.pr, adopted=0`, b.ID, c.ID, c.Login, pr)
-	b.PR, b.HeadSHA, b.Stage, b.AuthorAgent, b.LastError = pr, p.Head.SHA, StPROpen, "contributor:"+c.Login, ""
-	b.clearVerdict()
-	b.MergedFindings = "" // the contributor had them in the prompt
+	// When the forge cannot say whether the PR before merged, the governor takes
+	// this one up on a later tick.
+	if err := leavePR(ctx, h.forge, b, pr); err != nil {
+		log.Printf("%s: contributor's PR #%d waits: %v", b.ID, pr, err)
+	} else {
+		b.PR, b.HeadSHA = pr, p.Head.SHA
+		b.clearVerdict()
+	}
+	b.Stage, b.AuthorAgent, b.LastError = StPROpen, "contributor:"+c.Login, ""
 	_ = h.store.Save(b)
 	h.stamp(ctx, b.Repo, pr, s.auth)
 	_ = h.forge.AddLabel(ctx, "", b.Repo, pr, "author/clanker")

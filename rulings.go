@@ -150,7 +150,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.MergedFindings = strings.TrimPrefix(b.MergedFindings, judgedMark) // it overrules the worker
 	}
 	if d.Decision == "CLOSE_ISSUE" || d.Decision == "MERGE" {
-		keepIfMerged(ctx, g.forge, b) // a person may have merged while the decider ran
+		// A person may have merged while the decider ran.
+		if err := keepIfMerged(ctx, g.forge, b); err != nil {
+			return err
+		}
 	}
 	if closeNow && d.Decision == "CLOSE_ISSUE" && b.MergedFindings != "" && !b.judged() {
 		d.FollowUps = append(d.FollowUps, closingFindings(b))

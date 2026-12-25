@@ -258,8 +258,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 					if fb.Why == "human" && fb.Human != nil {
 						b.HumanReviewID = fb.Human.ID
 					}
-					keepIfMerged(ctx, r.forge, b)
-					b.clearVerdict()
+					if err := keepIfMerged(ctx, r.forge, b); err != nil {
+						log.Printf("%s: keeps its verdict: %v", b.ID, err)
+					} else {
+						b.clearVerdict()
+					}
 					b.Stage, b.LastError = StPROpen, ""
 					return nil
 				}
@@ -646,7 +649,6 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
 	b.clearVerdict()
-	b.MergedFindings = ""
 	b.setOwnerSteps(b.carried())
 	b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)

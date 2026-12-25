@@ -476,10 +476,9 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 
 func (s *itemStep) followHead(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
-	if b.PR != pr.Number && b.openFindings() {
-		// The verdict is of another PR, which may have merged unnoticed.
-		keepIfMerged(ctx, g.forge, b)
-		b.clearVerdict()
+	if err := leavePR(ctx, g.forge, b, pr.Number); err != nil {
+		log.Printf("%s: PR #%d waits: %v", b.ID, pr.Number, err)
+		return rest()
 	}
 	b.PR = pr.Number
 	if g.roles.headLags(b.ID, pr.Head.SHA) {

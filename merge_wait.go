@@ -63,7 +63,8 @@ func (g *Governor) waitsForMergeOnly(b *Bead) bool {
 }
 
 func (g *Governor) mergedWhileParked(ctx context.Context, b *Bead, is *Issue, labelled bool) bool {
-	if labelled && !g.waitsForMergeOnly(b) {
+	// Findings that the merge left open are the next round, whatever it was parked for.
+	if labelled && !g.waitsForMergeOnly(b) && !b.leavesFindings() {
 		since := time.Now().Add(-g.store.InStageFor(b.ID))
 		if m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker); m.At != 0 && m.At < since.Unix() {
 			since = time.Unix(m.At, 0)
@@ -170,6 +171,10 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.proveConflicts()
 	}
 	if in, open, _, err := g.forge.QueueState(ctx, b.Repo, pr.Number); err != nil || in || !open {
+		return wait(time.Minute)
+	}
+	if err := leavePR(ctx, g.forge, b, pr.Number); err != nil {
+		log.Printf("%s: PR #%d waits: %v", b.ID, pr.Number, err)
 		return wait(time.Minute)
 	}
 	b.PR, b.HeadSHA = pr.Number, sha

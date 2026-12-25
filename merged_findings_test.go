@@ -79,8 +79,8 @@ func nextRoundOnFindings(t *testing.T, r *rig, pr *fakePR, plog string) {
 			t.Fatalf("the worker's prompt lacks %q:\n%s", want, first)
 		}
 	}
-	if b.MergedFindings != "" {
-		t.Fatalf("the findings stay after their PR is open: %q", b.MergedFindings)
+	if !strings.Contains(b.MergedFindings, openFinding) {
+		t.Fatalf("the findings are dropped before their PR merged: %+v", b)
 	}
 	if f := followUpIssues(r); len(f) != 0 {
 		t.Fatalf("a follow-up issue for an open issue: %+v", f[0])
@@ -261,8 +261,8 @@ func TestMergedFindingsReachContributor(t *testing.T) {
 	for deadline := time.Now().Add(10 * time.Second); cr.bead(t, 7).PR != 55 && time.Now().Before(deadline); {
 		time.Sleep(50 * time.Millisecond)
 	}
-	if b := cr.bead(t, 7); b.PR != 55 || b.MergedFindings != "" {
-		t.Fatalf("the findings stay after the contributor's PR joined: %+v", b)
+	if b := cr.bead(t, 7); b.PR != 55 || !strings.Contains(b.MergedFindings, openFinding) {
+		t.Fatalf("the findings are dropped before the contributor's PR merged: %+v", b)
 	}
 }
 
@@ -306,6 +306,12 @@ func TestMergedFindingsKeptAcrossCarryOnAndReopen(t *testing.T) {
 		if err := r.a.store.Save(b); err != nil {
 			t.Fatal(err)
 		}
+		r.fk.failPath = "/pulls/41"
+		r.tick(t)
+		if b := r.bead(t, 7); b.VerdictBody != openFinding || b.MergedFindings != "" {
+			t.Fatalf("acted on a PR that may not have merged: %+v", b)
+		}
+		r.fk.failPath = ""
 		r.tick(t)
 		if b := r.bead(t, 7); b.PR == 41 || !strings.Contains(b.MergedFindings, openFinding) {
 			t.Fatalf("the findings of #41 are lost: %+v", b)
@@ -369,14 +375,13 @@ func TestMergedFindingsFiledWhenALaterMergeCloses(t *testing.T) {
 		verdict, body string
 		want          []string
 	}{
-		"the later PR was approved":             {"APPROVE", "fine", []string{"OLDER-FINDING"}},
 		"the later PR was not reviewed":         {"", "", []string{"OLDER-FINDING"}},
 		"the later PR merged over findings too": {"REQUEST_CHANGES", "NEWER-FINDING", []string{"OLDER-FINDING", "NEWER-FINDING"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, "auto-merge")
 			mergedItem(t, r, true, func(b *Bead) {
-				b.MergedFindings, b.Verdict, b.VerdictBody, b.ReviewSHA = "OLDER-FINDING", c.verdict, c.body, "abc"
+				b.MergedFindings, b.Verdict, b.VerdictBody, b.ReviewSHA, b.HeadSHA = "OLDER-FINDING", c.verdict, c.body, "abc", "abc"
 			})
 			r.tick(t)
 			r.tick(t)
@@ -524,5 +529,184 @@ func TestMergedFindingsDirectOverrulesTheWorker(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); b.Direction == "" || b.MergedFindings != openFinding {
 		t.Fatalf("the worker's judgement outlives the ruling: %+v", b)
+	}
+}
+
+func TestMergedFindingsDroppedByAnApprovedMerge(t *testing.T) {
+	for head, filed := range map[string]int{"abc": 0, "pushed-after-the-approval": 1} {
+		t.Run(head, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			mergedItem(t, r, true, func(b *Bead) {
+				b.MergedFindings, b.Verdict, b.VerdictBody, b.ReviewSHA, b.HeadSHA = openFinding, "APPROVE", "fine", "abc", head
+			})
+			r.tick(t)
+			r.tick(t)
+			if n := len(followUpIssues(r)); n != filed {
+				t.Fatalf("%d follow-up issues, want %d: %+v", n, filed, r.bead(t, 7))
+			}
+			if b := r.bead(t, 7); b.MergedFindings != "" {
+				t.Fatalf("the findings stay: %+v", b)
+			}
+		})
+	}
+}
+
+// The PR may have merged with the issue still open and a person closed it then.
+func TestMergedFindingsFollowUpClaimsNoCloser(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	mergedItem(t, r, true, func(b *Bead) { b.MergedFindings = openFinding })
+	r.tick(t)
+	filed := followUpIssues(r)
+	if len(filed) != 1 || strings.Contains(filed[0].Body, "merged and closed") {
+		t.Fatalf("the follow-up says the merge closed the issue: %+v", filed)
+	}
+}
+
+// followUpPR: the merged PR's findings went to a worker, whose PR is open.
+func followUpPR(t *testing.T, plog string) (*rig, *fakePR) {
+	t.Helper()
+	r, pr := reviewedWithFindings(t, plog)
+	nextRoundOnFindings(t, r, pr, plog)
+	n := r.bead(t, 7).PR
+	if err := os.WriteFile(plog, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	return r, r.fk.prs[n]
+}
+
+func TestMergedFindingsKeptWhenTheFollowUpPRIsClosed(t *testing.T) {
+	r, next := followUpPR(t, filepath.Join(t.TempDir(), "prompts"))
+	r.setPR(func() { next.State = "closed" })
+	r.tick(t)
+	if b := r.bead(t, 7); b.PR == next.Number || !strings.Contains(b.MergedFindings, openFinding) {
+		t.Fatalf("the findings went with the closed PR: %+v", b)
+	}
+}
+
+func TestMergedFindingsFiledWhenARulingClosesTheFollowUpPR(t *testing.T) {
+	r, _ := followUpPR(t, filepath.Join(t.TempDir(), "prompts"))
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = closeRuling
+	b := r.bead(t, 7)
+	b.Stage, b.DecideWhy = StNeedsHuman, "is it done?"
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	filed := followUpIssues(r)
+	if len(filed) != 1 || !strings.Contains(filed[0].Body, openFinding) {
+		t.Fatalf("%d follow-up issues, want 1 with the findings: %+v", len(filed), r.bead(t, 7))
+	}
+}
+
+func TestMergedFindingsReachTheFollowUpReviewer(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r, next := followUpPR(t, plog)
+	r.a.cfg.Agents["fake"].Env["VERDICT_JSON"] = `{"verdict":"APPROVE","summary":"fixed"}`
+	r.fk.syncHeads(t, r.remote, "success")
+	for range 6 {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	review := ""
+	for _, p := range strings.Split(string(prompts), "\n=====\n") {
+		if strings.Contains(p, "## Diff (") {
+			review = p
+		}
+	}
+	if !strings.Contains(review, openFinding) {
+		t.Fatalf("the reviewer is not told of the findings:\n%s", review)
+	}
+	if b := r.bead(t, 7); !next.Merged || b.MergedFindings != "" {
+		t.Fatalf("merged = %v, findings %q: %+v", next.Merged, b.MergedFindings, b)
+	}
+}
+
+// Escalated when its PR merged over the review: the findings round needs no operator.
+func TestMergedFindingsReleaseAnEscalatedItem(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r, pr := reviewedWithFindings(t, plog)
+	b := r.bead(t, 7)
+	r.a.gov.escalate(t.Context(), b, "the fix rounds ran out")
+	b.Stage = StNeedsHuman
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if b := r.bead(t, 7); !b.Escalated {
+		t.Fatalf("not escalated: %+v", b)
+	}
+	nextRoundOnFindings(t, r, pr, plog)
+}
+
+// The forge cannot say whether the PR merged: nothing is claimed, and it is asked again.
+func TestMergedFindingsForgeCannotSay(t *testing.T) {
+	setup := func(t *testing.T) (*rig, *Bead) {
+		r := newRig(t, "auto-merge")
+		mergedItem(t, r, false, func(b *Bead) {
+			b.Stage, b.Verdict, b.VerdictBody, b.ReviewSHA = StPROpen, "REQUEST_CHANGES", openFinding, "abc"
+		})
+		r.fk.failPath = "/pulls/41"
+		return r, r.bead(t, 7)
+	}
+	unchanged := func(t *testing.T, b *Bead) {
+		t.Helper()
+		if b.PR != 41 || b.MergedFindings != "" || b.VerdictBody != openFinding {
+			t.Fatalf("acted on a PR that may not have merged: %+v", b)
+		}
+	}
+	t.Run("another PR joins", func(t *testing.T) {
+		r, b := setup(t)
+		next := &PRState{PR: PR{Number: 55}, State: "open"}
+		next.Head.SHA = "def"
+		if o := (&itemStep{g: r.a.gov, b: b, pr: next}).followHead(t.Context()); o == nil {
+			t.Fatal("the step goes on")
+		}
+		unchanged(t, b)
+	})
+	t.Run("a ruling", func(t *testing.T) {
+		r, b := setup(t)
+		if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], nil, &Decision{Decision: "CLOSE_ISSUE"}); err == nil {
+			t.Fatal("the ruling was applied")
+		}
+		unchanged(t, b)
+	})
+	t.Run("the quorum unpark", func(t *testing.T) {
+		r, b := setup(t)
+		if err := keepIfMerged(t.Context(), r.a.roles.forge, b); err == nil {
+			t.Fatal("no error")
+		}
+		unchanged(t, b)
+	})
+}
+
+// A person merges the escalated follow-up PR before its review: the findings
+// were not checked, so they are still the next round.
+func TestMergedFindingsReleaseAnEscalatedFollowUpMergedUnreviewed(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r, next := followUpPR(t, plog)
+	b := r.bead(t, 7)
+	r.a.gov.escalate(t.Context(), b, "the review could not run")
+	b.Stage = StNeedsHuman
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.setPR(func() { next.Merged, next.State = true, "closed" })
+	for range 5 {
+		r.clearBackoff(t)
+		r.tick(t)
+		if b = r.bead(t, 7); b.PR != 0 && b.PR != next.Number {
+			break
+		}
+	}
+	if b.Escalated || b.PR == next.Number || !strings.Contains(b.MergedFindings, openFinding) {
+		t.Fatalf("still parked, or the findings are gone: %+v", b)
 	}
 }

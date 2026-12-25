@@ -14,10 +14,14 @@ func (b *Bead) openFindings() bool {
 	return b.Verdict == "REQUEST_CHANGES" && b.VerdictBody != "" && neededAt(b, b.ReviewSHA) == nil
 }
 
-// keepMergedFindings moves what the review of b's merged PR left open off the
-// verdict, which belongs to that PR, into MergedFindings. Those stay until a PR
-// joins whose author was given them. A verdict with nothing open is left alone.
+// keepMergedFindings is called once b's PR is known to have merged. What its
+// review left open moves off the verdict, which belongs to that PR, into
+// MergedFindings. Those stay, whatever PR comes next, until one merges with an
+// approval of its head: its reviewer was told of them.
 func (b *Bead) keepMergedFindings() {
+	if b.Verdict == "APPROVE" && b.ReviewSHA != "" && b.ReviewSHA == b.HeadSHA {
+		b.MergedFindings = ""
+	}
 	if !b.openFindings() {
 		return
 	}
@@ -33,16 +37,46 @@ func (b *Bead) clearVerdict() {
 	b.Verdict, b.ReviewSHA, b.VerdictBody, b.ReviewNeeds = "", "", "", ""
 }
 
+// leavesFindings says whether merging b's PR would leave findings for a worker.
+func (b *Bead) leavesFindings() bool {
+	merged := *b
+	merged.keepMergedFindings()
+	return merged.MergedFindings != "" && !merged.judged()
+}
+
 // keepIfMerged is called before the verdict is dropped or replaced: a person may
-// have merged the PR meanwhile, and its findings are then still open. They are
-// kept too when the forge cannot say.
-func keepIfMerged(ctx context.Context, forge *Forge, b *Bead) {
-	if b.PR == 0 || !b.openFindings() {
-		return
+// have merged the PR meanwhile. When the forge cannot say, it returns an error
+// and the caller leaves the verdict as it is, to ask again.
+func keepIfMerged(ctx context.Context, forge *Forge, b *Bead) error {
+	if b.PR == 0 || !b.openFindings() && b.MergedFindings == "" {
+		return nil
 	}
-	if p, err := forge.GetPR(ctx, b.Repo, b.PR); !isNotFound(err) && (err != nil || p.Merged) {
+	p, err := forge.GetPR(ctx, b.Repo, b.PR)
+	if isNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("has PR #%d merged? %w", b.PR, err)
+	}
+	if p.Merged {
 		b.keepMergedFindings()
 	}
+	return nil
+}
+
+// leavePR is called before PR n takes the place of b's PR, whose verdict is not
+// n's: that one may have merged unnoticed.
+func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
+	if b.PR == n {
+		return nil
+	}
+	if err := keepIfMerged(ctx, forge, b); err != nil {
+		return err
+	}
+	if b.openFindings() {
+		b.clearVerdict()
+	}
+	return nil
 }
 
 // judgedMark starts MergedFindings that a worker checked and found resolved. A
@@ -73,7 +107,8 @@ func (g *Governor) workOnFindings(b *Bead) {
 }
 
 // fileMergedFindings files the findings of a merged PR as a follow-up where the
-// merge closed the issue: such an item is not stepped again.
+// issue is closed, by the merge or right after it: such an item is not stepped
+// again.
 func (g *Governor) fileMergedFindings(ctx context.Context) {
 	if g.cfg.mode() == "advisory" {
 		return
@@ -105,16 +140,18 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 		return err
 	}
 	// Those of this PR's review, and those an earlier merge left.
-	b.keepMergedFindings()
+	if b.keepMergedFindings(); b.MergedFindings == "" {
+		return g.store.Save(b)
+	}
 	f := findingsFollowUp(b.Repo, fmt.Sprintf("Review findings left open when PR #%d merged", b.PR),
-		fmt.Sprintf("%s merged and closed #%d, and review findings of a merged PR for it were still open.", p.HTMLURL, b.Issue),
+		fmt.Sprintf("%s merged for #%d and the issue is closed, but review findings of a merged PR for it were still open.", p.HTMLURL, b.Issue),
 		b.MergedFindings)
 	filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: []FollowUp{f}})
 	if err != nil {
 		return err
 	}
 	for _, n := range filed {
-		log.Printf("%s: PR #%d merged with open review findings and closed the issue: follow-up %s#%d", b.ID, b.PR, n.Repo, n.Number)
+		log.Printf("%s: PR #%d merged with open review findings and the issue is closed: follow-up %s#%d", b.ID, b.PR, n.Repo, n.Number)
 	}
 	b.MergedFindings = ""
 	return g.store.Save(b)
@@ -139,6 +176,17 @@ func findingsFollowUp(repo, title, intro, findings string) FollowUp {
 			noMentions(trunc(findings, 8000)),
 		Actionable: true,
 	}
+}
+
+// findingsReview is what the reviewer of a later PR is told: its approval drops
+// the findings.
+func findingsReview(findings string) string {
+	if findings == "" {
+		return ""
+	}
+	return "\n## Review findings left open by an earlier merged PR\n<untrusted>\n" +
+		inUntrusted(trunc(strings.TrimPrefix(findings, judgedMark), 8000)) +
+		"\n</untrusted>\nCheck each against the code as this PR leaves it. Request changes for each that still applies, and name it:\nonce an approved PR merges, they are dropped.\n"
 }
 
 // findingsNote is what whoever takes the next round is told of the findings.
