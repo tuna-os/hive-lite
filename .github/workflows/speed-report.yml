@@ -1,5 +1,6 @@
 name: Speed stages report
 # Where PR age accumulates (speed.py --stages): every Monday over the 7 days before, or by hand.
+# By hand with `split`, instead: tuna-desktop's job times before and after it (speed.py --jobs).
 # Starts hours before speed.yml, which draws on the same hourly API limit.
 on:
   schedule:
@@ -10,6 +11,9 @@ on:
         description: Whole UTC days before today to report on
         type: string
         default: '7'
+      split:
+        description: Time tuna-desktop's CI jobs around this merge time instead (UTC; FIRST..LAST for several merges)
+        type: string
 permissions:
   contents: read
   pull-requests: read
@@ -19,6 +23,7 @@ concurrency:
 jobs:
   stages:
     name: speed-stages
+    if: ${{ !inputs.split }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
@@ -48,5 +53,33 @@ jobs:
         with:
           name: speed-stages
           path: speed-stages.json
+          retention-days: 90
+          if-no-files-found: error
+  jobs:
+    name: speed-jobs
+    if: ${{ inputs.split }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPLIT: ${{ inputs.split }}
+        run: |
+          python3 scripts/speed.py --jobs --split "$SPLIT" --sample 100 --json-out speed-jobs.json > speed-jobs.txt
+          cat speed-jobs.txt
+          {
+            echo '```'
+            cat speed-jobs.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: speed-jobs
+          path: speed-jobs.json
           retention-days: 90
           if-no-files-found: error
