@@ -1297,7 +1297,7 @@ func TestOwnerStepSurvivesTheSplitOfABundle(t *testing.T) {
 				}
 				for _, n := range []int{7, 8, 9} {
 					b := r.bead(t, n)
-					if ds := b.ownerSteps(); len(ds) != 1 || !ds[0].holds() || ds[0].Step != moveSecret || ds[0].By != by || ds[0].State != "" {
+					if ds := b.ownerSteps(); len(ds) != 1 || !ds[0].holds() || ds[0].Step != moveSecret || ds[0].By != by || ds[0].State != "" || ds[0].Asked {
 						t.Fatalf("#%d lost the step: %+v", n, b)
 					}
 				}
@@ -2622,4 +2622,168 @@ func TestOwnerStepAnsweredAfterTheOwnerMerged(t *testing.T) {
 		}
 		asksNoMore(t, r)
 	})
+}
+
+const operatorRuling = `{"decision":"ESCALATE","who":"operator","rationale":"It needs cluster access."}`
+
+// heldByOperator is heldByTriage with the step ruled an operator's.
+func heldByOperator(t *testing.T) *rig {
+	t.Helper()
+	r := heldByTriage(t, operatorRuling)
+	r.settle(t)
+	if !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || strings.Contains(comments(r, 7), "@boss") {
+		t.Fatalf("not with an operator: %+v\n%s", r.bead(t, 7), comments(r, 7))
+	}
+	return r
+}
+
+// operatorSilent lets the operator's day pass, so that the decider rules again.
+func (r *rig) operatorSilent(t *testing.T, ruling string) {
+	t.Helper()
+	r.a.cfg.Agents["fake"].Env["STEP_RULING"] = ruling
+	if err := r.a.store.setStageSince(beadID("o/r", 7), time.Now().Add(-operatorRetryAfter-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	r.settle(t)
+}
+
+// An operator's step that is later ruled the owner's is handed to the owner.
+func TestOwnerStepHandedFromOperatorToOwner(t *testing.T) {
+	r := heldByOperator(t)
+	r.operatorSilent(t, ownerRuling)
+	is, c := r.fk.issues[7], comments(r, 7)
+	if strings.Count(c, "@boss") != 1 || !hasLabel(is.Labels, r.a.cfg.Labels.NeedsHuman) || hasLabel(is.Labels, r.a.cfg.Labels.Operator) {
+		t.Fatalf("the owner was not asked: %v %+v\n%s", is.Labels, r.bead(t, 7), c)
+	}
+	r.says(t, "colleague", "MEMBER", "Done.")
+	r.settle(t)
+	if r.fk.onlyPR().Merged {
+		t.Fatal("someone else's comment counted")
+	}
+	r.says(t, "boss", "OWNER", "Done.")
+	r.settle(t)
+	if !r.fk.onlyPR().Merged {
+		t.Fatalf("not merged after their answer: %+v\n%s", r.bead(t, 7), comments(r, 7))
+	}
+}
+
+// The same holds when the later ruling is about something else, as the PR is no
+// longer ready: the owner is told.
+func TestOwnerIsToldWhenAnOperatorsStepParkBecomesTheirs(t *testing.T) {
+	r := heldByOperator(t)
+	r.a.cfg.Agents["fake"].Env["STEP_RULING"] = ownerRuling
+	if err := r.a.store.setStageSince(beadID("o/r", 7), time.Now().Add(-operatorRetryAfter-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		r.fk.syncHeads(t, r.remote, "failure")
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	is, c := r.fk.issues[7], comments(r, 7)
+	if strings.Count(c, "@boss") != 1 || !hasLabel(is.Labels, r.a.cfg.Labels.NeedsHuman) || hasLabel(is.Labels, r.a.cfg.Labels.Operator) {
+		t.Fatalf("the owner was not told: %v %+v\n%s", is.Labels, r.bead(t, 7), c)
+	}
+	if ds := r.bead(t, 7).ownerSteps(); len(ds) != 1 || ds[0].Asked {
+		t.Fatalf("the step was not asked for: %+v", ds)
+	}
+}
+
+// Every step that the comment to the owner names counts as asked.
+func TestOwnerStepsNamedTogetherAreAnsweredTogether(t *testing.T) {
+	const other = "Rotate the other key."
+	r := heldByTriage(t, ownerRuling)
+	r.tick(t)
+	b := r.bead(t, 7)
+	if err := r.a.store.syncTriageSteps(b); err != nil {
+		t.Fatal(err)
+	}
+	b.moveSteps("", stepAsked)
+	b.moveSteps(stepAsked, "") // asked before, and released since
+	b.declareStep(byWorker, "", "", &ownerStep{Step: other})
+	if err := r.a.store.saveOwnerSteps(b); err != nil {
+		t.Fatal(err)
+	}
+	r.settle(t)
+	if c := comments(r, 7); !strings.Contains(c, moveSecret) || !strings.Contains(c, other) {
+		t.Fatalf("want both named:\n%s", c)
+	}
+	r.says(t, "boss", "OWNER", "Both are done.")
+	r.settle(t)
+	if !r.fk.onlyPR().Merged || strings.Count(comments(r, 7), "@boss") != 1 {
+		t.Fatalf("asked again: %+v\n%s", r.bead(t, 7), comments(r, 7))
+	}
+}
+
+// A withdrawn step releases the PR from an operator too, also after a ruling
+// that failed.
+func TestOwnerStepWithdrawnReleasesFromOperator(t *testing.T) {
+	for name, retry := range map[string]string{"at once": "", "after a failed ruling": `{"decision":"NONSENSE"}`} {
+		t.Run(name, func(t *testing.T) {
+			r := heldByOperator(t)
+			if retry != "" {
+				r.operatorSilent(t, retry)
+			}
+			if err := r.a.store.setTriageStep(beadID("o/r", 7), &ownerStep{}); err != nil {
+				t.Fatal(err)
+			}
+			// Not settle: the fake leaves the issue open, which starts it again.
+			for i := 0; i < 4 && !r.fk.onlyPR().Merged; i++ {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if !r.fk.onlyPR().Merged || hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) {
+				t.Fatalf("still parked: %+v", r.bead(t, 7))
+			}
+		})
+	}
+}
+
+// A person merges the PR while an operator has the step: the item leaves the
+// queue, and the step stays an operator's.
+func TestOwnerStepOfAnOperatorAfterAPersonMerged(t *testing.T) {
+	for name, retry := range map[string]string{"at once": "", "after a failed ruling": `{"decision":"NONSENSE"}`} {
+		t.Run(name, func(t *testing.T) {
+			r := heldByOperator(t)
+			if retry != "" {
+				r.operatorSilent(t, retry)
+			}
+			pr := r.fk.onlyPR()
+			r.fk.mu.Lock()
+			pr.Merged, pr.State = true, "closed"
+			r.fk.mu.Unlock()
+			r.tick(t) // the merge is seen and the step filed
+			r.tick(t)
+			is, b := r.fk.issues[7], r.bead(t, 7)
+			if b.Stage != StMerged || b.Escalated || hasLabel(is.Labels, r.a.cfg.Labels.Operator) {
+				t.Fatalf("still parked: %v %+v", is.Labels, b)
+			}
+			left := r.ownerIssues()
+			if len(left) != 1 || !hasLabel(left[0].Labels, r.a.cfg.Labels.Operator) || hasLabel(left[0].Labels, r.a.cfg.Labels.NeedsHuman) {
+				t.Fatalf("want one issue for an operator, got %d", len(left))
+			}
+			if strings.Contains(left[0].Body+comments(r, 7), "@boss") {
+				t.Fatalf("the owner is mentioned: %s", left[0].Body)
+			}
+		})
+	}
+}
+
+// Parked for an operator, the item is released when their step goes, though a
+// step the owner was asked for remains: that one is then asked for again.
+func TestOwnerStepOfAnOperatorWithdrawnBesideTheOwners(t *testing.T) {
+	r := signRig(t, "", "")
+	b := &Bead{Stage: StNeedsHuman, Escalated: true, LastError: operatorStepWhy + ": PR #1"}
+	b.declareStep(byWorker, "", "h1", &ownerStep{Step: moveSecret})
+	b.moveSteps("", stepAsked)
+	b.moveSteps(stepAsked, "")
+	b.declareStep(byTriage, "o/r#7", "", &ownerStep{Step: "Restart the runner."})
+	b.rulingDue()
+	if r.a.gov.stepWithdrawn(b) {
+		t.Fatal("released while the operator's step is on record")
+	}
+	b.declareStep(byTriage, "o/r#7", "", &ownerStep{})
+	if !r.a.gov.stepWithdrawn(b) {
+		t.Fatalf("still parked: %s", b.OwnerSteps)
+	}
 }

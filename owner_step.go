@@ -110,6 +110,8 @@ type declaredStep struct {
 	State string `json:"state,omitempty"`
 	Ruled string `json:"ruled,omitempty"` // the PR head the decider dismissed it at; "" when the owner settled it
 	Asked bool   `json:"asked,omitempty"` // the owner was asked: only their answer releases it
+	// Operator: the decider ruled it an operator's; no issue about it goes to the owner.
+	Operator bool `json:"operator,omitempty"`
 }
 
 const (
@@ -157,7 +159,7 @@ func (b *Bead) carried() []declaredStep {
 func (b *Bead) carryOver() []declaredStep {
 	ds := slices.DeleteFunc(b.ownerSteps(), func(d declaredStep) bool { return d.By == byTriage })
 	for i := range ds {
-		ds[i].Head = ""
+		ds[i].Head, ds[i].Operator = "", false
 		// The decider ruled on one change, the owner on the step.
 		if ds[i].State != stepSettled || ds[i].Ruled != "" {
 			ds[i].State, ds[i].Ruled = "", ""
@@ -223,6 +225,7 @@ func (b *Bead) declareStep(by, voice, head string, s *ownerStep) {
 		if same && d.By == by && d.State != "" {
 			n.State = d.State // the owner was asked already
 		}
+		n.Operator = n.Operator || same && d.Operator
 	}
 	if n.Step != "" {
 		out = append(out, n)
@@ -262,7 +265,24 @@ func (b *Bead) moveSteps(from, to string) {
 		if ds[i].holds() && ds[i].State == from {
 			ds[i].State = to
 			ds[i].Asked = ds[i].Asked || from == stepAsked || to == stepAsked
+			ds[i].Operator = ds[i].Operator && to == stepRuling
 		}
+	}
+	b.setOwnerSteps(ds)
+}
+
+// askedSteps records that the owner was asked for every step that holds the PR:
+// the question names them all.
+func (b *Bead) askedSteps() {
+	b.moveSteps("", stepAsked)
+	b.moveSteps(stepRuling, stepAsked)
+}
+
+// operatorsSteps records the steps that are with the decider as an operator's.
+func (b *Bead) operatorsSteps() {
+	ds := b.ownerSteps()
+	for i := range ds {
+		ds[i].Operator = ds[i].Operator || ds[i].holds() && ds[i].State == stepRuling
 	}
 	b.setOwnerSteps(ds)
 }
@@ -346,6 +366,10 @@ func (b *Bead) stepsNote() string {
 // ownerStepWhy starts the reason a finished PR waits for the owner.
 const ownerStepWhy = "a step of yours comes first"
 
+// operatorStepWhy starts the reason an operator is given for a step that holds a
+// PR. It is a decider's escalation like any other, and also marks what it is about.
+const operatorStepWhy = deciderEscalated + "a step on record holds the merge"
+
 // stepRuleWhy is why the decider is asked about an approved PR that a step holds.
 const stepRuleWhy = "PR #%d is approved and ready to merge, but a step on record holds it: rule on it (\"Steps that hold this PR\") before anyone is asked"
 
@@ -377,12 +401,12 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 		b.Stage, b.LastError, b.DecideWhy = StNeedsHuman, why, why
 		return true
 	}
-	b.moveSteps("", stepAsked)
-	b.moveSteps(stepRuling, stepAsked)
 	if !b.Escalated {
 		b.DoneProbe = "" // of an earlier escalation
 	}
-	g.escalateWith(ctx, b, whoOwner, b.askOwnerWhy(step, ""), "", false)
+	if g.escalateWith(ctx, b, whoOwner, b.askOwnerWhy(step, ""), "", false) {
+		b.askedSteps()
+	}
 	return true
 }
 
@@ -396,10 +420,48 @@ func (b *Bead) askOwnerWhy(step, ruling string) string {
 		ownerStepWhy, b.PR, step, ruling)
 }
 
-// stepWithdrawn: b is parked only for the owner's step, and no step holds its
-// PR any more.
-func (b *Bead) stepWithdrawn() bool {
-	return b.Stage == StNeedsHuman && b.Escalated && strings.HasPrefix(b.LastError, ownerStepWhy) && b.openSteps(declaredStep.holds) == ""
+// handToOwner takes an item off the operators when the owner must act now, so
+// that the escalation which follows reaches them. Else it would count as the one
+// already made, and nobody would tell the owner.
+func (g *Governor) handToOwner(ctx context.Context, b *Bead) error {
+	if err := g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.Operator); err != nil {
+		return err
+	}
+	g.queue(ctx, b, "", false)
+	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
+	b.Escalated, b.DoneProbe = false, ""
+	return nil
+}
+
+// askOperatorWhy is the reason an operator is given for a step that holds b's
+// PR. The owner is not asked, so nothing in it mentions anyone.
+func (b *Bead) askOperatorWhy(step, ruling string) string {
+	return fmt.Sprintf("%s: PR #%d is approved, but the default branch does not work until this is done:\n\n%s",
+		operatorStepWhy, b.PR, mentionRE.ReplaceAllString(step+"\n\nThe decider: "+ruling, "$1@\u200b$2"))
+}
+
+// parkedForStep: b is parked for a step that holds its PR, with the owner, or
+// with an operator by the decider's ruling. A ruling that failed since leaves the
+// question with the operator as it was.
+func (g *Governor) parkedForStep(b *Bead) bool {
+	if strings.HasPrefix(b.LastError, ownerStepWhy) || strings.HasPrefix(b.LastError, operatorStepWhy) {
+		return true
+	}
+	_, why, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
+	return strings.HasPrefix(why, operatorStepWhy) && !strings.HasPrefix(b.LastError, deciderEscalated) && decidable(b)
+}
+
+// stepWithdrawn: b is parked only for a step, and what was asked for is on
+// record no more: for the owner, no step holds the PR; for an operator, none that
+// is with the decider, as the owner's are asked for separately.
+func (g *Governor) stepWithdrawn(b *Bead) bool {
+	if b.Stage != StNeedsHuman || !b.Escalated || !g.parkedForStep(b) {
+		return false
+	}
+	if strings.HasPrefix(b.LastError, ownerStepWhy) {
+		return b.openSteps(declaredStep.holds) == ""
+	}
+	return b.openSteps(func(d declaredStep) bool { return d.holds() && d.State == stepRuling }) == ""
 }
 
 // releaseWithdrawn puts such a PR back into the pipeline with its review, and
@@ -411,13 +473,18 @@ func (g *Governor) releaseWithdrawn(ctx context.Context, b *Bead, is *Issue) boo
 		return false
 	}
 	log.Printf("%s: the owner step of PR #%d was withdrawn: back in the pipeline", b.ID, b.PR)
+	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
+	note := "the step an operator was asked for is no longer on record, so this PR goes back into the pipeline."
+	if strings.HasPrefix(b.LastError, ownerStepWhy) {
+		note = "the owner step was withdrawn, so this PR no longer waits for the owner and goes back into the pipeline."
+	}
 	_ = g.store.RestartStage(b.ID) // else the stall sweep counts the time it was parked
 	b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
 	b.Stage = StPROpen
-	// That escalation is over: the same step, reported again, asks him again.
+	// That escalation is over: the same step, reported again, is asked for again.
 	g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
 	g.queue(ctx, b, "", false)
-	g.status(ctx, "", b, "🐝 hive-lite: the owner step was withdrawn, so this PR no longer waits for the owner and goes back into the pipeline.", "")
+	g.status(ctx, "", b, "🐝 hive-lite: "+note, "")
 	return true
 }
 
@@ -680,8 +747,9 @@ func (b *Bead) reporters(step string) string {
 }
 
 // stepFollowUps are the issues to file for the steps still open when b's PR
-// merged. A step that the default branch needs goes straight to the owner; so
-// does every step when there is no decider. Any other step goes to the decider
+// merged. A step that the decider ruled an operator's goes to an operator. Any
+// other that the default branch needs goes straight to the owner; so does every
+// other step when there is no decider. The rest goes to the decider
 // first, without a mention or a park label: both intake labels together make it
 // rule before a worker starts (sendTriageDecision).
 func (g *Governor) stepFollowUps(b *Bead) []FollowUp {
@@ -689,10 +757,21 @@ func (g *Governor) stepFollowUps(b *Bead) []FollowUp {
 	urgent := func(d declaredStep) bool {
 		return !g.deciderOn() || slices.ContainsFunc(ds, func(o declaredStep) bool { return o.holds() && strings.EqualFold(o.Step, d.Step) })
 	}
+	operators := func(d declaredStep) bool {
+		same := func(o declaredStep) bool { return strings.EqualFold(o.Step, d.Step) }
+		return slices.ContainsFunc(ds, func(o declaredStep) bool { return same(o) && o.holds() && o.Operator }) &&
+			!slices.ContainsFunc(ds, func(o declaredStep) bool { return same(o) && o.Asked })
+	}
 	var out []FollowUp
-	if step := b.openSteps(urgent); step != "" {
+	if step := b.openSteps(operators); step != "" {
+		step = mentionRE.ReplaceAllString(step, "$1@\u200b$2")
+		out = append(out, FollowUp{Repo: b.Repo, Title: "Operator step: " + trunc(firstLine(step), 120),
+			Body:        fmt.Sprintf("PR #%d merged and leaves a step that the decider ruled an operator's:\n\n%s\n\nThe default branch may not work until it is done. Close this issue when it is done.", b.PR, step),
+			Fingerprint: fmt.Sprintf("%s-%d-operator-step-%d", b.Repo, b.Issue, b.PR), labels: []string{g.cfg.Labels.Operator}})
+	}
+	if step := b.openSteps(func(d declaredStep) bool { return urgent(d) && !operators(d) }); step != "" {
 		works := "The default branch works without it."
-		if b.openSteps(declaredStep.holds) != "" {
+		if b.openSteps(func(d declaredStep) bool { return d.holds() && !operators(d) }) != "" {
 			works = "The default branch may not work until it is done."
 		}
 		body := fmt.Sprintf("PR #%d merged and leaves a step that only the owner can do:\n\n%s\n\n%s Close this issue when it is done.", b.PR, step, works)
@@ -704,7 +783,7 @@ func (g *Governor) stepFollowUps(b *Bead) []FollowUp {
 	}
 	var parts []string
 	title := ""
-	for _, step := range b.openStepList(func(d declaredStep) bool { return !urgent(d) }) {
+	for _, step := range b.openStepList(func(d declaredStep) bool { return !urgent(d) && !operators(d) }) {
 		text := mentionRE.ReplaceAllString(step, "$1@\u200b$2")
 		if title == "" {
 			title = fmt.Sprintf("Step after PR #%d: %s", b.PR, trunc(firstLine(text), 120))

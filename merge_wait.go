@@ -54,7 +54,7 @@ func (b *Bead) parkedWhy() string {
 }
 
 func (g *Governor) waitsForMergeOnly(b *Bead) bool {
-	if mergeOnly(b.parkedWhy()) || strings.HasPrefix(b.LastError, ownerStepWhy) {
+	if mergeOnly(b.parkedWhy()) || g.parkedForStep(b) {
 		return true
 	}
 	_, why, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")

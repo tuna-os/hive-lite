@@ -37,9 +37,11 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 	g.escalateWith(ctx, b, who, why, "", false)
 }
 
-func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra string, continuing bool) {
+// escalateWith parks b for who. It reports whether who has why before them: not
+// when the bundle was split instead, or when an earlier escalation stands.
+func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra string, continuing bool) bool {
 	if g.splitBundle(ctx, b, why) {
-		return
+		return false
 	}
 	b.Stage, b.LastError, b.DecideWhy, b.MergeWait = StNeedsHuman, why, "", ""
 	b.moveSteps(stepAnswered, stepAsked)
@@ -50,7 +52,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	parked := b.Escalated
 	if parked {
 		if mProbe == probe {
-			return
+			return mWho == who && mWhy == why
 		}
 		who = cmp.Or(mWho, who)
 	} else {
@@ -126,6 +128,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	if g.cfg.mode() == "advisory" {
 		b.Escalated = false
 	}
+	return true
 }
 
 func escalationLog(who string) string {

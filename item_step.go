@@ -116,7 +116,7 @@ func (s *itemStep) readHumanLabels(ctx context.Context) *outcome {
 	if !(b.Stage == StNeedsHuman && b.Escalated && s.needsHuman) {
 		b.MergeWait = ""
 	}
-	if s.pr != nil && b.stepWithdrawn() {
+	if s.pr != nil && g.stepWithdrawn(b) {
 		if !g.releaseWithdrawn(ctx, b, is) {
 			return rest()
 		}

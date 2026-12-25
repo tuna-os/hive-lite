@@ -105,6 +105,9 @@ They use the decider's list of what only you can do (`ownerSteps` in `decider_pr
   change does not need the step (filing what comes after the merge), directs or files work for agents, or
   escalates to an operator or to you. Without a decider, or with its rulings used up, you are asked at once.
   A step that is yours waits for a comment by `governor.maintainer`; removing the label does not answer.
+  When an operator has a step and a later ruling says that it is yours, the item moves to your queue. The PR
+  goes on when the step an operator was asked for is withdrawn. When a person merges it first, the step is
+  filed for an operator.
   A step the decider dismissed holds again when a worker or reviewer reports it for a later head.
   A held PR is taken out of the merge queue, except in `advisory` mode.
   If GitHub refuses that, the PR is a draft until it is out.

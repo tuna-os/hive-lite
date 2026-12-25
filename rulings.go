@@ -149,16 +149,28 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 	}
-	// An owner escalation is about the held steps only while their PR is ready:
-	// else it may name another obstacle, and the steps stay with the decider.
-	askForStep := false
-	if d.Decision == "ESCALATE" && d.who() == whoOwner && pr != nil && b.stepsToRule() != "" &&
-		b.Verdict == "APPROVE" && b.ReviewSHA == pr.Head.SHA {
-		now, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
-		if err != nil {
-			return err
+	// An escalation is about the held steps while their PR is ready: else it may
+	// name another obstacle, and the steps stay with the decider. An operator who
+	// has them already keeps them. When the owner must act instead, the item is
+	// taken off the operators first.
+	aboutStep := false
+	if d.Decision == "ESCALATE" {
+		operators := b.Escalated && is != nil && hasLabel(is.Labels, g.cfg.Labels.Operator) && g.parkedForStep(b)
+		if pr != nil && b.stepsToRule() != "" {
+			aboutStep = operators && d.who() == whoOperator
+			if !aboutStep && b.Verdict == "APPROVE" && b.ReviewSHA == pr.Head.SHA {
+				now, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
+				if err != nil {
+					return err
+				}
+				aboutStep = now.State == "success"
+			}
 		}
-		askForStep = now.State == "success"
+		if operators && d.who() == whoOwner {
+			if err := g.handToOwner(ctx, b); err != nil {
+				return err
+			}
+		}
 	}
 	if closeNow {
 		var err error
@@ -426,10 +438,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.Decisions = g.cfg.Governor.MaxDecisions
 		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
 		why := deciderEscalated + d.Rationale
-		// A step it sends to the owner is asked for as one: only his answer releases it.
-		if step := b.openSteps(declaredStep.holds); askForStep {
-			why = b.askOwnerWhy(step, d.Rationale)
-			b.moveSteps(stepRuling, stepAsked)
+		// A step it sends to the owner is asked for as one: only their answer releases it.
+		askOwner := aboutStep && d.who() == whoOwner
+		switch {
+		case askOwner:
+			why = b.askOwnerWhy(b.openSteps(declaredStep.holds), d.Rationale)
+		case aboutStep:
+			why = b.askOperatorWhy(b.openSteps(func(s declaredStep) bool { return s.holds() && s.State == stepRuling }), d.Rationale)
+			b.operatorsSteps()
 		}
 		if pr != nil && d.who() == whoOwner && strings.HasSuffix(b.DecideWhy, guardedAsk) {
 			why += "\n\nThe PR is approved and changes a guarded path: " + ownerMerges
@@ -439,7 +455,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 		b.DecideWhy = ""
 		wasEscalated := b.Escalated
-		g.escalateWith(ctx, b, d.who(), why, formatFollowUps(filed), continuing)
+		if g.escalateWith(ctx, b, d.who(), why, formatFollowUps(filed), continuing) && askOwner {
+			b.askedSteps()
+		}
 		if wasEscalated && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
