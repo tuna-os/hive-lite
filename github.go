@@ -533,6 +533,8 @@ func failureBlocks(lines []string, blk []bool) {
 			end = func(l string) bool { return strings.HasPrefix(strings.TrimSpace(stripTS(l)), "* Try:") }
 		case strings.Contains(t, "short test summary info"):
 			end = func(l string) bool { return strings.HasPrefix(stripTS(l), "===") }
+		case strings.HasPrefix(strings.TrimSpace(plainLine(lines[i])), "--- FAIL: "):
+			end = func(l string) bool { l = stripTS(l); return l == "" || l[0] != ' ' && l[0] != '\t' }
 		default:
 			continue
 		}
@@ -543,7 +545,7 @@ func failureBlocks(lines []string, blk []bool) {
 			}
 			blk[j] = true
 		}
-		i = j
+		i = j - 1
 	}
 }
 
