@@ -279,6 +279,51 @@ func TestRunsAreSharedByTheirInputs(t *testing.T) {
 	}
 }
 
+// Three items share a run, its result answers none of them, and each asks for
+// the same run again: that takes one new run, not three.
+func TestItemsAskingAgainStartOneRun(t *testing.T) {
+	r := newRig(t, "auto-merge", "WORKER_NOCHANGE=1")
+	for _, n := range []int{7, 8, 9} {
+		r.fk.issues[n] = &Issue{Number: n, Title: "x", Labels: []Label{{"hive/actionable"}}}
+	}
+	r.tick(t)
+	spec := RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true}
+	old := time.Now().Add(-time.Hour).Unix()
+	r.fk.runs = []WorkflowRun{{ID: 77, Status: "completed", Conclusion: "failure", Event: "workflow_dispatch", HeadSHA: "main", CreatedAt: time.Unix(old, 0).UTC().Format(time.RFC3339)}}
+	beads := []*Bead{r.bead(t, 7), r.bead(t, 8), r.bead(t, 9)}
+	j, _ := json.Marshal(plumbing{RunSpec: spec, Since: old, RunID: 77})
+	for _, b := range beads {
+		b.Plumb, b.Stage = string(j), StNeedsHuman
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask := func(b *Bead) plumbing {
+		s := spec
+		if err := r.a.gov.startRun(context.Background(), b, &Decision{Decision: "RUN", Run: &s, RunID: "test"}); err != nil {
+			t.Fatal(err)
+		}
+		var p plumbing
+		if err := json.Unmarshal([]byte(b.Plumb), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// The first one asks again while the others still wait for the old run.
+	for i, b := range beads {
+		b.BackoffUntil = 0
+		if _, ok := r.a.gov.followRun(context.Background(), b, r.fk.issues[7+i], nil); !ok {
+			t.Fatalf("%s got no result", b.ID)
+		}
+		if p := ask(b); p.RunID == 77 || p.Since <= old || (p.Reused != "") != (i > 0) {
+			t.Fatalf("%s waits for %+v", b.ID, p)
+		}
+	}
+	if n := strings.Count(strings.Join(r.fk.writes, "\n"), "/dispatches"); n != 1 {
+		t.Fatalf("started %d runs, want 1", n)
+	}
+}
+
 func TestRunDropsInputsThatRepeatTheDefault(t *testing.T) {
 	dir := t.TempDir()
 	wf := filepath.Join(dir, ".github", "workflows")
