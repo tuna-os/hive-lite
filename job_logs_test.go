@@ -352,3 +352,72 @@ func TestFailureExcerptManyMarkersWithinBudget(t *testing.T) {
 		t.Fatalf("over budget: %d", len(got))
 	}
 }
+
+func goTestLog(before, after int, failures string) string {
+	var sb strings.Builder
+	ts := func(s string) { sb.WriteString("2026-12-25T01:53:40.1234567Z " + s + "\n") }
+	noise := func(n int) {
+		for i := 0; i < n; i++ {
+			ts(fmt.Sprintf("2026/12/25 01:53:40 o/r#%d: worker failed: fake: backend_error: command exited 1", i))
+			ts(fmt.Sprintf("2026/12/25 01:53:40 o/r#%d: decider failed: infrastructure: git worktree: exit status 128: fatal: invalid reference: feat/x", i))
+		}
+	}
+	noise(before)
+	for _, l := range strings.Split(failures, "\n") {
+		ts(l)
+	}
+	noise(after)
+	ts("FAIL")
+	ts("FAIL\tgithub.com/tuna-os/hive-lite\t512.3s")
+	ts("FAIL")
+	ts("##[error]Process completed with exit code 1.")
+	return sb.String()
+}
+
+func TestFailureExcerptNamesTheFailingGoTest(t *testing.T) {
+	const msg = "needle_test.go:12: got 1, want 2"
+	for name, c := range map[string]struct {
+		failure string
+		want    []string
+	}{
+		"test": {"--- FAIL: TestNeedle (0.01s)\n    " + msg, []string{"--- FAIL: TestNeedle (", msg}},
+		"subtest": {"--- FAIL: TestNeedle (0.01s)\n    --- FAIL: TestNeedle/case (0.00s)\n        " + msg,
+			[]string{"--- FAIL: TestNeedle/case", msg}},
+	} {
+		for _, at := range []int{5, 250, 480} {
+			log := goTestLog(at, 700-at, c.failure)
+			for _, annotations := range []string{"", "[failure] Process completed with exit code 1.\n"} {
+				for _, budget := range []int{12000, 4000, 2500} {
+					got := boundedJobLog(annotations, log, budget)
+					if len(got) > budget {
+						t.Errorf("%s at %d, budget %d: got %d bytes", name, at, budget, len(got))
+					}
+					for _, want := range c.want {
+						if !strings.Contains(got, want) {
+							t.Errorf("%s at %d, budget %d, annotations %v: lacks %q", name, at, budget, annotations != "", want)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestFailureExcerptNamesTheFirstOfManyGoTests(t *testing.T) {
+	var fails []string
+	for i := 0; i < 300; i++ {
+		fails = append(fails, fmt.Sprintf("--- FAIL: TestNeedle%03d (0.01s)\n    needle_test.go:%d: got 1, want 2", i, i))
+	}
+	log := goTestLog(300, 300, strings.Join(fails, "\n"))
+	for _, budget := range []int{12000, 4000, 2500} {
+		got := failureExcerpt(log, budget)
+		if len(got) > budget {
+			t.Errorf("budget %d: got %d bytes", budget, len(got))
+		}
+		for _, want := range []string{"TestNeedle000 (", "needle_test.go:0:", "TestNeedle001 (", "TestNeedle002 ("} {
+			if !strings.Contains(got, want) {
+				t.Errorf("budget %d: lacks %q", budget, want)
+			}
+		}
+	}
+}
