@@ -926,6 +926,15 @@ func TestDirectNamingArtifactsWithoutInputFilesIsRefused(t *testing.T) {
 		"a generated line":   `Look at artifact "gtk-shell" of run 42 in o/r.`,
 		"prose":              "Compare the baseline with the artifacts of run 51620566429.",
 		"a named artifact":   "Update baseline.json from the `gtk-shell` artifact of CI run 42.",
+		"run with in":        "Use the artifacts in run 51620566429 to update baseline.json.",
+		"of the run":         "Use the artifacts of the run 51620566429.",
+		"run's artifacts":    "Using run 51620566429's artifacts, update baseline.json.",
+		"run in parentheses": "Download artifact gtk-shell (run 42) and compare.",
+		"a markdown link":    "Use the `gtk-shell` artifact of [run 42](https://github.com/o/r/actions/runs/42).",
+		"two names":          "Use the gtk-shell and gtk-dialog artifacts of run 42.",
+		"a later verb":       "Fix the test, then compare the shots with the artifacts of workflow run 42.",
+		"a list item":        "Do this:\n1. Take the PNGs out of the artifacts of run 42.",
+		"look at":            "Look at the **gtk-shell** artifact from CI run #42.",
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, "auto-merge")
@@ -948,6 +957,24 @@ func TestDirectMentioningARunInPassingIsAccepted(t *testing.T) {
 		"The artifacts of run 123 have expired; regenerate the baseline in the test.",
 		"Use a retry. The artifacts of run 123 show the timeout.",
 		"Compare the shots that the test writes.",
+		"The failure is from the artifact step of run 123.",
+		"Read the log of the failed job: the artifacts of run 123 were never uploaded. Fix the upload path.",
+		"Read the failed log, since the artifact upload for run 123 broke.",
+		"The log from the test shows no artifact of run 123 was made: fix the upload step.",
+		"Change the workflow so it can download the artifacts from run 12",
+		"Do not download the artifacts of run 123; regenerate them with just baseline.",
+		"Don't use the artifacts of run 123.",
+		"Never compare against the artifacts of run 123, and regenerate the baseline.",
+		"Fix the job without using the artifacts of run 123.",
+		"The test must stop using run 123's artifacts.",
+		"Update the upload step for the artifacts of run 123.",
+		"Read why the artifact of run 123 is missing.",
+		"Read the artifact upload log of run 123.",
+		"Open an issue about the artifact step in run 123.",
+		"The job would fetch and use the artifacts of run 123.",
+		"Update the comment on the artifacts of run 123.",
+		"Use the artifact names from run 123 in the workflow.",
+		"Use no artifacts of run 123.",
 	} {
 		r := newRig(t, "auto-merge")
 		if err := r.a.forge.checkInputs(context.Background(), &Decision{Decision: "DIRECT", Direction: direction}); err != nil {
