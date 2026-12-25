@@ -45,12 +45,12 @@ The hours of two limits can overlap. Whether an open PR covers an issue that the
 
 ## What review costs
 
-`hive-lite reviews [-config hive.toml]` prints one line for each repo and UTC day of the last 21 days. A review round is the reviewer runs of an item with no worker run between them, so quorum and security reviews are one round. Triage and scan runs are left out.
+`hive-lite reviews [-config hive.toml]` prints one line for each repo and UTC day of the last 21 days. A review round is the reviewer runs of an item on one head until its verdict is recorded, so quorum and security reviews are one round, and a later review of the same or a new head is another. Runs from before this command existed carry no head: they are one round until a worker run succeeds, so `LATER` and `ROUNDS/ITEM` read low and `FIRST` high for days that have them. Triage and scan runs are left out.
 
 | Column | Meaning |
 |---|---|
 | `ITEMS` | Items that had their first review that day. |
-| `FIRST REVIEW min` | Median time from the end of the worker run before the first review to the end of that review, for those items. 0 when none had a worker run. |
+| `FIRST REVIEW min` | Median time from the end of the successful worker run before the first review to the end of that review, for those items. 0 when none had a worker run. |
 | `ROUNDS/ITEM` | Mean number of review rounds those items have had up to now. |
 | `FIRST`, `LATER` | First reviews, and re-reviews, that started that day. The `s`, `TOKENS` and `USD` after each are the median duration, tokens (cached ones included) and estimated cost of a round. |
 | `FAILED`, `VOID` | Reviewer runs that failed, or ended with no usable verdict. They are in no round. Void runs from before this command existed count as reviews. |

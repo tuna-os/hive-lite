@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"text/tabwriter"
 	"time"
 )
@@ -14,11 +15,28 @@ const (
 	reviewReportDays = 21
 	// voidRunDetail marks a reviewer run that ended well but gave no verdict.
 	voidRunDetail = "void verdict"
+	// A run that gave a verdict has "reviewed <head>" as its detail, and
+	// verdictMark too when the item's verdict was recorded after it.
+	reviewedMark = "reviewed "
+	verdictMark  = ", verdict"
 )
 
 // VoidRun records that a reviewer run gave no verdict that could be used.
 func (s *Store) VoidRun(runID string) {
 	_, _ = s.db.Exec(`UPDATE runs SET detail = ? WHERE id = ? AND status = 'succeeded'`, voidRunDetail, runID)
+}
+
+// ReviewedRun records the head that a reviewer run gave its verdict on.
+func (s *Store) ReviewedRun(runID, sha string) {
+	_, _ = s.db.Exec(`UPDATE runs SET detail = ? WHERE id = ? AND status = 'succeeded'`, reviewedMark+short(sha), runID)
+}
+
+// VerdictRecorded ends the item's review round: its last run that gave a
+// verdict is the one that recorded it.
+func (s *Store) VerdictRecorded(beadID string) {
+	_, _ = s.db.Exec(`UPDATE runs SET detail = detail || ? WHERE detail NOT LIKE ? AND id = (SELECT id FROM runs
+		WHERE bead_id = ? AND role = 'reviewer' AND private = 0 AND detail LIKE ? ORDER BY started_at DESC, rowid DESC LIMIT 1)`,
+		verdictMark, "%"+verdictMark, beadID, reviewedMark+"%")
 }
 
 // ReviewCost is the median over review rounds.
@@ -49,8 +67,9 @@ type reviewRound struct {
 type reviewItem struct {
 	repo      string
 	rounds    []reviewRound
-	workerEnd int64 // of the last worker run before the first review
-	open      bool  // no worker run since the last round
+	workerEnd int64  // of the last worker run before the first review
+	open      bool   // the last round can take another run
+	head      string // of that round; "" for runs recorded without it
 }
 
 type reviewKey struct{ day, repo string }
@@ -62,9 +81,10 @@ type reviewAcc struct {
 	failed, void  int
 }
 
-// ReviewDays reads the runs table. A round is the reviewer runs of one item
-// with no worker run between them, so that quorum and security reviews are not
-// counted as re-reviews. Runs on no item (triage and scans) are left out.
+// ReviewDays reads the runs table. A round is the reviewer runs of one item on
+// one head up to the recorded verdict, so that quorum and security reviews are
+// not counted as re-reviews. Runs recorded without a head are one round until a
+// worker run. Runs on no item (triage and scans) are left out.
 func (s *Store) ReviewDays(now time.Time) ([]ReviewDay, error) {
 	rows, err := s.db.Query(`SELECT r.bead_id, b.repo, r.role, r.started_at, r.finished_at, r.status, r.detail,
 		r.tokens_in + r.tokens_out + r.tokens_cache_read + r.tokens_cache_write, COALESCE(r.est_cost_usd,0)
@@ -117,7 +137,12 @@ func (s *Store) ReviewDays(now time.Time) ([]ReviewDay, error) {
 		}
 		switch {
 		case role == "worker":
-			it.open = false
+			if status != "succeeded" {
+				continue
+			}
+			if it.head == "" {
+				it.open = false
+			}
 			if len(it.rounds) == 0 {
 				it.workerEnd = end
 			}
@@ -131,9 +156,11 @@ func (s *Store) ReviewDays(now time.Time) ([]ReviewDay, error) {
 				acc(start, repo).void++
 			}
 		default:
-			if !it.open {
-				it.rounds, it.open = append(it.rounds, reviewRound{start: start}), true
+			head, decided := strings.CutSuffix(detail, verdictMark)
+			if !it.open || head != it.head {
+				it.rounds = append(it.rounds, reviewRound{start: start})
 			}
+			it.head, it.open = head, !decided
 			r := &it.rounds[len(it.rounds)-1]
 			r.end = max(r.end, end)
 			r.sec, r.tokens, r.cost = r.sec+float64(end-start), r.tokens+tokens, r.cost+cost

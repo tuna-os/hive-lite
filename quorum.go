@@ -196,6 +196,7 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 			limited = limited && errors.Is(res.Err, errLimit)
 			continue
 		}
+		r.store.ReviewedRun(runID, sha)
 		key := name
 		if runs[name] > 0 {
 			key = fmt.Sprintf("%s#%d", name, runs[name]+1)
@@ -209,6 +210,7 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		if v.Verdict != "APPROVE" {
 			_ = r.store.ClearApprovals(b.ID, sha)
 			b.ReviewSHA, b.Verdict, b.VerdictBody, b.ReviewNeeds = sha, v.Verdict, body, needs
+			r.store.VerdictRecorded(b.ID)
 			if r.cfg.Governor.PostReviews == "all" {
 				if err := r.forge.PostReview(ctx, runID, b.Repo, pr.Number, sha, body); err == nil {
 					b.PostedReviewSHA = sha
@@ -253,6 +255,7 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		body += "\n\n---\n" + strings.Join(bodies, "\n\n---\n")
 	}
 	b.ReviewSHA, b.Verdict, b.VerdictBody = sha, "APPROVE", body
+	r.store.VerdictRecorded(b.ID)
 	if err := r.forge.PostReview(ctx, "", b.Repo, pr.Number, sha, body); err != nil {
 		log.Printf("%s: post review: %v", b.ID, err)
 	} else {
