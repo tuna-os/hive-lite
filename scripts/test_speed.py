@@ -389,5 +389,217 @@ class CITests(unittest.TestCase):
             self.assertIn(word, output.getvalue())
 
 
+def at(hhmm):
+    return None if hhmm is None else f"2026-12-20T{hhmm}:00Z"
+
+
+APPROVAL = "\u2705 **hive-lite review: APPROVE** (reviewer `x`)\n\nok"
+
+
+def stage_node(number, repo="tuna-os/a", created="01:00", merged="11:00", pushed="03:00",
+               checks=(("03:30", "05:00"),), approved="06:00", queued="10:00", review=None,
+               more_suites=False, more_runs=False, more_queued=False, later_suites=()):
+    def check_runs(checks):
+        # A check is (started, completed) or (started, completed, name).
+        return [{"name": name[0] if name else f"check{i}", "startedAt": at(a), "completedAt": at(b),
+                 "conclusion": "SUCCESS"} for i, (a, b, *name) in enumerate(checks)]
+
+    runs = check_runs(checks)
+    suites = [] if pushed is None else [{
+        "createdAt": at(pushed), "status": "COMPLETED", "workflowRun": {"id": "w"},
+        "checkRuns": {"pageInfo": {"hasNextPage": more_runs}, "nodes": runs}}]
+    # A later suite is (created, status, is an Actions workflow, checks).
+    suites += [{"createdAt": at(created_at), "status": status, "workflowRun": {"id": "w2"} if actions else None,
+                "checkRuns": {"pageInfo": {"hasNextPage": False}, "nodes": check_runs(found)}}
+               for created_at, status, actions, found in later_suites]
+    reviews = []
+    if approved:
+        reviews = [{"state": "COMMENTED", "body": APPROVAL, "submittedAt": at(approved),
+                    "author": {"__typename": "Bot"}, "commit": {"oid": "head"}, **(review or {})}]
+    return {**node(number, repo=repo, created=at(created), merged=at(merged)),
+            "reviews": {"nodes": reviews},
+            "timelineItems": {"pageInfo": {"hasNextPage": more_queued},
+                              "nodes": [{"createdAt": at(queued)}] if queued else []},
+            "commits": {"nodes": [{"commit": {"oid": "head", "checkSuites": {
+                "pageInfo": {"hasNextPage": more_suites}, "nodes": suites}}}]}}
+
+
+class StageTests(unittest.TestCase):
+    def stages(self, nodes, *args):
+        def gh(cmd, **_kwargs):
+            body = {"data": {"search": {"issueCount": len(nodes), "nodes": nodes,
+                                        "pageInfo": {"hasNextPage": False, "endCursor": None}}}}
+            return speed.subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")
+
+        output = io.StringIO()
+        argv = ["speed.py", "--stages", "--since", "2026-12-20", "--until", "2026-12-22", *args]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(speed.subprocess, "run", side_effect=gh),
+            contextlib.redirect_stdout(output),
+        ):
+            speed.main()
+        return output.getvalue()
+
+    def one(self, **kwargs):
+        row, = json.loads(self.stages([stage_node(1, **kwargs)], "--json"))["rows"]
+        return {name: s["median_h"] for name, s in row["stages"].items()}
+
+    def test_complete_history_is_split_into_stages(self):
+        res = json.loads(self.stages([stage_node(1)], "--json"))
+        row, = res["rows"]
+        self.assertEqual((row["repository"], row["week"], row["merged"], row["cycle_h_median"]),
+                         ("tuna-os/a", "2026-W51", 1, 10.0))
+        self.assertEqual({k: v["median_h"] for k, v in row["stages"].items()}, {
+            "fix_rounds": 2.0, "ci_queue": 0.5, "ci_run": 1.5,
+            "review_after_ci": 1.0, "ready_idle": 4.0, "merge_queue": 1.0})
+        self.assertEqual(row["largest"], "ready_idle")
+        self.assertEqual(res["largest"], "ready_idle")
+
+    def test_incomplete_history_is_flagged_not_invented(self):
+        res = json.loads(self.stages([stage_node(1), stage_node(2, approved=None),
+                                      stage_node(3, pushed=None)], "--json"))
+        stages = res["rows"][0]["stages"]
+        self.assertEqual({k: (v["available"], v["unavailable"]) for k, v in stages.items()}, {
+            "fix_rounds": (2, 1), "ci_queue": (2, 1), "ci_run": (2, 1),
+            "review_after_ci": (1, 2), "ready_idle": (1, 2), "merge_queue": (2, 1)})
+
+    def test_stage_with_no_data_has_no_median(self):
+        got = self.one(pushed=None)
+        self.assertIsNone(got["fix_rounds"])
+        self.assertIsNone(got["ready_idle"])
+
+    def test_truncated_check_lists_are_unavailable(self):
+        self.assertIsNone(self.one(more_suites=True)["fix_rounds"])
+        got = self.one(more_runs=True)
+        self.assertEqual(got["fix_rounds"], 2.0)
+        self.assertIsNone(got["ci_queue"])
+        self.assertIsNone(got["ci_run"])
+
+    def test_no_merge_queue_means_no_queue_wait(self):
+        got = self.one(queued=None)
+        self.assertEqual((got["ready_idle"], got["merge_queue"]), (5.0, 0.0))
+
+    def ci(self, **kwargs):
+        got = self.one(**kwargs)
+        return got["ci_run"], got["review_after_ci"], got["ready_idle"], got["merge_queue"]
+
+    def test_later_events_do_not_run_past_the_queue_or_the_merge(self):
+        got = self.ci(checks=(("03:30", "05:00"), ("03:30", "12:00")))
+        self.assertEqual(got, (6.5, 0.0, 0.0, 1.0))
+
+    def test_check_run_starting_after_the_merge_means_ci_was_still_going(self):
+        # A later `needs:` job or a slow optional check.
+        checks = (("03:30", "05:00"), ("11:30", "11:45"))
+        self.assertEqual(self.ci(checks=checks), (6.5, 0.0, 0.0, 1.0))
+        got = self.one(queued=None, checks=checks)
+        self.assertEqual((got["ci_run"], got["ready_idle"]), (7.5, 0.0))
+
+    def test_only_check_runs_after_the_merge_cut_the_ci_queue_there(self):
+        got = self.one(queued=None, checks=(("11:30", "11:45"),))
+        self.assertEqual((got["ci_queue"], got["ci_run"], got["ready_idle"]), (8.0, 0.0, 0.0))
+
+    def test_check_run_that_has_not_started_leaves_ci_end_unknown(self):
+        got = self.one(checks=(("03:30", "05:00"), (None, None)))
+        self.assertEqual(got["ci_queue"], 0.5)
+        self.assertEqual((got["ci_run"], got["review_after_ci"], got["ready_idle"]), (None, None, None))
+
+    def test_unfinished_check_run_started_after_the_merge_leaves_ci_end_unknown(self):
+        self.assertEqual(self.ci(checks=(("03:30", "05:00"), ("11:30", None)))[:3], (None, None, None))
+
+    def test_re_run_after_the_merge_of_a_finished_check_is_ignored(self):
+        for again in (("11:30", "11:45", "test"), ("11:30", None, "test")):
+            got = self.ci(checks=(("03:30", "05:00", "test"), again))
+            self.assertEqual(got, (1.5, 1.0, 4.0, 1.0), again)
+
+    def test_re_run_before_the_merge_counts(self):
+        got = self.one(checks=(("03:30", "05:00", "test"), ("07:00", "08:00", "test")))
+        self.assertEqual((got["ci_run"], got["ready_idle"]), (4.5, 2.0))
+
+    def test_same_check_name_in_another_workflow_is_not_a_re_run(self):
+        later = [("03:00", "COMPLETED", True, (("11:30", "11:45", "test"),))]
+        got = self.ci(checks=(("03:30", "05:00", "test"),), later_suites=later)
+        self.assertEqual(got, (6.5, 0.0, 0.0, 1.0))
+
+    def test_workflow_triggered_after_the_merge_is_not_the_prs_ci(self):
+        # Such as one on `pull_request: closed`.
+        for found in ((("11:30", "11:45"),), ((None, None),), ()):
+            got = self.ci(later_suites=[("11:01", "QUEUED", True, found)])
+            self.assertEqual(got, (1.5, 1.0, 4.0, 1.0), found)
+
+    def test_workflow_without_check_runs_yet_leaves_ci_end_unknown(self):
+        got = self.ci(later_suites=[("03:00", "QUEUED", True, ())])
+        self.assertEqual(got[:3], (None, None, None))
+        # An app that never reports leaves its suite queued for good.
+        for status, actions in (("QUEUED", False), ("COMPLETED", True)):
+            got = self.ci(later_suites=[("03:00", status, actions, ())])
+            self.assertEqual(got, (1.5, 1.0, 4.0, 1.0), (status, actions))
+
+    def test_query_asks_what_tells_check_runs_apart(self):
+        for field in ("status workflowRun{id}", "name startedAt completedAt conclusion"):
+            self.assertIn(field, speed.STAGES_Q)
+
+    def test_only_an_approval_of_the_final_head_counts(self):
+        stale = {"commit": {"oid": "old"}}
+        person = {"author": {"__typename": "User"}}
+        for review in (stale, person):
+            self.assertIsNone(self.one(review=review)["review_after_ci"])
+        formal = self.one(review={"state": "APPROVED", "body": "", "author": {"__typename": "User"}})
+        self.assertEqual(formal["review_after_ci"], 1.0)
+
+    def test_review_quorum_approval_counts(self):
+        body = "\U0001f510 **hive-lite review quorum: APPROVE** \u2014 2 independent reviews approved this head"
+        got = self.one(review={"body": body})
+        self.assertEqual((got["review_after_ci"], got["ready_idle"]), (1.0, 4.0))
+        self.assertIsNone(self.one(review={"body": body, "author": {"__typename": "User"}})["review_after_ci"])
+
+    def test_workflow_security_review_decides_the_verdict(self):
+        def body(verdict, icon):
+            return f"{APPROVAL}\n\n---\n{icon} **hive-lite workflow security review: {verdict}** (reviewer `y`)"
+
+        got = self.one(review={"body": body("REQUEST_CHANGES", "\U0001f501")})
+        self.assertEqual((got["review_after_ci"], got["ready_idle"]), (None, None))
+        self.assertEqual(self.one(review={"body": body("APPROVE", "\u2705")})["review_after_ci"], 1.0)
+
+    def test_queue_event_of_an_unknown_head_is_not_measured(self):
+        # The event may be from a head before the last push.
+        for kwargs in ({"pushed": None}, {"more_suites": True}, {"pushed": "11:30"}):
+            self.assertIsNone(self.one(queued="02:00", **kwargs)["merge_queue"], kwargs)
+            self.assertEqual(self.one(queued=None, **kwargs)["merge_queue"], 0.0, kwargs)
+
+    def test_truncated_queue_timeline_is_unavailable(self):
+        # Where the queue starts also decides where the earlier stages are cut.
+        for queued in (None, "10:00"):
+            got = self.one(more_queued=True, queued=queued)
+            self.assertEqual(got, {"fix_rounds": 2.0, "ci_queue": None, "ci_run": None,
+                                   "review_after_ci": None, "ready_idle": None, "merge_queue": None})
+
+    def test_unfinished_check_run_leaves_ci_end_unknown(self):
+        got = self.one(checks=(("03:30", "05:00"), ("04:00", None)))
+        self.assertEqual(got["ci_queue"], 0.5)
+        self.assertEqual((got["ci_run"], got["review_after_ci"], got["ready_idle"]), (None, None, None))
+
+    def test_unreadable_check_runs_are_unavailable(self):
+        pr = stage_node(1)
+        pr["commits"]["nodes"][0]["commit"]["checkSuites"]["nodes"].append(
+            {"createdAt": at("03:00"), "checkRuns": None})
+        row, = json.loads(self.stages([pr], "--json"))["rows"]
+        got = {name: s["median_h"] for name, s in row["stages"].items()}
+        self.assertEqual((got["ci_queue"], got["ci_run"]), (None, None))
+
+    def test_table_groups_by_repository_and_week(self):
+        out = self.stages([stage_node(1, repo="tuna-os/b", approved=None), stage_node(2)])
+        lines = out.splitlines()
+        self.assertEqual([line.split()[:2] for line in lines[2:4]],
+                         [["tuna-os/a", "2026-W51"], ["tuna-os/b", "2026-W51"]])
+        self.assertIn("-(0/1)", lines[3])
+        self.assertTrue(lines[-1].startswith("largest observed wait: "))
+
+    def test_stages_does_not_combine_with_other_reports(self):
+        for other in ("--ci", "--daily", "--weekly", "--backlog"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.stages([], other)
+
+
 if __name__ == "__main__":
     unittest.main()
