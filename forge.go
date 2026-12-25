@@ -527,6 +527,11 @@ func (f *Forge) BodyEdits(ctx context.Context, repo string, pr int) (bodyEdits, 
 
 var errConflict = errors.New("the PR has merge conflicts with its base")
 
+// queueRefusal is why GitHub did not take a PR into the merge queue.
+type queueRefusal string
+
+func (e queueRefusal) Error() string { return "merge queue: " + string(e) }
+
 func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method string) error {
 	if f.store != nil && f.store.Paused("merge") {
 		return errPaused
@@ -565,7 +570,7 @@ func (f *Forge) Merge(ctx context.Context, repo string, pr int, sha, method stri
 		return fmt.Errorf("merge queue: %w", err)
 	}
 	if len(out.Errors) > 0 && !strings.Contains(strings.ToLower(out.Errors[0].Message), "already") {
-		return fmt.Errorf("merge queue: %s", out.Errors[0].Message)
+		return queueRefusal(out.Errors[0].Message)
 	}
 	return errQueued
 }

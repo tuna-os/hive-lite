@@ -47,6 +47,7 @@ type fakeGH struct {
 	writes                                     []string
 	closed                                     map[int]string
 	mq                                         bool
+	enqueueRefuse                              string
 	ruleset                                    string
 	merges                                     int
 	conflict                                   bool
@@ -920,6 +921,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" {
+			if f.enqueueRefuse != "" {
+				f.merges++
+				out(map[string]any{"data": nil, "errors": []map[string]any{{"message": f.enqueueRefuse}}})
+				return
+			}
 			v := in["variables"].(map[string]any)
 			f.queued = append(f.queued, v["id"].(string)+"@"+v["sha"].(string))
 			for n, pr := range f.prs {
