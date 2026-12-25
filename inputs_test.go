@@ -8,6 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -304,33 +308,90 @@ func serveArtifacts(f *fakeGH, run int64, zips map[string][]byte) {
 	}
 }
 
-func TestArtifactOverTheUnpackedLimitIsNotRuledAgain(t *testing.T) {
-	log := filepath.Join(t.TempDir(), "prompts")
-	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log,
-		"DECISION_JSON="+directWith(`{"artifacts":[{"repo":"o/r","run_id":43,"names":["e2e"]}]}`)))
+// declaredZip is an archive whose entry list declares a size that it does not hold.
+func declaredZip(t *testing.T, size int64) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	if _, err := zw.CreateRaw(&zip.FileHeader{Name: "a", Method: zip.Store, UncompressedSize64: uint64(size)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestArtifactsOverTheUnpackedLimitsAreRefusedAtTheRuling(t *testing.T) {
+	alone := []string{`"e2e" of run 43`, "alone is over", "rule without it or pick another one"}
+	for name, tc := range map[string]struct {
+		zips       map[string][]byte
+		names      string
+		want       []string
+		remembered int
+	}{
+		"too many files": {map[string][]byte{"e2e": manyFiles(t, defaultInputLimits.files+1)}, `"e2e"`, alone, 1},
+		"too many bytes": {map[string][]byte{"e2e": declaredZip(t, defaultInputLimits.bytes+1)}, `"e2e"`, alone, 1},
+		"files together": {map[string][]byte{"a": manyFiles(t, 3000), "b": manyFiles(t, 3000)}, `"a","b"`, []string{`"b" of run 43`, "name fewer"}, 0},
+		"bytes together": {map[string][]byte{"a": declaredZip(t, defaultInputLimits.bytes/2+1), "b": declaredZip(t, defaultInputLimits.bytes/2+1)}, `"a","b"`, []string{`"b" of run 43`, "name fewer"}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "prompts")
+			r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log,
+				"DECISION_JSON="+directWith(`{"artifacts":[{"repo":"o/r","run_id":43,"names":[`+tc.names+`]}]}`)))
+			serveInputs(t, r)
+			serveArtifacts(r.fk, 43, tc.zips)
+			inputWorker(t, r, "echo x >> README.md")
+			for range 4 {
+				r.tick(t)
+				r.clearBackoff(t)
+			}
+			b := r.bead(t, 7)
+			if b.Decisions != 0 || b.Direction != "" {
+				t.Fatalf("%d rulings named the artifact and were accepted: %+v", b.Decisions, b)
+			}
+			if n := roleRuns(t, r, "worker"); n != 1 {
+				t.Fatalf("%d worker runs: %+v", n, b)
+			}
+			p := read(t, log)
+			last := p[strings.LastIndex(p, "You decide on behalf"):]
+			for _, want := range append([]string{"input_files were refused"}, tc.want...) {
+				if !strings.Contains(last, want) {
+					t.Errorf("the next ruling lacks %q", want)
+				}
+			}
+			var n int
+			if err := r.a.store.db.QueryRow(`SELECT COUNT(*) FROM over_limit_artifacts`).Scan(&n); err != nil || n != tc.remembered {
+				t.Errorf("%d artifacts are remembered, want %d: %v", n, tc.remembered, err)
+			}
+			if left, err := os.ReadDir(filepath.Join(r.a.cfg.DataDir, "inputs")); err != nil || len(left) != 0 {
+				t.Errorf("left behind: %v %v", left, err)
+			}
+		})
+	}
+}
+
+func TestAFailedDownloadAtTheRulingIsAnOutage(t *testing.T) {
+	r := newRig(t, "auto-merge")
 	serveInputs(t, r)
-	serveArtifacts(r.fk, 43, map[string][]byte{"e2e": manyFiles(t, defaultInputLimits.files+1)})
-	inputWorker(t, r, "echo x >> README.md")
-	for range 8 {
-		r.tick(t)
-		r.clearBackoff(t)
+	target, err := url.Parse(r.a.gh.api)
+	if err != nil {
+		t.Fatal(err)
 	}
-	b := r.bead(t, 7)
-	if b.Decisions != 1 {
-		t.Fatalf("%d rulings named the artifact and were accepted: %+v", b.Decisions, b)
-	}
-	if n := roleRuns(t, r, "worker"); n != 1 {
-		t.Fatalf("%d worker runs: %+v", n, b)
-	}
-	p := read(t, log)
-	last := p[strings.LastIndex(p, "You decide on behalf"):]
-	for _, want := range []string{"input_files were refused", `"e2e" of run 43`, "alone is over", "rule without it or pick another one"} {
-		if !strings.Contains(last, want) {
-			t.Errorf("the next ruling lacks %q", want)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasSuffix(req.URL.Path, "/zip") {
+			w.WriteHeader(http.StatusBadGateway)
+			return
 		}
-	}
-	if strings.Contains(last, "Name files that exist now") {
-		t.Error("the next ruling is told that the file is missing")
+		proxy.ServeHTTP(w, req)
+	}))
+	defer srv.Close()
+	r.a.gh.api = srv.URL
+	err = r.a.forge.checkInputs(context.Background(), &Decision{Decision: "DIRECT", InputFiles: &InputSpec{
+		Artifacts: []ArtifactInput{{Repo: "o/r", RunID: 42, Names: []string{"gtk-shell"}}}}})
+	if !errors.Is(err, errForgeDown) || errors.Is(err, errInputs) {
+		t.Fatalf("err = %v, want errForgeDown", err)
 	}
 }
 
