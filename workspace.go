@@ -166,6 +166,7 @@ type Worktree struct {
 	Conflicts   []string
 	conflictSum string
 	mergedTip   string // the base's tip that MergeIn found already merged in
+	inputsNote  string // the prompt's list of the input files downloaded for this checkout
 }
 
 var errForgeDown = fmt.Errorf("%w: the forge is unreachable", errInfra)
