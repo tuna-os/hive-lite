@@ -74,12 +74,20 @@ var (
 // The second is a guess from the wording, kept narrow: the verb is an instruction
 // ("use", "and compare", "the worker must check", a leading "using"), is not
 // negated, and takes the artifacts directly or through "from", "with", "in" and
-// the like, with no "when", "why" and such in between.
+// the like. Only words for the things worked on may stand in between, so "fix the
+// crash seen in" and "handle the error in" stay remarks.
 const (
 	inputName = `[\w./*-]+`
-	inputRun  = `(?:(?:CI|workflow|Actions)\s+)?runs?\s+#?\d+`
 	inputVerb = `(?:use|reuse|compare|diff|take|copy|extract|unpack|unzip|fetch|get|grab|pull|download|read|inspect|examine|analy[sz]e|parse|load|` +
 		`open|view|look|review|check|verify|validate|apply|update|replace|refresh|restore|rebuild|recreate|regenerate|generate|write)`
+	inputRun  = `(?:(?:failed|failing|latest|last|previous)\s+)?(?:(?:GitHub|CI|workflow|Actions)\s+){0,2}runs?(?:\s+ID)?\s+#?\d+`
+	inputMade = `(?:produced|uploaded|made|generated|saved|published)`
+	// A word that may stand between the verb and the preposition: a file or a
+	// hyphenated name, a word for what a run leaves, or one that joins them.
+	inputObject = `(?:[\w*]+(?:[-_./][\w*]+)+|the|a|an|its|this|that|these|those|both|all|each|every|and|or|of|with|against|to|into|` +
+		`new|old|current|rendered|generated|existing|committed|proposed|expected|actual|reference|failing|agrees?|match(?:es)?|` +
+		`baselines?|entry|entries|files?|images?|pictures?|shots?|screenshots?|snapshots?|renders?|pngs?|logs?|reports?|` +
+		`outputs?|results?|values?|hashes|metrics|data|contents?|diffs?)`
 	// The start of a clause, up to its verb.
 	inputLead = `^\s*(?:[-*]\s+|\d+\)\s*)?(?:(?:and|then|also|first|next|now|please|so|just|only|carefully|(?:make|be)\s+sure\s+to|` +
 		`(?:you|(?:the\s+)?(?:worker|agent))\s+(?:must|should|will|needs?\s+to|has\s+to|have\s+to))\s+)*`
@@ -90,19 +98,23 @@ var (
 	listedInputRE = regexp.MustCompile(`(?m)^\s*- (?:artifact "[^"\n]+" of run \d+ in |files matching \[.*\] of release ")`)
 
 	mdLinkRE       = regexp.MustCompile(`\[([^\]\n]*)\]\([^)\n]*\)`)
+	linkedRunRE    = regexp.MustCompile(`<?https?://github\.com/[\w.-]+/[\w.-]+/actions/runs/(\d+)(/artifacts/\d+)?(?:[/?#][\w/?#=&%-]*)?>?`)
 	mdMarkRE       = regexp.MustCompile("`|\"|\\*\\*")
 	commaListRE    = regexp.MustCompile(`(?i)(?:,[ \t]*` + listItem + `)+,?[ \t]+(and|or)[ \t]`)
 	rulingClauseRE = regexp.MustCompile(`[;:,!?\n—]|\.(?:\s|$)|\s-\s`)
 	inputVerbRE    = regexp.MustCompile(`(?i)(?:` + inputLead + `(?:` + inputVerb + `|using)|\b(?:and|then)\s+` + inputVerb + `)\b`)
 	negatedRE      = regexp.MustCompile(`(?i)\b(?:not|never|no|without|stop|stops|can|could|would|cannot|(?:fail|fails|failed|unable|tries|tried)\s+to)\b|n['’]t\b`)
-	runArtifactsRE = regexp.MustCompile(`(?i)^(?:(?:\s+[\w./*'()-]+){0,10}?\s+(?:from|with|against|in|at|out\s+of|using))??` +
-		`(?:\s+(?:the|those|these|that|its|both|all))?(?:` +
-		`(?:\s+(` + inputName + `)(?:\s+and\s+(?:the\s+)?` + inputName + `)?)??\s+artifacts?(?:\s+(` + inputName + `))??` +
-		`(?:\s*\(\s*|\s+(?:of|from|for|in)\s+(?:the\s+)?)` + inputRun +
-		`|\s+` + inputRun + `['’]s(?:\s+` + inputName + `)??\s+artifacts?\b)`)
+	runArtifactsRE = regexp.MustCompile(`(?i)^(?:(?:\s+` + inputObject + `){0,10}?(?:\s+(?:from|with|against|in|at|out\s+of|using)|(\s*\()))??` +
+		`(?:\s*(?:the|those|these|that|its|both|all))?(?:` +
+		// "the gtk-shell artifacts of run 42", "artifacts that run 42 produced"
+		`(?:\s+(` + inputName + `)(?:\s+and\s+(?:the\s+)?` + inputName + `)?)??\s+artifacts?(?:\s+(` + inputName + `))??(?:` +
+		`(?:\s*\(\s*(?:(?:of|from)\s+)?|\s+(?:(?:(?:that|which)\s+(?:were|was)\s+)?` + inputMade + `\s+)?(?:of|from|for|in|by)\s+(?:the\s+)?)` + inputRun +
+		`|\s+(?:(?:that|which)\s+)?` + inputRun + `\s+` + inputMade + `\b)` +
+		// "run 42's artifacts", "the run 42 artifacts"
+		`|\s*` + inputRun + `(?:['’]s)?(?:\s+` + inputName + `)??\s+artifacts?\b(?:\s+(` + inputName + `))?)`)
 	// Between the verb and the run, these make it a remark, not an input.
 	remarkRE = regexp.MustCompile(`(?i)\b(?:when|whenever|while|if|after|because|since|why|whether|how)\b|` +
-		`\b(?:fails|failed|crashes|crashed)\b.*\busing\b|^\s+that\s+(?:the|its|both|all)\s+(?:` + inputName + `\s+)?artifacts?\b`)
+		`^\s+that\s+(?:(?:the|its|both|all)\s+(?:` + inputName + `\s+)?artifacts?\b|(?:the\s+)?` + inputRun + `\s)`)
 	// Words that make "artifact" part of another thing: "the artifact upload".
 	notAnArtifact = []string{"step", "upload", "uploads", "job", "log", "logs", "action", "name", "names", "no"}
 	// A comma before one of these starts a new clause, not another item of a list.
@@ -122,16 +134,31 @@ func joinLists(text string) string {
 	})
 }
 
+// runURLsAsWords writes a run's URL as "run N", before its colon parts a clause.
+func runURLsAsWords(text string) string {
+	return linkedRunRE.ReplaceAllStringFunc(text, func(u string) string {
+		m := linkedRunRE.FindStringSubmatch(u)
+		out := "run " + m[1]
+		if m[2] != "" {
+			out = "the artifacts of " + out
+		}
+		return out
+	})
+}
+
 func usesRunArtifacts(direction string) bool {
-	text := joinLists(mdMarkRE.ReplaceAllString(mdLinkRE.ReplaceAllString(direction, "$1"), ""))
+	text := runURLsAsWords(mdLinkRE.ReplaceAllString(direction, "$1"))
+	text = joinLists(mdMarkRE.ReplaceAllString(text, ""))
 	for _, clause := range rulingClauseRE.Split(text, -1) {
 		for _, v := range inputVerbRE.FindAllStringIndex(clause, -1) {
 			if negatedRE.MatchString(clause[:v[1]]) {
 				continue
 			}
-			m := runArtifactsRE.FindStringSubmatch(clause[v[1]:])
-			if m != nil && !remarkRE.MatchString(m[0]) &&
-				!slices.ContainsFunc(m[1:], func(w string) bool { return slices.Contains(notAnArtifact, strings.ToLower(w)) }) {
+			rest := clause[v[1]:]
+			m := runArtifactsRE.FindStringSubmatch(rest)
+			// A bracket that goes on after the artifacts is an aside about them.
+			if m != nil && !remarkRE.MatchString(m[0]) && (m[1] == "" || strings.HasPrefix(rest[len(m[0]):], ")")) &&
+				!slices.ContainsFunc(m[2:], func(w string) bool { return slices.Contains(notAnArtifact, strings.ToLower(w)) }) {
 				return true
 			}
 		}
