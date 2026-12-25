@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 )
@@ -99,6 +100,12 @@ type candidate struct {
 	upkeep  bool
 }
 
+// overBudget reports whether today's runs have used up the daily budget.
+func (g *Governor) overBudget() bool {
+	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
+	return g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
+}
+
 func (g *Governor) Tick(ctx context.Context) {
 	start := time.Now()
 	type result struct {
@@ -149,7 +156,7 @@ func (g *Governor) Tick(ctx context.Context) {
 	since, _ := g.store.StageSince()
 	rank(cands, since, g.cfg.Labels.First)
 	spent, _ := g.store.SpendSince(startOfDayUTC(time.Now()))
-	overBudget := g.cfg.Governor.BudgetUSDDaily > 0 && spent >= g.cfg.Governor.BudgetUSDDaily
+	overBudget := g.overBudget()
 	g.mu.Lock()
 	g.unslotted = 0
 	g.mu.Unlock()
@@ -544,6 +551,14 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				b.Stage = prevStage
 			}
 			log.Printf("%s: %s interrupted by shutdown", b.ID, c.kind())
+		} else if err != nil && c.role == "decider" && strings.HasPrefix(b.DecideWhy, mergedStepWhy) {
+			// No escalation: the steps are still on record, and are filed when this goes on failing (ruleOnAnswer).
+			// LastError stays: it says that the item waited for the step, so filing it takes the item off the queue.
+			b.BackoffUntil = time.Now().Add(5 * time.Minute).Unix()
+			if !errors.Is(err, errInfra) && !errors.Is(err, errQuota) && !errors.Is(err, errLimit) {
+				b.Retries++
+			}
+			log.Printf("%s: decider failed on the answer to a merged step: %v", b.ID, err)
 		} else if err != nil && c.role == "decider" && evidenceRejected(err) {
 			n := deciderRejections(b.LastError) + 1
 			b.LastError = fmt.Sprintf("%s%d): %s", evidenceRejectMark, n, err.Error())

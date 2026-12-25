@@ -197,6 +197,11 @@ func (g *Governor) queue(ctx context.Context, b *Bead, who string, on bool) stri
 	return url
 }
 
+// personsWord reports whether c is by a person with write access, not an agent.
+func personsWord(c Comment) bool {
+	return writer(c.AuthorAssociation) && !strings.HasSuffix(c.User.Login, "[bot]") && !agentSigRE.MatchString(c.Body)
+}
+
 func (g *Governor) maintainerAnswer(ctx context.Context, b *Bead, is *Issue) *Comment {
 	queued := time.Now().Add(-g.store.InStageFor(b.ID))
 	up, err := time.Parse(time.RFC3339, is.UpdatedAt)
@@ -221,7 +226,7 @@ func (g *Governor) maintainerAnswer(ctx context.Context, b *Bead, is *Issue) *Co
 		if ownerOnly && !g.answersStep(c.User.Login) {
 			continue
 		}
-		if c.CreatedAt.After(queued) && writer(c.AuthorAssociation) && !strings.HasSuffix(c.User.Login, "[bot]") && !agentSigRE.MatchString(c.Body) {
+		if c.CreatedAt.After(queued) && personsWord(c) {
 			return &c
 		}
 	}

@@ -152,6 +152,15 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 	}
+	if strings.HasPrefix(b.DecideWhy, mergedStepWhy) {
+		if err := g.settleMergedStep(ctx, b, is, d, filed); err != nil {
+			return err
+		}
+		if d.Decision == "ESCALATE" { // filed above; the item stays merged
+			b.Decisions, b.DecideWhy = b.Decisions+1, ""
+			return nil
+		}
+	}
 	if (b.DecideWhy == triageDecision || b.DecideWhy == afterMergeWhy) && d.Decision != "ESCALATE" {
 		_ = g.forge.RemoveLabel(ctx, d.RunID, b.Repo, b.Issue, g.cfg.Intake.Decision)
 	}

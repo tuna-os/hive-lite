@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // ownerStepSchema is the "owner_step" field of triage's, a worker's and a
@@ -546,6 +547,10 @@ func (b *Bead) answeredStepNote() string {
 		"\nMERGE if the answer says that it is done or to merge without it, DIRECT if it asks for a change, else ESCALATE to the owner again; "
 }
 
+// mergedStepWhy starts the reason the decider rules on an answer that was not
+// read before the PR merged.
+const mergedStepWhy = answeredWhy + " and its PR merged"
+
 // afterMergeWhy tells the decider what an issue filed by fileOwnerSteps is.
 const afterMergeWhy = "a merged PR left this step: the issue names the PR and which agents (triage, the worker or a reviewer) reported it. " +
 	"The default branch works without it, and nobody has checked whose step it is: what the report calls it decides nothing. " +
@@ -622,8 +627,9 @@ func (g *Governor) stepFollowUps(b *Bead) []FollowUp {
 
 // fileOwnerSteps files the steps still open when their PR merged, whoever
 // merged it: at most one issue per PR for the owner and one for the decider. A
-// failure is tried again on the next tick, and the item starts nothing new
-// before that (step).
+// step the owner has answered for since he was asked goes to the decider with
+// that answer instead (ruleOnAnswer). A failure is tried again on the next tick,
+// and the item starts nothing new before that (step).
 func (g *Governor) fileOwnerSteps(ctx context.Context) {
 	for _, repo := range g.cfg.Forge.Repos {
 		merged, err := g.store.Beads("repo = ? AND stage = ? AND owner_steps != ''", repo, StMerged)
@@ -632,21 +638,15 @@ func (g *Governor) fileOwnerSteps(ctx context.Context) {
 			continue
 		}
 		for _, b := range merged {
-			if g.running(b.ID) {
+			if g.running(b.ID) || g.ruleOnAnswer(ctx, b) {
 				continue
 			}
-			filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: g.stepFollowUps(b)})
-			if err != nil {
+			if err := g.fileSteps(ctx, b); err != nil {
 				log.Printf("%s: filing the steps left by PR #%d: %v", b.ID, b.PR, err)
 				continue
 			}
-			for _, f := range filed {
-				log.Printf("%s: filed a step left by PR #%d as #%d", b.ID, b.PR, f.Number)
-			}
-			// Triage's are done or filed now: the issue's next PR starts without them.
-			if err := g.store.clearTriageSteps(b); err != nil {
-				log.Printf("%s: owner steps: %v", b.ID, err)
-				continue
+			if strings.HasPrefix(b.DecideWhy, mergedStepWhy) { // the decider never ruled
+				b.DecideWhy, b.Retries, b.BackoffUntil = "", 0, 0
 			}
 			b.OwnerSteps = ""
 			if err := g.store.Save(b); err != nil {
@@ -654,6 +654,125 @@ func (g *Governor) fileOwnerSteps(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// fileSteps files the steps on b's record, which it leaves as it is.
+func (g *Governor) fileSteps(ctx context.Context, b *Bead) error {
+	filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: g.stepFollowUps(b)})
+	if err != nil {
+		return err
+	}
+	for _, f := range filed {
+		log.Printf("%s: filed a step left by PR #%d as #%d", b.ID, b.PR, f.Number)
+	}
+	// Triage's are done or filed now: the issue's next PR starts without them.
+	return g.store.clearTriageSteps(b)
+}
+
+// ruleOnAnswer gives the decider the owner's comment on a step he was asked for,
+// when the PR merged before anyone ruled on it: a merge alone does not show that
+// the step is done, and his comment may. It reports whether b's steps must not
+// be filed now. A decider that fails maxDeciderRejections times leaves them to
+// be filed.
+func (g *Governor) ruleOnAnswer(ctx context.Context, b *Bead) bool {
+	asked := func(d declaredStep) bool { return d.State == stepAsked || d.State == stepAnswered }
+	step := b.openSteps(asked)
+	m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker)
+	handed := strings.HasPrefix(b.DecideWhy, mergedStepWhy)
+	if step == "" || m.At == 0 || !g.deciderOn() || handed && b.Retries >= maxDeciderRejections {
+		return false
+	}
+	if handed && time.Now().Unix() < b.BackoffUntil {
+		return true
+	}
+	cs, err := g.forge.IssueComments(ctx, b.Repo, b.Issue)
+	if err != nil {
+		log.Printf("%s: owner steps: %v", b.ID, err)
+		return true
+	}
+	var answer *Comment
+	for i := len(cs) - 1; i >= 0 && answer == nil; i-- {
+		if c := cs[i]; c.CreatedAt.Unix() >= m.At && g.answersStep(c.User.Login) && personsWord(c) {
+			answer = &c
+		}
+	}
+	if answer == nil {
+		return false
+	}
+	is, err := g.forge.GetIssue(ctx, b.Repo, b.Issue)
+	if err != nil {
+		log.Printf("%s: owner steps: %v", b.ID, err)
+		return true
+	}
+	// The steps he was not asked for are filed now; the ruling is not about them.
+	given := map[string]bool{}
+	for _, s := range b.openStepList(asked) {
+		given[strings.ToLower(s)] = true
+	}
+	rest, keep := *b, b.ownerSteps()
+	rest.setOwnerSteps(slices.DeleteFunc(b.ownerSteps(), func(d declaredStep) bool { return given[strings.ToLower(d.Step)] }))
+	if rest.OwnerSteps != "" {
+		if err := g.fileSteps(ctx, &rest); err != nil {
+			log.Printf("%s: filing the steps left by PR #%d: %v", b.ID, b.PR, err)
+			return true
+		}
+		b.setOwnerSteps(slices.DeleteFunc(keep, func(d declaredStep) bool { return !given[strings.ToLower(d.Step)] }))
+	}
+	if !handed {
+		b.Retries, b.Decisions, b.BackoffUntil, b.LastError = 0, 0, 0, ""
+	}
+	b.DecideWhy = fmt.Sprintf(mergedStepWhy+" (%s, issuecomment-%d). PR #%d waited for this owner step: %s\n"+
+		"The PR is merged, so MERGE is not possible. When the step, or part of it, is still left, or the answer does not say that it is done, "+
+		"ESCALATE and name only what is left in the rationale: hive-lite files that as a new issue. When none of it is left, "+
+		"CLOSE_ISSUE if the issue is done, or DIRECT the work that remains. Rule on that answer:\n%s",
+		answer.User.Login, answer.ID, b.PR, inUntrusted(trunc(step, 800)), trunc(answer.Body, 3000))
+	if err := g.store.Save(b); err != nil {
+		log.Printf("%s: save: %v", b.ID, err)
+		return true
+	}
+	if !g.overBudget() {
+		g.dispatch(ctx, candidate{bead: b, issue: is, role: "decider"})
+	}
+	return true
+}
+
+// settleMergedStep ends the wait for a step whose PR merged, now that the
+// decider has ruled on the owner's answer: what is still left is in the ruling.
+// An ESCALATE becomes an issue of its own, as the merge may have closed b's.
+func (g *Governor) settleMergedStep(ctx context.Context, b *Bead, is *Issue, d *Decision, filed []filedFollowUp) error {
+	if err := g.unlabel(ctx, d.RunID, b, is); err != nil {
+		return err
+	}
+	if d.Decision == "ESCALATE" {
+		label, mention := g.cfg.Labels.NeedsHuman, ""
+		if d.who() == whoOperator {
+			label = g.cfg.Labels.Operator
+		} else if m := g.cfg.Governor.Maintainer; m != "" {
+			mention = fmt.Sprintf("@%s 🙋 ", m)
+		}
+		left, err := g.fileFollowUps(ctx, b, &Decision{RunID: d.RunID, Agent: d.Agent, FollowUps: []FollowUp{{
+			Repo: b.Repo, Title: fmt.Sprintf("Step left after PR #%d: %s", b.PR, trunc(firstLine(d.Rationale), 120)),
+			Body:        fmt.Sprintf("%sPR #%d merged, and this is still left of its step:\n\n%s\n\nClose this issue when it is done.", mention, b.PR, d.Rationale),
+			Fingerprint: fmt.Sprintf("%s-%d-step-left-%d", b.Repo, b.Issue, b.PR), labels: []string{label}}}})
+		if err != nil {
+			return err
+		}
+		body := strings.TrimSpace(formatFollowUps(append(filed, left...)))
+		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
+		g.store.SetRunPosted(d.RunID, body)
+	}
+	if err := g.store.clearTriageSteps(b); err != nil {
+		return err
+	}
+	g.queue(ctx, b, "", false)
+	g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
+	b.OwnerSteps, b.Escalated, b.DoneProbe, b.LastError, b.Retries, b.BackoffUntil = "", false, "", "", 0, 0
+	// These go on without the merged PR, else the item would read as merged again.
+	if d.Decision == "DIRECT" || d.Decision == "RUN" || d.Decision == "WAIT_UNTIL" {
+		b.PR, b.HeadSHA = 0, ""
+		b.resetConflicts()
+	}
+	return nil
 }
 
 // saveOwnerSteps stores only the steps of b, whose other fields a run may still

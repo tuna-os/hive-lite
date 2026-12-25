@@ -1823,6 +1823,11 @@ func TestOwnerStepOfAPRMergedWhileParked(t *testing.T) {
 				r.says(t, "boss", "OWNER", "Call it tromso.")
 			}
 			r.tick(t)
+			// An answer goes to the decider first. Its MERGE cannot be carried
+			// out, so the step is filed in the end.
+			if answered {
+				r.settle(t)
+			}
 			filed(t, r)
 			if !answered {
 				r.settle(t)
@@ -1834,7 +1839,11 @@ func TestOwnerStepOfAPRMergedWhileParked(t *testing.T) {
 			r.settle(t)
 			filed(t, r)
 			prompts, _ := os.ReadFile(log)
-			if !strings.Contains(string(prompts), answeredWhy+" (boss") {
+			want := answeredWhy + " (boss"
+			if answered {
+				want = mergedStepWhy + " (boss"
+			}
+			if !strings.Contains(string(prompts), want) {
 				t.Fatalf("the answer did not reach the decider: %+v", r.bead(t, 7))
 			}
 		})
@@ -1893,4 +1902,93 @@ func TestJoinStepsKeepsBothReportsWhenStored(t *testing.T) {
 			}
 		})
 	}
+}
+
+// #456: the owner did the step, merged the PR and then said so. The decider
+// rules on that comment, and only what it says is still open is filed.
+func TestOwnerStepAnsweredAfterTheOwnerMerged(t *testing.T) {
+	const ev = `"evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]`
+	const rest = "Restart the signing runner."
+	closeRuling := `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"The step is done.",` + ev + `}`
+	merged := func(t *testing.T, ruling string) (*rig, string) {
+		t.Helper()
+		r := signRig(t, breaksMain, "")
+		r.settle(t)
+		env := r.a.cfg.Agents["fake"].Env
+		env["DECISION_JSON"], env["PROMPT_LOG"] = ruling, filepath.Join(t.TempDir(), "prompts")
+		r.a.cfg.Agents["fake"].Cmd[2] = strings.Replace(r.a.cfg.Agents["fake"].Cmd[2], "p=$(cat)", `p=$(cat); printf '%s' "$p" >> "$PROMPT_LOG"`, 1)
+		r.fk.mu.Lock()
+		pr := r.fk.onlyPR()
+		pr.Merged, pr.State = true, "closed"
+		r.fk.mu.Unlock()
+		return r, env["PROMPT_LOG"]
+	}
+	others := func(r *rig) []*Issue {
+		r.fk.mu.Lock()
+		defer r.fk.mu.Unlock()
+		var out []*Issue
+		for n, is := range r.fk.issues {
+			if n != 7 {
+				out = append(out, is)
+			}
+		}
+		return out
+	}
+	for name, closed := range map[string]bool{"the issue is open": false, "the merge closed the issue": true} {
+		t.Run("done, "+name, func(t *testing.T) {
+			r, log := merged(t, closeRuling)
+			if closed {
+				r.fk.mu.Lock()
+				r.fk.issues[7].State, r.fk.issues[7].Labels = "closed", []Label{{"needs-human"}}
+				r.fk.mu.Unlock()
+			}
+			r.says(t, "boss", "OWNER", "The rollout step is done, and the PR is merged.")
+			r.tick(t)
+			r.settle(t)
+			if got := others(r); len(got) != 0 {
+				t.Fatalf("filed a step that is done: %+v", got[0])
+			}
+			prompts, _ := os.ReadFile(log)
+			for _, want := range []string{mergedStepWhy + " (boss", "The rollout step is done", moveSecret} {
+				if !strings.Contains(string(prompts), want) {
+					t.Fatalf("the decider did not get %q: %+v", want, r.bead(t, 7))
+				}
+			}
+			if b := r.bead(t, 7); b.Stage != StClosed || b.OwnerSteps != "" || hasLabel(r.fk.issues[7].Labels, "needs-human") {
+				t.Fatalf("not closed as ruled: %+v %+v", b, r.fk.issues[7].Labels)
+			}
+		})
+	}
+	t.Run("part is left", func(t *testing.T) {
+		r, _ := merged(t, `{"decision":"ESCALATE","who":"owner","rationale":"`+rest+`"}`)
+		r.says(t, "boss", "OWNER", "The secret is moved, the runner is not restarted yet.")
+		r.tick(t)
+		got := others(r)
+		if len(got) != 1 || !hasLabel(got[0].Labels, "needs-human") || !strings.Contains(got[0].Body, rest) ||
+			!strings.Contains(got[0].Body, "@boss") || strings.Contains(got[0].Body, moveSecret) {
+			t.Fatalf("want only the part that is left filed: %+v\n%+v", got, r.bead(t, 7))
+		}
+		if b := r.bead(t, 7); b.OwnerSteps != "" || b.Escalated || hasLabel(r.fk.issues[7].Labels, "needs-human") {
+			t.Fatalf("the source still asks: %+v", b)
+		}
+	})
+	t.Run("no comment", func(t *testing.T) {
+		r, _ := merged(t, closeRuling)
+		r.says(t, "colleague", "MEMBER", "Done.")
+		r.tick(t)
+		if got := r.ownerIssues(); len(got) != 1 {
+			t.Fatalf("want the step filed, got %d: %+v", len(got), r.bead(t, 7))
+		}
+	})
+	t.Run("the decider cannot rule", func(t *testing.T) {
+		r, _ := merged(t, `{"decision":"NONSENSE"}`)
+		r.says(t, "boss", "OWNER", "Done.")
+		r.settle(t)
+		if got := r.ownerIssues(); len(got) != 1 {
+			t.Fatalf("want the step filed in the end, got %d: %+v", len(got), r.bead(t, 7))
+		}
+		if b := r.bead(t, 7); b.Escalated || hasLabel(r.fk.issues[7].Labels, "needs-human") {
+			t.Fatalf("the source still asks: %+v", b)
+		}
+	})
 }
