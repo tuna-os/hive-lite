@@ -89,7 +89,9 @@ func (b *Bead) hasTurn(pr int) bool {
 // overtakes is the number of a PR that is ahead of pr, on the same base, and changes a
 // file that pr changes, or 0. It prefers last. Whatever cannot be read holds nothing.
 func (g *Governor) overtakes(ctx context.Context, b *Bead, pr *PRState, last int) int {
-	others, err := g.store.Beads("repo = ? AND stage IN (?, ?, ?) AND pr_number > 0 AND id != ?", b.Repo, StPROpen, StFixing, StMergeReady, b.ID)
+	// A bundle's companion shares the lead's PR, and only the lead says what stops it.
+	others, err := g.store.Beads(`repo = ? AND stage IN (?, ?, ?) AND pr_number > 0 AND id != ?
+		AND id NOT IN (SELECT bead_id FROM bundles WHERE state = 'open' AND bead_id != lead)`, b.Repo, StPROpen, StFixing, StMergeReady, b.ID)
 	if err != nil {
 		return 0
 	}
@@ -144,14 +146,7 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 		return false
 	}
 	if g.cfg.mode() == "advisory" || g.store.Paused("merge") || o.openSteps(declaredStep.holds) != "" ||
-		o.DirectionPending || (o.ReviewSHA == head && o.Verdict == "REQUEST_CHANGES") {
-		return false
-	}
-	if is, err := g.forge.GetIssue(ctx, o.Repo, o.Issue); err != nil || is.State == "closed" ||
-		hasLabel(is.Labels, g.cfg.Labels.Hold) || g.cfg.parkedFor(is.Labels) {
-		return false
-	}
-	if hr, err := g.forge.HumanChangesRequest(ctx, o.Repo, o.PR); err != nil || (hr != nil && hr.ID != o.HumanReviewID) {
+		(o.ReviewSHA == head && o.Verdict == "REQUEST_CHANGES") || g.stopped(ctx, o) {
 		return false
 	}
 	if !dirty {
@@ -159,8 +154,8 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 		if err != nil {
 			return false
 		}
-		gate, ok := g.checksMayPass(ctx, o, p, ci)
-		return ok && !slices.ContainsFunc(refusedChecks(o, head), func(name string) bool { return name != gate })
+		_, ok := g.checksMayPass(ctx, o, p, ci)
+		return ok
 	}
 	// Its own round must be able to run.
 	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, o.Repo) ||
@@ -180,6 +175,21 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 	return o.PR < pr.Number
 }
 
+// stopped says whether o's issue or a person keeps hive-lite from taking o's PR to a
+// merge: the issue is closed, on hold or parked, or a ruling or a change request waits for
+// its fix round. What cannot be read counts as stopped.
+func (g *Governor) stopped(ctx context.Context, o *Bead) bool {
+	if o.DirectionPending {
+		return true
+	}
+	if is, err := g.forge.GetIssue(ctx, o.Repo, o.Issue); err != nil || is.State == "closed" ||
+		hasLabel(is.Labels, g.cfg.Labels.Hold) || g.cfg.parkedFor(is.Labels) {
+		return true
+	}
+	hr, err := g.forge.HumanChangesRequest(ctx, o.Repo, o.PR)
+	return err != nil || (hr != nil && hr.ID != o.HumanReviewID)
+}
+
 // aboutToMerge says whether o's PR is approved or queued, and nothing known keeps it from
 // merging into base. A dirty PR never is: ahead orders those.
 func (g *Governor) aboutToMerge(ctx context.Context, o *Bead, base string) bool {
@@ -197,7 +207,8 @@ func (g *Governor) aboutToMerge(ctx context.Context, o *Bead, base string) bool 
 	if err != nil || !open {
 		return false
 	}
-	return in || g.gateWouldMerge(ctx, o, p)
+	// GitHub merges a queued PR whatever its issue says.
+	return in || (!g.stopped(ctx, o) && g.gateWouldMerge(ctx, o, p))
 }
 
 // gateWouldMerge says whether nothing known stops the merge gate from merging or queueing
@@ -215,30 +226,31 @@ func (g *Governor) gateWouldMerge(ctx context.Context, o *Bead, p *PRState) bool
 	if err != nil || ci.State == "none" || (ci.Ungated && !ruledMerge(o, p.Head.SHA)) {
 		return false
 	}
-	gate, ok := g.checksMayPass(ctx, o, p, ci)
-	if !ok {
+	if _, ok := g.checksMayPass(ctx, o, p, ci); !ok {
 		return false
 	}
-	switch {
-	case g.cfg.requiredChecksOnly(o.Repo) || ci.HeadState == "success" || ci.HeadState == "pending":
-		return true
-	case ci.HeadState != "failure":
-		return false
-	}
-	// A check that is red on the base too does not stop the gate, nor does a proof that can
-	// still turn its own gate green.
-	red := slices.DeleteFunc(slices.Clone(ci.HeadFailures), func(c CheckRun) bool { return c.Name == gate })
-	return len(red) == 0 || len(g.forge.notOnBase(ctx, o.Repo, p.Base.Ref, red)) == 0
+	return g.cfg.requiredChecksOnly(o.Repo) || ci.HeadState == "success" || ci.HeadState == "pending" || ci.HeadState == "failure"
 }
 
-// checksMayPass says whether nothing at p's head rules out a merge: no check has failed,
-// and an E2E proof that the PR needs has passed or still can. gate names the proof's check
+// checksMayPass says whether nothing at p's head rules out a merge: no check has failed or
+// been refused by the gate, and an E2E proof that the PR needs has passed or still can. gate names the proof's check
 // while it has not passed, and is "" otherwise.
 func (g *Governor) checksMayPass(ctx context.Context, o *Bead, p *PRState, ci CI) (gate string, ok bool) {
 	gate = g.missingProof(o.Repo, p.Labels, ci)
 	if ci.State == "failure" &&
 		(gate == "" || slices.ContainsFunc(ci.Failed, func(c CheckRun) bool { return c.Name != gate })) {
 		return gate, false
+	}
+	if slices.ContainsFunc(refusedChecks(o, p.Head.SHA), func(name string) bool { return name != gate }) {
+		return gate, false
+	}
+	// Where no checks are required, the gate also refuses a red one that is not red on the
+	// base too. A proof that can still turn its own gate green is judged below.
+	if ci.HeadState == "failure" && !g.cfg.requiredChecksOnly(o.Repo) {
+		red := slices.DeleteFunc(slices.Clone(ci.HeadFailures), func(c CheckRun) bool { return c.Name == gate })
+		if len(red) > 0 && len(g.forge.notOnBase(ctx, o.Repo, p.Base.Ref, red)) > 0 {
+			return gate, false
+		}
 	}
 	if gate == "" {
 		return "", true

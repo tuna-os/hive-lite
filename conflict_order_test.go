@@ -119,44 +119,94 @@ func TestOverlappingConflictsGetOneRoundAtATime(t *testing.T) {
 	}
 }
 
-func TestConflictTurnEnds(t *testing.T) {
-	save := func(t *testing.T, r *rig, i int, set func(*Bead)) {
-		t.Helper()
-		b := r.bead(t, 7+i)
-		set(b)
-		if err := r.a.store.Save(b); err != nil {
-			t.Fatal(err)
-		}
+func save(t *testing.T, r *rig, i int, set func(*Bead)) {
+	t.Helper()
+	b := r.bead(t, 7+i)
+	set(b)
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
 	}
-	for name, end := range map[string]func(t *testing.T, r *rig, pr *fakePR, i int){
-		"closed": func(t *testing.T, r *rig, pr *fakePR, i int) { pr.State = "closed" },
-		"parked": func(t *testing.T, r *rig, pr *fakePR, i int) {
+}
+
+// newHead is the state after prs[i]'s round: its new head has checks that still run.
+func newHead(t *testing.T, r *rig, pr *fakePR, i int, approved bool) {
+	t.Helper()
+	pushed(t, r, pr)
+	head := r.fk.prs[pr.Number].Head.SHA
+	r.fk.checks[head] = "pending"
+	save(t, r, i, func(b *Bead) {
+		b.Stage, b.HeadSHA, b.LastError = StPROpen, head, ""
+		if approved {
+			b.Stage, b.Verdict, b.ReviewSHA = StMergeReady, "APPROVE", head
+		}
+	})
+}
+
+// holds says whether the conflict round of pr, which belongs to issue 7+i, waits.
+func holds(t *testing.T, r *rig, pr *fakePR, i int) bool {
+	t.Helper()
+	p, err := r.a.gov.forge.GetPR(context.Background(), "o/r", pr.Number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.a.gov.conflictHold(context.Background(), r.bead(t, 7+i), p) != nil
+}
+
+func TestConflictTurnEnds(t *testing.T) {
+	for name, c := range map[string]struct {
+		end func(t *testing.T, r *rig, pr *fakePR, i int)
+		// The item's own fix round clears these, so they are also checked while it runs.
+		fixing bool
+	}{
+		"closed": {end: func(t *testing.T, r *rig, pr *fakePR, i int) { pr.State = "closed" }},
+		"issue closed": {end: func(t *testing.T, r *rig, pr *fakePR, i int) {
+			r.fk.closed[7+i] = "completed"
+		}},
+		"parked": {end: func(t *testing.T, r *rig, pr *fakePR, i int) {
 			save(t, r, i, func(b *Bead) { b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, "parked" })
 			r.fk.issues[7+i].Labels = append(r.fk.issues[7+i].Labels, Label{r.a.cfg.Labels.NeedsHuman})
-		},
-		"on hold": func(t *testing.T, r *rig, pr *fakePR, i int) {
+		}},
+		"on hold": {end: func(t *testing.T, r *rig, pr *fakePR, i int) {
 			r.fk.issues[7+i].Labels = append(r.fk.issues[7+i].Labels, Label{r.a.cfg.Labels.Hold})
-		},
-		"checks fail": func(t *testing.T, r *rig, pr *fakePR, i int) { r.fk.checks[pr.Head.SHA] = "failure" },
-		"changes requested": func(t *testing.T, r *rig, pr *fakePR, i int) {
+		}},
+		"checks fail": {end: func(t *testing.T, r *rig, pr *fakePR, i int) { r.fk.checks[pr.Head.SHA] = "failure" }},
+		"the gate refused a check": {end: func(t *testing.T, r *rig, pr *fakePR, i int) {
+			save(t, r, i, func(b *Bead) {
+				b.Stage, b.LastError = StPROpen, refusedCIMark(r.fk.prs[pr.Number].Head.SHA, []string{"lint"})
+			})
+		}},
+		"changes requested": {fixing: true, end: func(t *testing.T, r *rig, pr *fakePR, i int) {
 			rv := Review{ID: 99, State: "CHANGES_REQUESTED", AuthorAssociation: "OWNER", Body: "also this"}
 			rv.User.Login = "owner"
 			pr.reviews = append(pr.reviews, rv)
-		},
+		}},
+		"a pending ruling": {fixing: true, end: func(t *testing.T, r *rig, pr *fakePR, i int) {
+			save(t, r, i, func(b *Bead) { b.Direction, b.DirectionPending = "also this", true })
+		}},
 	} {
-		t.Run(name, func(t *testing.T) {
-			r, prs := rivals(t, 2)
-			first, held := firstRound(t, r, prs)
-			one, two := prs[first], prs[held[0]]
-			pushed(t, r, one)
-			r.fk.checks[one.Head.SHA] = "pending"
-			end(t, r, one, first)
-			r.clearBackoff(t)
-			r.tick(t)
-			if remoteHead(t, r, two) == two.Head.SHA {
-				t.Fatalf("no round: %+v", r.bead(t, 7+held[0]))
-			}
-		})
+		for _, approved := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s approved=%v", name, approved), func(t *testing.T) {
+				r, prs := rivals(t, 2)
+				first, held := firstRound(t, r, prs)
+				one, two := prs[first], prs[held[0]]
+				newHead(t, r, one, first, approved)
+				if !holds(t, r, two, held[0]) {
+					t.Fatal("not held before the turn ends")
+				}
+				c.end(t, r, one, first)
+				if c.fixing {
+					save(t, r, first, func(b *Bead) { b.Stage = StFixing })
+					if holds(t, r, two, held[0]) {
+						t.Fatal("still held during the fix round")
+					}
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+				if remoteHead(t, r, two) == two.Head.SHA {
+					t.Fatalf("no round: %+v", r.bead(t, 7+held[0]))
+				}
+			})
+		}
 	}
 	for name, script := range map[string]string{"the round fails": "exit 1", "the round changes nothing": ":"} {
 		t.Run(name, func(t *testing.T) {
@@ -297,5 +347,71 @@ func TestConflictTurnLastsWhileTheE2EProofCanPass(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// GitHub merges a queued PR whatever its issue says, so it still holds others.
+func TestAQueuedPRKeepsHoldingWhenStopped(t *testing.T) {
+	r, prs := rivals(t, 2)
+	first, held := firstRound(t, r, prs)
+	one := prs[first]
+	r.fk.mq = true
+	newHead(t, r, one, first, true)
+	r.fk.inQueue[one.Number] = true
+	r.fk.issues[7+first].Labels = append(r.fk.issues[7+first].Labels, Label{r.a.cfg.Labels.Hold})
+	save(t, r, first, func(b *Bead) { b.DirectionPending = true })
+	if !holds(t, r, prs[held[0]], held[0]) {
+		t.Fatal("not held behind a queued PR")
+	}
+}
+
+// Where no checks are required, the gate refuses a head with any failed check.
+func TestAFailedCheckThatIsNotRequiredEndsTheTurn(t *testing.T) {
+	for _, requiredOnly := range []bool{false, true} {
+		for _, approved := range []bool{false, true} {
+			t.Run(fmt.Sprintf("required only=%v approved=%v", requiredOnly, approved), func(t *testing.T) {
+				r, prs := rivals(t, 2)
+				if requiredOnly {
+					r.a.cfg.Governor.RequiredChecksOnly = []string{"o/r"}
+				}
+				first, held := firstRound(t, r, prs)
+				newHead(t, r, prs[first], first, approved)
+				r.fk.required = []string{"test"}
+				clear(r.a.gov.forge.req) // read and cached by the first round
+				r.fk.checkRuns = map[string][]CheckRun{r.fk.prs[prs[first].Number].Head.SHA: {
+					{ID: 1, Name: "test", Status: "completed", Conclusion: "success"},
+					{ID: 2, Name: "lint", Status: "completed", Conclusion: "failure"},
+				}}
+				if got := holds(t, r, prs[held[0]], held[0]); got != requiredOnly {
+					t.Fatalf("held = %v, want %v", got, requiredOnly)
+				}
+			})
+		}
+	}
+}
+
+// A bundle's companion shares the lead's PR, and only the lead says what stops it.
+func TestABundleCompanionHoldsNothing(t *testing.T) {
+	r, prs := rivals(t, 2)
+	first, held := firstRound(t, r, prs)
+	one := prs[first]
+	save(t, r, first, func(b *Bead) { b.DirectionPending = true })
+	lead := r.bead(t, 7+first)
+	mate, err := r.a.store.Ensure("o/r", 9, "Another line", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mate.Stage, mate.PR, mate.LastError = StPROpen, one.Number, bundledWith(lead.ID)
+	if err := r.a.store.Save(mate); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.issues[9] = &Issue{Number: 9, Title: "Another line", Labels: []Label{{"hive/actionable"}}}
+	for _, id := range []string{lead.ID, mate.ID} {
+		if _, err := r.a.store.db.Exec(`INSERT INTO bundles (bead_id, lead, state, at) VALUES (?, ?, 'open', 0)`, id, lead.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if holds(t, r, prs[held[0]], held[0]) {
+		t.Fatal("held behind the companion of a lead that waits for a ruling")
 	}
 }

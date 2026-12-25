@@ -80,11 +80,14 @@ is ahead of it. A round before that PR merges would have to be repeated. A PR is
   This order is strict, so two PRs never wait for each other.
 
 The wait ends when that PR merges, closes, leaves the queue, is parked or put on hold, fails its checks, gets
-changes requested, or its round fails or changes nothing, and after 2 hours for one head at the latest. When a
-file list cannot be read, or has 300 files, the round does not wait. An approved PR outside the queue counts only
-while the merge gate could merge it, now or when its running checks pass: merges are not paused, and GitHub has
-not refused the merge. An E2E proof that the PR needs must have passed, or still be able to: its gate is queued or
-runs, or has yet to report while other checks run, or hive-lite can still get it a green run.
+changes requested or a ruling to act on, or its round fails or changes nothing, and after 2 hours for one head at
+the latest. A PR in the merge queue keeps its place also when its issue is put on hold, because GitHub merges it
+anyway. A failed check that is not required counts too, unless `required_checks_only` names the
+repository or the check also fails on the base. When a file list cannot be read, or has 300 files, the round does
+not wait. An approved PR outside the queue counts only while the merge gate could merge it, now or when its running
+checks pass: merges are not paused, and GitHub has not refused the merge. An E2E proof that the PR needs must have
+passed, or still be able to: its gate is queued or runs, or has yet to report while other checks run, or hive-lite
+can still get it a green run.
 
 The wait delays only the conflict round. A person's change request, a ruling or a review that asks for changes
 starts its fix round at once, and that round merges the base in. Failed checks start the conflict round at once.
