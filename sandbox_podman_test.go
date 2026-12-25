@@ -148,3 +148,68 @@ func TestPodmanReadOnlyMountInRealContainer(t *testing.T) {
 		t.Errorf("the files on the host changed:\nbefore %q\nafter  %q", before, after)
 	}
 }
+
+// The kube mounts stay covered by their arguments only.
+func TestPodmanInputsMountInRealContainer(t *testing.T) {
+	image := needPodman(t)
+	data := t.TempDir()
+	ws, home := filepath.Join(data, "work", "x"), filepath.Join(data, "homes", "x")
+	in := filepath.Join(data, "inputs", "x")
+	for _, d := range []string{ws, home, filepath.Join(in, "1-logs")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seeded := []string{"top.txt", "1-logs/log.txt"}
+	for _, f := range seeded {
+		if err := os.WriteFile(filepath.Join(in, f), []byte("seeded "+f+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := treeOf(t, in)
+
+	var c Config
+	c.DataDir = data
+	c.Sandbox.Engine, c.Sandbox.Image = "podman", image
+	// A worker's workspace is writable, so only the inputs mount refuses the writes below.
+	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: home}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	run := func(script string) (sandbox.Result, error) {
+		return l.Run(ctx, sandbox.LaunchSpec{
+			Image: image, Workspace: ws, NetworkMode: sandbox.NetworkModeNone,
+			EnvAllowlist: podmanHostEnv, Command: []string{"/bin/sh", "-c", script},
+		})
+	}
+
+	for _, f := range seeded {
+		p := filepath.Join(in, f)
+		if res, err := run("cat " + p); err != nil || res.Stdout != "seeded "+f+"\n" {
+			t.Fatalf("the container cannot read %s: %v: %q %s", p, err, res.Stdout, res.Stderr)
+		}
+	}
+	// The same user can write to the writable workspace, so a refusal below comes from the mount.
+	if res, err := run("echo ok > /workspace/probe"); err != nil {
+		t.Fatalf("the container cannot write to /workspace: %v: %s", err, res.Stderr)
+	}
+	if b, err := os.ReadFile(filepath.Join(ws, "probe")); err != nil || string(b) != "ok\n" {
+		t.Fatalf("the write to /workspace is not on the host: %v: %q", err, b)
+	}
+	for name, script := range map[string]string{
+		"create":              "echo x > new.txt",
+		"create in a subdir":  "echo x > 1-logs/new.txt",
+		"change":              "echo x >> top.txt",
+		"change in a subdir":  "echo x >> 1-logs/log.txt",
+		"delete":              "rm -f top.txt",
+		"delete in a subdir":  "rm -f 1-logs/log.txt",
+		"rename over a file":  "mv -f top.txt 1-logs/log.txt",
+		"make a subdirectory": "mkdir newdir",
+	} {
+		if res, err := run("cd " + in + " && " + script); err == nil || !strings.Contains(res.Stderr, "Read-only file system") {
+			t.Errorf("%s: want a read-only file system error, got %v: %q", name, err, res.Stderr)
+		}
+	}
+	if after := treeOf(t, in); !maps.Equal(before, after) {
+		t.Errorf("the input files on the host changed:\nbefore %q\nafter  %q", before, after)
+	}
+}
