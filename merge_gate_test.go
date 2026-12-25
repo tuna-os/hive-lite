@@ -642,6 +642,30 @@ func TestRefusedMergeWaitsBeforeRetrying(t *testing.T) {
 	}
 }
 
+// A newer skipped run of the same name hides the failed one from hive-lite, but
+// not from GitHub, whose merge queue refuses the PR.
+func TestCheckThatTheMergeQueueRefusesIsFixed(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.mq = true
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	head := r.fk.onlyPR().Head.SHA
+	r.fk.mu.Lock()
+	r.fk.checkRuns = map[string][]CheckRun{head: {
+		{ID: 1, Name: "Ratchet", Status: "completed", Conclusion: "failure"},
+		{ID: 2, Name: "Ratchet", Status: "completed", Conclusion: "skipped"},
+	}}
+	r.fk.enqueueRefuse = `Pull request has failing required statuses and Pull request Required status check "Ratchet" is failing.`
+	r.fk.mu.Unlock()
+	for i := 0; i < 6 && roleRuns(t, r, "worker") < 2; i++ {
+		r.tick(t)
+	}
+	if n := roleRuns(t, r, "worker"); n != 2 || r.fk.merges != 1 {
+		t.Fatalf("%d worker runs and %d refusals, want a fix round after the first refusal: %+v", n, r.fk.merges, r.bead(t, 7))
+	}
+}
+
 func TestDeciderMergePendingKeepsBaseMergedRounds(t *testing.T) {
 	r := withDecider(newRig(t, "auto-merge"))
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
