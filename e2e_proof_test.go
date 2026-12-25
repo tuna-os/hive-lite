@@ -1221,7 +1221,7 @@ func TestE2EProofLabelledPRLeavesTheQueueWithoutAPass(t *testing.T) {
 	}
 }
 
-// unconfiguredRig is a repo that has the gate but no e2e_proof entry, as deploy/hive.toml.school has escape-hatch.
+// unconfiguredRig is a repo that has the gate but no e2e_proof entry.
 func unconfiguredRig(t *testing.T, required []string, gate *CheckRun) (*rig, *fakePR) {
 	t.Helper()
 	r, pr := proofRig(t, "success")
