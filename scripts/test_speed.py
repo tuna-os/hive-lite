@@ -452,12 +452,29 @@ class CITests(unittest.TestCase):
             if cmd[2] != "graphql":
                 self.assertFalse({"-f", "-F", "-X", "--method"} & set(cmd))
 
+    def test_repo_limits_the_rows_and_the_requests(self):
+        nodes = [node(1), node(2, repo="tuna-os/b"), node(3, repo="tuna-os/c")]
+        out = self.speed_ci(nodes, args=("--json", "--repo", "tuna-os/a", "--repo", "tuna-os/C"))
+        self.assertEqual(list(json.loads(out)["repositories"]), ["tuna-os/a", "tuna-os/c"])
+        paths = [c[-1] for c in self.calls if c[2] != "graphql"]
+        self.assertTrue(paths)
+        self.assertFalse([p for p in paths if p.startswith("repos/tuna-os/b/")])
+
+    def test_repo_needs_ci(self):
+        for mode in ((), ("--stages",), ("--backlog",), ("--daily",)):
+            err = io.StringIO()
+            with patch.object(sys, "argv", ["speed.py", *mode, "--repo", "tuna-os/a"]), \
+                    patch.object(speed.subprocess, "run", side_effect=AssertionError("read GitHub")), \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                speed.main()
+            self.assertIn("--repo", err.getvalue())
+
     def test_help_defines_the_numbers(self):
         output = io.StringIO()
         with patch.object(sys, "argv", ["speed.py", "--help"]), contextlib.redirect_stdout(output):
             with self.assertRaises(SystemExit):
                 speed.main()
-        for word in ("heads_per_pr", "runner_min_per_pr", "queue_min_per_pr",
+        for word in ("--repo", "heads_per_pr", "runner_min_per_pr", "queue_min_per_pr",
                      "stale_base_reruns", "Tekton", "--sample"):
             self.assertIn(word, output.getvalue())
 
@@ -713,6 +730,60 @@ class SpeedWorkflowTests(unittest.TestCase):
 
     def test_a_failed_script_fails_the_step(self):
         r, _ = self.run_step("raise SystemExit('gh api graphql failed')\n")
+        self.assertNotEqual(r.returncode, 0)
+
+
+class CICostWorkflowTests(unittest.TestCase):
+    """.github/workflows/ci-cost.yml: speed.py --ci for the repositories issue #410 follows."""
+
+    REPOS = ("tuna-desktop", "escape-hatch", "tunaOS", "tunaos-packages", "hive-lite")
+
+    def run_step(self, stub, **inputs):
+        workflow = Path(__file__).parent.parent / ".github/workflows/ci-cost.yml"
+        block = re.search(r"\n( +)run: \|\n((?:\1 .*\n|\n)+)", workflow.read_text())
+        script = textwrap.dedent(block[2])
+        self.assertNotIn("${{", script)
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "scripts").mkdir()
+            Path(d, "scripts/speed.py").write_text(stub)
+            env = dict(os.environ, SINCE="", UNTIL="", SAMPLE="",
+                       GITHUB_STEP_SUMMARY=str(Path(d, "summary")))
+            env.update(inputs)
+            r = subprocess.run(["bash", "-e", "-c", script], cwd=d, env=env, capture_output=True, text=True)
+            read = lambda name: Path(d, name).read_text() if Path(d, name).exists() else ""
+            return r, read("summary"), read("ci-cost.json")
+
+    STUB = "import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+
+    def args(self, **inputs):
+        r, summary, report = self.run_step(self.STUB, **inputs)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, report)  # one run: the log and the file
+        self.assertIn(report, summary)
+        return json.loads(report)
+
+    def value(self, args, flag):
+        return args[args.index(flag) + 1]
+
+    def test_measures_the_repositories_over_the_last_7_days(self):
+        args = self.args()
+        self.assertEqual(args[:2], ["--ci", "--json"])
+        self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "--repo"],
+                         [f"tuna-os/{name}" for name in self.REPOS])
+        since, until = speed.ts(self.value(args, "--since")), speed.ts(self.value(args, "--until"))
+        self.assertEqual((until - since).days, 7)
+        self.assertLess(abs((datetime.now(timezone.utc) - until).total_seconds()), 300)
+        self.assertEqual(self.value(args, "--sample"), "10")
+
+    def test_inputs_set_the_window_and_sample(self):
+        args = self.args(SINCE="2026-12-19", UNTIL="2026-12-24T21:00:00Z", SAMPLE="20")
+        self.assertEqual([self.value(args, f) for f in ("--since", "--until", "--sample")],
+                         ["2026-12-19", "2026-12-24T21:00:00Z", "20"])
+        args = self.args(UNTIL="2026-12-24T21:00:00Z")
+        self.assertEqual(self.value(args, "--since"), "2026-12-17T21:00:00Z")
+
+    def test_a_failed_measurement_fails_the_step(self):
+        r, _, _ = self.run_step("raise SystemExit('gh api graphql failed')\n")
         self.assertNotEqual(r.returncode, 0)
 
 
