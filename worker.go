@@ -180,17 +180,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	if err != nil {
 		return err
 	}
-	spec, err := b.inputs()
+	note, err := r.inputFiles(ctx, b, wt)
 	if err != nil {
 		return err
 	}
-	if !spec.empty() {
-		srcs, err := r.forge.fetchInputs(ctx, spec, inputs, defaultInputLimits)
-		if err != nil {
-			return err
-		}
-		prompt += inputsNote(srcs)
-	}
+	prompt += note
 	others, err := r.bundled(b)
 	if err != nil {
 		return err
@@ -223,7 +217,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
-			if res.Err == nil && !spec.empty() {
+			if res.Err == nil && note != "" {
 				res.Err = wt.copiedInput(ctx, inputs)
 			}
 			if errors.Is(res.Err, errNoChange) && fb != nil {
@@ -384,10 +378,11 @@ func (r *Roles) resolveMoved(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	if err != nil {
 		return "", nil, err
 	}
-	spec, err := b.inputs()
+	note, err := r.inputFiles(ctx, b, wt)
 	if err != nil {
 		return "", nil, err
 	}
+	prompt += note
 	others, err := r.bundled(b)
 	if err != nil {
 		return "", nil, err
@@ -417,7 +412,7 @@ func (r *Roles) resolveMoved(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			_, err := wt.Accept(ctx, r.cfg.DenyPaths)
 			res.Err = unresolved(err)
 		}
-		if res.Err == nil && !spec.empty() {
+		if res.Err == nil && note != "" {
 			res.Err = wt.copiedInput(ctx, r.cfg.inputsDir(wt.Dir))
 		}
 		if res.Err == nil {
@@ -437,6 +432,23 @@ func (r *Roles) resolveMoved(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		wt.Reset(ctx)
 	}
 	return "", nil, limitedErr(errs, limited, "every worker agent is cooling down or at max_parallel")
+}
+
+// inputFiles downloads the files that b's ruling names, once for each checkout,
+// and returns the part of a worker's prompt that gives their paths. Every worker
+// run of the checkout needs it: a round that merged without a worker has not
+// downloaded anything when the base moves and conflicts.
+func (r *Roles) inputFiles(ctx context.Context, b *Bead, wt *Worktree) (string, error) {
+	spec, err := b.inputs()
+	if err != nil || spec.empty() || wt.inputsNote != "" {
+		return wt.inputsNote, err
+	}
+	srcs, err := r.forge.fetchInputs(ctx, spec, r.cfg.inputsDir(wt.Dir), defaultInputLimits)
+	if err != nil {
+		return "", err
+	}
+	wt.inputsNote = inputsNote(srcs)
+	return wt.inputsNote, nil
 }
 
 func mergeMessage(b *Bead, pr *PRState, agent string) string {
