@@ -2127,4 +2127,118 @@ func TestOwnerStepAnsweredAfterTheOwnerMerged(t *testing.T) {
 		}
 		asksNoMore(t, r)
 	})
+	// #456: the PR merged into another branch, where hive-lite itself closes the issue.
+	onRelease := func(t *testing.T, ruling string) *rig {
+		t.Helper()
+		r, _ := merged(t, ruling)
+		sh(t, r.remote, "git", "branch", "release-1", "main")
+		sh(t, r.remote, "git", "branch", "release-2", "main")
+		r.fk.mu.Lock()
+		defer r.fk.mu.Unlock()
+		r.fk.branches = []string{"release-1", "release-2"}
+		r.fk.onlyPR().Base.Ref = "release-1"
+		return r
+	}
+	direct := func(extra string) string {
+		return `{"decision":"DIRECT","rationale":"Done; docs remain.","direction":"Write the docs.",` + extra + ev + `}`
+	}
+	// baseOfFiled is the base recorded for the one issue filed.
+	baseOfFiled := func(t *testing.T, r *rig) (*Issue, string) {
+		t.Helper()
+		got := others(r)
+		if len(got) != 1 {
+			t.Fatalf("want the remaining work filed, got %d: %+v", len(got), r.bead(t, 7))
+		}
+		base, err := r.a.store.Base(beadID("o/r", got[0].Number))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got[0], base
+	}
+	for name, tc := range map[string]struct {
+		extra, stored, want string
+		closed              bool
+	}{
+		"the merged PR's branch":   {want: "release-1"},
+		"the item's base":          {stored: "release-2", want: "release-2"},
+		"the ruling's base":        {extra: `"base":"release-2",`, stored: "release-1", want: "release-2"},
+		"the ruling's default":     {extra: `"base":"main",`, stored: "release-1", want: ""},
+		"already closed, the base": {stored: "release-1", want: "release-1", closed: true},
+	} {
+		t.Run("direct files the work on "+name, func(t *testing.T) {
+			r := onRelease(t, direct(tc.extra))
+			if err := r.a.store.SetBase("o/r#7", tc.stored); err != nil {
+				t.Fatal(err)
+			}
+			if tc.closed {
+				r.fk.closed[7] = "completed"
+			}
+			r.says(t, "boss", "OWNER", "Done.")
+			r.tick(t)
+			r.settle(t)
+			is, base := baseOfFiled(t, r)
+			if base != tc.want || tc.want != "" && !strings.Contains(is.Body, "`"+tc.want+"`") {
+				t.Fatalf("base %q, want %q: %s", base, tc.want, is.Body)
+			}
+			asksNoMore(t, r)
+		})
+	}
+	t.Run("direct, closes are paused and the merge would close the issue", func(t *testing.T) {
+		r := onRelease(t, direct(""))
+		if err := r.a.store.Pause("close", "test"); err != nil {
+			t.Fatal(err)
+		}
+		r.says(t, "boss", "OWNER", "Done.")
+		r.tick(t)
+		ticks(t, r)
+		is, base := baseOfFiled(t, r)
+		if _, closed := r.fk.closed[7]; closed || !strings.Contains(is.Body, "Write the docs.") || base != "release-1" {
+			t.Fatalf("closed or lost: base %q: %s", base, is.Body)
+		}
+		asksNoMore(t, r)
+	})
+	t.Run("direct, the issue stays open: base and input files", func(t *testing.T) {
+		r := onRelease(t, direct(`"base":"release-2","input_files":{"releases":[{"repo":"o/r","tag":"baseline","patterns":["*.png"]}]},`))
+		podmanRig(t, r)
+		r.fk.releases = map[string][]map[string]any{"baseline": {{"id": 1, "name": "a.png", "size": 1}}}
+		r.fk.onlyPR().Body = "Refs #7"
+		r.says(t, "boss", "OWNER", "Done.")
+		r.tick(t) // the ruling on the answer only: the after-merge one comes later
+		base, err := r.a.store.Base("o/r#7")
+		if err != nil || base != "release-2" || len(others(r)) != 0 {
+			t.Fatalf("base %q %v: %+v", base, err, r.bead(t, 7))
+		}
+		var posted string
+		for _, c := range r.fk.comments[7] {
+			posted += c.Body
+		}
+		for _, want := range []string{"Base branch: `release-2`", `files matching ["*.png"]`} {
+			if !strings.Contains(posted, want) {
+				t.Fatalf("the direction lacks %q: %s", want, posted)
+			}
+		}
+		asksNoMore(t, r)
+	})
+	t.Run("direct, keep the issue open", func(t *testing.T) {
+		r := onRelease(t, direct(`"keep_issue_open":true,`))
+		r.says(t, "boss", "OWNER", "Done.")
+		r.tick(t)
+		ticks(t, r)
+		if _, closed := r.fk.closed[7]; closed || len(others(r)) != 0 {
+			t.Fatalf("closed or filed: %+v", r.bead(t, 7))
+		}
+	})
+	t.Run("closes are paused, the ruling names a follow-up", func(t *testing.T) {
+		r, _ := merged(t, `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"Done.","follow_ups":[{"repo":"o/r","title":"Tidy the docs","body":"They lag."}],`+ev+`}`)
+		if err := r.a.store.Pause("close", "test"); err != nil {
+			t.Fatal(err)
+		}
+		r.says(t, "boss", "OWNER", "Done.")
+		r.tick(t)
+		ticks(t, r)
+		if got := others(r); len(got) != 1 || got[0].Title != "Tidy the docs" {
+			t.Fatalf("lost the follow-up: %+v %+v", got, r.bead(t, 7))
+		}
+		asksNoMore(t, r)
+	})
 }
