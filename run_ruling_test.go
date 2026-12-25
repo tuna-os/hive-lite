@@ -187,6 +187,52 @@ func TestDispatchReusesARecentRun(t *testing.T) {
 	}
 }
 
+// Neither item is saved after startRun, as while the rest of its ruling is
+// still applied: the second must see the first one's wait anyway.
+func TestItemsAskingAtOnceStartOneRun(t *testing.T) {
+	for name, inputs := range map[string]map[string]string{"no inputs": nil, "inputs": {"sound_only": "true"}} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge", "WORKER_NOCHANGE=1")
+			for _, n := range []int{7, 8} {
+				r.fk.issues[n] = &Issue{Number: n, Title: "x", Labels: []Label{{"hive/actionable"}}}
+			}
+			r.tick(t)
+			beads := []*Bead{r.bead(t, 7), r.bead(t, 8)}
+			start := make(chan struct{})
+			errs := make(chan error, len(beads))
+			for _, b := range beads {
+				go func() {
+					<-start
+					spec := RunSpec{Workflow: "check.yml", Ref: "main", Dispatch: true, Inputs: inputs}
+					errs <- r.a.gov.startRun(context.Background(), b, &Decision{Decision: "RUN", Run: &spec, RunID: "test"})
+				}()
+			}
+			close(start)
+			for range beads {
+				if err := <-errs; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n := strings.Count(strings.Join(r.fk.writes, "\n"), "/dispatches"); n != 1 {
+				t.Fatalf("started %d runs, want 1", n)
+			}
+			shared := 0
+			for _, b := range beads {
+				var p plumbing
+				if err := json.Unmarshal([]byte(b.Plumb), &p); err != nil || p.Workflow != "check.yml" {
+					t.Fatalf("%s does not wait for the run: %q", b.ID, b.Plumb)
+				}
+				if p.Reused != "" {
+					shared++
+				}
+			}
+			if shared != 1 {
+				t.Fatalf("%d items share the other's run, want 1", shared)
+			}
+		})
+	}
+}
+
 func TestRunsAreSharedByTheirInputs(t *testing.T) {
 	sound := map[string]string{"sound_only": "true"}
 	now := time.Now().Unix()
