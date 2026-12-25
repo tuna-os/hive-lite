@@ -1132,6 +1132,8 @@ func newRig(t *testing.T, mode string, env ...string) *rig {
 	}
 	a := &app{cfg: cfg, store: st, gh: gh, forge: &Forge{gh: gh, cfg: cfg, store: st}, start: time.Now()}
 	a.wire()
+	// A probe writes into DataDir, which the test's cleanup removes.
+	t.Cleanup(a.gov.roles.probes.Wait)
 	return &rig{a: a, fk: fk, remote: remote}
 }
 
