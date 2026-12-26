@@ -229,6 +229,40 @@ func TestConflictTurnEnds(t *testing.T) {
 			}
 		})
 	}
+	t.Run("the round finds the base already merged", func(t *testing.T) {
+		r, prs := rivals(t, 2)
+		first := 0
+		if prs[1].Number < prs[0].Number {
+			first = 1
+		}
+		one := prs[first]
+		// The PRs' branches hold this main, while GitHub still reports them dirty.
+		tip := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", "main"))
+		sh(t, r.remote, "git", "update-ref", "refs/heads/main", tip+"~1")
+		r.tick(t)
+		b := r.bead(t, 7+first)
+		if !strings.HasPrefix(b.LastError, errBaseMerged) || b.ConflictTurn != turnMark(one.Number, turnFailed, one.Head.SHA) {
+			t.Fatalf("the turn goes on: %q %q", b.LastError, b.ConflictTurn)
+		}
+		sh(t, r.remote, "git", "update-ref", "refs/heads/main", tip)
+		r.tick(t)
+		if got := moved(t, r, prs); len(got) != 1 || got[0] != 1-first {
+			t.Fatalf("rounds for %v: %+v", got, r.bead(t, 8-first))
+		}
+	})
+}
+
+func TestAReleasedPRHasNoEarlierTurn(t *testing.T) {
+	r, prs := rivals(t, 1)
+	prs[0].MergeableState = "clean" // no new round takes a turn after the release
+	save(t, r, 0, func(b *Bead) {
+		b.Stage, b.Escalated, b.LastError = StNeedsHuman, true, "parked"
+		b.ConflictTurn = turnMark(prs[0].Number, turnRuns, prs[0].Head.SHA)
+	})
+	r.tick(t)
+	if b := r.bead(t, 7); b.Stage == StNeedsHuman || b.ConflictTurn != "" {
+		t.Fatalf("released with its turn: %s %q", b.Stage, b.ConflictTurn)
+	}
 }
 
 // A PR that conflicts again after its round keeps its place while it is held.

@@ -314,6 +314,7 @@ func (b *Bead) proveConflicts() {
 
 func (b *Bead) resetConflicts() {
 	b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal, b.ConflictRuns = 0, 0, 0, 0
+	b.ConflictTurn = ""
 }
 
 // baseMergedRounds says how many conflict rounds at sha found the base already merged in,
