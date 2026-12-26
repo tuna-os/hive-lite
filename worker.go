@@ -170,7 +170,12 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	}
 	defer wt.Remove()
 	wt.Target = base
-	start := wt.Base // before any base merge
+	// The PR head that the round starts from, before any base merge. It stays
+	// empty without a PR: a base branch moves for unrelated reasons.
+	var start string
+	if fb != nil {
+		start = wt.Base
+	}
 	inputs := r.cfg.inputsDir(wt.Dir)
 	if err := removeTree(inputs); err != nil {
 		return fmt.Errorf("the worker did not start: clear the input files of an earlier run: %w", err)
