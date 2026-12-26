@@ -400,10 +400,33 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			reason = "not_planned"
 		}
 		if g.store.Paused("close") {
-			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.Replace(body,
-				"hive-lite ruled, on the maintainer's behalf: close.", "hive-lite proposes closing this. Closes are paused, so a person decides.", 1))
+			why := "closes are paused: the decider proposes closing this (" + reason + "); a person decides"
+			// A standing park says so in its comment, so that nobody is told twice.
+			again := b.Escalated && is != nil && ruledAgain(b.DecideWhy)
+			if !again {
+				_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.Replace(body,
+					"hive-lite ruled, on the maintainer's behalf: close.", "hive-lite proposes closing this. Closes are paused, so a person decides.", 1))
+			}
+			// First, so that a failure leaves the ruling pending.
+			if again && hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) {
+				if err := g.handToOperator(ctx, b); err != nil {
+					return err
+				}
+			}
 			b.Decisions, b.DecideWhy, b.StepHeld = g.cfg.Governor.MaxDecisions, "", false
-			g.escalate(ctx, b, "closes are paused: the decider proposes closing this ("+reason+"); a person decides")
+			if !again {
+				g.escalate(ctx, b, why)
+			} else {
+				b.DoneProbe = "" // it was for the old request
+				why += ". " + d.Rationale
+				if ev := formatEvidence(d.Evidence); ev != "" {
+					why += "\n\n" + ev
+				}
+				g.escalateWith(ctx, b, whoOperator, why, nil, true)
+			}
+			if d.watch != nil {
+				g.store.SetCommentMark(b.Repo, b.Issue, parkWatchMark, *d.watch)
+			}
 			return nil
 		}
 		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
@@ -479,14 +502,15 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		// A ruling on something else: the park that follows is not about the steps.
 		b.StepHeld = b.StepHeld && aboutStep
 		wasEscalated := b.Escalated
-		if g.escalateWith(ctx, b, d.who(), why, formatFollowUps(filed), continuing) && askOwner {
+		if g.escalateWith(ctx, b, d.who(), why, filed, continuing) && askOwner {
 			b.askedSteps()
 		}
 		// What changed while the decider ran is still news to it.
 		if d.watch != nil {
 			g.store.SetCommentMark(b.Repo, b.Issue, parkWatchMark, *d.watch)
 		}
-		if wasEscalated && len(filed) > 0 {
+		// A park that is ruled on again lists them in its comment.
+		if wasEscalated && !continuing && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
 	default:

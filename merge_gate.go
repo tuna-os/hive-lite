@@ -403,7 +403,7 @@ func (g *Governor) guarded(ctx context.Context, b *Bead, pr *PRState, hit string
 		b.DecideWhy = why + guardedAsk
 		return
 	}
-	g.escalateWith(ctx, b, whoOwner, why+"; "+ownerMerges, "", false)
+	g.escalateWith(ctx, b, whoOwner, why+"; "+ownerMerges, nil, false)
 }
 
 func (g *Governor) quorumReady(ctx context.Context, b *Bead, pr *PRState, gs gateState) (ready, extra bool) {
@@ -432,7 +432,7 @@ func (g *Governor) noRulingLeft(ctx context.Context, b *Bead, pr *PRState, gs ga
 	if what == "" {
 		what = "a workflow the safety check flags"
 	}
-	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("PR #%d changes %s and its review quorum approved it, but no decider ruling is left to merge it; %s", pr.Number, what, ownerMerges), "", false)
+	g.escalateWith(ctx, b, whoOwner, fmt.Sprintf("PR #%d changes %s and its review quorum approved it, but no decider ruling is left to merge it; %s", pr.Number, what, ownerMerges), nil, false)
 }
 
 const extraDirected = "directed"

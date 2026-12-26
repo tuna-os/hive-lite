@@ -700,7 +700,7 @@ func (g *Governor) escalateGuarded(ctx context.Context, b *Bead, is *Issue) {
 			}
 		}
 	}
-	g.escalateWith(ctx, b, whoOwner, b.LastError, "", again)
+	g.escalateWith(ctx, b, whoOwner, b.LastError, nil, again)
 }
 
 // giveUpRuling parks b when the decider has failed to rule too often.

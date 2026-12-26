@@ -351,7 +351,7 @@ func (g *Governor) fixProbeComment(ctx context.Context, b *Bead, is *Issue) {
 		return
 	}
 	upkeep := b.MergeWait
-	g.escalateWith(ctx, b, who, b.LastError, "", false)
+	g.escalateWith(ctx, b, who, b.LastError, nil, false)
 	b.MergeWait = upkeep
 }
 

@@ -316,12 +316,23 @@ func TestEditDoesNotReopenAParkAtTheConflictCap(t *testing.T) {
 
 // A decider run takes minutes: what changes meanwhile is not the baseline.
 func TestChangeDuringTheDeciderRunIsRuledOn(t *testing.T) {
-	for name, change := range map[string]func(*rig){
-		"edit":  func(r *rig) { r.edit(7, "An agent may review", "An agent may do this review.") },
-		"close": func(r *rig) { r.closeIssue(20, "completed") },
+	edit := func(r *rig) { r.edit(7, "An agent may review", "An agent may do this review.") }
+	for name, c := range map[string]struct {
+		change func(*rig)
+		paused bool // the run proposes a close while closes are paused
+	}{
+		"edit":         {change: edit},
+		"close":        {change: func(r *rig) { r.closeIssue(20, "completed") }},
+		"paused close": {change: edit, paused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := parkedRig(t)
+			if c.paused {
+				if err := r.a.store.Pause("close", "test"); err != nil {
+					t.Fatal(err)
+				}
+				r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"The review is done.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme"}]}`
+			}
 			before := r.rulings(t)
 			old, err := r.a.forge.GetIssue(t.Context(), "o/r", 7)
 			if err != nil {
@@ -333,7 +344,7 @@ func TestChangeDuringTheDeciderRunIsRuledOn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			change(r)
+			c.change(r)
 			if err := r.a.gov.applyDecision(t.Context(), b, old, nil, d); err != nil {
 				t.Fatal(err)
 			}
@@ -347,4 +358,139 @@ func TestChangeDuringTheDeciderRunIsRuledOn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRepeatedEscalationWithFollowUpsPostsNoComment(t *testing.T) {
+	r := parkedRig(t)
+	said := r.commentCount(7)
+	decision := `{"decision":"ESCALATE","who":"owner","rationale":"Someone must review the design.","follow_ups":[{"repo":"o/r","title":"other work","body":"Do the other work.","actionable":true}]}`
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = decision
+	// The first files it while the request stays as it was; then it exists.
+	for i, body := range []string{"Edited.", "Edited again.", "Edited a third time."} {
+		r.edit(7, r.fk.issues[7].Title, body)
+		r.later(t, 1)
+		r.stillParked(t)
+		if n := r.commentCount(7); n != said {
+			t.Fatalf("edit %d: a second notification:\n%s", i, comments(r, 7))
+		}
+		if c := comments(r, 7); !strings.Contains(c, "other work (actionable") {
+			t.Fatalf("edit %d: the follow-up is not recorded:\n%s", i, c)
+		}
+	}
+}
+
+func TestSecondEscalationThatOnlyChangesWhoEditsTheComment(t *testing.T) {
+	r := parkedRig(t)
+	said := r.commentCount(7)
+	r.ruleOnEdit(t, strings.Replace(escalateReview, `"owner"`, `"operator"`, 1))
+	c := comments(r, 7)
+	if !strings.Contains(c, "needs an operator here") || strings.Contains(c, "This is in your queue") {
+		t.Fatalf("the comment still asks the owner:\n%s", c)
+	}
+	if n := r.commentCount(7); n != said {
+		t.Fatalf("a second notification:\n%s", c)
+	}
+}
+
+// parkWithProbe parks issue 7 again for the owner, with a done_probe.
+func (r *rig) parkWithProbe(t *testing.T) {
+	t.Helper()
+	r.fk.issues[99] = &Issue{Number: 99, State: "open", Title: "elsewhere"}
+	r.ruleOnEdit(t, strings.TrimSuffix(escalateReview, "}")+`,"done_probe":{"kind":"issue_closed","repo":"o/r","number":99}}`)
+	if r.bead(t, 7).DoneProbe == "" {
+		t.Fatal("no probe to start with")
+	}
+}
+
+func TestPausedCloseOfAParkedItemEditsTheComment(t *testing.T) {
+	r := parkedRig(t)
+	r.parkWithProbe(t)
+	if err := r.a.store.Pause("close", "test"); err != nil {
+		t.Fatal(err)
+	}
+	said := r.commentCount(7)
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"CLOSE_ISSUE","close_reason":"completed","rationale":"The review is done.","evidence":[{"kind":"file","ref":"README.md:1","claim":"the readme"}]}`
+	for _, body := range []string{"Edited once.", "Edited twice."} {
+		r.edit(7, r.fk.issues[7].Title, body)
+		r.later(t, 1)
+	}
+	c := comments(r, 7)
+	if !strings.Contains(c, "proposes closing this (completed)") || !strings.Contains(c, "The review is done.") ||
+		strings.Contains(c, "Someone must review the design.") {
+		t.Fatalf("the old request stands:\n%s", c)
+	}
+	if n := r.commentCount(7); n != said {
+		t.Fatalf("a second notification:\n%s", c)
+	}
+	if b := r.bead(t, 7); b.DoneProbe != "" || b.Stage != StNeedsHuman || !b.Escalated {
+		t.Fatalf("%+v", b)
+	}
+	ls := r.fk.issues[7].Labels
+	if hasLabel(ls, r.a.cfg.Labels.NeedsHuman) || !hasLabel(ls, r.a.cfg.Labels.Operator) {
+		t.Fatalf("labels: %v", ls)
+	}
+}
+
+const guardedRefusal = "MERGE refused: PR #9 changes the guarded path x; a person merges it"
+
+// refuseGuarded runs what a refused MERGE does on a park that is ruled on again.
+func (r *rig) refuseGuarded(t *testing.T) *Bead {
+	t.Helper()
+	is, err := r.a.forge.GetIssue(t.Context(), "o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := r.bead(t, 7)
+	b.DecideWhy, b.LastError = textChangedWhy, guardedRefusal
+	r.a.gov.escalateGuarded(t.Context(), b, is)
+	return b
+}
+
+func TestGuardedMergeOfAParkedItemAsksTheOwner(t *testing.T) {
+	// With no probe to drop, only the new ruling makes the comment change.
+	for name, probe := range map[string]bool{"owner": false, "owner with a probe": true} {
+		t.Run(name, func(t *testing.T) {
+			r := parkedRig(t)
+			if probe {
+				r.parkWithProbe(t)
+			}
+			said := r.commentCount(7)
+			b := r.refuseGuarded(t)
+			c := comments(r, 7)
+			if !strings.Contains(c, guardedRefusal) || strings.Contains(c, "Someone must review the design.") {
+				t.Fatalf("the old request stands:\n%s", c)
+			}
+			if n := r.commentCount(7); n != said {
+				t.Fatalf("a second notification:\n%s", c)
+			}
+			if b.DoneProbe != "" || !b.Escalated {
+				t.Fatalf("%+v", b)
+			}
+		})
+	}
+	t.Run("operator", func(t *testing.T) {
+		r := parkedRig(t)
+		r.parkWithProbe(t)
+		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"ESCALATE","who":"operator","rationale":"Run it on the host.","done_probe":{"kind":"issue_closed","repo":"o/r","number":99}}`
+		r.edit(7, r.fk.issues[7].Title, "Now for an operator.")
+		r.later(t, 1)
+		if r.bead(t, 7).DoneProbe == "" {
+			t.Fatal("no probe to start with")
+		}
+		said := r.commentCount(7)
+		b := r.refuseGuarded(t)
+		r.fk.mu.Lock()
+		ls := r.fk.issues[7].Labels
+		r.fk.mu.Unlock()
+		if !hasLabel(ls, r.a.cfg.Labels.NeedsHuman) || hasLabel(ls, r.a.cfg.Labels.Operator) {
+			t.Fatalf("labels: %v", ls)
+		}
+		c := comments(r, 7)
+		if r.commentCount(7) != said+1 || !strings.Contains(c, "@boss") || !strings.Contains(c, guardedRefusal) {
+			t.Fatalf("the owner is not told:\n%s", c)
+		}
+		if b.DoneProbe != "" || !b.Escalated {
+			t.Fatalf("%+v", b)
+		}
+	})
 }

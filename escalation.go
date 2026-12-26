@@ -39,14 +39,15 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 	if step := b.rulingSteps(); step != "" && b.StepHeld && b.Stage != StMerged && g.deciderOn() {
 		why = b.askOperatorWhy(step, why)
 	}
-	g.escalateWith(ctx, b, who, why, "", false)
+	g.escalateWith(ctx, b, who, why, nil, false)
 }
 
 // escalateWith parks b for who. It reports whether who has why before them: not
 // when the bundle was split instead, or when an earlier escalation stands.
 // continuing marks a new ruling on a park that stands: its comment is edited to
-// say what that ruling asks for.
-func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra string, continuing bool) bool {
+// say what that ruling asks for. filed are the ruling's follow-ups, which the
+// comment of such a park lists, so that they notify nobody.
+func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why string, filed []filedFollowUp, continuing bool) bool {
 	if g.splitBundle(ctx, b, why) {
 		return false
 	}
@@ -104,8 +105,8 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 			body += ". No agent touches it until you act: " + act
 		}
 	}
-	if !parked {
-		body += extra
+	if !parked || continuing {
+		body += formatFollowUps(filed)
 	}
 	if probe != "" {
 		body += "\n\n" + probe
@@ -124,7 +125,8 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		(continuing || (escalationClass(mWhy) == escalationClass(why) && time.Since(time.Unix(m.At, 0)) < escalationWindow))
 	body = escalationMarker + "\n" + body
 	switch {
-	case same && mWhy == why && mProbe == probe:
+	// A follow-up filed just now is not in the comment yet.
+	case same && mWho == who && mWhy == why && mProbe == probe && !(continuing && newlyFiled(filed)):
 	case same:
 		body += fmt.Sprintf("\n\n<sub>escalated again %s</sub>", time.Now().UTC().Format("2006-01-02 15:04 UTC"))
 		if id, err := g.forge.UpsertComment(ctx, "", b.Repo, b.Issue, escalationMarker, body); err == nil {

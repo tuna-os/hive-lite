@@ -418,7 +418,7 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 	if !b.Escalated {
 		b.DoneProbe = "" // of an earlier escalation
 	}
-	if g.escalateWith(ctx, b, whoOwner, b.askOwnerWhy(step, ""), "", false) {
+	if g.escalateWith(ctx, b, whoOwner, b.askOwnerWhy(step, ""), nil, false) {
 		b.askedSteps()
 	}
 	return true
