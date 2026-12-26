@@ -24,13 +24,13 @@ For each system and window it reports, over PRs the Apps authored:
   issue_to_merge_h_median  median hours from a closed issue opened to the merge
                 of the PR that closed it (PRs that only ref an issue not counted)
 
-Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--json-out FILE] [--daily] [--weekly] [--backlog] [--ci [--sample N] [--repo owner/name]...] [--stages]
+Usage: speed.py [--since 2026-12-01] [--until 2026-12-19] [--split 2026-12-17T00:00Z] [--json] [--json-out FILE] [--daily] [--weekly] [--backlog] [--ci [--sample N] [--repo owner/name]...] [--stages] [--jobs --split T[..T] [--sample N]]
 --daily prints one row per day and system: the trend. Reopens falling and
 human touches staying near zero is hive-lite getting better.
 --weekly is the same in rows of 7 days counted from --since; the last row may
 be shorter.
 --json-out FILE also writes the --json result to FILE, without reading GitHub
-again; it goes with the system report and with --stages.
+again; it goes with the system report, --stages and --jobs.
 .github/workflows/speed.yml runs --weekly with --json-out over the four weeks
 before today every Monday, or by hand over a given window; the numbers are in
 the run's summary and `speed` artifact.
@@ -120,6 +120,24 @@ names most often last are kept, with:
   after queue/merge  those completed after the PR was queued or merged: the PR
                    did not wait for them
 Over all PRs, checks of the same name in different repositories are one.
+
+--jobs times tuna-desktop's check, check-scripts and ci-gate jobs before and
+after a change. --split is its merge time; FIRST..LAST for several merges, and
+what falls between them is in neither period. --since defaults to 7 days before
+the split, --until to 7 days after it, or now. Per period and event
+(pull_request, merge_group), over successful runs of ci.yml created in it:
+  duration       median minutes from a job's start to its completion
+  start delay    median minutes from the run's (latest attempt's) start to the
+                 job's, so it includes a needs: wait. Jobs kept from an earlier
+                 attempt are left out
+  check steps    the 5 steps of check with the highest median minutes
+--sample N reads the jobs of at most N runs per period and event, spread evenly
+(0, the default, reads all; one request per run). Beside them: the --stages
+medians ci_run, merge_queue and cycle_h over the repository's PRs merged in the
+period, with the W52 values of speed-baseline-2026-12-25.md. A PR merged just
+after the split may have run its CI before it.
+.github/workflows/speed-report.yml runs this instead of --stages when started by
+hand with `split`; the JSON is in the `speed-jobs` artifact.
 """
 import argparse, json, re, statistics, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
@@ -295,9 +313,9 @@ def api(args, missing_ok=False):
     sys.exit("gh api failed: " + r.stderr[:300])
 
 
-def merged_prs(since, until, gql_query=MERGED_Q):
+def merged_prs(since, until, gql_query=MERGED_Q, scope="org:tuna-os"):
     """Every PR merged in [since, until), halving the window past search's 1000."""
-    query = f"org:tuna-os is:pr is:merged merged:{stamp(since)}..{stamp(until)}"
+    query = f"{scope} is:pr is:merged merged:{stamp(since)}..{stamp(until)}"
     out, after = {}, None
     while True:
         args = ["graphql", "-f", "query=" + gql_query, "-f", "q=" + query]
@@ -307,7 +325,7 @@ def merged_prs(since, until, gql_query=MERGED_Q):
         if s["issueCount"] > 1000 and until - since > timedelta(minutes=1):
             mid = since + (until - since) / 2
             return list({(p["repository"]["nameWithOwner"], p["number"]): p
-                         for p in merged_prs(since, mid, gql_query) + merged_prs(mid, until, gql_query)}.values())
+                         for p in merged_prs(since, mid, gql_query, scope) + merged_prs(mid, until, gql_query, scope)}.values())
         for p in s["nodes"]:
             if p and since <= ts(p["mergedAt"]) < until:
                 out[(p["repository"]["nameWithOwner"], p["number"])] = p
@@ -320,13 +338,13 @@ def pages(path, key):
     return [x for page in api(["--paginate", "--slurp", path]) for x in page[key]]
 
 
-def queue_runs(repo, since, until):
-    """The repository's merge_group runs, halving the window past the API's 1000."""
-    path = f"repos/{repo}/actions/runs?event=merge_group&created={stamp(since)}..{stamp(until)}&per_page=100"
+def queue_runs(repo, since, until, listing="actions/runs?event=merge_group"):
+    """The repository's merge_group runs (or listing's), halving the window past the API's 1000."""
+    path = f"repos/{repo}/{listing}&created={stamp(since)}..{stamp(until)}&per_page=100"
     res = api(["--paginate", "--slurp", path])
     if res[0]["total_count"] >= 1000 and until - since > timedelta(minutes=1):
         mid = since + (until - since) / 2
-        return list({r["id"]: r for r in queue_runs(repo, since, mid) + queue_runs(repo, mid, until)}.values())
+        return list({r["id"]: r for r in queue_runs(repo, since, mid, listing) + queue_runs(repo, mid, until, listing)}.values())
     return [r for page in res for r in page["workflow_runs"]]
 
 
@@ -552,6 +570,88 @@ def stages_measure(since, until):
             "largest": total["largest"], "long_poles": total["long_poles"]}
 
 
+JOBS_REPO = "tuna-os/tuna-desktop"
+JOB_NAMES = ("check", "check-scripts", "ci-gate")
+# tuna-desktop's row of speed-baseline-2026-12-25.md.
+W52 = {"ci_run": 0.24, "merge_queue": 0.27, "cycle_h": 1.25}
+
+
+def span_min(start, end):
+    return (ts(end) - ts(start)).total_seconds() / 60
+
+
+def event_jobs(event, since, until, sample):
+    """JOB_NAMES' timings and check's slowest steps over the event's successful CI runs."""
+    listing = f"actions/workflows/ci.yml/runs?event={event}&status=success"
+    # The created filter includes both ends; the period does not include its end.
+    runs = sorted(queue_runs(JOBS_REPO, since, until - timedelta(seconds=1), listing),
+                  key=lambda r: (r["run_started_at"], r["id"]))
+    n = min(sample, len(runs)) if sample else len(runs)
+    durations, delays, steps = {k: [] for k in JOB_NAMES}, {k: [] for k in JOB_NAMES}, {}
+    for run in (runs[i * len(runs) // n] for i in range(n)):
+        for j in pages(f"repos/{JOBS_REPO}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", "jobs"):
+            if (j["name"] not in JOB_NAMES or j["conclusion"] != "success"
+                    or ts(j["started_at"]) < ts(run["run_started_at"])):
+                continue
+            durations[j["name"]].append(span_min(j["started_at"], j["completed_at"]))
+            delays[j["name"]].append(span_min(run["run_started_at"], j["started_at"]))
+            if j["name"] == "check":
+                for step in j["steps"]:
+                    if step["conclusion"] != "skipped" and step["started_at"] and step["completed_at"]:
+                        steps.setdefault(step["name"], []).append(span_min(step["started_at"], step["completed_at"]))
+    slowest = sorted(steps.items(), key=lambda kv: (-statistics.median(kv[1]), kv[0]))[:5]
+    return {"runs": len(runs), "sampled": n,
+            "jobs": {k: {"measured": len(durations[k]), "duration_min_median": median(durations[k]),
+                         "start_delay_min_median": median(delays[k])} for k in JOB_NAMES},
+            "check_steps": [{"name": name, "measured": len(xs), "duration_min_median": median(xs)}
+                            for name, xs in slowest]}
+
+
+def jobs_measure(periods, sample):
+    res = {"repository": JOBS_REPO, "w52": W52, "periods": {}}
+    for label, (since, until) in periods.items():
+        stages = stage_summary(merged_prs(since, until, STAGES_Q, "repo:" + JOBS_REPO))
+        res["periods"][label] = {
+            "window": f"{since:%Y-%m-%dT%H:%MZ}..{until:%Y-%m-%dT%H:%MZ}",
+            "stages": {"merged": stages["merged"], "cycle_h_median": stages["cycle_h_median"],
+                       **{k: {f: stages["stages"][k][f] for f in ("median_h", "available")}
+                          for k in ("ci_run", "merge_queue")}},
+            "events": {e: event_jobs(e, since, until, sample) for e in ("pull_request", "merge_group")}}
+    return res
+
+
+def print_jobs(res):
+    def show(x):
+        return "-" if x is None else str(x)
+
+    periods = res["periods"]
+    print(f"{res['repository']}")
+    for label, p in periods.items():
+        print(f"{label} {p['window']}, {p['stages']['merged']} PRs merged")
+    print(f"\n{'median hours':<12} {'W52':>6} " + " ".join(f"{label + ' (PRs)':>14}" for label in periods))
+    for name, w52 in res["w52"].items():
+        cells = []
+        for p in periods.values():
+            s = p["stages"]
+            value, n = ((s["cycle_h_median"], s["merged"]) if name == "cycle_h"
+                        else (s[name]["median_h"], s[name]["available"]))
+            cells.append(f"{show(value)} ({n})")
+        print(f"{name:<12} {w52:>6} " + " ".join(f"{c:>14}" for c in cells))
+    print("\nsuccessful ci.yml runs, median minutes")
+    print(f"{'period':<7} {'event':<13} {'job':<14} {'measured':>8} {'duration':>9} {'start delay':>12}")
+    for label, p in periods.items():
+        for event, e in p["events"].items():
+            for job, m in e["jobs"].items():
+                print(f"{label:<7} {event:<13} {job:<14} {m['measured']:>8} {show(m['duration_min_median']):>9} "
+                      f"{show(m['start_delay_min_median']):>12}")
+    print("\nslowest steps of check, median minutes")
+    for label, p in periods.items():
+        for event, e in p["events"].items():
+            print(f"{label} {event} ({e['sampled']} of {e['runs']} runs read)")
+            for step in e["check_steps"]:
+                print(f"  {step['duration_min_median']:>7}  {step['name']} ({step['measured']})")
+
+
 def open_backlog(repo):
     endpoint = f"repos/{repo}/issues?state=open&per_page=100"
     items = [item for page in api(["--paginate", "--slurp", endpoint]) for item in page]
@@ -564,15 +664,16 @@ def open_backlog(repo):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     now = datetime.now(timezone.utc)
-    ap.add_argument("--since", default="2026-12-01")
-    ap.add_argument("--until", default=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    ap.add_argument("--since")
+    ap.add_argument("--until")
     ap.add_argument("--split")
+    ap.add_argument("--jobs", action="store_true", help="tuna-desktop's check, check-scripts and ci-gate before and after --split")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--daily", action="store_true", help="one row per UTC day, per system: the trend (is quality improving?)")
     ap.add_argument("--weekly", action="store_true", help="like --daily, in rows of 7 days from --since")
     ap.add_argument("--backlog", action="store_true", help="open issue and PR counts for tunaOS and tuna-desktop")
     ap.add_argument("--ci", action="store_true", help="per repository: heads and runner-minutes per merged PR, stale-base reruns")
-    ap.add_argument("--sample", type=int, default=0, help="with --ci: measure at most N PRs per repository")
+    ap.add_argument("--sample", type=int, default=0, help="with --ci: measure at most N PRs per repository; with --jobs: N runs per period and event")
     ap.add_argument("--repo", action="append", default=[], metavar="OWNER/NAME",
                     help="with --ci: measure only this repository (repeatable)")
     ap.add_argument("--stages", action="store_true", help="per repository and week: median hours in each stage of a PR's life")
@@ -580,15 +681,38 @@ def main():
     a = ap.parse_args()
     if a.json_out and (a.backlog or a.ci):
         ap.error("--json-out does not combine with --backlog or --ci")
+    if a.jobs and (not a.split or a.daily or a.weekly or a.backlog or a.ci or a.stages):
+        ap.error("--jobs needs --split and combines only with --since, --until, --sample, --json and --json-out")
     if a.stages and (a.split or a.daily or a.weekly or a.backlog or a.ci):
         ap.error("--stages combines only with --since, --until, --json and --json-out")
     if a.ci and (a.split or a.daily or a.weekly or a.backlog):
         ap.error("--ci combines only with --since, --until, --json, --sample and --repo")
-    if a.sample < 0 or (a.sample and not a.ci):
-        ap.error("--sample takes a positive number and needs --ci")
+    if a.sample < 0 or (a.sample and not (a.ci or a.jobs)):
+        ap.error("--sample takes a positive number and needs --ci or --jobs")
     if a.repo and not a.ci:
         ap.error("--repo needs --ci")
-    since, until = ts(a.since if "T" in a.since else a.since + "T00:00:00Z"), ts(a.until if "T" in a.until else a.until + "T00:00:00Z")
+    def moment(s):
+        return ts(s if "T" in s else s + "T00:00:00Z")
+
+    if a.jobs:
+        first, _, last = a.split.partition("..")
+        first, last = moment(first), moment(last or first)
+        since = moment(a.since) if a.since else first - timedelta(days=7)
+        until = moment(a.until) if a.until else min(now.replace(microsecond=0), last + timedelta(days=7))
+        if not since < first <= last < until:
+            ap.error("--jobs needs since < split < until")
+        res = jobs_measure({"before": (since, first), "after": (last, until)}, a.sample)
+        report = json.dumps(res, indent=1)
+        if a.json_out:
+            with open(a.json_out, "w") as f:
+                print(report, file=f)
+        if a.json:
+            print(report)
+        else:
+            print_jobs(res)
+        return
+    since = moment(a.since or "2026-12-01")
+    until = moment(a.until or now.strftime("%Y-%m-%dT%H:%M:%SZ"))
     if a.backlog:
         print(f"UTC date: {now:%Y-%m-%d}")
         print(f"{'repository':<20} {'open issues':<12} open PRs")
