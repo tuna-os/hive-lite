@@ -226,10 +226,20 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				aboutStep = now.State == "success"
 			}
 		}
-		toOwner := d.who() == whoOwner && (forStep || aboutStep && onOperator)
+		// A new ruling on a standing park may name the other person.
+		again := b.Escalated && is != nil && ruledAgain(b.DecideWhy)
+		// One that names nobody leaves it with who has it.
+		if again && onOperator && !forStep && !aboutStep && d.Who == "" {
+			d.Who = whoOperator
+		}
+		toOwner := d.who() == whoOwner && (forStep || (aboutStep || again) && onOperator)
 		toOperator := d.who() == whoOperator && aboutStep && onOperator && !forStep
 		if toOwner || toOperator {
 			if err := g.handToOwner(ctx, b); err != nil {
+				return err
+			}
+		} else if again && d.who() == whoOperator && hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) {
+			if err := g.handToOperator(ctx, b); err != nil {
 				return err
 			}
 		}
@@ -303,6 +313,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	} else {
 		body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
 	}
+	// These leave the item parked until the ruling, unlike an answer or a probe.
+	watched := strings.HasPrefix(b.DecideWhy, followUpClosedWhy) || strings.HasPrefix(b.DecideWhy, textChangedWhy)
 	statusBody := ""
 	defer func() {
 		g.store.SetRunPosted(d.RunID, body)
@@ -314,6 +326,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if b.Escalated || (is != nil && g.cfg.parkedFor(is.Labels)) {
 			if err := g.unlabel(ctx, d.RunID, b, is); err == nil {
 				b.Escalated = false
+				if watched {
+					g.queue(ctx, b, "", false)
+				}
 			}
 		}
 	}
@@ -447,10 +462,33 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			reason = "not_planned"
 		}
 		if g.store.Paused("close") {
-			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.Replace(body,
-				"hive-lite ruled, on the maintainer's behalf: close.", "hive-lite proposes closing this. Closes are paused, so a person decides.", 1))
+			why := "closes are paused: the decider proposes closing this (" + reason + "); a person decides"
+			// A standing park says so in its comment, so that nobody is told twice.
+			again := b.Escalated && is != nil && ruledAgain(b.DecideWhy)
+			if !again {
+				_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.Replace(body,
+					"hive-lite ruled, on the maintainer's behalf: close.", "hive-lite proposes closing this. Closes are paused, so a person decides.", 1))
+			}
+			// First, so that a failure leaves the ruling pending.
+			if again && hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) {
+				if err := g.handToOperator(ctx, b); err != nil {
+					return err
+				}
+			}
 			b.Decisions, b.DecideWhy, b.StepHeld = g.cfg.Governor.MaxDecisions, "", false
-			g.escalate(ctx, b, "closes are paused: the decider proposes closing this ("+reason+"); a person decides")
+			if !again {
+				g.escalate(ctx, b, why)
+			} else {
+				b.DoneProbe = "" // it was for the old request
+				why += ". " + d.Rationale
+				if ev := formatEvidence(d.Evidence); ev != "" {
+					why += "\n\n" + ev
+				}
+				g.escalateWith(ctx, b, whoOperator, why, nil, true)
+			}
+			if d.watch != nil {
+				g.store.SetCommentMark(b.Repo, b.Issue, parkWatchMark, *d.watch)
+			}
 			return nil
 		}
 		_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, body)
@@ -503,7 +541,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		log.Printf("%s: WAIT_UNTIL %s", b.ID, until.UTC().Format(time.RFC3339))
 	case "ESCALATE":
 		b.Decisions = g.cfg.Governor.MaxDecisions
-		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
+		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || ruledAgain(b.DecideWhy)
 		why := deciderEscalated + d.Rationale
 		// A step it sends to the owner is asked for as one: only their answer releases it.
 		askOwner := aboutStep && d.who() == whoOwner
@@ -517,17 +555,25 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if pr != nil && d.who() == whoOwner && strings.HasSuffix(b.DecideWhy, guardedAsk) {
 			why += "\n\nThe PR is approved and changes a guarded path: " + ownerMerges
 		}
-		if d.DoneProbe != nil || !strings.HasPrefix(b.DecideWhy, unansweredWhy) {
+		// An old done_probe is for the old request: keep it for that one only.
+		mWho, mWhy, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
+		mWhy, _, _ = strings.Cut(mWhy, "\x00")
+		if d.DoneProbe != nil || !ruledAgain(b.DecideWhy) || mWho != d.who() || mWhy != why {
 			g.setProbe(b, d.DoneProbe, d.who())
 		}
 		b.DecideWhy = ""
 		// A ruling on something else: the park that follows is not about the steps.
 		b.StepHeld = b.StepHeld && aboutStep
 		wasEscalated := b.Escalated
-		if g.escalateWith(ctx, b, d.who(), why, formatFollowUps(filed), continuing) && askOwner {
+		if g.escalateWith(ctx, b, d.who(), why, filed, continuing) && askOwner {
 			b.askedSteps()
 		}
-		if wasEscalated && len(filed) > 0 {
+		// What changed while the decider ran is still news to it.
+		if d.watch != nil {
+			g.store.SetCommentMark(b.Repo, b.Issue, parkWatchMark, *d.watch)
+		}
+		// A park that is ruled on again lists them in its comment.
+		if wasEscalated && !continuing && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}
 	default:

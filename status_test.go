@@ -110,10 +110,10 @@ func TestReEscalationEditsTheEscalationComment(t *testing.T) {
 	b := r.bead(t, 7)
 	before := botComments(r, 7)
 	ctx := context.Background()
-	r.a.gov.escalateWith(ctx, b, whoOperator, "the decider escalated: the cluster check's logs cannot be read", "", false)
+	r.a.gov.escalateWith(ctx, b, whoOperator, "the decider escalated: the cluster check's logs cannot be read", nil, false)
 	b.Escalated = false
 	_ = r.a.gov.unlabel(ctx, "", b, r.fk.issues[7])
-	r.a.gov.escalateWith(ctx, b, whoOperator, "the decider escalated: the workflow safety check refuses the permissions", "", false)
+	r.a.gov.escalateWith(ctx, b, whoOperator, "the decider escalated: the workflow safety check refuses the permissions", nil, false)
 	if n := botComments(r, 7) - before; n != 1 {
 		t.Fatalf("%d escalation comments, want 1:\n%s", n, comments(r, 7))
 	}
@@ -122,7 +122,7 @@ func TestReEscalationEditsTheEscalationComment(t *testing.T) {
 	}
 	b.Escalated = false
 	_ = r.a.gov.unlabel(ctx, "", b, r.fk.issues[7])
-	r.a.gov.escalateWith(ctx, b, whoOwner, "a product call", "", false)
+	r.a.gov.escalateWith(ctx, b, whoOwner, "a product call", nil, false)
 	if n := botComments(r, 7) - before; n != 2 {
 		t.Fatalf("%d escalation comments, want 2", n)
 	}

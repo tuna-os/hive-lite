@@ -116,6 +116,9 @@ func (s *itemStep) readHumanLabels(ctx context.Context) *outcome {
 	if !(b.Stage == StNeedsHuman && b.Escalated && s.needsHuman) {
 		b.MergeWait = ""
 	}
+	if b.Stage != StNeedsHuman && g.store.CommentMark(b.Repo, b.Issue, parkWatchMark) != (CommentMark{}) {
+		g.store.SetCommentMark(b.Repo, b.Issue, parkWatchMark, CommentMark{})
+	}
 	if s.pr != nil && g.stepWithdrawn(b) {
 		if !g.releaseWithdrawn(ctx, b, is) {
 			return rest()
@@ -222,7 +225,7 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 				b.moveSteps(stepAnswered, stepSettled)
 				b.Stage, b.DecideWhy, b.LastError = StPROpen, "", ""
 			}
-		} else if strings.HasPrefix(b.DecideWhy, unansweredWhy) && g.deciderOn() {
+		} else if ruledAgain(b.DecideWhy) && g.deciderOn() {
 			if time.Now().Unix() < b.BackoffUntil {
 				return rest()
 			}
@@ -237,12 +240,11 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
 			return s.send("decider", nil)
+		} else if why := g.parkWatch(ctx, b, is); why != "" {
+			log.Printf("%s: %s: the decider rules again", b.ID, why)
+			return s.ruleAgain(ctx, why+"; rule again on the state of today. ESCALATE again only if a person must still act.")
 		} else if g.operatorRetryDue(b, is) {
-			b.DecideWhy = unansweredWhy + "; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act. The earlier reason:\n" + trunc(b.LastError, 3000)
-			b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0
-			b.ConflictRounds, b.ConflictUnproven = 0, 0
-			g.store.ForgetConflicts(b.ID)
-			return decided(g.askDecider(ctx, b, s.issue, s.pr))
+			return s.ruleAgain(ctx, unansweredWhy+"; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act.")
 		} else if pr != nil && quorumParked(b.parkedWhy()) && g.unparkForQuorum(ctx, b, is, pr) {
 			s.needsHuman = false
 		} else if pr != nil && (b.MergeWait != "" || mergeOnly(b.LastError)) {
@@ -252,6 +254,17 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 		}
 	}
 	return nil
+}
+
+// ruleAgain sends a parked item, which stays parked, to the decider with fresh
+// ruling and run budgets.
+func (s *itemStep) ruleAgain(ctx context.Context, why string) *outcome {
+	g, b := s.g, s.b
+	b.DecideWhy = why + " The earlier reason:\n" + trunc(b.LastError, 3000)
+	b.Retries, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MergedOpenRounds, b.MalformedNoChange = 0, 0, 0, 0, 0, 0
+	b.ConflictRounds, b.ConflictUnproven = 0, 0
+	g.store.ForgetConflicts(b.ID)
+	return decided(g.askDecider(ctx, b, s.issue, s.pr))
 }
 
 func (s *itemStep) sendTriageDecision(ctx context.Context) *outcome {
