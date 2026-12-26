@@ -106,6 +106,7 @@ type Feedback struct {
 	Why       string
 	Checks    []CheckRun
 	Behind    []CheckRun // red on the head but not required: see behindGate
+	Shared    []sharedFailure
 	Verdict   string
 	Human     *Review
 	Conflicts []string
@@ -871,6 +872,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 				fmt.Fprintf(&s, "\nLog tail:\n```\n%s\n```\n", inUntrusted(fence(lg)))
 			}
 			s.WriteString("</untrusted>\n")
+		}
+		if len(fb.Shared) > 0 {
+			fmt.Fprintf(&s, "\nOther open PRs, with no changed file in common with this one, fail with the same signature, so this PR may not be the cause. If it is not, make no change and say so.\n<untrusted>\n%s\n</untrusted>\n", peersNote(fb.Shared))
 		}
 		if rest := failedCheckNames(fb.Behind[len(behind):]); len(rest) > 0 {
 			s.WriteString("\nOther checks that are not required and failed on this head:\n<untrusted>\n")
