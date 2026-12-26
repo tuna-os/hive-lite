@@ -198,7 +198,7 @@ func findingsFollowUp(repo, title, intro, findings string) FollowUp {
 		Repo:  repo,
 		Title: title,
 		Body: intro + " Check which of these findings still apply, and fix those.\n\n## Findings\n\n" +
-			trunc(inert(findings), maxFindings),
+			trunc(inert(inUntrusted(findings)), maxFindings),
 		Actionable: true,
 	}
 }
