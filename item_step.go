@@ -57,6 +57,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		s.restWhenIdle,
 		s.workWithoutPR,
 		s.followHead,
+		s.retryQuorumDeadlock,
 		s.leaveInMergeQueue,
 		s.awaitEditedChecks,
 		s.resolveConflict,
@@ -519,6 +520,15 @@ func (s *itemStep) followHead(ctx context.Context) *outcome {
 	}
 	if b.Stage == StActionable || b.Stage == StClaimed {
 		b.Stage = StPROpen
+	}
+	return nil
+}
+
+// retryQuorumDeadlock comes before any fix round: the count stands only when the
+// escalation did not park the item.
+func (s *itemStep) retryQuorumDeadlock(ctx context.Context) *outcome {
+	if s.pr != nil && s.g.quorumDeadlock(ctx, s.b, s.pr) {
+		return rest()
 	}
 	return nil
 }
