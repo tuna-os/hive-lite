@@ -14,8 +14,8 @@ import (
 const maxUnfinished = 64 << 10
 
 // keepUnfinished saves what a stopped worker left in wt, for the next attempt
-// on head, the commit that the checkout started from. The patch is untrusted:
-// it goes into no log. A merge that is not committed is not kept.
+// on head, the PR head that the checkout started from, or "" without a PR. The
+// patch is untrusted: it goes into no log. A merge that is not committed is not kept.
 func (r *Roles) keepUnfinished(ctx context.Context, b *Bead, wt *Worktree, head string) {
 	if wt.mergeParent != "" {
 		return
@@ -36,7 +36,7 @@ func (r *Roles) keepUnfinished(ctx context.Context, b *Bead, wt *Worktree, head 
 
 // unfinishedNote is the part of a worker's prompt that offers the patch of a
 // stopped run, or nothing when there is none that applies to wt. It drops a
-// patch that was made on another head.
+// patch that was made on another head, or on the other side of the PR's opening.
 func (r *Roles) unfinishedNote(ctx context.Context, b *Bead, wt *Worktree, head string) (string, error) {
 	saved, patch, err := r.store.unfinished(b.ID)
 	if err != nil || len(patch) == 0 {
