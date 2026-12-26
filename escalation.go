@@ -39,12 +39,15 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 	if step := b.rulingSteps(); step != "" && b.StepHeld && b.Stage != StMerged && g.deciderOn() {
 		why = b.askOperatorWhy(step, why)
 	}
-	g.escalateWith(ctx, b, who, why, "", false)
+	g.escalateWith(ctx, b, who, why, nil, false)
 }
 
 // escalateWith parks b for who. It reports whether who has why before them: not
 // when the bundle was split instead, or when an earlier escalation stands.
-func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra string, continuing bool) bool {
+// continuing marks a new ruling on a park that stands: its comment is edited to
+// say what that ruling asks for. filed are the ruling's follow-ups, which the
+// comment of such a park lists, so that they notify nobody.
+func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why string, filed []filedFollowUp, continuing bool) bool {
 	if g.splitBundle(ctx, b, why) {
 		return false
 	}
@@ -59,13 +62,15 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	mWho, mWhy, _ := strings.Cut(m.Key, "\x00")
 	mWhy, mProbe, _ := strings.Cut(mWhy, "\x00")
 	parked := b.Escalated
-	if parked {
+	switch {
+	case parked && !continuing:
 		if mProbe == probe {
 			return mWho == who && mWhy == why
 		}
 		who = cmp.Or(mWho, who)
-	} else {
+	case !parked:
 		log.Printf("%s: %s: %s", b.ID, escalationLog(who), trunc(firstLine(why), 200))
+		g.startParkWatch(ctx, b)
 	}
 	label := g.cfg.Labels.NeedsHuman
 	if who == whoOperator {
@@ -100,8 +105,8 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 			body += ". No agent touches it until you act: " + act
 		}
 	}
-	if !parked {
-		body += extra
+	if !parked || continuing {
+		body += formatFollowUps(filed)
 	}
 	if probe != "" {
 		body += "\n\n" + probe
@@ -123,7 +128,8 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		(continuing || (escalationClass(mWhy) == escalationClass(why) && time.Since(time.Unix(m.At, 0)) < escalationWindow))
 	body = escalationMarker + "\n" + body
 	switch {
-	case same && mWhy == why && mProbe == probe:
+	// A follow-up filed just now is not in the comment yet.
+	case same && mWho == who && mWhy == why && mProbe == probe && !(continuing && newlyFiled(filed)):
 	case same:
 		body += fmt.Sprintf("\n\n<sub>escalated again %s</sub>", time.Now().UTC().Format("2006-01-02 15:04 UTC"))
 		if id, err := g.forge.UpsertComment(ctx, "", b.Repo, b.Issue, escalationMarker, body); err == nil {
@@ -161,8 +167,14 @@ const (
 	operatorRetryMax   = 7 * 24 * time.Hour
 )
 
+// stoppedAtConflictCap: b is parked at the hard limit of conflict rounds, which
+// no new ruling lifts.
+func (g *Governor) stoppedAtConflictCap(b *Bead) bool {
+	return (g.conflictsSpent(b) || g.conflictRunsSpent(b)) && strings.Contains(b.LastError, parkConflictCap)
+}
+
 func (g *Governor) operatorRetryDue(b *Bead, is *Issue) bool {
-	if (g.conflictsSpent(b) || g.conflictRunsSpent(b)) && strings.Contains(b.LastError, parkConflictCap) {
+	if g.stoppedAtConflictCap(b) {
 		return false
 	}
 	if !g.deciderOn() || g.running(b.ID) || b.LastError == parkedByLabel || b.DecideWhy != "" ||

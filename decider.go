@@ -42,6 +42,8 @@ type Decision struct {
 	RunID        string     `json:"-"`
 	waitDeadline time.Time  `json:"-"`
 	waitRun      int64      `json:"-"`
+	// watch is what the run read, for the park of an ESCALATE.
+	watch *CommentMark
 }
 
 func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) (*Decision, error) {
@@ -99,6 +101,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 		}
 		in.FailLogs += r.queueFailLogs(ctx, b)
 	}
+	watch := parkState(ctx, r.forge, r.store, b, issue) // before the follow-ups are shown
 	if in.Related, err = r.relatedNote(ctx, b); err != nil {
 		return nil, fmt.Errorf("%w: related issues: %w", errInfra, err)
 	}
@@ -199,7 +202,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			errs = append(errs, name+": "+res.Err.Error())
 			continue
 		}
-		d.Agent, d.RunID = name, runID
+		d.Agent, d.RunID, d.watch = name, runID, &watch
 		log.Printf("%s: decider %s: %s", b.ID, name, d.Decision)
 		return &d, nil
 	}
