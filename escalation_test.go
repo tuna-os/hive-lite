@@ -419,7 +419,7 @@ func TestEscalationLogsOneLine(t *testing.T) {
 	b, _ := r.a.store.Ensure("o/r", 7, "x", "u")
 	r.a.gov.escalate(context.Background(), b, "3 fix rounds did not converge (last feedback: ci)")
 	r.a.gov.escalate(context.Background(), b, "3 fix rounds did not converge (last feedback: ci)")
-	r.a.gov.escalateWith(context.Background(), &Bead{ID: "o/r#8", Repo: "o/r", Issue: 8}, whoOwner, "secret needed", "", false)
+	r.a.gov.escalateWith(context.Background(), &Bead{ID: "o/r#8", Repo: "o/r", Issue: 8}, whoOwner, "secret needed", nil, false)
 	out := buf.String()
 	if n := strings.Count(out, "o/r#7: needs an operator: 3 fix rounds did not converge"); n != 1 {
 		t.Fatalf("%d operator lines, want 1:\n%s", n, out)

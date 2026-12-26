@@ -271,7 +271,7 @@ func TestOwnerMergeParkedPRStaysMergeable(t *testing.T) {
 		pr := approvedPR(t, r)
 		b := r.bead(t, 7)
 		b.Decisions = r.a.cfg.Governor.MaxDecisions
-		r.a.gov.escalateWith(context.Background(), b, whoOwner, "the decider escalated: which licence?", "", false)
+		r.a.gov.escalateWith(context.Background(), b, whoOwner, "the decider escalated: which licence?", nil, false)
 		_ = r.a.store.Save(b)
 		old := pr.Head.SHA
 		r.pushToMain(t, "README.md", "a line from main")

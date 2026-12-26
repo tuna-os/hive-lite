@@ -113,7 +113,7 @@ func TestMergedPRKeepsAnotherOwnerStepQueued(t *testing.T) {
 		b := r.bead(t, 7)
 		b.Decisions = r.a.cfg.Governor.MaxDecisions
 		r.a.gov.setProbe(b, probe, whoOwner)
-		r.a.gov.escalateWith(context.Background(), b, whoOwner, deciderEscalated+"set the secret", "", false)
+		r.a.gov.escalateWith(context.Background(), b, whoOwner, deciderEscalated+"set the secret", nil, false)
 		if err := r.a.store.Save(b); err != nil {
 			t.Fatal(err)
 		}
@@ -273,7 +273,7 @@ func TestMergedPRLookupFailureKeepsTheRuling(t *testing.T) {
 				b.Decisions = r.a.cfg.Governor.MaxDecisions
 			}
 			r.a.gov.setProbe(b, tc.probe, tc.who)
-			r.a.gov.escalateWith(context.Background(), b, tc.who, deciderEscalated+"set the secret", "", false)
+			r.a.gov.escalateWith(context.Background(), b, tc.who, deciderEscalated+"set the secret", nil, false)
 			if err := r.a.store.Save(b); err != nil {
 				t.Fatal(err)
 			}

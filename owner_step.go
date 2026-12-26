@@ -418,7 +418,7 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 	if !b.Escalated {
 		b.DoneProbe = "" // of an earlier escalation
 	}
-	if g.escalateWith(ctx, b, whoOwner, b.askOwnerWhy(step, ""), "", false) {
+	if g.escalateWith(ctx, b, whoOwner, b.askOwnerWhy(step, ""), nil, false) {
 		b.askedSteps()
 	}
 	return true
@@ -445,6 +445,20 @@ func (g *Governor) handToOwner(ctx context.Context, b *Bead) error {
 	g.queue(ctx, b, "", false)
 	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 	b.Escalated, b.DoneProbe = false, ""
+	return nil
+}
+
+// handToOperator moves a parked item from the owner's queue to the operators'.
+// It stays parked, and the escalation which follows edits the comment.
+func (g *Governor) handToOperator(ctx context.Context, b *Bead) error {
+	if err := g.forge.AddLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.Operator); err != nil {
+		return err
+	}
+	if err := g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman); err != nil {
+		return err
+	}
+	g.queue(ctx, b, "", false)
+	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 	return nil
 }
 

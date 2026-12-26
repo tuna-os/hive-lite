@@ -1827,7 +1827,7 @@ func TestOwnerStepOfAPRMergedWhileParked(t *testing.T) {
 			r.a.cfg.Agents["fake"].Cmd[2] = strings.Replace(r.a.cfg.Agents["fake"].Cmd[2], "p=$(cat)", `p=$(cat); printf '%s' "$p" >> "$PROMPT_LOG"`, 1)
 			r.settle(t)
 			b := r.bead(t, 7)
-			r.a.gov.escalateWith(context.Background(), b, whoOwner, deciderEscalated+"choose a name", "", false)
+			r.a.gov.escalateWith(context.Background(), b, whoOwner, deciderEscalated+"choose a name", nil, false)
 			if err := r.a.store.Save(b); err != nil {
 				t.Fatal(err)
 			}
