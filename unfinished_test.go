@@ -109,12 +109,6 @@ func TestStoppedRunPatchIsNotOffered(t *testing.T) {
 		between func(t *testing.T, r *rig)
 	}{
 		"over the cap": {big: true},
-		"head moved": {between: func(t *testing.T, r *rig) {
-			dir := filepath.Join(t.TempDir(), "clone")
-			sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
-			sh(t, dir, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "moved", "--allow-empty")
-			sh(t, dir, "git", "push", "-q", "origin", "main")
-		}},
 		"does not apply": {between: func(t *testing.T, r *rig) {
 			head, patch, err := r.a.store.unfinished(beadID("o/r", 4))
 			if err != nil {
@@ -139,6 +133,70 @@ func TestStoppedRunPatchIsNotOffered(t *testing.T) {
 			})
 			if p := prompts(); len(p) != 2 || strings.Contains(p[1], "unfinished-line") {
 				t.Fatalf("the retry is offered a patch:\n%s", p[len(p)-1])
+			}
+		})
+	}
+}
+
+// pushFile commits a new file to branch of the remote, which starts at main when
+// it does not exist yet.
+func pushFile(t *testing.T, r *rig, branch, name string) {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "clone")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	sh(t, dir, "sh", "-c", `git checkout -q "$1" 2>/dev/null || git checkout -qb "$1"`, "sh", branch)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, dir, "git", "add", name)
+	sh(t, dir, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add "+name)
+	sh(t, dir, "git", "push", "-q", "origin", branch)
+}
+
+func TestMovedBaseKeepsTheEditsOfAStoppedRun(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	prompts := stoppingAgent(t, r)
+	twoRounds(t, r, func() { pushFile(t, r, "main", "unrelated.txt") })
+	p := prompts()
+	if len(p) != 2 || strings.Count(p[1], offered) != 1 || !strings.Contains(p[1], "unfinished, unverified work") {
+		t.Fatalf("the retry is not offered the edits once, marked unverified:\n%s", p[len(p)-1])
+	}
+}
+
+func TestFixRoundIsOfferedOnlyThePatchOfItsHead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		beforePR, moved, want bool
+	}{
+		"same head":          {want: true},
+		"another head":       {moved: true},
+		"made before the PR": {beforePR: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			prompts := stoppingAgent(t, r)
+			r.a.cfg.Agents["fake"].Env["NOCHANGE"] = "1"
+			pushFile(t, r, "fix", "pr.txt")
+			pr := &PRState{PR: PR{Number: 100}}
+			pr.Head.Ref, pr.Base.Ref = "fix", "main"
+			fix := func() {
+				b := r.bead(t, 4)
+				_ = r.a.roles.Work(t.Context(), b, r.fk.issues[4], pr, &Feedback{Why: "review", Verdict: "x"})
+			}
+			if tc.beforePR {
+				r.tick(t)
+			} else {
+				r.a.store.Ensure("o/r", 4, "t", "u")
+				fix()
+			}
+			if savedPatch(t, r) == "" {
+				t.Fatal("the stopped run left no patch")
+			}
+			if tc.moved {
+				pushFile(t, r, "fix", "more.txt")
+			}
+			fix()
+			if p := prompts(); len(p) != 2 || strings.Contains(p[1], offered) != tc.want {
+				t.Fatalf("offered != %v:\n%s", tc.want, p[len(p)-1])
 			}
 		})
 	}
