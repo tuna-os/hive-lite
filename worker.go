@@ -587,7 +587,7 @@ func listsChanges(summary string) bool {
 	return n >= 2
 }
 
-func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) error {
+func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) (err error) {
 	if r.cfg.mode() == "advisory" {
 		body := fmt.Sprintf("**hive-lite proposal** (advisory mode — nothing was pushed)\n\n%s\n\n<details><summary>proposed diff</summary>\n\n```diff\n%s\n```\n</details>",
 			ans.Summary, fence(tail(wt.Diff(ctx), 60000)))
@@ -628,6 +628,19 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	if fb != nil {
 		// Taken before followBase, whose merges are no part of the round's change.
 		fix := wt.roundFix(ctx, b.ID, parent, merging)
+		// The change is finished: whatever stops the round from here on, it is
+		// kept where the PR is queued or has merged.
+		defer func() {
+			switch {
+			case errors.Is(err, errQueued):
+				b.UnpushedFix = fix
+			case err != nil:
+				if merged := r.refuseMerged(ctx, b, pr.Number, fix); merged != nil {
+					log.Printf("%s: PR #%d has merged, and the round had failed: %v", b.ID, pr.Number, err)
+					err = merged
+				}
+			}
+		}()
 		// A merge moved the base, so following it could fail and lose the change.
 		if err := r.refuseMerged(ctx, b, pr.Number, fix); err != nil && !ans.OwnerStep.holds() {
 			return err
@@ -660,9 +673,6 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		if err := wt.Push(ctx, b.Repo, pr.Head.Ref, false); err != nil {
 			if edit != nil {
 				edit.undo()
-			}
-			if errors.Is(err, errQueued) {
-				b.UnpushedFix = fix
 			}
 			return err
 		}
@@ -858,7 +868,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if b.MergedFindings != "" {
 			s.WriteString(findingsNote(b.MergedFindings) + "Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change, set \"already_done\": true and say why for each finding.\n")
-			s.WriteString(unpushedNote(b.UnpushedFix))
+			s.WriteString(unpushedNote(b.UnpushedFix, "these findings"))
 		} else if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}
@@ -870,6 +880,11 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			}
 			s.WriteString(found.stepsNote())
 		}
+		handed, err := r.handedNotes(b)
+		if err != nil {
+			return "", err
+		}
+		s.WriteString(handed)
 		return s.String(), nil
 	}
 	fmt.Fprintf(&s, "\n## Objective\nThe branch already holds the earlier attempt (PR #%d). Address this feedback with new changes.\n", pr.Number)

@@ -200,8 +200,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	}
 	if d.Decision == "CLOSE_ISSUE" {
 		// A person may have merged while the decider ran.
-		if _, err := keepIfMerged(ctx, g.forge, b); err != nil {
+		merged, err := keepIfMerged(ctx, g.forge, b)
+		if err != nil {
 			return err
+		}
+		if closeNow && pr != nil && !merged {
+			b.UnpushedFix = "" // of the PR that this closes
 		}
 	}
 	if closeNow && d.Decision == "CLOSE_ISSUE" && b.MergedFindings != "" && !b.judged() {

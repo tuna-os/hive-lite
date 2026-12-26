@@ -207,6 +207,7 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 	f := findingsFollowUp(b.Repo, fmt.Sprintf("Review findings left open when PR #%d merged", b.PR),
 		fmt.Sprintf("%s merged for #%d and the issue is closed, but review findings of a merged PR for it were still open.", p.HTMLURL, b.Issue),
 		b.MergedFindings)
+	f.fix = b.UnpushedFix
 	filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: []FollowUp{f}})
 	if err != nil {
 		return err
@@ -225,6 +226,7 @@ func closingFindings(b *Bead) FollowUp {
 		fmt.Sprintf("A PR for #%d merged over hive-lite's review, and the issue was then closed.", b.Issue), b.MergedFindings)
 	// The title is the same each time, so the findings tell two filings apart.
 	sum := sha256.Sum256([]byte(b.MergedFindings))
+	f.fix = b.UnpushedFix
 	f.Fingerprint = fmt.Sprintf("findings-%s-%d-%x", strings.ReplaceAll(b.Repo, "/", "-"), b.Issue, sum[:6])
 	return f
 }

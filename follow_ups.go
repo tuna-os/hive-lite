@@ -114,6 +114,24 @@ func (g *Governor) fileFollowUps(ctx context.Context, b *Bead, d *Decision) ([]f
 		g.store.SetFollowUp(targetRepo, fp, n, b.Repo, b.Issue)
 		filed = append(filed, filedFollowUp{Repo: targetRepo, Number: n, Title: title, Actionable: f.Actionable})
 	}
+	// Before the caller drops its own copy, so that a restart hands it over again.
+	for _, f := range d.FollowUps {
+		if f.fix == "" {
+			continue
+		}
+		repo, _ := g.cfg.managedRepo(f.Repo)
+		fp := followUpFP(b.Repo, b.Issue, repo, f)
+		n := g.store.FollowUp(repo, fp)
+		if n == 0 { // filed here, as repo cannot take issues
+			repo, n = b.Repo, g.store.FollowUp(b.Repo, fp)
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("the follow-up %q is not on record: its unpushed change stays", f.Title)
+		}
+		if err := g.store.handFix(beadID(repo, n), f.fix); err != nil {
+			return nil, err
+		}
+	}
 	return filed, nil
 }
 

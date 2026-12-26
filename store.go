@@ -144,6 +144,13 @@ CREATE TABLE IF NOT EXISTS unfinished (
     patch BLOB NOT NULL              -- untrusted: for a worker's prompt only
 );
 
+-- The unpushed fix of a PR whose findings were filed as a follow-up, for the
+-- item of that issue (handFix).
+CREATE TABLE IF NOT EXISTS handed_fixes (
+    bead_id TEXT PRIMARY KEY,
+    patch TEXT NOT NULL              -- untrusted: for a worker's prompt only
+);
+
 -- The tuner (tune.go): each change of the limit, and each hour measured.
 CREATE TABLE IF NOT EXISTS tune_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -653,6 +660,9 @@ func (s *Store) Save(b *Bead) error {
 		b.Stage, b.Updated, b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
 		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.RunsTotal, b.RunsLastSpec, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal, b.MalformedNoChange, b.ReviewNeeds, b.DirectedNoChangeSHA, b.StuckMark, b.MergeWait, b.DoneProbe, b.OwnerSteps, b.ExtraRuling, b.DirectionInputs, b.MovedHead, b.ConflictRuns, b.EditWait, b.BaseMerged, b.ConflictHold, b.UnknownAsks, b.MergedFindings, b.RefusedChange, b.StepHeld, b.UnpushedFix, b.ID)
+	if err == nil && b.PR != 0 { // the change was for the round before its PR
+		_, err = s.db.Exec(`DELETE FROM handed_fixes WHERE bead_id = ?`, b.ID)
+	}
 	return err
 }
 

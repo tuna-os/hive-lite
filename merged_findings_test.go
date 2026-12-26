@@ -134,7 +134,14 @@ func promptHasUnpushed(t *testing.T, plog string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, _, _ := strings.Cut(string(prompts), "\n=====\n")
+	// The first worker prompt: a ruling's may come before it.
+	first := ""
+	for _, p := range strings.Split(string(prompts), "\n=====\n") {
+		if strings.HasPrefix(p, "You are the worker") {
+			first = p
+			break
+		}
+	}
 	for _, want := range []string{"never merged or reviewed", "git apply --3way", "<untrusted>\ndiff --git", unpushedLine} {
 		if !strings.Contains(first, want) {
 			t.Fatalf("the worker's prompt lacks %q:\n%s", want, first)
@@ -174,8 +181,9 @@ func refusePushes(t *testing.T, r *rig) (accept func()) {
 }
 
 func TestMergedDuringTheFixRoundIsNotPushed(t *testing.T) {
-	for _, moved := range []bool{false, true} {
-		t.Run(map[bool]string{false: "base unmoved", true: "base moved into a conflict"}[moved], func(t *testing.T) {
+	for _, name := range []string{"base unmoved", "base moved into a conflict", "merged while the follow-up merge fails"} {
+		moved, late := name != "base unmoved", strings.HasPrefix(name, "merged while")
+		t.Run(name, func(t *testing.T) {
 			plog := filepath.Join(t.TempDir(), "prompts")
 			r, pr := reviewedWithFindings(t, plog)
 			workers := r.a.cfg.Roles.Worker
@@ -183,12 +191,35 @@ func TestMergedDuringTheFixRoundIsNotPushed(t *testing.T) {
 			if moved { // as a squash merge during the run does
 				script += "\nd=$(mktemp -d) && git clone -q " + r.remote + " $d && cd $d && echo squashed >> README.md && git -c user.name=m -c user.email=m@x commit -qam squashed && git push -q origin main"
 			}
+			// The second run is the follow-up merge's: it leaves the conflict,
+			// and the PR merges meanwhile.
+			marks := t.TempDir()
+			if late {
+				script = "if [ -e " + marks + "/first ]; then touch " + marks + "/second; while [ ! -e " + marks + "/merged ]; do sleep 0.05; done\nelse touch " + marks + "/first\n" + script + "\nfi"
+			}
 			fixWorker(t, r, script)
 			head := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
 			old := head()
 			b := r.bead(t, 7)
 			state := pr.PRState // the round starts while the PR is open
-			r.setPR(func() { pr.Merged, pr.State = true, "closed" })
+			merge := func() { r.setPR(func() { pr.Merged, pr.State = true, "closed" }) }
+			if late {
+				done := make(chan struct{})
+				defer func() { <-done }()
+				go func() {
+					defer close(done)
+					for range 1200 {
+						if _, err := os.Stat(marks + "/second"); err == nil {
+							merge()
+							break
+						}
+						time.Sleep(50 * time.Millisecond)
+					}
+					_ = os.WriteFile(marks+"/merged", nil, 0o644)
+				}()
+			} else {
+				merge()
+			}
 			err := r.a.roles.Work(t.Context(), b, r.fk.issues[7], &state, &Feedback{Why: "review", Verdict: b.VerdictBody})
 			if !errors.Is(err, errQueued) || head() != old {
 				t.Fatalf("err %v, pushed = %v", err, head() != old)
@@ -259,6 +290,110 @@ func TestUnpushedFixLifetime(t *testing.T) {
 			t.Fatalf("kept: %+v", b)
 		}
 	})
+}
+
+// The merge closed the issue, so the findings are filed as a follow-up: its item
+// gets the unpushed change, and the public issue does not.
+func TestUnpushedFixGoesToTheFollowUpIssue(t *testing.T) {
+	for name, merge := range map[string]func(*testing.T, *rig, *fakePR){
+		"the merge closes the issue": func(t *testing.T, r *rig, pr *fakePR) {
+			r.setPR(func() {
+				pr.Merged, pr.State = true, "closed"
+				r.fk.closed[7] = "completed"
+			})
+		},
+		"a ruling closes it": func(t *testing.T, r *rig, pr *fakePR) {
+			parkedThenMerged(t, r, pr, closeRuling)
+		},
+		"a ruling on a merged step closes it": func(t *testing.T, r *rig, pr *fakePR) {
+			r.setPR(func() { pr.Merged, pr.State = true, "closed" })
+			b := r.bead(t, 7)
+			b.Stage, b.DecideWhy = StMerged, mergedStepWhy
+			d := &Decision{Decision: "CLOSE_ISSUE", CloseReason: "completed", Rationale: "Done.", Agent: "judge"}
+			if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], nil, d); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r, pr := reviewedWithFindings(t, plog)
+			workers := r.a.cfg.Roles.Worker
+			fixWorker(t, r, "echo fixed >> README.md")
+			accept := refusePushes(t, r)
+			if _, err := fixRound(t, r, pr); !errors.Is(err, errQueued) {
+				t.Fatal(err)
+			}
+			accept()
+			r.a.cfg.Roles.Worker = workers
+			if err := os.WriteFile(plog, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			merge(t, r, pr)
+			for range 5 {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			filed := followUpIssues(r)
+			if len(filed) != 1 || strings.Contains(filed[0].Body, unpushedLine) {
+				t.Fatalf("%d follow-up issues, or the patch is posted: %+v", len(filed), filed)
+			}
+			promptHasUnpushed(t, plog)
+			// Its PR is open: the change was for the round before it.
+			b := r.bead(t, filed[0].Number)
+			if fix, err := r.a.store.handedFix(b.ID); b.PR == 0 || fix != "" || err != nil {
+				t.Fatalf("kept after the follow-up's PR: %q %v %+v", fix, err, b)
+			}
+		})
+	}
+}
+
+// A follow-up may share another item's PR, whose worker then does its work.
+func TestUnpushedFixOfABundledFollowUp(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "issue", Body: "x"}
+	r.fk.issues[8] = &Issue{Number: 8, Title: "follow-up", Body: "y"}
+	var lead *Bead
+	for _, n := range []int{7, 8} {
+		b, err := r.a.store.Ensure("o/r", n, "issue", beadID("o/r", n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 7 {
+			lead = b
+		}
+	}
+	if err := r.a.store.handFix("o/r#8", "+handed\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.a.store.OpenBundle(lead.ID, []string{"o/r#8"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := r.a.roles.workerPrompt(t.Context(), lead, r.fk.issues[7], nil, nil, t.TempDir())
+	if err != nil || !strings.Contains(p, "+handed") || !strings.Contains(p, "issue #8") {
+		t.Fatalf("err %v:\n%s", err, p)
+	}
+}
+
+func TestUnpushedFixOfAPRThatARulingCloses(t *testing.T) {
+	r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+	b := r.bead(t, 7)
+	b.MergedFindings, b.UnpushedFix = "FINDING of an earlier merge", "+of the open PR\n"
+	d := &Decision{Decision: "CLOSE_ISSUE", CloseReason: "not_planned", Rationale: "No.", Agent: "judge"}
+	state := pr.PRState
+	if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &state, d); err != nil {
+		t.Fatal(err)
+	}
+	filed := followUpIssues(r)
+	if len(filed) != 1 {
+		t.Fatalf("%d follow-up issues", len(filed))
+	}
+	if fix, err := r.a.store.handedFix(beadID("o/r", filed[0].Number)); fix != "" || err != nil {
+		t.Fatalf("handed over %q, %v", fix, err)
+	}
 }
 
 func TestUnpushedFixNotKept(t *testing.T) {
