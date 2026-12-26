@@ -316,9 +316,11 @@ func (r *Roles) workflowsAt(ctx context.Context, repo, sha string) (map[string]s
 	return out, nil
 }
 
+const wfRefusal = "🔁 **hive-lite review: REQUEST_CHANGES** (workflow safety check)"
+
 func wfFindingsBody(findings []string) string {
 	var s strings.Builder
-	s.WriteString("🔁 **hive-lite review: REQUEST_CHANGES** (workflow safety check)\n\nThis PR changes CI workflows, and hive-lite's workflow safety check refuses it:\n")
+	s.WriteString(wfRefusal + "\n\nThis PR changes CI workflows, and hive-lite's workflow safety check refuses it:\n")
 	for _, f := range findings {
 		s.WriteString("\n- " + f)
 	}
