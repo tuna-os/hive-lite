@@ -229,3 +229,16 @@ func TestDeployConfigsE2EProofEscapeHatch(t *testing.T) {
 		t.Error("reef has an e2e_proof section for escape-hatch, which school works")
 	}
 }
+
+// The #409 early-review trial runs on school, with reef as the comparison.
+func TestDeployConfigsEarlyReviewTrial(t *testing.T) {
+	for f, want := range map[string]bool{"deploy/hive.toml.school": true, "deploy/hive.toml.reef": false} {
+		var c Config
+		if _, err := toml.DecodeFile(f, &c); err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+		if c.Governor.EarlyReview != want {
+			t.Errorf("%s: governor.early_review = %v, want %v", f, c.Governor.EarlyReview, want)
+		}
+	}
+}
