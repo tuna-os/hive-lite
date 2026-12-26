@@ -480,6 +480,42 @@ func TestUnpushedFixOfABundledFollowUp(t *testing.T) {
 	}
 }
 
+func TestHandedUnpushedFixIsIncludedInOpenPRPrompts(t *testing.T) {
+	for _, why := range []string{"review", "ci"} {
+		t.Run(why, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			r.fk.issues[8] = &Issue{Number: 8, Title: "follow-up", Body: "y"}
+			b, err := r.a.store.Ensure("o/r", 8, "follow-up", beadID("o/r", 8))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.PR, b.Stage = 123, StPROpen
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			const patch = "+handed-over change\n"
+			if err := r.a.store.handFix(b.ID, patch); err != nil {
+				t.Fatal(err)
+			}
+
+			prompt, err := r.a.roles.workerPrompt(t.Context(), b, r.fk.issues[8],
+				&PRState{PR: PR{Number: b.PR}}, &Feedback{Why: why, Verdict: "finding"}, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(prompt, patch) || !strings.Contains(prompt, "never merged or reviewed") {
+				t.Fatalf("the open-PR %s prompt omits the handed change:\n%s", why, prompt)
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			if fix, err := r.a.store.handedFix(b.ID); fix != "" || err != nil {
+				t.Fatalf("handed change was not cleared after the prompt: %q, %v", fix, err)
+			}
+		})
+	}
+}
+
 func TestUnpushedFixOfAPRThatARulingCloses(t *testing.T) {
 	r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
 	b := r.bead(t, 7)

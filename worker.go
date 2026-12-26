@@ -911,6 +911,11 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	}
 	fmt.Fprintf(&s, "\n## Objective\nThe branch already holds the earlier attempt (PR #%d). Address this feedback with new changes.\n", pr.Number)
 	s.WriteString(b.stepsNote())
+	handed, err := r.handedNotes(b)
+	if err != nil {
+		return "", err
+	}
+	s.WriteString(handed)
 	switch fb.Why {
 	case "ci":
 		where := ".github/workflows"
