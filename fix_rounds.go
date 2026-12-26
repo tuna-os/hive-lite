@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -11,6 +12,10 @@ func (s *itemStep) fix(ctx context.Context, fb *Feedback) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	if s.inQueue() {
 		return rest()
+	}
+	// What a shared re-run carries says nothing of a round with more to answer.
+	if !fb.ciOnly() && carriesNoChange(b) {
+		b.LastError, b.MalformedNoChange = "", 0
 	}
 	malformedReport := b.MalformedNoChange == 1
 	directed := ""
@@ -161,6 +166,19 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	if len(onBase) > 0 {
 		failed = own
 	}
+	// Without an e2e_proof entry the gate is known by its name on the head, where
+	// it need not be required.
+	head, _ := g.cfg.proofGate(b.Repo, s.ci.HeadFailures).split(s.ci.HeadFailures)
+	behind := g.forge.behindGate(ctx, b.Repo, pr.Base.Ref, gating, head)
+	// A gate that only collects results reads alike on every PR, so the jobs
+	// behind it must be shared too.
+	red := slices.Concat(failed, behind)
+	// Before updateStale, which may move the head: this records the failures.
+	shared := g.sharedFailures(ctx, b, pr, red)
+	if s.ciUnread {
+		// The jobs behind a gate are unknown, so the gate alone would count.
+		shared = nil
+	}
 	updated, err := g.updateStale(ctx, b, pr, failed)
 	if errors.Is(err, errConflict) {
 		return s.conflictRound(ctx, ", so GitHub refused to update its branch")
@@ -171,11 +189,10 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	if proofOnly {
 		return decided(g.park(ctx, b, is, pr, g.proofNeeds(ctx, p, b.Repo, pr)))
 	}
-	// Without an e2e_proof entry the gate is known by its name on the head, where
-	// it need not be required.
-	head, _ := g.cfg.proofGate(b.Repo, s.ci.HeadFailures).split(s.ci.HeadFailures)
-	behind := g.forge.behindGate(ctx, b.Repo, pr.Base.Ref, gating, head)
-	fb := &Feedback{Why: "ci", Checks: failed, Behind: behind}
+	if o := s.retrySharedFailure(ctx, red, shared); o != nil {
+		return o
+	}
+	fb := &Feedback{Why: "ci", Checks: failed, Behind: behind, Shared: shared}
 	// An early review of this head goes with the failed checks: one push answers both.
 	// One that only has needs asks for what no push can supply.
 	if g.cfg.Governor.EarlyReview && b.ReviewSHA == pr.Head.SHA && b.Verdict == "REQUEST_CHANGES" && neededAt(b, pr.Head.SHA) == nil {
