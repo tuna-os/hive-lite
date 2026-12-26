@@ -110,6 +110,20 @@ func (s *Store) waitingSince(repo string, pr int, head string) time.Time {
 
 var digitsRE = regexp.MustCompile(`\d+`)
 
+// wrapperLineRE matches a line that only says that a command failed, and so reads
+// the same for unrelated causes. It does not cover every tool.
+var wrapperLineRE = regexp.MustCompile(`^\s*(?:(?:##\[error\]|\[failure\]|error:)\s*)*(?:` + strings.Join([]string{
+	"Recipe `[^`]*` failed(?: on line \\d+)? with exit code \\d+",
+	`(?:ELIFECYCLE|error)\s+Command failed with exit code \d+\.?`,
+	`Command failed with exit code \d+\.?`,
+	`npm (?:ERR!|error)(?:\s+(?:code (?:ELIFECYCLE|\d+)|errno \S+|Exit status \d+|\S+@\S+ \S+: .*|Failed at the .* script\.?|` +
+		`Lifecycle script .* failed with error:|(?:path|workspace|location) .*|command (?:failed|sh .*)|` +
+		`This is probably not a problem with npm\..*|A complete log of this run can be found in:.*|\S+-debug(?:-\d+)?\.log))?`,
+	`(?:g?make(?:\[\d+\])?: )?\*\*\* \[[^\]]*\] Error \d+`,
+	`FAIL`,
+	`exit status \d+`,
+}, "|") + `)\s*$`)
+
 // failureSignature signs the lines of a check's log that mark a failure. The
 // rest of a log names its own PR, and its timings differ from run to run. It is
 // "" without such a line. A description is no log, and reads alike for unrelated
@@ -117,10 +131,10 @@ var digitsRE = regexp.MustCompile(`\d+`)
 func (g *Governor) failureSignature(ctx context.Context, repo string, c CheckRun) string {
 	var lines []string
 	for _, l := range strings.Split(g.forge.CheckLogTail(ctx, repo, c, signedLog), "\n") {
-		// Every failed step of GitHub Actions ends with this line.
 		l = plainLine(l)
 		marked := marksFailure(l) || strings.HasPrefix(l, "##[error]") || strings.HasPrefix(l, "[failure]")
-		if !marked || strings.Contains(l, "Process completed with exit code") {
+		// Every failed step of GitHub Actions ends with "Process completed".
+		if !marked || strings.Contains(l, "Process completed with exit code") || wrapperLineRE.MatchString(l) {
 			continue
 		}
 		l = mainBreakageDateTime.ReplaceAllString(strings.ToLower(l), "<time>")
@@ -170,8 +184,13 @@ func (g *Governor) sharedFailures(ctx context.Context, b *Bead, pr *PRState, fai
 		return nil
 	}
 	g.seePeerFailures(ctx, b, pr, failed)
-	own, err := g.forge.PRFiles(ctx, b.Repo, pr.Number)
-	if err != nil || len(own) == 0 {
+	// paths is false when the list cannot be read or may be cut off.
+	paths := func(n int) ([]string, bool) {
+		p, files, err := g.forge.prPaths(ctx, b.Repo, n)
+		return p, err == nil && files > 0 && files < maxPRFiles
+	}
+	own, ok := paths(pr.Number)
+	if !ok {
 		return nil
 	}
 	unrelated := map[int]bool{}
@@ -184,8 +203,9 @@ func (g *Governor) sharedFailures(ctx context.Context, b *Bead, pr *PRState, fai
 		for _, n := range g.store.failedAlike(b.Repo, pr.Base.Ref, c.Name, sigs[i], pr.Number, pr.Head.SHA) {
 			ok, read := unrelated[n]
 			if !read {
-				files, err := g.forge.PRFiles(ctx, b.Repo, n)
-				ok = err == nil && len(files) > 0 && !slices.ContainsFunc(files, func(f string) bool { return slices.Contains(own, f) })
+				var files []string
+				files, ok = paths(n)
+				ok = ok && !slices.ContainsFunc(files, func(f string) bool { return slices.Contains(own, f) })
 				unrelated[n] = ok
 			}
 			if ok && len(s.PRs) < maxSharedPeers {

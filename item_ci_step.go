@@ -27,6 +27,9 @@ func (s *itemStep) fixRefusedChecks(ctx context.Context) *outcome {
 		if o := s.rerunEndedByCluster(ctx, failed); o != nil {
 			return o
 		}
+		// readCI has not run yet, and a gate's jobs are found on the head.
+		state, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
+		s.ci, s.ciUnread = state, err != nil
 		return s.ciFix(ctx, failed)
 	}
 	return nil
@@ -148,6 +151,9 @@ func (s *itemStep) actOnCI(ctx context.Context) *outcome {
 		// The re-run passed, so what the worker could not change is gone.
 		if s.ci.Idle && strings.HasPrefix(b.LastError, sharedRerunMark) {
 			b.LastError, b.MalformedNoChange = "", 0
+		}
+		if strings.HasPrefix(b.LastError, sharedWaitMark) {
+			b.LastError = ""
 		}
 	}
 	return nil

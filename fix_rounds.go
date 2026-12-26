@@ -163,6 +163,10 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	red := slices.Concat(failed, behind)
 	// Before updateStale, which may move the head: this records the failures.
 	shared := g.sharedFailures(ctx, b, pr, red)
+	if s.ciUnread {
+		// The jobs behind a gate are unknown, so the gate alone would count.
+		shared = nil
+	}
 	updated, err := g.updateStale(ctx, b, pr, failed)
 	if errors.Is(err, errConflict) {
 		return s.conflictRound(ctx, ", so GitHub refused to update its branch")

@@ -251,19 +251,132 @@ func TestSharedFailureDoesNotHoldBackTheOtherFailures(t *testing.T) {
 // A required check that only collects results fails the same way on every PR.
 // The job behind it says whether the failure is the PR's own.
 func TestSharedGateWithItsOwnJobBehindIsFixedAtOnce(t *testing.T) {
-	r, prs, _ := sharedRig(t)
-	r.fk.required = []string{"gate"}
-	gate := "##[error]a needed job failed"
-	failChecks(r, prs, map[int]map[string]string{
-		7: {"gate": gate, "unit": "--- FAIL: TestOnlyHere"},
-		8: {"gate": gate},
-	})
-	r.tick(t)
-	if b := r.bead(t, 7); b.Retries != 1 || rerunTried(b, prs[7].Head.SHA) {
-		t.Fatalf("#7: want a fix round at once: %+v", b)
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("refused mark %v", refused), func(t *testing.T) {
+			r, prs, _ := sharedRig(t)
+			r.fk.required = []string{"gate"}
+			gate := "##[error]a needed job failed"
+			failChecks(r, prs, map[int]map[string]string{
+				7: {"gate": gate, "unit": "--- FAIL: TestOnlyHere"},
+				8: {"gate": gate},
+			})
+			if refused {
+				b := r.bead(t, 7)
+				b.LastError = refusedCIMark(prs[7].Head.SHA, []string{"gate"})
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.tick(t)
+			if b := r.bead(t, 7); b.Retries != 1 || rerunTried(b, prs[7].Head.SHA) {
+				t.Fatalf("#7: want a fix round at once: %+v", b)
+			}
+			if b := r.bead(t, 8); b.Retries != 0 || !rerunTried(b, prs[8].Head.SHA) {
+				t.Fatalf("#8: want only a re-run: %+v", b)
+			}
+		})
 	}
-	if b := r.bead(t, 8); b.Retries != 0 || !rerunTried(b, prs[8].Head.SHA) {
-		t.Fatalf("#8: want only a re-run: %+v", b)
+}
+
+// A line that only says that a command failed reads alike for unrelated causes.
+func TestFailuresUnderTheSameWrapperAreNotShared(t *testing.T) {
+	r, prs, _ := sharedRig(t)
+	wrapper := "\nerror: Recipe `test` failed on line 12 with exit code 1\n##[error]Process completed with exit code 1."
+	failSailfin(r, prs, map[int]string{7: "AssertionError in alpha" + wrapper, 8: "src/b.ts(3,1): error TS2345: bad" + wrapper})
+	r.tick(t)
+	for _, n := range []int{7, 8} {
+		if b := r.bead(t, n); b.Retries != 1 || rerunCount(r) != 0 {
+			t.Fatalf("#%d: want a fix round and no re-run: %d re-runs, %+v", n, rerunCount(r), b)
+		}
+	}
+}
+
+func TestWrapperLinesAreNotSigned(t *testing.T) {
+	r, _, _ := sharedRig(t)
+	g := r.a.gov
+	sig := func(log string) string {
+		c := CheckRun{ID: 5, Name: "test", Conclusion: "failure"}
+		c.Output.Text = log
+		return g.failureSignature(t.Context(), "o/r", c)
+	}
+	for _, line := range []string{
+		"error: Recipe `test` failed with exit code 1",
+		"error: Recipe `test` failed on line 12 with exit code 1",
+		"##[error]Recipe `test` failed with exit code 2",
+		" ELIFECYCLE  Command failed with exit code 1.",
+		"error Command failed with exit code 1.",
+		"##[error]Command failed with exit code 1.\n##[error]ELIFECYCLE Command failed with exit code 1.",
+		"npm ERR! code ELIFECYCLE\nnpm ERR! errno 1\nnpm ERR! app@1.0.0 test: `jest`\nnpm ERR! Exit status 1\nnpm ERR!\nnpm ERR! Failed at the app@1.0.0 test script.\nnpm ERR! This is probably not a problem with npm. There is likely additional logging output above.\nnpm ERR! A complete log of this run can be found in:\nnpm ERR!     /root/.npm/_logs/2026-12-25-debug.log",
+		"npm error Lifecycle script `test` failed with error:\nnpm error code 1\nnpm error path /w/app\nnpm error workspace app@1.0.0\nnpm error location /w/app\nnpm error command failed\nnpm error command sh -c jest",
+		"make: *** [Makefile:3: test] Error 1",
+		"##[error]make[2]: *** [test] Error 2",
+		"error: make: *** [test] Error 2",
+		"##[error]FAIL",
+		"##[error]exit status 1",
+		"error: exit status 2",
+	} {
+		if got := sig(line); got != "" {
+			t.Errorf("%q is signed", line)
+		}
+	}
+	for _, line := range []string{
+		"npm ERR! code ERESOLVE",
+		"error: Recipe `test` could not be run",
+		"##[error]FAIL: TestX",
+		"error: exit status 1: the disk is full",
+	} {
+		if got := sig(line); got == "" {
+			t.Errorf("%q is not signed", line)
+		}
+	}
+}
+
+// A renamed file is shared under its old name, and a list that may be cut off
+// cannot show that two PRs are unrelated.
+func TestPRsThatMayShareAFileAreNotUnrelated(t *testing.T) {
+	long := make([]string, maxPRFiles)
+	for i := range long {
+		long[i] = fmt.Sprintf("gen/%d.go", i)
+	}
+	for name, change := range map[string]func(map[int]*fakePR){
+		"renamed": func(prs map[int]*fakePR) {
+			prs[8].files = []string{"pkg/moved.go"}
+			prs[8].renamed = map[string]string{"pkg/moved.go": "pkg/file7.go"}
+		},
+		"cut off": func(prs map[int]*fakePR) { prs[8].files = long },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, prs, _ := sharedRig(t)
+			change(prs)
+			failSailfin(r, prs, map[int]string{7: sailfinLog(7), 8: sailfinLog(8)})
+			r.tick(t)
+			for _, n := range []int{7, 8} {
+				if b := r.bead(t, n); b.Retries != 1 || rerunCount(r) != 0 {
+					t.Fatalf("#%d: want a fix round and no re-run: %d re-runs, %+v", n, rerunCount(r), b)
+				}
+			}
+		})
+	}
+}
+
+// A check that turns green during the wait leaves no wait to report.
+func TestSharedFailureThatPassesDuringTheWaitDropsItsStatus(t *testing.T) {
+	r, prs, _ := sharedRig(t)
+	r.fk.runs = []WorkflowRun{{ID: 700, Status: "in_progress"}, {ID: 800, Status: "in_progress"}}
+	failSailfin(r, prs, map[int]string{7: sailfinLog(7), 8: sailfinLog(8)})
+	r.tick(t)
+	if b := r.bead(t, 7); !strings.HasPrefix(b.LastError, sharedWaitMark) {
+		t.Fatalf("want a wait: %+v", b)
+	}
+	r.fk.mu.Lock()
+	for _, pr := range prs {
+		r.fk.checkRuns[pr.Head.SHA][0].Conclusion = "success"
+	}
+	r.fk.mu.Unlock()
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); strings.HasPrefix(b.LastError, sharedWaitMark) {
+		t.Fatalf("the check passed: %+v", b)
 	}
 }
 
