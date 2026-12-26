@@ -184,6 +184,7 @@ func (r *Roles) relatedNote(ctx context.Context, b *Bead) (relatedIssues, error)
 }
 
 // addHandled lists the follow-up e if agents have finished it or work on it.
+// An open one needs the admission label: a record outlives the work.
 func (r *Roles) addHandled(out *relatedIssues, e relatedIssue, is *Issue) error {
 	// follow_ups lowercases repositories, a bead's ID does not.
 	beads, err := r.store.Beads("lower(repo) = ? AND issue = ?", strings.ToLower(e.ref.repo), e.ref.n)
@@ -197,7 +198,7 @@ func (r *Roles) addHandled(out *relatedIssues, e relatedIssue, is *Issue) error 
 		if is.StateReason == "not_planned" {
 			e.state = "closed as not planned"
 		}
-	case r.cfg.parkedFor(is.Labels) || hasLabel(is.Labels, r.cfg.Labels.Hold) || len(beads) == 0 && !queued:
+	case !queued || r.cfg.parkedFor(is.Labels) || hasLabel(is.Labels, r.cfg.Labels.Hold):
 		return nil
 	default:
 		e.state = "open, agents are working on it"
