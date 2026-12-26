@@ -336,7 +336,7 @@ func (g *Governor) quorumDeadlock(ctx context.Context, b *Bead, pr *PRState) {
 	why := m.deadlockWhy(b.VerdictBody)
 	m.Refusals = 0
 	b.setRuling(m)
-	g.escalateWith(ctx, b, whoOperator, why, "", false)
+	g.escalateWith(ctx, b, whoOperator, why, nil, false)
 }
 
 func (g *Governor) unparkForQuorum(ctx context.Context, b *Bead, is *Issue, pr *PRState) bool {
