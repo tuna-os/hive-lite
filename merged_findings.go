@@ -153,7 +153,7 @@ func (b *Bead) unjudge() { b.MergedFindings = strings.TrimPrefix(b.MergedFinding
 func (g *Governor) workOnFindings(b *Bead) {
 	log.Printf("%s: PR #%d merged with open review findings: they are the next round", b.ID, b.PR)
 	b.Stage, b.LastError = StActionable, fmt.Sprintf("%s%d", nextPartMark, b.PR)
-	b.PR, b.HeadSHA, b.CIHandledSHA = 0, "", ""
+	b.PR, b.HeadSHA, b.CIHandledSHA, b.StepHeld = 0, "", "", false
 	// The next PR has its own rulings. This cannot loop: a person merges each time.
 	b.Decisions, b.Retries, b.BackoffUntil, b.MalformedNoChange, b.RunsUsed, b.RunsLastSpec = 0, 0, 0, 0, 0, ""
 	b.Direction, b.DirectionPending, b.DecideWhy, b.DirectedNoChangeSHA = "", false, "", ""

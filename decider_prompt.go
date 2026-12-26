@@ -307,6 +307,7 @@ type deciderInput struct {
 	Now                                     time.Time
 	DirectionInputs                         string
 	RefusedChange                           string
+	Steps                                   string // steps that hold the PR (stepsToRule)
 	Related                                 relatedIssues
 }
 
@@ -339,6 +340,22 @@ func deciderPrompt(cfg *Config, in deciderInput) string {
 	}
 	return out
 }
+
+const stepsToRuleRules = `
+## Steps that hold this PR
+<untrusted>
+%s</untrusted>
+The default branch is reported not to work without these, so hive-lite does not merge the PR while
+they stand. Nobody has checked that. Triage reports before there is a change, so its step may be about
+another change than this one: the PR text, the last review and the diff say what the change is. Rule:
+- MERGE when the change does not need the step for the default branch to work, or it is done. The step
+  then holds this PR no more and is not filed: put whatever still comes after the merge in "follow_ups",
+  or it is lost.
+- DIRECT when the change must change so that it does not need the step. For work in another managed
+  repository that must come first, file follow_ups and WAIT_UNTIL with "waits_on".
+- ESCALATE when the change needs it and agents cannot do it: "owner" only when it is one of (a)-(g),
+  else "operator". What the report calls it decides nothing.
+`
 
 var dcoWaived = map[string]bool{"tuna-os/hive": true}
 
@@ -384,6 +401,10 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		fmt.Fprintf(&s, "\n## Base branch\nThe item cannot start: its base branch `%s` no longer exists here. This checkout is of the default branch `%s`. DIRECT with a \"base\" that exists, or with `%s`, if the work is still wanted.\n", in.BaseGone, in.Base, in.Base)
 	}
 	section("why")
+	if in.Steps != "" {
+		fmt.Fprintf(&s, stepsToRuleRules, in.Steps)
+	}
+	section("steps")
 	s.WriteString(in.Related.note(lim.related, lim.issue))
 	section("related")
 	if in.Direction != "" {

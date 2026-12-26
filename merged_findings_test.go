@@ -1204,3 +1204,18 @@ func TestMergedFindingsSurviveAWorkflowRefusal(t *testing.T) {
 		t.Fatalf("the earlier review's findings appear %d times: %s", n, b.VerdictBody)
 	}
 }
+
+// The merged PR's steps hold nothing of the round on its findings.
+func TestWorkOnFindingsReleasesTheStepHold(t *testing.T) {
+	st, err := openStore(t.TempDir() + "/s.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g := &Governor{store: st}
+	b := &Bead{ID: "o/r#1", PR: 2, StepHeld: true}
+	g.workOnFindings(b)
+	if b.StepHeld {
+		t.Fatal("the item is still held for the merged PR's steps")
+	}
+}

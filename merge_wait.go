@@ -54,7 +54,7 @@ func (b *Bead) parkedWhy() string {
 }
 
 func (g *Governor) waitsForMergeOnly(b *Bead) bool {
-	if mergeOnly(b.parkedWhy()) || strings.HasPrefix(b.LastError, ownerStepWhy) {
+	if mergeOnly(b.parkedWhy()) || g.parkedForStep(b) {
 		return true
 	}
 	_, why, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
@@ -117,7 +117,7 @@ func (g *Governor) mergedNote(ctx context.Context, b *Bead, open *PRState) (stri
 func (b *Bead) dropMergedPR(note string) string {
 	if note != "" {
 		b.keepMergedFindings()
-		b.PR, b.HeadSHA, b.RefusedChange = 0, "", ""
+		b.PR, b.HeadSHA, b.RefusedChange, b.StepHeld = 0, "", "", false
 		b.resetConflicts()
 	}
 	return note
