@@ -157,6 +157,10 @@ func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
 			}
 			why := fmt.Sprintf("the wait until %s %s; check what you noted:\n%s",
 				time.Unix(b.WaitUntil, 0).UTC().Format(time.RFC3339), ended, b.WaitThen)
+			// Before the used-up rulings escalate it.
+			if g.handOverFindings(ctx, b, s.pr) {
+				return rest()
+			}
 			b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
 			log.Printf("%s: wait ended: back to the decider", b.ID)
 			if b.Decisions >= g.cfg.Governor.MaxDecisions || !g.deciderOn() {
@@ -352,8 +356,8 @@ func (s *itemStep) restartReopened(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	if b.Stage == StClosed && !s.needsHuman && pr == nil && g.store.InStageFor(b.ID) > reopenGrace {
 		log.Printf("%s: reopened: starting again", b.ID)
-		totalRuns, steps := b.RunsTotal, b.carried()
-		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns}
+		totalRuns, steps, findings := b.RunsTotal, b.carried(), b.MergedFindings
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns, MergedFindings: findings}
 		b.setOwnerSteps(steps)
 	}
 	if b.Stage == StMerged && b.OwnerSteps != "" {
@@ -378,6 +382,10 @@ func (s *itemStep) continueAfterMerge(ctx context.Context) *outcome {
 		}
 		if time.Now().Unix() < b.BackoffUntil {
 			return rest()
+		}
+		if b.keepMergedFindings(); b.MergedFindings != "" {
+			g.workOnFindings(b)
+			return nil
 		}
 		if g.deciderOn() {
 			merged := b.PR
@@ -422,6 +430,7 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 				if !g.stepsBeforeMerged(b) {
 					return rest()
 				}
+				b.mergedHead(p)
 				b.Stage = StMerged
 
 				b.resetConflicts()
@@ -439,6 +448,7 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 				b.RefusedChange = ""
 			}
 			b.PR, b.HeadSHA = 0, ""
+			b.clearVerdict()
 			g.endPRSteps(b)
 		}
 		malformedReport := b.MalformedNoChange == 1
@@ -476,6 +486,10 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 
 func (s *itemStep) followHead(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
+	if err := leavePR(ctx, g.forge, b, pr.Number); err != nil {
+		log.Printf("%s: PR #%d waits: %v", b.ID, pr.Number, err)
+		return rest()
+	}
 	b.PR = pr.Number
 	b.StepHeld = false // back in the pipeline: the merge gate holds it again if need be
 	if g.roles.headLags(b.ID, pr.Head.SHA) {
@@ -484,12 +498,7 @@ func (s *itemStep) followHead(ctx context.Context) *outcome {
 	if g.contrib != nil && g.store.ConflictPushed(b.ID, pr.Number, pr.Head.SHA) {
 		b.countConflict(true)
 	}
-	if pr.Head.SHA != b.HeadSHA {
-		b.HeadSHA = pr.Head.SHA
-		if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
-			b.LastError, b.MalformedNoChange = "", 0
-		}
-	}
+	b.newHead(pr.Head.SHA)
 	if b.ConflictUnproven > 0 {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.Head.SHA == pr.Head.SHA && p.mergesCleanly() {
 			b.proveConflicts()
@@ -499,6 +508,17 @@ func (s *itemStep) followHead(ctx context.Context) *outcome {
 		b.Stage = StPROpen
 	}
 	return nil
+}
+
+// newHead records the head of b's PR: what failed at another one says nothing of it.
+func (b *Bead) newHead(sha string) {
+	if sha == b.HeadSHA {
+		return
+	}
+	b.HeadSHA = sha
+	if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
+		b.LastError, b.MalformedNoChange = "", 0
+	}
 }
 
 func (s *itemStep) leaveInMergeQueue(ctx context.Context) *outcome {
