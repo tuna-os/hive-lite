@@ -168,10 +168,20 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				aboutStep = now.State == "success"
 			}
 		}
-		toOwner := d.who() == whoOwner && (forStep || aboutStep && onOperator)
+		// A new ruling on a standing park may name the other person.
+		again := b.Escalated && is != nil && ruledAgain(b.DecideWhy)
+		// One that names nobody leaves it with who has it.
+		if again && onOperator && !forStep && !aboutStep && d.Who == "" {
+			d.Who = whoOperator
+		}
+		toOwner := d.who() == whoOwner && (forStep || (aboutStep || again) && onOperator)
 		toOperator := d.who() == whoOperator && aboutStep && onOperator && !forStep
 		if toOwner || toOperator {
 			if err := g.handToOwner(ctx, b); err != nil {
+				return err
+			}
+		} else if again && d.who() == whoOperator && hasLabel(is.Labels, g.cfg.Labels.NeedsHuman) {
+			if err := g.handToOperator(ctx, b); err != nil {
 				return err
 			}
 		}
@@ -459,7 +469,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if pr != nil && d.who() == whoOwner && strings.HasSuffix(b.DecideWhy, guardedAsk) {
 			why += "\n\nThe PR is approved and changes a guarded path: " + ownerMerges
 		}
-		if d.DoneProbe != nil || !ruledAgain(b.DecideWhy) {
+		// An old done_probe is for the old request: keep it for that one only.
+		mWho, mWhy, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
+		mWhy, _, _ = strings.Cut(mWhy, "\x00")
+		if d.DoneProbe != nil || !ruledAgain(b.DecideWhy) || mWho != d.who() || mWhy != why {
 			g.setProbe(b, d.DoneProbe, d.who())
 		}
 		b.DecideWhy = ""
@@ -468,6 +481,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		wasEscalated := b.Escalated
 		if g.escalateWith(ctx, b, d.who(), why, formatFollowUps(filed), continuing) && askOwner {
 			b.askedSteps()
+		}
+		// What changed while the decider ran is still news to it.
+		if d.watch != nil {
+			g.store.SetCommentMark(b.Repo, b.Issue, parkWatchMark, *d.watch)
 		}
 		if wasEscalated && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))

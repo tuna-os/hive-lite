@@ -448,6 +448,20 @@ func (g *Governor) handToOwner(ctx context.Context, b *Bead) error {
 	return nil
 }
 
+// handToOperator moves a parked item from the owner's queue to the operators'.
+// It stays parked, and the escalation which follows edits the comment.
+func (g *Governor) handToOperator(ctx context.Context, b *Bead) error {
+	if err := g.forge.AddLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.Operator); err != nil {
+		return err
+	}
+	if err := g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.NeedsHuman); err != nil {
+		return err
+	}
+	g.queue(ctx, b, "", false)
+	g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
+	return nil
+}
+
 // askOperatorWhy is the reason an operator is given for a step that holds b's
 // PR. The owner is not asked, so nothing in it mentions anyone.
 func (b *Bead) askOperatorWhy(step, ruling string) string {

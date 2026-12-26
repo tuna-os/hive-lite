@@ -44,6 +44,8 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 
 // escalateWith parks b for who. It reports whether who has why before them: not
 // when the bundle was split instead, or when an earlier escalation stands.
+// continuing marks a new ruling on a park that stands: its comment is edited to
+// say what that ruling asks for.
 func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra string, continuing bool) bool {
 	if g.splitBundle(ctx, b, why) {
 		return false
@@ -59,12 +61,13 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	mWho, mWhy, _ := strings.Cut(m.Key, "\x00")
 	mWhy, mProbe, _ := strings.Cut(mWhy, "\x00")
 	parked := b.Escalated
-	if parked {
+	switch {
+	case parked && !continuing:
 		if mProbe == probe {
 			return mWho == who && mWhy == why
 		}
 		who = cmp.Or(mWho, who)
-	} else {
+	case !parked:
 		log.Printf("%s: %s: %s", b.ID, escalationLog(who), trunc(firstLine(why), 200))
 		g.startParkWatch(ctx, b)
 	}
@@ -159,8 +162,14 @@ const (
 	operatorRetryMax   = 7 * 24 * time.Hour
 )
 
+// stoppedAtConflictCap: b is parked at the hard limit of conflict rounds, which
+// no new ruling lifts.
+func (g *Governor) stoppedAtConflictCap(b *Bead) bool {
+	return (g.conflictsSpent(b) || g.conflictRunsSpent(b)) && strings.Contains(b.LastError, parkConflictCap)
+}
+
 func (g *Governor) operatorRetryDue(b *Bead, is *Issue) bool {
-	if (g.conflictsSpent(b) || g.conflictRunsSpent(b)) && strings.Contains(b.LastError, parkConflictCap) {
+	if g.stoppedAtConflictCap(b) {
 		return false
 	}
 	if !g.deciderOn() || g.running(b.ID) || b.LastError == parkedByLabel || b.DecideWhy != "" ||

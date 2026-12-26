@@ -598,8 +598,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				b.Decisions++
 			}
 			if errors.Is(err, errGuarded) {
-				b.DecideWhy = ""
-				g.escalateWith(ctx, b, whoOwner, b.LastError, "", false)
+				g.escalateGuarded(ctx, b, c.issue)
 			} else if b.Decisions >= g.cfg.Governor.MaxDecisions {
 				g.giveUpRuling(ctx, b)
 			}
@@ -686,6 +685,22 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		g.Poke()
 	}()
 	return true
+}
+
+// escalateGuarded asks the owner to merge what the decider may not. A park that
+// was being ruled on again moves to them, with the old request's probe dropped.
+func (g *Governor) escalateGuarded(ctx context.Context, b *Bead, is *Issue) {
+	again := ruledAgain(b.DecideWhy)
+	b.DecideWhy = ""
+	if again {
+		b.DoneProbe = ""
+		if b.Escalated && hasLabel(is.Labels, g.cfg.Labels.Operator) {
+			if err := g.handToOwner(ctx, b); err != nil {
+				log.Printf("%s: hand the item to the owner: %v", b.ID, err)
+			}
+		}
+	}
+	g.escalateWith(ctx, b, whoOwner, b.LastError, "", again)
 }
 
 // giveUpRuling parks b when the decider has failed to rule too often.

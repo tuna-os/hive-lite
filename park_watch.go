@@ -36,24 +36,38 @@ func textHash(is *Issue) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// startParkWatch records the issue's text as it is at a fresh escalation. When
-// it cannot be read, the first look at the parked item records it.
+// startParkWatch records the item as it is at a fresh escalation. After a
+// decider's ESCALATE, what that run read replaces it (Decision.watch).
 func (g *Governor) startParkWatch(ctx context.Context, b *Bead) {
 	if !g.deciderOn() {
 		return
 	}
 	var m CommentMark
 	if is, err := g.forge.GetIssue(ctx, b.Repo, b.Issue); err == nil {
-		m.Key = textHash(is)
+		m = parkState(ctx, g.forge, g.store, b, is)
 	}
 	g.store.SetCommentMark(b.Repo, b.Issue, parkWatchMark, m)
+}
+
+// parkState is the park-watch mark for b with the issue text is and the
+// follow-ups as they are now.
+func parkState(ctx context.Context, forge *Forge, store *Store, b *Bead, is *Issue) CommentMark {
+	m := CommentMark{Key: textHash(is) + "\n"}
+	seen, _, err := closedFollowUps(ctx, forge, store, b, nil, true)
+	if err != nil {
+		log.Printf("%s: follow-ups of the item: %v", b.ID, err)
+		return m // the first look at the parked item records them
+	}
+	m.At, m.Key = time.Now().Unix(), m.Key+strings.Join(seen, " ")
+	return m
 }
 
 // parkWatch says why the parked item b is to be ruled on again, or "". Each
 // change is reported once.
 func (g *Governor) parkWatch(ctx context.Context, b *Bead, is *Issue) string {
-	// A PR that only waits for the owner's merge has no step to rule on.
-	if !g.deciderOn() || !decidable(b) || mergeOnly(b.parkedWhy()) {
+	// A PR that waits for the owner's merge or for a step on record moves by
+	// that alone, and a park at the conflict limit stays.
+	if !g.deciderOn() || !decidable(b) || g.waitsForMergeOnly(b) || g.waitsForOwner(b, is) || g.stoppedAtConflictCap(b) {
 		return ""
 	}
 	old := g.store.CommentMark(b.Repo, b.Issue, parkWatchMark)
@@ -68,7 +82,7 @@ func (g *Governor) parkWatch(ctx context.Context, b *Bead, is *Issue) string {
 	}
 	if time.Since(time.Unix(m.At, 0)) >= probeEvery {
 		was := strings.Fields(seen)
-		now, closed, err := g.closedFollowUps(ctx, b, was, m.At == 0)
+		now, closed, err := closedFollowUps(ctx, g.forge, g.store, b, was, m.At == 0)
 		if err != nil {
 			log.Printf("%s: follow-ups of the parked item: %v", b.ID, err)
 		} else {
@@ -87,9 +101,9 @@ func (g *Governor) parkWatch(ctx context.Context, b *Bead, is *Issue) string {
 
 // closedFollowUps reads b's own follow-ups. It returns those to remember, and
 // those that closed as completed since was; a baseline reports none.
-func (g *Governor) closedFollowUps(ctx context.Context, b *Bead, was []string, baseline bool) (seen, closed []string, err error) {
+func closedFollowUps(ctx context.Context, forge *Forge, store *Store, b *Bead, was []string, baseline bool) (seen, closed []string, err error) {
 	self := itemRef{b.Repo, b.Issue}
-	filed, err := g.store.followUpsOf(self)
+	filed, err := store.followUpsOf(self)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -98,7 +112,7 @@ func (g *Governor) closedFollowUps(ctx context.Context, b *Bead, was []string, b
 			continue
 		}
 		ref, unread := f.String(), "?"+f.String()
-		is, err := g.forge.GetIssue(ctx, f.repo, f.n)
+		is, err := forge.GetIssue(ctx, f.repo, f.n)
 		var he *HTTPError
 		switch {
 		case err != nil:
@@ -110,7 +124,8 @@ func (g *Governor) closedFollowUps(ctx context.Context, b *Bead, was []string, b
 			} else if baseline || slices.Contains(was, unread) {
 				seen = append(seen, unread)
 			}
-		case is.State == "closed" && is.StateReason != "not_planned":
+		// Closes from before GitHub had reasons have none.
+		case is.State == "closed" && (is.StateReason == "completed" || is.StateReason == ""):
 			if !baseline && !slices.Contains(was, ref) && !slices.Contains(was, unread) {
 				closed = append(closed, ref)
 			}

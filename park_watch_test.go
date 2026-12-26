@@ -124,14 +124,18 @@ func TestClosedFollowUpOfAParkedItemGetsOneRuling(t *testing.T) {
 }
 
 func TestNotPlannedFollowUpDoesNotFire(t *testing.T) {
-	r := parkedRig(t)
-	before := r.rulings(t)
-	r.closeIssue(20, "not_planned")
-	r.later(t, 2)
-	if n := r.rulings(t); n != before {
-		t.Fatalf("%d rulings, want %d", n, before)
+	for _, reason := range []string{"not_planned", "duplicate"} {
+		t.Run(reason, func(t *testing.T) {
+			r := parkedRig(t)
+			before := r.rulings(t)
+			r.closeIssue(20, reason)
+			r.later(t, 2)
+			if n := r.rulings(t); n != before {
+				t.Fatalf("%d rulings, want %d", n, before)
+			}
+			r.stillParked(t)
+		})
 	}
-	r.stillParked(t)
 }
 
 func TestEditedTextOfAParkedIssueGetsOneRuling(t *testing.T) {
@@ -189,5 +193,158 @@ func TestRulingOnAClosedFollowUpLeavesTheOwnersQueue(t *testing.T) {
 	}
 	if w := strings.Join(r.fk.writes[writes:], "\n"); !strings.Contains(w, "DELETE /issues/7/assignees") {
 		t.Fatalf("still in the owner's queue: %s", w)
+	}
+}
+
+// ruleOnEdit has the parked issue 7 ruled on again, with decision as the answer.
+func (r *rig) ruleOnEdit(t *testing.T, decision string) {
+	t.Helper()
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = decision
+	r.edit(7, r.fk.issues[7].Title, "An agent may do this review.")
+	r.later(t, 1)
+}
+
+func TestNewRequestOfASecondEscalationEditsTheComment(t *testing.T) {
+	r := parkedRig(t)
+	said := r.commentCount(7)
+	r.ruleOnEdit(t, `{"decision":"ESCALATE","who":"owner","rationale":"Now add the SIGNING secret."}`)
+	r.stillParked(t)
+	if n := r.commentCount(7); n != said {
+		t.Fatalf("a second notification:\n%s", comments(r, 7))
+	}
+	c := comments(r, 7)
+	if !strings.Contains(c, "Now add the SIGNING secret.") || strings.Contains(c, "Someone must review the design.") {
+		t.Fatalf("the owner sees the old request:\n%s", c)
+	}
+}
+
+func TestSecondEscalationToAnOperatorLeavesTheOwnersQueue(t *testing.T) {
+	r := parkedRig(t)
+	writes := len(r.fk.writes)
+	r.ruleOnEdit(t, `{"decision":"ESCALATE","who":"operator","rationale":"Run it on the host."}`)
+	ls := r.fk.issues[7].Labels
+	if hasLabel(ls, r.a.cfg.Labels.NeedsHuman) || !hasLabel(ls, r.a.cfg.Labels.Operator) {
+		t.Fatalf("labels: %v", ls)
+	}
+	if w := strings.Join(r.fk.writes[writes:], "\n"); !strings.Contains(w, "DELETE /issues/7/assignees") {
+		t.Fatalf("still in the owner's queue: %s", w)
+	}
+	if c := comments(r, 7); !strings.Contains(c, "needs an operator here: the decider escalated: Run it on the host.") {
+		t.Fatalf("not said:\n%s", c)
+	}
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated {
+		t.Fatalf("not parked: %+v", b)
+	}
+}
+
+func TestSecondEscalationFromAnOperatorTellsTheOwner(t *testing.T) {
+	r := parkedRig(t)
+	r.ruleOnEdit(t, `{"decision":"ESCALATE","who":"operator","rationale":"Run it on the host."}`)
+	said := r.commentCount(7)
+	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"ESCALATE","who":"owner","rationale":"Now add the SIGNING secret."}`
+	r.edit(7, r.fk.issues[7].Title, "The host run is done.")
+	r.later(t, 1)
+	r.stillParked(t)
+	if hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) {
+		t.Fatalf("labels: %v", r.fk.issues[7].Labels)
+	}
+	if n := r.commentCount(7); n != said+1 || !strings.Contains(comments(r, 7), "@boss") {
+		t.Fatalf("the owner is not told (%d comments, had %d):\n%s", n, said, comments(r, 7))
+	}
+}
+
+func TestDoneProbeIsKeptOnlyForTheSameRequest(t *testing.T) {
+	for name, c := range map[string]struct {
+		rationale string
+		kept      bool
+	}{
+		"same":  {"Someone must review the design.", true},
+		"other": {"Now add the SIGNING secret.", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := parkedRig(t)
+			// Park it again, this time with a probe.
+			probe := `,"done_probe":{"kind":"issue_closed","repo":"o/r","number":99}}`
+			r.fk.issues[99] = &Issue{Number: 99, State: "open", Title: "elsewhere"}
+			r.ruleOnEdit(t, strings.TrimSuffix(escalateReview, "}")+probe)
+			if r.bead(t, 7).DoneProbe == "" {
+				t.Fatal("no probe to start with")
+			}
+			r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"ESCALATE","who":"owner","rationale":"` + c.rationale + `"}`
+			r.edit(7, r.fk.issues[7].Title, "Edited once more.")
+			r.later(t, 1)
+			if b := r.bead(t, 7); (b.DoneProbe != "") != c.kept {
+				t.Fatalf("done_probe %q, want kept=%v", b.DoneProbe, c.kept)
+			}
+		})
+	}
+}
+
+func TestEditDoesNotRuleOnAHeldOwnerStep(t *testing.T) {
+	r := parkedRig(t)
+	b := r.bead(t, 7)
+	b.LastError, b.StepHeld = ownerStepWhy+": add the secret", true
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	before := r.rulings(t)
+	r.edit(7, "another title", "another body")
+	r.closeIssue(20, "completed")
+	r.later(t, 2)
+	if n := r.rulings(t); n != before {
+		t.Fatalf("%d rulings, want %d", n, before)
+	}
+	if b := r.bead(t, 7); !b.StepHeld || !strings.HasPrefix(b.LastError, ownerStepWhy) {
+		t.Fatalf("the step's park is lost: %+v", b)
+	}
+}
+
+func TestEditDoesNotReopenAParkAtTheConflictCap(t *testing.T) {
+	r := parkedRig(t)
+	b := r.bead(t, 7)
+	b.LastError, b.ConflictTotal = "3 "+parkConflictCap, 100
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	before := r.rulings(t)
+	r.edit(7, "another title", "another body")
+	r.later(t, 2)
+	if n := r.rulings(t); n != before || r.bead(t, 7).ConflictTotal != 100 {
+		t.Fatalf("%d rulings, want %d: %+v", n, before, r.bead(t, 7))
+	}
+}
+
+// A decider run takes minutes: what changes meanwhile is not the baseline.
+func TestChangeDuringTheDeciderRunIsRuledOn(t *testing.T) {
+	for name, change := range map[string]func(*rig){
+		"edit":  func(r *rig) { r.edit(7, "An agent may review", "An agent may do this review.") },
+		"close": func(r *rig) { r.closeIssue(20, "completed") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := parkedRig(t)
+			before := r.rulings(t)
+			old, err := r.a.forge.GetIssue(t.Context(), "o/r", 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := r.bead(t, 7)
+			b.DecideWhy, b.Escalated, b.Decisions = "stuck", false, 0
+			d, err := r.a.gov.roles.Decide(t.Context(), b, old, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			change(r)
+			if err := r.a.gov.applyDecision(t.Context(), b, old, nil, d); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.later(t, 3)
+			// The run above is one, and the change brings one more.
+			if n := r.rulings(t); n != before+2 {
+				t.Fatalf("%d rulings, want %d", n, before+2)
+			}
+		})
 	}
 }
