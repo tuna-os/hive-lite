@@ -245,6 +245,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	} else {
 		body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
 	}
+	// These leave the item parked until the ruling, unlike an answer or a probe.
+	watched := strings.HasPrefix(b.DecideWhy, followUpClosedWhy) || strings.HasPrefix(b.DecideWhy, textChangedWhy)
 	statusBody := ""
 	defer func() {
 		g.store.SetRunPosted(d.RunID, body)
@@ -256,6 +258,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if b.Escalated || (is != nil && g.cfg.parkedFor(is.Labels)) {
 			if err := g.unlabel(ctx, d.RunID, b, is); err == nil {
 				b.Escalated = false
+				if watched {
+					g.queue(ctx, b, "", false)
+				}
 			}
 		}
 	}
@@ -440,7 +445,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		log.Printf("%s: WAIT_UNTIL %s", b.ID, until.UTC().Format(time.RFC3339))
 	case "ESCALATE":
 		b.Decisions = g.cfg.Governor.MaxDecisions
-		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
+		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || ruledAgain(b.DecideWhy)
 		why := deciderEscalated + d.Rationale
 		// A step it sends to the owner is asked for as one: only their answer releases it.
 		askOwner := aboutStep && d.who() == whoOwner
@@ -454,7 +459,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if pr != nil && d.who() == whoOwner && strings.HasSuffix(b.DecideWhy, guardedAsk) {
 			why += "\n\nThe PR is approved and changes a guarded path: " + ownerMerges
 		}
-		if d.DoneProbe != nil || !strings.HasPrefix(b.DecideWhy, unansweredWhy) {
+		if d.DoneProbe != nil || !ruledAgain(b.DecideWhy) {
 			g.setProbe(b, d.DoneProbe, d.who())
 		}
 		b.DecideWhy = ""

@@ -65,6 +65,8 @@ Items labelled `needs_human` wait for you:
 - Remove the label to try again.
 - Merge the PR, if the item waits only for that. The decider then rules on what is left.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
+- The decider also rules once more when one of the item's follow-ups closes as completed (checked hourly), or
+  the issue's title or body changes. Neither counts as your answer.
 
 When you close an issue or take its actionable label off while its PR is open, the item is parked: no agent
 pushes to the PR, and hive-lite does not merge it. Reopen or label the issue again to go on.

@@ -66,6 +66,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 		who = cmp.Or(mWho, who)
 	} else {
 		log.Printf("%s: %s: %s", b.ID, escalationLog(who), trunc(firstLine(why), 200))
+		g.startParkWatch(ctx, b)
 	}
 	label := g.cfg.Labels.NeedsHuman
 	if who == whoOperator {
