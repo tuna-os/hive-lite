@@ -97,7 +97,7 @@ func (s *Store) splitOff(id string) error {
 func bundledWith(lead string) string { return "shares the PR of " + lead }
 
 func freeBead(b *Bead) {
-	*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: b.RunsTotal}
+	*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: b.RunsTotal, MergedFindings: b.MergedFindings}
 }
 
 var (
@@ -122,7 +122,7 @@ func bundleable(cfg *Config, b *Bead, is *Issue) bool {
 		return false
 	}
 	if b.PR != 0 || b.Retries != 0 || b.Decisions != 0 || b.RunsTotal != 0 || b.MergedOpenRounds != 0 || b.Direction != "" || b.DecideWhy != "" ||
-		b.Escalated || nextPartAfter(b) != 0 {
+		b.Escalated || nextPartAfter(b) != 0 || b.MergedFindings != "" {
 		return false
 	}
 	if len(is.Body) > bundleBody || len(bundleTaskRE.FindAllString(is.Body, -1)) > 3 {

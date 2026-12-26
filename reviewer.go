@@ -133,7 +133,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	}
 	touched, findings, quorum := gs.touched, gs.findings, gs.quorum(r.cfg.quorumN())
 	if len(findings) > 0 && !quorum {
-		b.ReviewSHA, b.Verdict, b.VerdictBody, b.ReviewNeeds = pr.Head.SHA, "REQUEST_CHANGES", wfFindingsBody(findings), ""
+		b.refuseWorkflow(pr.Head.SHA, findings)
 		log.Printf("%s: workflow safety check refuses PR #%d: %s", b.ID, pr.Number, strings.Join(findings, "; "))
 		return nil
 	}
@@ -157,6 +157,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	if !quorum {
 		s.WriteString(earlierReview(b, pr.Head.SHA))
 	}
+	s.WriteString(findingsReview(b.MergedFindings))
 	fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), pr.Base.Ref, fence(trunc(diff, 80000)))
 	if quorum {
 		s.WriteString(quorumBrief(b.Repo, gs, r.cfg.quorumN()))
