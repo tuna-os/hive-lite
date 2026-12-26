@@ -593,7 +593,7 @@ func listsChanges(summary string) bool {
 	return n >= 2
 }
 
-func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) error {
+func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback, wt *Worktree, agent, runID string, ans workerAnswer) (err error) {
 	if r.cfg.mode() == "advisory" {
 		body := fmt.Sprintf("**hive-lite proposal** (advisory mode — nothing was pushed)\n\n%s\n\n<details><summary>proposed diff</summary>\n\n```diff\n%s\n```\n</details>",
 			ans.Summary, fence(tail(wt.Diff(ctx), 60000)))
@@ -627,10 +627,39 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	refs := strings.Trim(strings.ReplaceAll(fmt.Sprint(nums), " ", ", #"), "[]")
 	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%s\nHive-Lite-Agent: %s\n", keep(trunc(subject, 72), nums), keep(trunc(ans.Summary, 4000), nums), refs, agent)
+	parent, merging := wt.Base, wt.mergeParent != ""
 	if err := wt.Commit(ctx, msg); err != nil {
 		return err
 	}
 	if fb != nil {
+		// Taken before followBase, whose merges are no part of the round's change.
+		fix := wt.roundFix(ctx, b.ID, parent, merging)
+		// The change is finished: whatever stops the round from here on, it is
+		// kept where the PR is queued or has merged.
+		var stepsBefore *string // the steps on record before the round's own
+		defer func() {
+			switch {
+			case errors.Is(err, errQueued):
+				b.keepFix(fix, fb)
+			case err != nil:
+				if merged := r.refuseMerged(ctx, b, pr.Number); merged != nil {
+					log.Printf("%s: PR #%d has merged, and the round had failed: %v", b.ID, pr.Number, err)
+					b.keepFix(fix, fb)
+					err = merged
+				}
+			}
+			// The PR does not hold the change of a round that failed to publish.
+			if stepsBefore != nil && err != nil {
+				b.OwnerSteps = *stepsBefore
+				if serr := r.store.saveOwnerSteps(b); serr != nil {
+					log.Printf("%s: save the owner steps: %v", b.ID, serr)
+				}
+			}
+		}()
+		// A merge moved the base, so following it could fail and lose the change.
+		if err := r.refuseMerged(ctx, b, pr.Number); err != nil {
+			return err
+		}
 		if fb.Why == "conflict" || mergesBase(fb.Why) {
 			step, err := r.followBase(ctx, b, issue, pr, fb, wt)
 			if err != nil {
@@ -645,9 +674,17 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		// may lift a hold, so it waits until the change is on the PR.
 		holds := ans.OwnerStep.holds()
 		if holds {
+			if err := r.refuseMerged(ctx, b, pr.Number); err != nil {
+				return err
+			}
+			before := b.OwnerSteps
+			stepsBefore = &before
 			if err := r.reportStep(ctx, b, byWorker, "", &pushed, ans.OwnerStep); err != nil {
 				return err
 			}
+		}
+		if err := r.refuseMerged(ctx, b, pr.Number); err != nil {
+			return err
 		}
 		edit, err := r.editPR(ctx, runID, b, pr.Number, r.newPRText(b, pr, others, fb, agent, ans))
 		if err != nil {
@@ -660,6 +697,9 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
+		if fb.answersReview() {
+			b.UnpushedFix = "" // this push answers what it was made for
+		}
 		if !holds {
 			b.declareStep(byWorker, "", pushed.Head.SHA, ans.OwnerStep)
 		}
@@ -703,6 +743,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		return err
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
+	b.UnpushedFix = ""
 	b.clearVerdict()
 	b.unjudge()
 	b.setOwnerSteps(b.carried())
@@ -849,6 +890,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if b.MergedFindings != "" {
 			s.WriteString(findingsNote(b.MergedFindings) + "Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change, set \"already_done\": true and say why for each finding.\n")
+			s.WriteString(unpushedNote(b.UnpushedFix, "these findings"))
 		} else if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}
@@ -860,10 +902,20 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			}
 			s.WriteString(found.stepsNote())
 		}
+		handed, err := r.handedNotes(b)
+		if err != nil {
+			return "", err
+		}
+		s.WriteString(handed)
 		return s.String(), nil
 	}
 	fmt.Fprintf(&s, "\n## Objective\nThe branch already holds the earlier attempt (PR #%d). Address this feedback with new changes.\n", pr.Number)
 	s.WriteString(b.stepsNote())
+	handed, err := r.handedNotes(b)
+	if err != nil {
+		return "", err
+	}
+	s.WriteString(handed)
 	switch fb.Why {
 	case "ci":
 		where := ".github/workflows"

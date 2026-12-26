@@ -14,7 +14,7 @@ jobs:
   test:
     name: hive-lite-test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,7 +33,7 @@ jobs:
       - name: test (race)
         env:
           LITE_REQUIRE_PODMAN: "1"
-        run: go test -race -count=1 -timeout 25m ./...
+        run: go test -race -count=1 -timeout 40m ./...
       - name: hive-mcp tests (Python, stdlib only)
         run: python3 -m unittest discover -s tools/hive-mcp/tests
       - name: speed script tests (Python, stdlib only)

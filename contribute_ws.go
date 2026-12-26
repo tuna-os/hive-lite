@@ -512,6 +512,7 @@ func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 		if b.openFindings() {
 			b.moveFindings("may have merged (hive-lite could not tell) while")
 		}
+		b.dropFix(pr) // the contributor's PR takes the place all the same
 	}
 	b.PR, b.HeadSHA = pr, p.Head.SHA
 	b.clearVerdict()
@@ -698,6 +699,7 @@ func (h *ContributeHub) adopt(ctx context.Context, b *Bead, pr *PRState, login s
 		b.setRuling(m)
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent = np.Number, np.Head.SHA, "adopted:"+login
+	b.UnpushedFix = "" // of the PR that was closed
 	log.Printf("contribute: %s adopted %s's PR #%d as #%d", b.ID, login, pr.Number, np.Number)
 	return nil
 }

@@ -25,6 +25,9 @@ func (b *Bead) keepMergedFindings() {
 	if b.openFindings() {
 		b.moveFindings("merged while")
 	}
+	if b.MergedFindings == "" {
+		b.UnpushedFix = "" // nothing is left that it was made for
+	}
 }
 
 // moveFindings takes the open findings off the verdict into MergedFindings. how
@@ -120,10 +123,19 @@ func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
 	if _, err := keepIfMerged(ctx, forge, b); err != nil {
 		return err
 	}
+	b.dropFix(n)
 	if b.openFindings() {
 		b.clearVerdict()
 	}
 	return nil
+}
+
+// dropFix drops the kept change as PR n takes the place of what b had.
+func (b *Bead) dropFix(n int) {
+	if b.UnpushedFix != "" {
+		log.Printf("%s: PR #%d is open: the unpushed change of an earlier fix round is dropped", b.ID, n)
+		b.UnpushedFix = ""
+	}
 }
 
 // maxFindings bounds the findings that are passed on: far above a real review,
@@ -203,6 +215,7 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 	f := findingsFollowUp(b.Repo, fmt.Sprintf("Review findings left open when PR #%d merged", b.PR),
 		fmt.Sprintf("%s merged for #%d and the issue is closed, but review findings of a merged PR for it were still open.", p.HTMLURL, b.Issue),
 		b.MergedFindings)
+	f.fix = b.UnpushedFix
 	filed, err := g.fileFollowUps(ctx, b, &Decision{FollowUps: []FollowUp{f}})
 	if err != nil {
 		return err
@@ -210,7 +223,7 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 	for _, n := range filed {
 		log.Printf("%s: PR #%d merged with open review findings and the issue is closed: follow-up %s#%d", b.ID, b.PR, n.Repo, n.Number)
 	}
-	b.MergedFindings = ""
+	b.MergedFindings, b.UnpushedFix = "", ""
 	return g.store.Save(b)
 }
 
@@ -221,6 +234,7 @@ func closingFindings(b *Bead) FollowUp {
 		fmt.Sprintf("A PR for #%d merged over hive-lite's review, and the issue was then closed.", b.Issue), b.MergedFindings)
 	// The title is the same each time, so the findings tell two filings apart.
 	sum := sha256.Sum256([]byte(b.MergedFindings))
+	f.fix = b.UnpushedFix
 	f.Fingerprint = fmt.Sprintf("findings-%s-%d-%x", strings.ReplaceAll(b.Repo, "/", "-"), b.Issue, sum[:6])
 	return f
 }

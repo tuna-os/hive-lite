@@ -1071,7 +1071,7 @@ func (g *Governor) applyMergedStep(ctx context.Context, b *Bead, d *Decision, ba
 			return err
 		}
 		stage = StClosed
-		b.MergedFindings = "" // filed above
+		b.MergedFindings, b.UnpushedFix = "", "" // filed above
 	}
 	pr := b.PR
 	if err := g.endStepWait(ctx, d.RunID, b, is); err != nil {

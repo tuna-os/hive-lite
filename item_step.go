@@ -371,8 +371,8 @@ func (s *itemStep) restartReopened(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	if b.Stage == StClosed && !s.needsHuman && pr == nil && g.store.InStageFor(b.ID) > reopenGrace {
 		log.Printf("%s: reopened: starting again", b.ID)
-		totalRuns, steps, findings := b.RunsTotal, b.carried(), b.MergedFindings
-		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns, MergedFindings: findings}
+		totalRuns, steps, findings, unpushed := b.RunsTotal, b.carried(), b.MergedFindings, b.pendingFix()
+		*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: totalRuns, MergedFindings: findings, UnpushedFix: unpushed}
 		b.setOwnerSteps(steps)
 	}
 	if b.Stage == StMerged && b.OwnerSteps != "" {
@@ -460,7 +460,7 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 			b.Stage = StActionable
 			// With no PR to lose this is the same work, after a wait or a park.
 			if b.PR != 0 {
-				b.RefusedChange = ""
+				b.RefusedChange, b.UnpushedFix = "", ""
 			}
 			b.PR, b.HeadSHA = 0, ""
 			b.clearVerdict()
