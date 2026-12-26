@@ -149,6 +149,33 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return err
 		}
 	}
+	// An escalation is about the held steps while their PR is ready: else it may
+	// name another obstacle, and the steps stay with the decider. An operator who
+	// has them already keeps them. An item that is with the operators is taken
+	// off them first when the owner must act, or when an operator has it for
+	// another reason and is now to be told the step.
+	aboutStep := false
+	if d.Decision == "ESCALATE" {
+		onOperator := b.Escalated && is != nil && hasLabel(is.Labels, g.cfg.Labels.Operator)
+		forStep := onOperator && g.parkedForStep(b)
+		if pr != nil && b.stepsToRule() != "" {
+			aboutStep = forStep && d.who() == whoOperator
+			if !aboutStep && b.Verdict == "APPROVE" && b.ReviewSHA == pr.Head.SHA {
+				now, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
+				if err != nil {
+					return err
+				}
+				aboutStep = now.State == "success"
+			}
+		}
+		toOwner := d.who() == whoOwner && (forStep || aboutStep && onOperator)
+		toOperator := d.who() == whoOperator && aboutStep && onOperator && !forStep
+		if toOwner || toOperator {
+			if err := g.handToOwner(ctx, b); err != nil {
+				return err
+			}
+		}
+	}
 	if closeNow {
 		var err error
 		if filed, err = g.fileFollowUps(ctx, b, d); err != nil {
@@ -165,8 +192,11 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	switch d.Decision {
 	case "MERGE":
 		b.moveSteps(stepAnswered, stepSettled)
+		b.dismissSteps(pr.Head.SHA)
 	case "DIRECT":
+		// The change is about to differ: its steps are ruled on afresh.
 		b.moveSteps(stepAnswered, "")
+		b.moveSteps(stepRuling, "")
 	}
 	rejectedBefore := b.LastError
 	if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) && d.Decision != "DIRECT" && d.Decision != "RUN" && d.Decision != "WAIT_UNTIL" {
@@ -357,7 +387,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if g.store.Paused("close") {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.Replace(body,
 				"hive-lite ruled, on the maintainer's behalf: close.", "hive-lite proposes closing this. Closes are paused, so a person decides.", 1))
-			b.Decisions, b.DecideWhy = g.cfg.Governor.MaxDecisions, ""
+			b.Decisions, b.DecideWhy, b.StepHeld = g.cfg.Governor.MaxDecisions, "", false
 			g.escalate(ctx, b, "closes are paused: the decider proposes closing this ("+reason+"); a person decides")
 			return nil
 		}
@@ -412,6 +442,15 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.Decisions = g.cfg.Governor.MaxDecisions
 		continuing := strings.HasPrefix(b.DecideWhy, answeredWhy) || strings.HasPrefix(b.DecideWhy, unansweredWhy)
 		why := deciderEscalated + d.Rationale
+		// A step it sends to the owner is asked for as one: only their answer releases it.
+		askOwner := aboutStep && d.who() == whoOwner
+		switch {
+		case askOwner:
+			why = b.askOwnerWhy(b.openSteps(declaredStep.holds), d.Rationale)
+		case aboutStep:
+			why = b.askOperatorWhy(b.rulingSteps(), d.Rationale)
+			b.operatorsSteps()
+		}
 		if pr != nil && d.who() == whoOwner && strings.HasSuffix(b.DecideWhy, guardedAsk) {
 			why += "\n\nThe PR is approved and changes a guarded path: " + ownerMerges
 		}
@@ -419,8 +458,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			g.setProbe(b, d.DoneProbe, d.who())
 		}
 		b.DecideWhy = ""
+		// A ruling on something else: the park that follows is not about the steps.
+		b.StepHeld = b.StepHeld && aboutStep
 		wasEscalated := b.Escalated
-		g.escalateWith(ctx, b, d.who(), why, formatFollowUps(filed), continuing)
+		if g.escalateWith(ctx, b, d.who(), why, formatFollowUps(filed), continuing) && askOwner {
+			b.askedSteps()
+		}
 		if wasEscalated && len(filed) > 0 {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.TrimSpace(formatFollowUps(filed)))
 		}

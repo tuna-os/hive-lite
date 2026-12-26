@@ -116,7 +116,7 @@ func (s *itemStep) readHumanLabels(ctx context.Context) *outcome {
 	if !(b.Stage == StNeedsHuman && b.Escalated && s.needsHuman) {
 		b.MergeWait = ""
 	}
-	if s.pr != nil && b.stepWithdrawn() {
+	if s.pr != nil && g.stepWithdrawn(b) {
 		if !g.releaseWithdrawn(ctx, b, is) {
 			return rest()
 		}
@@ -386,7 +386,7 @@ func (s *itemStep) continueAfterMerge(ctx context.Context) *outcome {
 				b.Decisions, b.Retries = 0, 0
 			}
 			b.RunsUsed, b.RunsLastSpec = 0, ""
-			b.PR, b.HeadSHA = 0, ""
+			b.PR, b.HeadSHA, b.StepHeld = 0, "", false
 			b.Direction, b.DirectionPending, b.RefusedChange = "", false, ""
 			return decided(g.park(ctx, b, is, nil, fmt.Sprintf("PR #%d merged and the issue is still open: is anything left to do (DIRECT), something to run or wait for, or is it done (CLOSE_ISSUE)?", merged)))
 		}
@@ -477,6 +477,7 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 func (s *itemStep) followHead(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	b.PR = pr.Number
+	b.StepHeld = false // back in the pipeline: the merge gate holds it again if need be
 	if g.roles.headLags(b.ID, pr.Head.SHA) {
 		return rest()
 	}
