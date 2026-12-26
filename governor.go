@@ -194,6 +194,7 @@ func (g *Governor) Tick(ctx context.Context) {
 		g.mu.Unlock()
 	}
 	g.mergeGate(ctx)
+	g.fileMergedFindings(ctx)
 	g.mu.Lock()
 	g.lastTick, g.tickDur = start, time.Since(start)
 	g.tickErr = ""
@@ -456,8 +457,9 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			if !g.stepsBeforeMerged(b) {
 				continue
 			}
+			b.mergedHead(p)
 			// Steps on record are filed from StMerged; step then puts the item back in the queue.
-			if b.OwnerSteps == "" && b.Stage == StNeedsHuman && b.Escalated && listed[b.Issue] != nil && !g.waitsForMergeOnly(b) {
+			if b.OwnerSteps == "" && b.Stage == StNeedsHuman && b.Escalated && listed[b.Issue] != nil && !g.waitsForMergeOnly(b) && !b.leavesFindings() {
 				continue
 			}
 			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
@@ -466,6 +468,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
 			b.RefusedChange = ""
 			g.endPRSteps(b)
+			b.clearVerdict()
 		}
 		_ = g.store.Save(b)
 	}

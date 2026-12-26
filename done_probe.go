@@ -379,6 +379,9 @@ func (g *Governor) probeReleased(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if !done {
 		return ""
 	}
+	if g.handOverFindings(ctx, b, pr) {
+		return ""
+	}
 	note, err := g.mergedNote(ctx, b, pr)
 	if err != nil {
 		log.Printf("%s: done_probe %s passed, but the item stays parked: %v", b.ID, p.Kind, err)

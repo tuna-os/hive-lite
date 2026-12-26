@@ -78,7 +78,7 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	defer wt.Remove()
 	in := deciderInput{Repo: b.Repo, Issue: issue, Facts: facts(r.cfg, wt.Dir), Why: b.DecideWhy, Retries: b.Retries,
 		Decisions: b.Decisions, RunsUsed: b.RunsUsed, RunsTotal: b.RunsTotal, Direction: b.Direction, DirectionInputs: b.DirectionInputs, LastError: b.LastError, RefusedChange: b.RefusedChange,
-		Steps: b.stepsToRule(), Base: base, ItemBase: itemBase, BaseGone: baseGone, PR: pr, VerdictBody: b.VerdictBody, ReviewSHA: b.ReviewSHA, Now: time.Now()}
+		Steps: b.stepsToRule(), Base: base, ItemBase: itemBase, BaseGone: baseGone, PR: pr, VerdictBody: b.VerdictBody, ReviewSHA: b.ReviewSHA, MergedFindings: b.MergedFindings, Now: time.Now()}
 	if refuseDirect(b, pr) && !strings.Contains(in.Why, directedNoChangeWhy(pr.Head.SHA)) {
 		in.Why = directedNoChangeWhy(pr.Head.SHA) + "another DIRECT at this head is refused.\n\nSince then: " + in.Why
 	}

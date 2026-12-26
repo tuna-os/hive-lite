@@ -74,6 +74,20 @@ Items labelled `needs_human` wait for you:
 When you close an issue or take its actionable label off while its PR is open, the item is parked: no agent
 pushes to the PR, and hive-lite does not merge it. Reopen or label the issue again to go on.
 
+## Merges over a review
+
+A person may merge a PR whose last review requested changes. hive-lite leaves the PR in the merge queue and keeps
+the findings: while the issue is open, the next worker round gets them, without a ruling, also where one was
+pending. A person's answer to an escalation is still ruled on. An item that was parked for a person is released for
+that round. A `MERGE` ruling that arrives after the merge approves nothing; its follow-ups are still filed. The
+findings stay until a PR merges with an approved head; its reviewer
+is told to request changes for those that still apply. A PR that is closed without a merge does not drop them.
+
+If the issue is closed when hive-lite looks after the merge (by the merge, or by hand right after), hive-lite files
+them as one actionable follow-up issue. So does a later ruling that closes the issue while they are still open; a
+ruling or an escalation on the item shows them. A later merge without an approval that closes the issue files them
+too. A worker that reports that none applies (`already_done`) has them dropped once a ruling closes the issue.
+
 ## Conflict rounds
 
 A conflict round waits while another PR of the repository changes one of the same files and is about to merge:

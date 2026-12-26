@@ -323,12 +323,17 @@ func (g *Governor) unparkForQuorum(ctx context.Context, b *Bead, is *Issue, pr *
 	if err != nil || !gs.quorum(n) {
 		return false
 	}
+	if _, err := keepIfMerged(ctx, g.forge, b); err != nil {
+		log.Printf("%s: stays parked: %v", b.ID, err)
+		return false
+	}
 	if err := g.unlabel(ctx, "", b, is); err != nil {
 		return false
 	}
 	log.Printf("%s: parked guarded PR #%d goes to its review quorum", b.ID, pr.Number)
 	b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.DecideWhy, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, "", 0, 0
-	b.Stage, b.Verdict, b.ReviewSHA = StPROpen, "", ""
+	b.Stage = StPROpen
+	b.reviewAgain()
 	g.status(ctx, "", b, fmt.Sprintf(
 		"🐝 hive-lite: guarded PRs now merge by review quorum, so this PR goes back into the pipeline: %d independent reviews of %s, then the decider rules.", n, short(pr.Head.SHA)), "")
 	g.queue(ctx, b, "", false)

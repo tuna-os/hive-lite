@@ -88,6 +88,14 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 		if err != nil || g.running(b.ID) || (b.PR != 0 && all[b.PR] != nil) || (g.contrib != nil && g.store.Leased(b.ID)) || g.store.bundleState(b.ID) == "open" {
 			continue
 		}
+		// The verdict goes below, and its PR may have merged unnoticed.
+		if _, err := keepIfMerged(ctx, g.forge, b); err != nil {
+			log.Printf("%s: carry on PR #%d: %v", b.ID, n, err)
+			g.mu.Lock()
+			delete(g.triedLeft, key)
+			g.mu.Unlock()
+			continue
+		}
 		days := int(now.Sub(p.UpdatedAt).Hours() / 24)
 		np, err := continuePR(ctx, g.roles.git, g.forge, g.forge.gh, b, p, p.User.Login,
 			fmt.Sprintf("it had not changed for %d days", days), kw, fmt.Sprintf("it had not changed for %d days", days))
@@ -97,6 +105,7 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 		}
 		ours[issue] = np
 		_ = g.forge.AddLabel(ctx, "", repo, issue, g.cfg.Labels.Actionable)
+		b.unjudge()
 		b.PR, b.HeadSHA, b.AuthorAgent, b.Stage = np.Number, np.Head.SHA, "adopted:"+p.User.Login, StPROpen
 		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA, b.MalformedNoChange, b.RefusedChange = 0, false, "", "", "", 0, ""
 		if err := g.store.Save(b); err != nil {

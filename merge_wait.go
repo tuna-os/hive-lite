@@ -63,7 +63,8 @@ func (g *Governor) waitsForMergeOnly(b *Bead) bool {
 }
 
 func (g *Governor) mergedWhileParked(ctx context.Context, b *Bead, is *Issue, labelled bool) bool {
-	if labelled && !g.waitsForMergeOnly(b) {
+	// Findings that the merge left open are the next round, whatever it was parked for.
+	if labelled && !g.waitsForMergeOnly(b) && !b.leavesFindings() {
 		since := time.Now().Add(-g.store.InStageFor(b.ID))
 		if m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker); m.At != 0 && m.At < since.Unix() {
 			since = time.Unix(m.At, 0)
@@ -109,18 +110,57 @@ func (g *Governor) mergedNote(ctx context.Context, b *Bead, open *PRState) (stri
 	if !g.stepsBeforeMerged(b) || b.OwnerSteps != "" {
 		return "", fmt.Errorf("PR #%d merged, and its owner steps are filed first", b.PR)
 	}
+	b.mergedHead(p)
 	return fmt.Sprintf("\n\nPR #%d of this item merged while the item waited, and the issue is still open.", b.PR), nil
 }
 
 func (b *Bead) dropMergedPR(note string) string {
 	if note != "" {
+		b.keepMergedFindings()
 		b.PR, b.HeadSHA, b.RefusedChange, b.StepHeld = 0, "", "", false
 		b.resetConflicts()
 	}
 	return note
 }
 
+// handOverFindings is asked before a ruling: where b's PR merged over findings,
+// they are the next round and no ruling is due. b goes on as a merged item
+// (continueAfterMerge, fileMergedFindings). A person's answer is still ruled on.
+// It reports whether the caller must not ask the decider now.
+func (g *Governor) handOverFindings(ctx context.Context, b *Bead, open *PRState) bool {
+	if open != nil || b.PR == 0 || !b.openFindings() && b.MergedFindings == "" || strings.HasPrefix(b.DecideWhy, answeredWhy) {
+		return false
+	}
+	p, err := g.forge.GetPR(ctx, b.Repo, b.PR)
+	if isNotFound(err) {
+		return false
+	}
+	if err != nil {
+		log.Printf("%s: the ruling waits: has PR #%d merged? %v", b.ID, b.PR, err)
+		return true
+	}
+	if !p.Merged {
+		return false
+	}
+	merged := *b
+	merged.mergedHead(p)
+	if !merged.leavesFindings() {
+		return false
+	}
+	if !g.stepsBeforeMerged(b) {
+		return true
+	}
+	log.Printf("%s: PR #%d merged over review findings: no ruling is asked", b.ID, b.PR)
+	b.mergedHead(p)
+	b.Stage, b.DecideWhy, b.WaitUntil, b.WaitThen = StMerged, "", 0, ""
+	b.resetConflicts()
+	return true
+}
+
 func (g *Governor) askDecider(ctx context.Context, b *Bead, is *Issue, pr *PRState) (candidate, bool) {
+	if g.handOverFindings(ctx, b, pr) {
+		return candidate{}, false
+	}
 	note, err := g.mergedNote(ctx, b, pr)
 	if err != nil {
 		log.Printf("%s: the ruling waits: %v", b.ID, err)
@@ -169,6 +209,10 @@ func (g *Governor) keepMergeable(ctx context.Context, b *Bead, is *Issue, pr *PR
 		b.proveConflicts()
 	}
 	if in, open, _, err := g.forge.QueueState(ctx, b.Repo, pr.Number); err != nil || in || !open {
+		return wait(time.Minute)
+	}
+	if err := leavePR(ctx, g.forge, b, pr.Number); err != nil {
+		log.Printf("%s: PR #%d waits: %v", b.ID, pr.Number, err)
 		return wait(time.Minute)
 	}
 	b.PR, b.HeadSHA = pr.Number, sha

@@ -261,3 +261,44 @@ esac`}
 		t.Fatalf("not merged after both reviews: %+v", b)
 	}
 }
+
+// The same for a workflow change that a MERGE ruling sends back to the reviews.
+func TestMergedFindingsSurviveAWorkflowMergeRuling(t *testing.T) {
+	r := withDecider(newRig(t, "auto-merge"))
+	r.a.cfg.Governor.AllowWorkflows, r.a.cfg.DenyPaths = true, []string{}
+	dir := filepath.Join(t.TempDir(), "wf")
+	sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+	os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".github", "workflows", "ci.yml"), []byte(wfBase), 0o644)
+	sh(t, dir, "git", "add", ".")
+	sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "ci")
+	sh(t, dir, "git", "push", "-q", "origin", "main")
+	good := strings.Replace(wfBase, "          echo hi\n", "          echo hi\n          pytest -n auto\n", 1)
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `p=$(cat)
+case "$p" in
+*"You are the security reviewer"*) echo '{"verdict":"APPROVE","summary":"no workflow risk"}' ;;
+*"You are the independent reviewer"*) echo '{"verdict":"REQUEST_CHANGES","summary":"'"$FINDING"'"}' ;;
+*) printf '%s' "$GOOD" > .github/workflows/ci.yml; echo '{"summary":"Changed the CI workflow."}' ;;
+esac`}
+	r.a.cfg.Agents["fake"].Env["GOOD"] = good
+	r.a.cfg.Agents["fake"].Env["FINDING"] = openFinding
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Run pytest in parallel", Body: "x", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t)
+	b := r.bead(t, 7)
+	pr := r.fk.onlyPR()
+	if !b.openFindings() {
+		t.Fatalf("not reviewed: %+v", b)
+	}
+	if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, &Decision{Decision: "MERGE", Rationale: "ship it"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	if b.ReviewSHA == pr.Head.SHA {
+		t.Fatalf("the head still counts as reviewed: %+v", b)
+	}
+	mergedByHandFiles(t, r, pr)
+}
