@@ -47,6 +47,8 @@ func nextRoundOnFindings(t *testing.T, r *rig, pr *fakePR, plog string) {
 	// The merged PR had used up its rulings: the next one starts with its own.
 	spent := r.bead(t, 7)
 	spent.Decisions = r.a.cfg.Governor.MaxDecisions
+	// And a change for it was refused.
+	spent.RefusedChange = "REFUSED-ON-THE-MERGED-PR"
 	if err := r.a.store.Save(spent); err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +80,9 @@ func nextRoundOnFindings(t *testing.T, r *rig, pr *fakePR, plog string) {
 		if !strings.Contains(first, want) {
 			t.Fatalf("the worker's prompt lacks %q:\n%s", want, first)
 		}
+	}
+	if strings.Contains(first, "REFUSED-ON-THE-MERGED-PR") || b.RefusedChange != "" {
+		t.Fatalf("the merged PR's refusal reaches the findings round: %q\n%s", b.RefusedChange, first)
 	}
 	if !strings.Contains(b.MergedFindings, openFinding) {
 		t.Fatalf("the findings are dropped before their PR merged: %+v", b)
@@ -1060,4 +1065,52 @@ func TestMergeRulingOnAnotherPRThanTheMergedOne(t *testing.T) {
 			t.Fatalf("merged = %v: %+v", pr.Merged, b)
 		}
 	})
+}
+
+// The PR was pushed to while its item was parked, so no tick saw the head that
+// the MERGE ruling approves: that approval still drops the findings.
+func TestMergedFindingsDroppedByAMergeRulingOnAnUnseenHead(t *testing.T) {
+	for _, path := range []string{"plain", "quorum"} {
+		t.Run(path, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge"))
+			grace := nextPartGrace
+			nextPartGrace = 0
+			t.Cleanup(func() { nextPartGrace = grace })
+			pr := approvedPR(t, r)
+			b := r.bead(t, 7)
+			b.Stage, b.DecideWhy, b.MergedFindings = StNeedsHuman, answeredWhy+": merge it?", openFinding
+			b.HeadSHA, b.ReviewSHA = "before-the-push", "before-the-push"
+			if path == "quorum" {
+				r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+				r.a.cfg.Governor.GuardedReviews = 2
+				for _, agent := range []string{"one", "two"} {
+					if err := r.a.store.AddApproval(b.ID, pr.Head.SHA, agent, agent); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			seen := pr.PRState
+			d := &Decision{Decision: "MERGE", Rationale: "Sound.", Agent: "fake", KeepOpen: true}
+			if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &seen, d); err != nil {
+				t.Fatal(err)
+			}
+			if !pr.Merged || b.Stage != StMerged || b.HeadSHA != pr.Head.SHA {
+				t.Fatalf("merged = %v: %+v", pr.Merged, b)
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			for range 4 {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			// The issue is open, so the ruling on what is left comes as after any merge.
+			if b = r.bead(t, 7); b.MergedFindings != "" || b.MergedOpenRounds != 1 {
+				t.Fatalf("a findings round after an approved merge: %+v", b)
+			}
+		})
+	}
 }

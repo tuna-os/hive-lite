@@ -299,6 +299,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if !baseMerged {
 			b.Retries = 0
 		}
+		// A push that no tick saw: the approval below is of this head.
+		b.newHead(pr.Head.SHA)
 		if quorum {
 			n := g.cfg.quorumN()
 			if !quorumMet(g.store, b, pr.Head.SHA, n) {

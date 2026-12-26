@@ -497,12 +497,7 @@ func (s *itemStep) followHead(ctx context.Context) *outcome {
 	if g.contrib != nil && g.store.ConflictPushed(b.ID, pr.Number, pr.Head.SHA) {
 		b.countConflict(true)
 	}
-	if pr.Head.SHA != b.HeadSHA {
-		b.HeadSHA = pr.Head.SHA
-		if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
-			b.LastError, b.MalformedNoChange = "", 0
-		}
-	}
+	b.newHead(pr.Head.SHA)
 	if b.ConflictUnproven > 0 {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.Head.SHA == pr.Head.SHA && p.mergesCleanly() {
 			b.proveConflicts()
@@ -512,6 +507,17 @@ func (s *itemStep) followHead(ctx context.Context) *outcome {
 		b.Stage = StPROpen
 	}
 	return nil
+}
+
+// newHead records the head of b's PR: what failed at another one says nothing of it.
+func (b *Bead) newHead(sha string) {
+	if sha == b.HeadSHA {
+		return
+	}
+	b.HeadSHA = sha
+	if strings.Contains(b.LastError, errNoChange.Error()) || reviewFails(b.LastError) > 0 {
+		b.LastError, b.MalformedNoChange = "", 0
+	}
 }
 
 func (s *itemStep) leaveInMergeQueue(ctx context.Context) *outcome {

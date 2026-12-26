@@ -126,6 +126,7 @@ func (g *Governor) workOnFindings(b *Bead) {
 	// The next PR has its own rulings. This cannot loop: a person merges each time.
 	b.Decisions, b.Retries, b.BackoffUntil, b.MalformedNoChange, b.RunsUsed, b.RunsLastSpec = 0, 0, 0, 0, 0, ""
 	b.Direction, b.DirectionPending, b.DecideWhy, b.DirectedNoChangeSHA = "", false, "", ""
+	b.RefusedChange = "" // of the merged PR
 	b.resetConflicts()
 	g.store.ForgetConflicts(b.ID)
 }
