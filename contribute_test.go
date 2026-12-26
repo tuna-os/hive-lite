@@ -28,7 +28,11 @@ type contribRig struct {
 
 func newContribRig(t *testing.T) *contribRig {
 	t.Helper()
-	r := newRig(t, "auto-merge")
+	return withHub(t, newRig(t, "auto-merge"))
+}
+
+func withHub(t *testing.T, r *rig) *contribRig {
+	t.Helper()
 	r.a.cfg.Contribute.Enabled = true
 	h := newContributeHub(r.a.cfg, r.a.store, r.a.forge, r.a.gh, r.a.roles.git)
 	r.a.gov.contrib, h.kick, h.busy = h, r.a.gov.Poke, r.a.gov.running
@@ -396,11 +400,15 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	sh(t, cr.remote, "git", "update-ref", "refs/pull/55/head", "main")
 	cr.fk.prs[55] = &fakePR{PRState: *pr}
 	cr.fk.prs[55].State = "open"
+	b.UnpushedFix = "+of #55\n"
 	if !cr.h.fix(context.Background(), b, pr, &Feedback{Why: "review", Verdict: "add a test"}) {
 		t.Fatal("not handled")
 	}
 	if b.PR == 55 || b.AuthorAgent != "adopted:alice" {
 		t.Fatalf("not adopted: %+v", b)
+	}
+	if b.UnpushedFix != "" {
+		t.Fatalf("the closed PR's unpushed change stays: %q", b.UnpushedFix)
 	}
 	np := cr.fk.prs[b.PR]
 	if np == nil || !strings.Contains(np.Body, "Co-authored-by: alice") || !strings.Contains(np.Body, "Continues #55") || cr.fk.prs[55].State != "closed" {

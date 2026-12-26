@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS beads (
     unknown_asks TEXT NOT NULL DEFAULT '',           -- the head whose mergeability was unknown before its review, and how often it was asked again (askAgain)
     merged_findings TEXT NOT NULL DEFAULT '',        -- review findings that a merged PR left open, for the next worker
     refused_change TEXT NOT NULL DEFAULT '',          -- why hive-lite refused the last worker change (refusedNote); kept until a good round, a new direction or the end of the work
+    conflict_turn TEXT NOT NULL DEFAULT '',          -- the PR whose conflict round started or failed, and at which head (turnMark)
     step_held INTEGER NOT NULL DEFAULT 0,            -- the PR waits for steps on record (Bead.StepHeld)
     unpushed_fix TEXT NOT NULL DEFAULT ''             -- diff of a fix round that was not pushed (Bead.UnpushedFix)
 );
@@ -302,9 +303,10 @@ type Bead struct {
 	UnknownAsks                      string
 	MergedFindings                   string
 	// UnpushedFix is the diff of a fix round that was not pushed because its PR
-	// was queued or merged. It is for the next round on MergedFindings.
+	// was queued or merged (keepFix). It is for the next round on MergedFindings.
 	UnpushedFix   string
 	RefusedChange string
+	ConflictTurn  string
 	// StepHeld: the merge gate found the PR waiting for steps on record, and it
 	// has not been back in the pipeline since. So a park of it is about them,
 	// whatever the decider was asked last (parkedForStep).
@@ -330,6 +332,7 @@ func (b *Bead) proveConflicts() {
 
 func (b *Bead) resetConflicts() {
 	b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal, b.ConflictRuns = 0, 0, 0, 0
+	b.ConflictTurn = ""
 }
 
 // baseMergedRounds says how many conflict rounds at sha found the base already merged in,
@@ -397,6 +400,7 @@ func openStore(path string) (*Store, error) {
 		{"beads", "unknown_asks", `TEXT NOT NULL DEFAULT ''`},
 		{"beads", "merged_findings", `TEXT NOT NULL DEFAULT ''`},
 		{"beads", "refused_change", `TEXT NOT NULL DEFAULT ''`},
+		{"beads", "conflict_turn", `TEXT NOT NULL DEFAULT ''`},
 		{"beads", "step_held", `INTEGER NOT NULL DEFAULT 0`},
 		{"beads", "unpushed_fix", `TEXT NOT NULL DEFAULT ''`},
 		{"runs", "private", `INTEGER NOT NULL DEFAULT 0`},
@@ -524,14 +528,14 @@ func (s *Store) Close() error { return s.db.Close() }
 
 const beadCols = `id, external_ref, title, stage, COALESCE(owner_role,''), COALESCE(lease_expires_at,0), COALESCE(pr_number,0), retries, updated_at,
  repo, issue, head_sha, review_sha, verdict, verdict_body, ci_handled_sha, human_review_id, author_agent, backoff_until, last_error, escalated, posted_review_sha,
- decide_why, decisions, direction, direction_pending, plumb, runs_used, runs_total, runs_last_spec, wait_until, wait_then, merged_open_rounds, conflict_rounds, conflict_unproven, conflict_total, malformed_no_change, review_needs, directed_no_change_sha, stuck_mark, merge_wait, done_probe, owner_steps, extra_ruling, direction_inputs, moved_head, conflict_runs, edit_wait, base_merged, conflict_hold, unknown_asks, merged_findings, refused_change, step_held, unpushed_fix`
+ decide_why, decisions, direction, direction_pending, plumb, runs_used, runs_total, runs_last_spec, wait_until, wait_then, merged_open_rounds, conflict_rounds, conflict_unproven, conflict_total, malformed_no_change, review_needs, directed_no_change_sha, stuck_mark, merge_wait, done_probe, owner_steps, extra_ruling, direction_inputs, moved_head, conflict_runs, edit_wait, base_merged, conflict_hold, unknown_asks, merged_findings, refused_change, conflict_turn, step_held, unpushed_fix`
 
 func scanBead(r interface{ Scan(...any) error }) (*Bead, error) {
 	b := &Bead{}
 	err := r.Scan(&b.ID, &b.Ref, &b.Title, &b.Stage, &b.OwnerRole, &b.Lease, &b.PR, &b.Retries, &b.Updated,
 		&b.Repo, &b.Issue, &b.HeadSHA, &b.ReviewSHA, &b.Verdict, &b.VerdictBody, &b.CIHandledSHA, &b.HumanReviewID,
 		&b.AuthorAgent, &b.BackoffUntil, &b.LastError, &b.Escalated, &b.PostedReviewSHA,
-		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.RunsTotal, &b.RunsLastSpec, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds, &b.ConflictRounds, &b.ConflictUnproven, &b.ConflictTotal, &b.MalformedNoChange, &b.ReviewNeeds, &b.DirectedNoChangeSHA, &b.StuckMark, &b.MergeWait, &b.DoneProbe, &b.OwnerSteps, &b.ExtraRuling, &b.DirectionInputs, &b.MovedHead, &b.ConflictRuns, &b.EditWait, &b.BaseMerged, &b.ConflictHold, &b.UnknownAsks, &b.MergedFindings, &b.RefusedChange, &b.StepHeld, &b.UnpushedFix)
+		&b.DecideWhy, &b.Decisions, &b.Direction, &b.DirectionPending, &b.Plumb, &b.RunsUsed, &b.RunsTotal, &b.RunsLastSpec, &b.WaitUntil, &b.WaitThen, &b.MergedOpenRounds, &b.ConflictRounds, &b.ConflictUnproven, &b.ConflictTotal, &b.MalformedNoChange, &b.ReviewNeeds, &b.DirectedNoChangeSHA, &b.StuckMark, &b.MergeWait, &b.DoneProbe, &b.OwnerSteps, &b.ExtraRuling, &b.DirectionInputs, &b.MovedHead, &b.ConflictRuns, &b.EditWait, &b.BaseMerged, &b.ConflictHold, &b.UnknownAsks, &b.MergedFindings, &b.RefusedChange, &b.ConflictTurn, &b.StepHeld, &b.UnpushedFix)
 	return b, err
 }
 
@@ -656,12 +660,12 @@ func (s *Store) Save(b *Bead) error {
 	}
 	_, err := s.db.Exec(`UPDATE beads SET stage_since = CASE WHEN stage != ? THEN ? ELSE stage_since END, title=?, stage=?, owner_role=?, lease_expires_at=?, pr_number=?, retries=?, updated_at=?,
 		head_sha=?, review_sha=?, verdict=?, verdict_body=?, ci_handled_sha=?, human_review_id=?, author_agent=?, backoff_until=?,
-		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, runs_total=?, runs_last_spec=?, wait_until=?, wait_then=?, merged_open_rounds=?, conflict_rounds=?, conflict_unproven=?, conflict_total=?, malformed_no_change=?, review_needs=?, directed_no_change_sha=?, stuck_mark=?, merge_wait=?, done_probe=?, owner_steps=?, extra_ruling=?, direction_inputs=?, moved_head=?, conflict_runs=?, edit_wait=?, base_merged=?, conflict_hold=?, unknown_asks=?, merged_findings=?, refused_change=?, step_held=?, unpushed_fix=? WHERE id=?`,
+		last_error=?, escalated=?, posted_review_sha=?, decide_why=?, decisions=?, direction=?, direction_pending=?, plumb=?, runs_used=?, runs_total=?, runs_last_spec=?, wait_until=?, wait_then=?, merged_open_rounds=?, conflict_rounds=?, conflict_unproven=?, conflict_total=?, malformed_no_change=?, review_needs=?, directed_no_change_sha=?, stuck_mark=?, merge_wait=?, done_probe=?, owner_steps=?, extra_ruling=?, direction_inputs=?, moved_head=?, conflict_runs=?, edit_wait=?, base_merged=?, conflict_hold=?, unknown_asks=?, merged_findings=?, refused_change=?, conflict_turn=?, step_held=?, unpushed_fix=? WHERE id=?`,
 		b.Stage, b.Updated, b.Title, b.Stage, role, nullZero(b.Lease), nullZero(int64(b.PR)), b.Retries, b.Updated,
 		b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody, b.CIHandledSHA, b.HumanReviewID, b.AuthorAgent, b.BackoffUntil,
-		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.RunsTotal, b.RunsLastSpec, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal, b.MalformedNoChange, b.ReviewNeeds, b.DirectedNoChangeSHA, b.StuckMark, b.MergeWait, b.DoneProbe, b.OwnerSteps, b.ExtraRuling, b.DirectionInputs, b.MovedHead, b.ConflictRuns, b.EditWait, b.BaseMerged, b.ConflictHold, b.UnknownAsks, b.MergedFindings, b.RefusedChange, b.StepHeld, b.UnpushedFix, b.ID)
+		b.LastError, b.Escalated, b.PostedReviewSHA, b.DecideWhy, b.Decisions, b.Direction, b.DirectionPending, b.Plumb, b.RunsUsed, b.RunsTotal, b.RunsLastSpec, b.WaitUntil, b.WaitThen, b.MergedOpenRounds, b.ConflictRounds, b.ConflictUnproven, b.ConflictTotal, b.MalformedNoChange, b.ReviewNeeds, b.DirectedNoChangeSHA, b.StuckMark, b.MergeWait, b.DoneProbe, b.OwnerSteps, b.ExtraRuling, b.DirectionInputs, b.MovedHead, b.ConflictRuns, b.EditWait, b.BaseMerged, b.ConflictHold, b.UnknownAsks, b.MergedFindings, b.RefusedChange, b.ConflictTurn, b.StepHeld, b.UnpushedFix, b.ID)
 	if err == nil && b.PR != 0 { // the change was for the round before its PR
-		_, err = s.db.Exec(`DELETE FROM handed_fixes WHERE bead_id = ?`, b.ID)
+		err = s.dropHandedFix(b.ID, b.PR)
 	}
 	return err
 }

@@ -236,6 +236,13 @@ func (s *Store) ConflictUnpushed(bead string, pr int, head string) (n int) {
 	return n
 }
 
+// ConflictLeased says whether a contributor's conflict task for bead is running.
+func (s *Store) ConflictLeased(bead string) bool {
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM contrib_tasks WHERE bead = ? AND state = 'leased' AND conflict_head <> ''`, bead).Scan(&n)
+	return n > 0
+}
+
 func (s *Store) ForgetConflicts(bead string) {
 	_, _ = s.db.Exec(`UPDATE contrib_tasks SET conflict_head = '' WHERE bead = ?`, bead)
 }

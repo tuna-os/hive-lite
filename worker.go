@@ -195,6 +195,8 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			b.ConflictRuns++
 			b.countBaseMerged(pr.Head.SHA, wt.mergedTip)
 			b.LastError, b.BackoffUntil = errBaseMerged, time.Now().Add(2*time.Minute).Unix()
+			// The round made no change and returns no error, so it ends its turn here.
+			b.ConflictTurn = turnMark(pr.Number, turnFailed, pr.Head.SHA)
 			return nil
 		}
 		if err != nil {
@@ -633,16 +635,17 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		defer func() {
 			switch {
 			case errors.Is(err, errQueued):
-				b.UnpushedFix = fix
+				b.keepFix(fix, fb)
 			case err != nil:
-				if merged := r.refuseMerged(ctx, b, pr.Number, fix); merged != nil {
+				if merged := r.refuseMerged(ctx, b, pr.Number); merged != nil {
 					log.Printf("%s: PR #%d has merged, and the round had failed: %v", b.ID, pr.Number, err)
+					b.keepFix(fix, fb)
 					err = merged
 				}
 			}
 		}()
 		// A merge moved the base, so following it could fail and lose the change.
-		if err := r.refuseMerged(ctx, b, pr.Number, fix); err != nil && !ans.OwnerStep.holds() {
+		if err := r.refuseMerged(ctx, b, pr.Number); err != nil && !ans.OwnerStep.holds() {
 			return err
 		}
 		if fb.Why == "conflict" || mergesBase(fb.Why) {
@@ -663,7 +666,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 				return err
 			}
 		}
-		if err := r.refuseMerged(ctx, b, pr.Number, fix); err != nil {
+		if err := r.refuseMerged(ctx, b, pr.Number); err != nil {
 			return err
 		}
 		edit, err := r.editPR(ctx, runID, b, pr.Number, r.newPRText(b, pr, others, fb, agent, ans))
@@ -677,7 +680,9 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
-		b.UnpushedFix = ""
+		if fb.answersReview() {
+			b.UnpushedFix = "" // this push answers what it was made for
+		}
 		if !holds {
 			b.declareStep(byWorker, "", pushed.Head.SHA, ans.OwnerStep)
 		}

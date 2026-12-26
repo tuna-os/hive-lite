@@ -120,7 +120,10 @@ func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
 		return nil
 	}
 	b.unjudge()
-	b.UnpushedFix = "" // of the PR that n replaces
+	if b.UnpushedFix != "" {
+		log.Printf("%s: PR #%d takes the place of #%d: the unpushed change of an earlier fix round is dropped", b.ID, n, b.PR)
+		b.UnpushedFix = ""
+	}
 	if _, err := keepIfMerged(ctx, forge, b); err != nil {
 		return err
 	}

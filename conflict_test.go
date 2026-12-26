@@ -1965,14 +1965,12 @@ func TestConflictRoundStartsAtOnce(t *testing.T) {
 				b.files = append(b.files, fmt.Sprintf("f%d", i))
 			}
 		},
-		"B is dirty too": func(r *rig, b, c *fakePR) { b.MergeableState = "dirty" },
 		"B lacks the proof its label asks for": func(r *rig, b, c *fakePR) {
 			b.Labels = append(b.Labels, Label{"needs-e2e"})
 			unqueue(r, b, "")
 		},
 		"the forge refused to merge B": func(r *rig, b, c *fakePR) { unqueue(r, b, "merge: 405 review required") },
 		"B broke the merge queue":      func(r *rig, b, c *fakePR) { unqueue(r, b, queueCauseMark+b.Head.SHA) },
-		"B's checks run again":         func(r *rig, b, c *fakePR) { unqueue(r, b, ""); r.fk.checks[b.Head.SHA] = "pending" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, b, c := overlapRig(t)
@@ -1982,6 +1980,25 @@ func TestConflictRoundStartsAtOnce(t *testing.T) {
 			if remoteHead(t, r, c) == head {
 				t.Fatalf("no round: %+v", r.bead(t, 8))
 			}
+		})
+	}
+}
+
+// B is ahead of C: it is approved and dirty too, or its checks run again.
+func TestConflictRoundWaitsForAPRAhead(t *testing.T) {
+	for name, setup := range map[string]func(r *rig, b, c *fakePR){
+		"B is dirty too":       func(r *rig, b, c *fakePR) { b.MergeableState = "dirty" },
+		"B's checks run again": func(r *rig, b, c *fakePR) { unqueue(r, b, ""); r.fk.checks[b.Head.SHA] = "pending" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, b, c := overlapRig(t)
+			setup(r, b, c)
+			head := c.Head.SHA
+			r.tick(t)
+			if remoteHead(t, r, c) != head {
+				t.Fatalf("a round started: %+v", r.bead(t, 8))
+			}
+			noRoundCounted(t, r.bead(t, 8))
 		})
 	}
 }

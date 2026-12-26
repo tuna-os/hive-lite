@@ -256,20 +256,61 @@ func TestUnpushedFixLifetime(t *testing.T) {
 			t.Fatalf("err %v, saved %q", err, b.UnpushedFix)
 		}
 	})
-	t.Run("the PR is closed unmerged", func(t *testing.T) {
+	// Each clear is checked before a new worker round can open a PR, which
+	// clears the change too.
+	closed := func(t *testing.T) (*rig, *fakePR, *Bead) {
 		r, pr, accept := refused(t)
 		accept()
+		b := r.bead(t, 7)
+		b.MergedFindings = "FINDING of an earlier merge"
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
 		r.setPR(func() { pr.State = "closed" })
-		r.tick(t)
-		if b := r.bead(t, 7); b.UnpushedFix != "" {
+		return r, pr, b
+	}
+	t.Run("the PR is closed unmerged", func(t *testing.T) {
+		r, _, _ := closed(t)
+		// The item of a closed issue is not stepped, only reconciled.
+		r.setPR(func() { r.fk.closed[7] = "completed" })
+		if _, err := r.a.gov.reconcile(t.Context(), "o/r"); err != nil {
+			t.Fatal(err)
+		}
+		if b := r.bead(t, 7); b.PR != 0 || b.UnpushedFix != "" {
+			t.Fatalf("saved %q: %+v", b.UnpushedFix, b)
+		}
+	})
+	t.Run("the PR is gone when the item is stepped", func(t *testing.T) {
+		r, _, b := closed(t)
+		(&itemStep{g: r.a.gov, b: b, issue: r.fk.issues[7]}).workWithoutPR(t.Context())
+		if b.PR != 0 || b.UnpushedFix != "" {
 			t.Fatalf("saved %q: %+v", b.UnpushedFix, b)
 		}
 	})
 	t.Run("another PR takes its place", func(t *testing.T) {
 		r, pr, _ := refused(t)
 		b := r.bead(t, 7)
+		logged := captureLog(t)
 		if err := leavePR(t.Context(), r.a.forge, b, pr.Number+1); err != nil || b.UnpushedFix != "" {
 			t.Fatalf("err %v, saved %q", err, b.UnpushedFix)
+		}
+		if !strings.Contains(logged.String(), "unpushed change") {
+			t.Fatalf("dropped without a log line: %q", logged.String())
+		}
+	})
+	t.Run("which round's change counts", func(t *testing.T) {
+		b := &Bead{}
+		for _, step := range []struct{ why, fix, want string }{
+			{"ci", "ci", "ci"},
+			{"conflict", "conflict", "ci"},
+			{"review", "review", "review"},
+			{"decision", "decision", "review"},
+			{"review", "", "review"},
+			{"review", "newer", "newer"},
+		} {
+			if b.keepFix(step.fix, &Feedback{Why: step.why}); b.UnpushedFix != step.want {
+				t.Fatalf("%+v: kept %q", step, b.UnpushedFix)
+			}
 		}
 	})
 	t.Run("kept by a reset of the item", func(t *testing.T) {
@@ -290,6 +331,62 @@ func TestUnpushedFixLifetime(t *testing.T) {
 			t.Fatalf("kept: %+v", b)
 		}
 	})
+}
+
+// A round that does not answer the review leaves the fix that does.
+func TestUnpushedFixStaysThroughOtherRounds(t *testing.T) {
+	moveMain := func(t *testing.T, r *rig) {
+		t.Helper()
+		sh(t, r.remote, "sh", "-c", "d=$(mktemp -d) && git clone -q . $d && cd $d && echo moved > moved.txt && git add moved.txt && git -c user.name=m -c user.email=m@x commit -qm moved && git push -q origin main")
+	}
+	for name, c := range map[string]struct {
+		why, verdict, script string
+		refused, merged      bool
+		kept                 bool
+	}{
+		"a pushed conflict round":           {why: "conflict", script: "true", kept: true},
+		"a refused conflict round":          {why: "conflict", script: "true", refused: true, kept: true},
+		"a conflict round, merged":          {why: "conflict", script: "true", merged: true, kept: true},
+		"a pushed CI round":                 {why: "ci", script: "echo ci > ci.txt", kept: true},
+		"a refused CI round":                {why: "ci", script: "echo ci > ci.txt", refused: true, kept: true},
+		"a CI round, merged":                {why: "ci", script: "echo ci > ci.txt", merged: true, kept: true},
+		"a pushed CI round with the review": {why: "ci", verdict: openFinding, script: "echo ci > ci.txt"},
+		"a refused review round, too large": {why: "review", verdict: openFinding, script: "head -c 70000 /dev/zero | tr '\\0' x > big.txt", refused: true, kept: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+			fixWorker(t, r, "echo fixed >> README.md")
+			accept := refusePushes(t, r)
+			b, err := fixRound(t, r, pr)
+			if !errors.Is(err, errQueued) || !strings.Contains(b.UnpushedFix, unpushedLine) {
+				t.Fatalf("err %v, saved %q", err, b.UnpushedFix)
+			}
+			saved := b.UnpushedFix
+			accept() // the hook would refuse the move of main too
+			if c.why == "conflict" {
+				moveMain(t, r)
+			}
+			if c.refused {
+				refusePushes(t, r)
+			}
+			fixWorker(t, r, c.script)
+			state := pr.PRState
+			if c.merged {
+				r.setPR(func() { pr.Merged, pr.State = true, "closed" })
+			}
+			err = r.a.roles.Work(t.Context(), b, r.fk.issues[7], &state, &Feedback{Why: c.why, Verdict: c.verdict})
+			if failed := c.refused || c.merged; failed != errors.Is(err, errQueued) || !failed && err != nil {
+				t.Fatalf("err %v", err)
+			}
+			want := ""
+			if c.kept {
+				want = saved
+			}
+			if b.UnpushedFix != want {
+				t.Fatalf("saved %q, want %q", b.UnpushedFix, want)
+			}
+		})
+	}
 }
 
 // The merge closed the issue, so the findings are filed as a follow-up: its item
@@ -332,6 +429,7 @@ func TestUnpushedFixGoesToTheFollowUpIssue(t *testing.T) {
 			if err := os.WriteFile(plog, nil, 0o644); err != nil {
 				t.Fatal(err)
 			}
+			logged := captureLog(t)
 			merge(t, r, pr)
 			for range 5 {
 				r.clearBackoff(t)
@@ -346,6 +444,9 @@ func TestUnpushedFixGoesToTheFollowUpIssue(t *testing.T) {
 			b := r.bead(t, filed[0].Number)
 			if fix, err := r.a.store.handedFix(b.ID); b.PR == 0 || fix != "" || err != nil {
 				t.Fatalf("kept after the follow-up's PR: %q %v %+v", fix, err, b)
+			}
+			if !strings.Contains(logged.String(), "handed-over unpushed change is cleared") {
+				t.Fatalf("cleared without a log line:\n%s", logged.String())
 			}
 		})
 	}
@@ -603,6 +704,7 @@ func TestMergedFindingsKeptAcrossCarryOnAndReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 		b.Stage, b.PR, b.Verdict, b.ReviewSHA, b.VerdictBody = StMerged, 41, "REQUEST_CHANGES", "abc", openFinding
+		b.UnpushedFix = "+of #41\n"
 		if err := r.a.store.Save(b); err != nil {
 			t.Fatal(err)
 		}
@@ -615,6 +717,8 @@ func TestMergedFindingsKeptAcrossCarryOnAndReopen(t *testing.T) {
 		r.tick(t)
 		if b := r.bead(t, 7); b.PR == 41 || !strings.Contains(b.MergedFindings, openFinding) {
 			t.Fatalf("the findings of #41 are lost: %+v", b)
+		} else if b.UnpushedFix != "" {
+			t.Fatalf("the change outlives the PR that takes over: %q", b.UnpushedFix)
 		}
 	})
 	t.Run("the issue is reopened", func(t *testing.T) {
