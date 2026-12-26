@@ -81,7 +81,9 @@ is ahead of it. A round before that PR merges would have to be repeated. A PR is
 
 The wait ends when that PR merges, closes, leaves the queue, is parked or put on hold, fails its checks, gets
 changes requested or a ruling to act on, or its round fails or changes nothing, and after 2 hours for one head at
-the latest. A PR in the merge queue keeps its place also when its issue is put on hold, because GitHub merges it
+the latest. For a PR that still conflicts, a change request or a ruling ends it only when its fix round comes
+next: a running conflict round, or one that starts first, keeps the others waiting. While merges are paused, or a
+step that the PR declared holds its merge, it holds nothing. A PR in the merge queue keeps its place also when its issue is put on hold, because GitHub merges it
 anyway. A failed check that is not required counts too, unless `required_checks_only` names the
 repository or the check also fails on the base. When a file list cannot be read, or has 300 files, the round does
 not wait. An approved PR outside the queue counts only while the merge gate could merge it, now or when its running

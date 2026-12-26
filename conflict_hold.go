@@ -145,11 +145,14 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 	if !dirty && !o.hasTurn(o.PR) {
 		return false
 	}
-	if g.cfg.mode() == "advisory" || g.store.Paused("merge") || o.openSteps(declaredStep.holds) != "" ||
-		(o.ReviewSHA == head && o.Verdict == "REQUEST_CHANGES") || g.stopped(ctx, o) {
+	if g.cfg.mode() == "advisory" || g.store.Paused("merge") || o.openSteps(declaredStep.holds) != "" {
 		return false
 	}
+	reviewed := o.ReviewSHA == head && o.Verdict == "REQUEST_CHANGES"
 	if !dirty {
+		if reviewed || g.stopped(ctx, o) {
+			return false
+		}
 		ci, err := g.forge.CIState(ctx, o.Repo, p.Base.Ref, head)
 		if err != nil {
 			return false
@@ -157,8 +160,9 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 		_, ok := g.checksMayPass(ctx, o, p, ci)
 		return ok
 	}
-	// Its own round must be able to run.
-	if o.ConflictTurn == turnMark(o.PR, turnFailed, head) || conflictNoChange(o, head) || g.conflictCap(o, head) != "" {
+	// A change request does not end the wait by itself here: the conflict round may still
+	// come before its fix round (otherRoundNext).
+	if g.issueStopped(ctx, o) {
 		return false
 	}
 	if g.authors(o.ID, o.PR) {
@@ -169,9 +173,14 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 	if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, o.Repo) {
 		return false
 	}
-	// A running round is ahead, whatever the other PR had before.
+	// A running round is ahead, whatever is on record for its PR or the other one.
 	if g.conflictRunning(o.ID) {
 		return true
+	}
+	// Its own round must be able to run, and be what comes next.
+	if o.ConflictTurn == turnMark(o.PR, turnFailed, head) || conflictNoChange(o, head) || g.conflictCap(o, head) != "" ||
+		g.otherRoundNext(ctx, o, p, reviewed) {
+		return false
 	}
 	// A parked PR holds nothing, and neither does one whose author's round at this head
 	// pushed nothing, so they go last.
@@ -206,17 +215,52 @@ func (g *Governor) authors(bead string, pr int) bool {
 	return ok && !adopted && n == pr
 }
 
+// otherRoundNext says whether o's conflicting PR gets a fix round for a change request or
+// a ruling, and not a conflict round, next. reviewed says that a review of its head asks
+// for changes.
+func (g *Governor) otherRoundNext(ctx context.Context, o *Bead, p *PRState, reviewed bool) bool {
+	directed := o.DirectionPending || g.newChangesRequest(ctx, o)
+	head := p.Head.SHA
+	switch {
+	case !directed && !reviewed, o.ConflictTurn == turnMark(o.PR, turnRuns, head):
+		return false
+	case o.Stage == StFixing && !o.hasTurn(o.PR):
+		// That round was chosen, and it ended the turn.
+		return true
+	case conflicted(o, head):
+		// resolveConflict comes before the phases that act on either.
+		return false
+	case directed:
+		return true
+	}
+	// Failed checks, none at all, or a required one that never reports start the conflict
+	// round before the review's findings.
+	ci, err := g.forge.CIState(ctx, o.Repo, p.Base.Ref, head)
+	if err != nil {
+		return true
+	}
+	failed := ci.State == "failure" && o.CIHandledSHA != head
+	silent := (ci.State == "pending" || ci.State == "none") && !anyReported(ci.Checks)
+	missing := ci.State == "pending" && missingRequired(ci) != "" && g.store.InStageFor(o.ID) > requiredGrace
+	return !failed && !silent && !missing
+}
+
 // stopped says whether o's issue or a person keeps hive-lite from taking o's PR to a
 // merge: the issue is closed, on hold or parked, or a ruling or a change request waits for
 // its fix round. What cannot be read counts as stopped.
 func (g *Governor) stopped(ctx context.Context, o *Bead) bool {
-	if o.DirectionPending {
-		return true
-	}
-	if is, err := g.forge.GetIssue(ctx, o.Repo, o.Issue); err != nil || is.State == "closed" ||
-		hasLabel(is.Labels, g.cfg.Labels.Hold) || g.cfg.parkedFor(is.Labels) {
-		return true
-	}
+	return o.DirectionPending || g.issueStopped(ctx, o) || g.newChangesRequest(ctx, o)
+}
+
+// issueStopped says whether o's issue is closed, on hold or parked, or cannot be read.
+func (g *Governor) issueStopped(ctx context.Context, o *Bead) bool {
+	is, err := g.forge.GetIssue(ctx, o.Repo, o.Issue)
+	return err != nil || is.State == "closed" || hasLabel(is.Labels, g.cfg.Labels.Hold) || g.cfg.parkedFor(is.Labels)
+}
+
+// newChangesRequest says whether a person's change request on o's PR waits for its fix
+// round, or cannot be read.
+func (g *Governor) newChangesRequest(ctx context.Context, o *Bead) bool {
 	hr, err := g.forge.HumanChangesRequest(ctx, o.Repo, o.PR)
 	return err != nil || (hr != nil && hr.ID != o.HumanReviewID)
 }

@@ -433,7 +433,7 @@ func TestABundleCompanionHoldsNothing(t *testing.T) {
 	r, prs := rivals(t, 2)
 	first, held := firstRound(t, r, prs)
 	one := prs[first]
-	save(t, r, first, func(b *Bead) { b.DirectionPending = true })
+	r.fk.issues[7+first].Labels = append(r.fk.issues[7+first].Labels, Label{r.a.cfg.Labels.Hold})
 	lead := r.bead(t, 7+first)
 	mate, err := r.a.store.Ensure("o/r", 9, "Another line", "")
 	if err != nil {
@@ -450,7 +450,7 @@ func TestABundleCompanionHoldsNothing(t *testing.T) {
 		}
 	}
 	if holds(t, r, prs[held[0]], held[0]) {
-		t.Fatal("held behind the companion of a lead that waits for a ruling")
+		t.Fatal("held behind the companion of a lead that is on hold")
 	}
 }
 
@@ -654,6 +654,167 @@ func TestAnAuthorsFixRoundEndsTheTurn(t *testing.T) {
 			}
 			if b.ConflictTurn != "" {
 				t.Fatalf("the turn goes on: %q", b.ConflictTurn)
+			}
+		})
+	}
+}
+
+// reviewedAt gives prs[i] an early review that asks for changes at its current head.
+func reviewedAt(t *testing.T, r *rig, pr *fakePR, i int) {
+	t.Helper()
+	r.a.cfg.Governor.EarlyReview = true
+	save(t, r, i, func(b *Bead) {
+		b.Verdict, b.VerdictBody, b.ReviewSHA, b.HeadSHA = "REQUEST_CHANGES", "fix it", pr.Head.SHA, pr.Head.SHA
+	})
+}
+
+func lowest(prs []*fakePR) (low, high int) {
+	if prs[1].Number < prs[0].Number {
+		return 1, 0
+	}
+	return 0, 1
+}
+
+func running(r *rig, i int) {
+	id := beadID("o/r", 7+i)
+	r.a.gov.mu.Lock()
+	defer r.a.gov.mu.Unlock()
+	r.a.gov.jobs[id] = &Job{Bead: id, Role: "worker", Why: "conflict"}
+}
+
+// What asks for another fix round does not end the wait while the conflict round of the
+// marked PR still comes first: one tick starts one round.
+func TestAMarkedPRWithAChangeRequestStillGetsOneRound(t *testing.T) {
+	for name, set := range map[string]func(t *testing.T, r *rig, pr *fakePR, i int){
+		"early review, checks pending": reviewedAt,
+		"early review, checks passed": func(t *testing.T, r *rig, pr *fakePR, i int) {
+			reviewedAt(t, r, pr, i)
+			r.fk.checks[pr.Head.SHA] = "success"
+		},
+		"a verdict with needs": func(t *testing.T, r *rig, pr *fakePR, i int) {
+			reviewedAt(t, r, pr, i)
+			r.fk.checks[pr.Head.SHA] = "success"
+			save(t, r, i, func(b *Bead) { b.ReviewNeeds = `{"pr_text":"x"}` })
+		},
+		"a person": func(t *testing.T, r *rig, pr *fakePR, i int) {
+			rv := Review{ID: 99, State: "CHANGES_REQUESTED", AuthorAssociation: "OWNER", Body: "also this"}
+			rv.User.Login = "owner"
+			pr.reviews = append(pr.reviews, rv)
+		},
+		"a ruling": func(t *testing.T, r *rig, pr *fakePR, i int) {
+			save(t, r, i, func(b *Bead) { b.Direction, b.DirectionPending = "also this", true })
+		},
+	} {
+		for _, turns := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s turns=%v", name, turns), func(t *testing.T) {
+				r, prs := rivals(t, 2)
+				if turns {
+					for i, pr := range prs {
+						save(t, r, i, func(b *Bead) { b.ConflictTurn = turnMark(pr.Number, turnRuns, "old") })
+					}
+				}
+				low, high := lowest(prs)
+				set(t, r, prs[low], low)
+				if !holds(t, r, prs[high], high) {
+					t.Fatal("not held behind the PR whose conflict round is next")
+				}
+				runs := roleRuns(t, r, "worker")
+				r.tick(t)
+				if got := moved(t, r, prs); len(got) != 1 || got[0] != low || roleRuns(t, r, "worker") != runs+1 {
+					t.Fatalf("rounds for %v, want only %d: %+v %+v", got, low, r.bead(t, 7), r.bead(t, 8))
+				}
+			})
+		}
+	}
+}
+
+// A running round holds others whatever is on record for its PR.
+func TestARunningRoundHoldsWithAChangeRequest(t *testing.T) {
+	for name, set := range map[string]func(t *testing.T, r *rig, pr *fakePR, i int){
+		"early review": reviewedAt,
+		"a ruling": func(t *testing.T, r *rig, pr *fakePR, i int) {
+			save(t, r, i, func(b *Bead) { b.Direction, b.DirectionPending = "also this", true })
+		},
+		"a retry after no change": func(t *testing.T, r *rig, pr *fakePR, i int) {
+			save(t, r, i, func(b *Bead) { b.LastError = conflictMark(pr.Head.SHA) + ": " + errNoChange.Error() })
+		},
+	} {
+		for _, author := range []bool{false, true} {
+			if author && name == "a retry after no change" {
+				continue // a retry of an author's round holds nothing
+			}
+			t.Run(fmt.Sprintf("%s author=%v", name, author), func(t *testing.T) {
+				r, prs := rivals(t, 2)
+				// The higher number, so that only the running round puts it first.
+				low, high := lowest(prs)
+				set(t, r, prs[high], high)
+				save(t, r, high, func(b *Bead) {
+					b.Stage, b.ConflictTurn = StFixing, turnMark(prs[high].Number, turnRuns, prs[high].Head.SHA)
+				})
+				if author {
+					id := beadID("o/r", 7+high)
+					withHub(t, r)
+					if _, err := r.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES (?,'c_alice','alice',?)`, id, prs[high].Number); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := r.a.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at, conflict_head)
+						VALUES ('t',1,'c_alice',?,'fix-pr',0,0,?)`, id, prs[high].Head.SHA); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					running(r, high)
+					defer clear(r.a.gov.jobs)
+				}
+				if !holds(t, r, prs[low], low) {
+					t.Fatal("not held while the other PR's round runs")
+				}
+			})
+		}
+	}
+}
+
+// A change request ends the wait when its fix round is what the PR gets next.
+func TestAChangeRequestEndsTheWaitWhenItsRoundIsNext(t *testing.T) {
+	for name, c := range map[string]struct {
+		set  func(t *testing.T, r *rig, pr *fakePR, i int)
+		held bool
+	}{
+		"unmarked, checks passed": {func(t *testing.T, r *rig, pr *fakePR, i int) {
+			r.fk.checks[pr.Head.SHA] = "success"
+			save(t, r, i, func(b *Bead) { b.LastError = "" })
+		}, false},
+		"unmarked, checks run": {func(t *testing.T, r *rig, pr *fakePR, i int) {
+			r.fk.checkRuns = map[string][]CheckRun{pr.Head.SHA: {
+				{ID: 1, Name: "test", Status: "completed", Conclusion: "success"},
+				{ID: 2, Name: "slow", Status: "in_progress"},
+			}}
+			save(t, r, i, func(b *Bead) { b.LastError = "" })
+		}, false},
+		"unmarked, checks failed": {func(t *testing.T, r *rig, pr *fakePR, i int) {
+			r.fk.checks[pr.Head.SHA] = "failure"
+			save(t, r, i, func(b *Bead) { b.LastError = "" })
+		}, true},
+		"unmarked, a required check never reported": {func(t *testing.T, r *rig, pr *fakePR, i int) {
+			r.fk.required = []string{"never"}
+			clear(r.a.gov.forge.req)
+			r.fk.checkRuns = map[string][]CheckRun{pr.Head.SHA: {{ID: 1, Name: "test", Status: "completed", Conclusion: "success"}}}
+			save(t, r, i, func(b *Bead) { b.LastError = "" })
+			if err := r.a.store.setStageSince(beadID("o/r", 7+i), time.Now().Add(-requiredGrace-time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		"marked, its fix round was chosen": {func(t *testing.T, r *rig, pr *fakePR, i int) {
+			r.fk.checks[pr.Head.SHA] = "success"
+			save(t, r, i, func(b *Bead) { b.Stage = StFixing })
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, prs := rivals(t, 2)
+			low, high := lowest(prs)
+			reviewedAt(t, r, prs[low], low)
+			c.set(t, r, prs[low], low)
+			if got := holds(t, r, prs[high], high); got != c.held {
+				t.Fatalf("held = %v, want %v", got, c.held)
 			}
 		})
 	}
