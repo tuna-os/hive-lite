@@ -118,8 +118,17 @@ The worker gets their paths, read-only and outside the checkout. It gets no toke
 Triage, the worker and the reviewers report a step that a change needs and cannot do itself as `owner_step`.
 They use the decider's list of what only you can do (`ownerSteps` in `decider_prompt.go`).
 
-- `main` breaks without it: the PR is finished, reviewed and held. Only a comment by `governor.maintainer`
-  answers; removing the label does not. A held PR is taken out of the merge queue, except in `advisory` mode.
+- `main` breaks without it: the PR is finished, reviewed and held, and the decider rules on the step before
+  anyone is mentioned. It gets the step, who reported it, the PR and the last review. It merges when the
+  change does not need the step (filing what comes after the merge), directs or files work for agents, or
+  escalates to an operator or to you. Without a decider, or with its rulings used up, you are asked at once.
+  A step that is yours waits for a comment by `governor.maintainer`; removing the label does not answer.
+  When an operator has a step and a later ruling says that it is yours, the item moves to your queue. The PR
+  goes on when the step an operator was asked for is withdrawn. When a person merges it first, the step is
+  filed for an operator. A decider that fails to rule on the step, also when asked again later, leaves the
+  item with an operator, who is told the step.
+  A step the decider dismissed holds again when a worker or reviewer reports it for a later head.
+  A held PR is taken out of the merge queue, except in `advisory` mode.
   If GitHub refuses that, the PR is a draft until it is out.
 - `main` works without it: the PR merges, and the step gets its own issue. The decider rules on it before you are
   mentioned: an agent does it, an operator does it, or it is yours. Without a decider the issue is yours at once.
