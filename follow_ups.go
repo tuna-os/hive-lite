@@ -166,6 +166,11 @@ func formatBlockers(bs []blocker) string {
 	return strings.TrimRight(s.String(), "\n")
 }
 
+// newlyFiled reports whether any of filed was not filed before.
+func newlyFiled(filed []filedFollowUp) bool {
+	return slices.ContainsFunc(filed, func(f filedFollowUp) bool { return !f.Existed })
+}
+
 func formatFollowUps(filed []filedFollowUp) string {
 	if len(filed) == 0 {
 		return ""

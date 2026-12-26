@@ -111,6 +111,104 @@ func TestWorkerRunLimitPutsAgentLastForThatItem(t *testing.T) {
 	}
 }
 
+func TestWorkerRunLimitTriesFallbackForThatItem(t *testing.T) {
+	for _, tc := range []struct {
+		name, lastError string
+		limit           func(r *rig, fake *Agent)
+	}{
+		{"timeout", api.StepTimeout, func(r *rig, _ *Agent) { r.a.cfg.Governor.RunTimeoutSec = 1 }},
+		{"watchdog", "watchdog: no model traffic", func(r *rig, fake *Agent) {
+			r.a.cfg.Governor.IdleTimeoutSec = 1
+			r.a.roles.sb.idlePoll = 10 * time.Millisecond
+			r.a.cfg.Providers = map[string]*Provider{"p": {Name: "p"}}
+			fake.Provider = "p"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			ro := r.a.roles
+			fake := r.a.cfg.Agents["fake"]
+			spare := *fake
+			spare.Name, spare.Env, spare.Fallback, spare.MaxParallel = "spare", maps.Clone(fake.Env), true, 1
+			r.a.cfg.Agents["spare"] = &spare
+			r.a.cfg.Roles.Worker = []string{"fake", "spare"}
+			fake.Env["WORKER_TIMEOUT_MARKER"], fake.Env["WORKER_TIMEOUT_SECONDS"] = filepath.Join(t.TempDir(), "once"), "3"
+			tc.limit(r, fake)
+			r.fk.issues[4] = &Issue{Number: 4, Title: "x", Body: "make a change", Labels: []Label{{"hive/actionable"}}}
+
+			agents := func() (got []string) {
+				t.Helper()
+				runs, err := r.a.store.ItemRuns(beadID("o/r", 4))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, run := range runs {
+					got = append(got, run.Agent)
+				}
+				return got
+			}
+			wantOrder := func(when string, b *Bead, want ...string) {
+				t.Helper()
+				if got, err := ro.workerOrder(b); err != nil || !slices.Equal(got, want) {
+					t.Fatalf("order %s = %q, %v; want %q", when, got, err, want)
+				}
+			}
+			round := func() {
+				t.Helper()
+				r.clearBackoff(t)
+				r.tick(t)
+				r.fk.syncHeads(t, r.remote, "failure")
+			}
+
+			round()
+			if b := r.bead(t, 4); !strings.Contains(b.LastError, tc.lastError) {
+				t.Fatalf("first round: %q, want %q", b.LastError, tc.lastError)
+			}
+			if got := agents(); !slices.Equal(got, []string{"fake"}) {
+				t.Fatalf("agents in the first round = %q, want only fake", got)
+			}
+			b := r.bead(t, 4)
+			wantOrder("after the limit", b, "spare", "fake")
+			wantOrder("for another item", &Bead{ID: beadID("o/r", 5)}, "fake")
+
+			ro.cool = map[string]time.Time{"spare": time.Now().Add(time.Hour)}
+			wantOrder("with the fallback cooling", b, "fake")
+			ro.cool = map[string]time.Time{}
+
+			spare.HomeFiles = []string{filepath.Join(t.TempDir(), "missing") + ":login"}
+			wantOrder("with the fallback not set up", b, "fake")
+			spare.HomeFiles = nil
+
+			release, ok := ro.tryAcquireAgentSlot(&spare)
+			if !ok {
+				t.Fatal("spare has no free slot")
+			}
+			wantOrder("with the fallback full", b, "fake")
+			release()
+
+			r.a.cfg.Roles.InOrder = []string{"worker"}
+			wantOrder("in listed order", b, "fake")
+			r.a.cfg.Roles.InOrder = nil
+
+			round()
+			if got := agents(); !slices.Equal(got, []string{"fake", "spare"}) {
+				t.Fatalf("agents = %q, want fake then spare", got)
+			}
+
+			release, ok = ro.tryAcquireAgentSlot(&spare)
+			if !ok {
+				t.Fatal("spare has no free slot")
+			}
+			round()
+			release()
+			if got := agents(); !slices.Equal(got, []string{"fake", "spare", "fake"}) {
+				t.Fatalf("agents = %q, want fake again while spare is full", got)
+			}
+			wantOrder("after fake succeeded", r.bead(t, 4), "fake")
+		})
+	}
+}
+
 func TestAgentUsedStampedWhenRunEnds(t *testing.T) {
 	r := newRig(t, "auto-merge", "WORKER_SLEEP=1", "WORKER_FAIL=boom")
 	r.fk.issues[4] = &Issue{Number: 4, Title: "x", Labels: []Label{{"hive/actionable"}}}
