@@ -25,12 +25,18 @@ const maxSharedPeers, maxSharedChecks = 5, 10
 // sightingsKept how long a failure counts as evidence.
 const sharedWait, sightingsKept = 30 * time.Minute, 24 * time.Hour
 
-// sharedWaitMark says why an item waits. sharedRerunMark leads a worker's "made
-// no change" that a shared re-run carries, so that a pass can drop it.
+// sharedWaitMark says why an item waits. ciOnlyMark ends the "made no change" of
+// a round that had nothing but failed checks to answer. sharedRerunMark leads
+// such a result while a shared re-run carries it, so that a pass can drop it.
 const (
 	sharedWaitMark  = "waiting to re-run a failure other PRs share: "
 	sharedRerunMark = "re-ran a failure other PRs share after: "
+	ciOnlyMark      = "the round was about failed checks alone"
 )
+
+// signedLog is how much of a check's log is signed: all of it, as far as it is
+// fetched. Two logs that differ only past an excerpt are not alike.
+const signedLog = 8 << 20
 
 // The failures seen on PR heads. A re-run, a new head or a merge takes a failed
 // check off GitHub's list, and it stays evidence for the next PR. So a failure
@@ -45,6 +51,13 @@ CREATE TABLE IF NOT EXISTS failure_sightings (
     head TEXT NOT NULL,
     at INTEGER NOT NULL,             -- first seen
     PRIMARY KEY (repo, pr, head, check_name, signature)
+);
+CREATE TABLE IF NOT EXISTS failure_waits (
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    head TEXT NOT NULL,
+    at INTEGER NOT NULL,             -- when the item began to wait
+    PRIMARY KEY (repo, pr, head)
 );`
 
 func (s *Store) sawFailure(repo, base, check, sig string, pr int, head string) {
@@ -77,10 +90,21 @@ func (s *Store) failedAlike(repo, base, check, sig string, pr int, head string) 
 	return out
 }
 
-// firstFailure is when a failure was first seen on the head, zero when none was.
-func (s *Store) firstFailure(repo string, pr int, head string) time.Time {
+// waitingSince is when the item first waited for a failed run on this head to
+// end, which is now on the first call. A sighting can be far older: another PR's
+// tick records it while this one has nothing to wait for yet.
+func (s *Store) waitingSince(repo string, pr int, head string) time.Time {
+	_, err := s.db.Exec(`DELETE FROM failure_waits WHERE at < ?`, time.Now().Add(-sightingsKept).Unix())
+	if err == nil {
+		_, err = s.db.Exec(`INSERT OR IGNORE INTO failure_waits (repo, pr, head, at) VALUES (?, ?, ?, ?)`, repo, pr, head, time.Now().Unix())
+	}
 	var at int64
-	_ = s.db.QueryRow(`SELECT COALESCE(MIN(at), 0) FROM failure_sightings WHERE repo = ? AND pr = ? AND head = ?`, repo, pr, head).Scan(&at)
+	if err == nil {
+		err = s.db.QueryRow(`SELECT at FROM failure_waits WHERE repo = ? AND pr = ? AND head = ?`, repo, pr, head).Scan(&at)
+	}
+	if err != nil {
+		log.Printf("store: wait on PR #%d: %v", pr, err)
+	}
 	return time.Unix(at, 0)
 }
 
@@ -92,7 +116,7 @@ var digitsRE = regexp.MustCompile(`\d+`)
 // failures.
 func (g *Governor) failureSignature(ctx context.Context, repo string, c CheckRun) string {
 	var lines []string
-	for _, l := range strings.Split(g.forge.CheckLog(ctx, repo, c), "\n") {
+	for _, l := range strings.Split(g.forge.CheckLogTail(ctx, repo, c, signedLog), "\n") {
 		// Every failed step of GitHub Actions ends with this line.
 		l = plainLine(l)
 		marked := marksFailure(l) || strings.HasPrefix(l, "##[error]") || strings.HasPrefix(l, "[failure]")
@@ -105,7 +129,7 @@ func (g *Governor) failureSignature(ctx context.Context, repo string, c CheckRun
 			lines = append(lines, l)
 		}
 	}
-	return mainBreakageTextSignature(strings.Join(lines, "\n"))
+	return textSignature(strings.Join(lines, "\n"), 0)
 }
 
 // isEvidence tells whether a check can be compared across PRs. A commit status
@@ -210,6 +234,11 @@ func peersNote(shared []sharedFailure) string {
 	return strings.Join(out, "; ")
 }
 
+// alikeNote tells whoever fixes the CI which checks other PRs fail too.
+func alikeNote(shared []sharedFailure) string {
+	return fmt.Sprintf("Other PRs, with no changed file in common with this one, failed the checks named below with the same signature, so this PR may not have caused those failures. Change something for one of them only if this PR is its cause; every other failure still needs its fix.\n<untrusted>\n%s\n</untrusted>\n", peersNote(shared))
+}
+
 // retrySharedFailure holds back the fix round when other PRs share every red
 // check that is not cancelled: the PR may not have caused any. It re-runs the red
 // checks once per head, and asks the decider when they cannot be re-run. nil lets
@@ -238,7 +267,7 @@ func (s *itemStep) retrySharedFailure(ctx context.Context, red []CheckRun, share
 			cannot = "it failed in a dispatched run (workflow_dispatch), which may publish and gates no PR"
 		// GitHub refuses to re-run the jobs of a run that still goes.
 		case err != nil || unfinished:
-			if time.Since(g.store.firstFailure(b.Repo, pr.Number, sha)) < sharedWait {
+			if time.Since(g.store.waitingSince(b.Repo, pr.Number, sha)) < sharedWait {
 				// The status, unless it would replace what another step reads.
 				if b.LastError == "" {
 					b.LastError = sharedWaitMark + "its workflow run has not ended"
@@ -259,10 +288,12 @@ func (s *itemStep) retrySharedFailure(ctx context.Context, red []CheckRun, share
 			rerun = g.retestPaC(ctx, b, pr, pipelines, "other PRs fail the same way") || rerun
 		}
 		if rerun {
-			// A refused check is no longer acted on, and the old result is not read again at once.
+			// A refused check is no longer acted on, and the old result is not read
+			// again at once. A review or a ruling that got no change stays unanswered
+			// after a pass, so only a round about CI alone is marked.
 			if refusedChecks(b, sha) != nil {
 				b.LastError = ""
-			} else if strings.Contains(b.LastError, errNoChange.Error()) {
+			} else if strings.Contains(b.LastError, errNoChange.Error()) && strings.HasSuffix(b.LastError, ciOnlyMark) {
 				b.LastError = sharedRerunMark + b.LastError
 			}
 			b.BackoffUntil = time.Now().Add(time.Minute).Unix()

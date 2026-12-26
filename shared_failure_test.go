@@ -302,7 +302,7 @@ func TestSharedFailureStopsWaitingForARunThatNeverEnds(t *testing.T) {
 	if b := r.bead(t, 7); b.Retries != 0 || !strings.HasPrefix(b.LastError, sharedWaitMark) || b.BackoffUntil == 0 {
 		t.Fatalf("want a wait that says why: %+v", b)
 	}
-	if _, err := r.a.store.db.Exec(`UPDATE failure_sightings SET at = at - ?`, int(sharedWait.Seconds())); err != nil {
+	if _, err := r.a.store.db.Exec(`UPDATE failure_waits SET at = at - ?`, int(sharedWait.Seconds())); err != nil {
 		t.Fatal(err)
 	}
 	r.clearBackoff(t)
@@ -547,5 +547,108 @@ func TestPassedRerunKeepsAnUnsharedNoChangeResult(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); !strings.Contains(b.LastError, errNoChange.Error()) && b.Decisions == 0 && b.DecideWhy == "" {
 		t.Fatalf("the result is gone: %+v", b)
+	}
+}
+
+// Another PR's tick records this PR's failure too, maybe long before this PR
+// has anything to wait for.
+func TestSharedFailureWaitStartsWhenTheItemWaits(t *testing.T) {
+	r, prs, _ := sharedRig(t)
+	b := r.bead(t, 7)
+	r.a.store.sawFailure(b.Repo, "main", "sailfin:tuna", "seen by a peer", prs[7].Number, prs[7].Head.SHA)
+	if _, err := r.a.store.db.Exec(`UPDATE failure_sightings SET at = at - ?`, int(2*sharedWait.Seconds())); err != nil {
+		t.Fatal(err)
+	}
+	r.fk.runs = []WorkflowRun{{ID: 700, Status: "in_progress"}, {ID: 800, Status: "in_progress"}}
+	failSailfin(r, prs, map[int]string{7: sailfinLog(7), 8: sailfinLog(8)})
+	r.tick(t)
+	if b := r.bead(t, 7); b.Retries != 0 || !strings.HasPrefix(b.LastError, sharedWaitMark) {
+		t.Fatalf("want a wait: %+v", b)
+	}
+}
+
+// A passed re-run says nothing about what else a round without a change had to
+// answer, so no second worker is sent for it.
+func TestPassedSharedRerunKeepsTheAnswerToAReview(t *testing.T) {
+	for _, name := range []string{"carried by the CI round", "another round"} {
+		t.Run(name, func(t *testing.T) {
+			r, prs, _ := sharedRig(t, `DECISION_JSON={"decision":"ESCALATE","reason":"r"}`)
+			withDecider(r)
+			r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = "1"
+			b := r.bead(t, 7)
+			if name == "another round" {
+				b.LastError, b.Retries = "fake: "+errNoChange.Error(), 1
+			} else {
+				r.a.cfg.Governor.EarlyReview = true
+				b.ReviewSHA, b.Verdict, b.VerdictBody = prs[7].Head.SHA, "REQUEST_CHANGES", "add a test"
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			failChecks(r, prs, map[int]map[string]string{7: {"sailfin:tuna": sailfinLog(7)}})
+			if name != "another round" {
+				r.tick(t)
+				if b := r.bead(t, 7); b.Retries != 1 || !strings.Contains(b.LastError, errNoChange.Error()) {
+					t.Fatalf("#7: want a fix round without a change: %+v", b)
+				}
+			}
+			failLater(r, prs)
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); !rerunTried(b, prs[7].Head.SHA) {
+				t.Fatalf("#7: want a re-run: %+v", b)
+			}
+			r.fk.mu.Lock()
+			r.fk.checkRuns[prs[7].Head.SHA][0].Conclusion = "success"
+			r.fk.mu.Unlock()
+			r.clearBackoff(t)
+			r.tick(t)
+			b = r.bead(t, 7)
+			if b.Retries != 1 || !strings.Contains(b.LastError, errNoChange.Error()) && b.Decisions == 0 && b.DecideWhy == "" {
+				t.Fatalf("#7: want the result kept and no second worker: %+v", b)
+			}
+		})
+	}
+}
+
+// Failure lines count however much of the log comes before or after them.
+func TestLongLogsThatDifferAreNotShared(t *testing.T) {
+	same := func(lines int) string {
+		var s strings.Builder
+		for i := range lines {
+			fmt.Fprintf(&s, "error: dependency %c%c%c is deprecated and will be removed in a later release, see the notes\n", 'a'+i/676, 'a'+i/26%26, 'a'+i%26)
+		}
+		return s.String()
+	}
+	own := map[int]string{7: "--- FAIL: TestOnlySeven", 8: "--- FAIL: TestQuiteOther"}
+	for name, log := range map[string]func(int) string{
+		"differ at the end":   func(n int) string { return same(60) + own[n] },
+		"differ at the start": func(n int) string { return own[n] + "\n" + same(200) },
+	} {
+		for _, actions := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, actions %v", name, actions), func(t *testing.T) {
+				r, prs, _ := sharedRig(t)
+				failSailfin(r, prs, map[int]string{7: log(7), 8: log(8)})
+				if actions {
+					r.fk.mu.Lock()
+					r.fk.jobLogs = map[int64]string{7: log(7), 8: log(8)}
+					for _, pr := range prs {
+						c := &r.fk.checkRuns[pr.Head.SHA][0]
+						c.Output.Text = ""
+						c.App = &struct {
+							ID   int64  `json:"id"`
+							Slug string `json:"slug"`
+						}{Slug: "github-actions"}
+					}
+					r.fk.mu.Unlock()
+				}
+				r.tick(t)
+				for _, n := range []int{7, 8} {
+					if b := r.bead(t, n); b.Retries != 1 || rerunCount(r) != 0 {
+						t.Fatalf("#%d: want a fix round and no re-run: %d re-runs, %+v", n, rerunCount(r), b)
+					}
+				}
+			})
+		}
 	}
 }

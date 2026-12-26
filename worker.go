@@ -327,6 +327,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				}
 			}
 		}
+		if errors.Is(res.Err, errNoChange) && fb != nil && fb.Why == "ci" && fb.Verdict == "" {
+			res.Err = fmt.Errorf("%w; %s", res.Err, ciOnlyMark)
+		}
 		if res.Err == nil {
 			res.Err = r.verify(ctx, b.Repo, wt.Dir)
 		}
@@ -888,7 +891,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			s.WriteString("</untrusted>\n")
 		}
 		if len(fb.Shared) > 0 {
-			fmt.Fprintf(&s, "\nOther PRs, with no changed file in common with this one, failed the checks named below with the same signature, so this PR may not have caused those failures. Change something for one of them only if this PR is its cause; every other failure still needs its fix.\n<untrusted>\n%s\n</untrusted>\n", peersNote(fb.Shared))
+			s.WriteString("\n" + alikeNote(fb.Shared))
 		}
 		if rest := failedCheckNames(fb.Behind[len(behind):]); len(rest) > 0 {
 			s.WriteString("\nOther checks that are not required and failed on this head:\n<untrusted>\n")
