@@ -765,3 +765,67 @@ func TestLongLogsThatDifferAreNotShared(t *testing.T) {
 		}
 	}
 }
+
+// The result a shared re-run carries answers failed checks alone: any other fix
+// round goes to a worker.
+func TestSharedRerunResultDoesNotBlockOtherRounds(t *testing.T) {
+	running := func(r *rig, sha string) {
+		r.fk.required = []string{"test"}
+		r.fk.checkRuns[sha] = append(r.fk.checkRuns[sha], CheckRun{ID: 9, Name: "extra", Status: "in_progress"})
+	}
+	review := func(b *Bead, sha string) {
+		b.ReviewSHA, b.Verdict, b.VerdictBody = sha, "REQUEST_CHANGES", "add a test"
+	}
+	for name, set := range map[string]func(r *rig, pr *fakePR, b *Bead){
+		"human review after a pass": func(_ *rig, pr *fakePR, _ *Bead) {
+			pr.reviews = append(pr.reviews, Review{ID: 5, State: "CHANGES_REQUESTED", Body: "add a test", User: User{"boss"}, AuthorAssociation: "OWNER"})
+		},
+		"ruling after a pass": func(_ *rig, _ *fakePR, b *Bead) {
+			b.Direction, b.DirectionPending = "add a test", true
+		},
+		"review while a check runs": func(r *rig, pr *fakePR, b *Bead) {
+			running(r, pr.Head.SHA)
+			review(b, pr.Head.SHA)
+		},
+		"description while a check runs": func(r *rig, pr *fakePR, b *Bead) {
+			running(r, pr.Head.SHA)
+			review(b, pr.Head.SHA)
+			b.ReviewNeeds = reviewNeeds{Kind: "metadata"}.String()
+		},
+		"early review beside a repeat failure": func(r *rig, pr *fakePR, b *Bead) {
+			r.a.cfg.Governor.EarlyReview = true
+			r.fk.checkRuns[pr.Head.SHA][0].Conclusion = "failure"
+			review(b, pr.Head.SHA)
+		},
+	} {
+		for _, malformed := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, malformed %d", name, malformed), func(t *testing.T) {
+				r, prs, plog := sharedRig(t, `DECISION_JSON={"decision":"ESCALATE","reason":"r"}`)
+				withDecider(r)
+				r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = "1"
+				failChecks(r, prs, map[int]map[string]string{})
+				b := r.bead(t, 7)
+				b.LastError = sharedRerunMark + "fake: " + errNoChange.Error() + "; " + ciOnlyMark
+				b.Retries, b.MalformedNoChange = 1, malformed
+				markRerun(b, prs[7].Head.SHA)
+				r.fk.mu.Lock()
+				set(r, prs[7], b)
+				r.fk.mu.Unlock()
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(plog, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				r.tick(t)
+				b = r.bead(t, 7)
+				if p, _ := os.ReadFile(plog); len(p) == 0 || b.Retries != 2 || b.Decisions != 0 || b.DecideWhy != "" {
+					t.Fatalf("#7: want a fix round and no decider: %+v", b)
+				}
+				if strings.HasPrefix(b.LastError, sharedRerunMark) || b.MalformedNoChange != 0 || b.DirectedNoChangeSHA != "" {
+					t.Fatalf("#7: the earlier result counts against this round: %+v", b)
+				}
+			})
+		}
+	}
+}

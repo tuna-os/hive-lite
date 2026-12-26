@@ -149,7 +149,7 @@ func (s *itemStep) actOnCI(ctx context.Context) *outcome {
 		return rest()
 	case "success":
 		// The re-run passed, so what the worker could not change is gone.
-		if s.ci.Idle && strings.HasPrefix(b.LastError, sharedRerunMark) {
+		if s.ci.Idle && carriesNoChange(b) {
 			b.LastError, b.MalformedNoChange = "", 0
 		}
 		if strings.HasPrefix(b.LastError, sharedWaitMark) {

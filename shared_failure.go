@@ -34,6 +34,13 @@ const (
 	ciOnlyMark      = "the round was about failed checks alone"
 )
 
+// ciOnly tells whether a round has nothing but failed checks to answer.
+func (f *Feedback) ciOnly() bool { return f.Why == "ci" && f.Verdict == "" }
+
+// carriesNoChange tells whether LastError is the result of such a round, kept
+// over a shared re-run. It counts against no other round.
+func carriesNoChange(b *Bead) bool { return strings.HasPrefix(b.LastError, sharedRerunMark) }
+
 // signedLog is how much of a check's log is signed: all of it, as far as it is
 // fetched. Two logs that differ only past an excerpt are not alike.
 const signedLog = 8 << 20

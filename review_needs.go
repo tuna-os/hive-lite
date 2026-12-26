@@ -91,7 +91,7 @@ func (g *Governor) supplyNeeds(ctx context.Context, b *Bead, is *Issue, pr *PRSt
 			return decide(what)
 		}
 		options = "A worker can write a new title and description, which hive-lite puts on the PR: DIRECT that with what they must say, or rule RUN, MERGE or ESCALATE."
-		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) {
+		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !carriesNoChange(b) {
 			return decide(what + ", which the fix round did not supply (" + trunc(b.LastError, 1800) + ")")
 		}
 		if b.Retries >= g.cfg.Governor.MaxRetries {

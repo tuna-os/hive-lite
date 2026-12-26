@@ -327,7 +327,7 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				}
 			}
 		}
-		if errors.Is(res.Err, errNoChange) && fb != nil && fb.Why == "ci" && fb.Verdict == "" {
+		if errors.Is(res.Err, errNoChange) && fb != nil && fb.ciOnly() {
 			res.Err = fmt.Errorf("%w; %s", res.Err, ciOnlyMark)
 		}
 		if res.Err == nil {

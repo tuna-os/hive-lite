@@ -13,6 +13,10 @@ func (s *itemStep) fix(ctx context.Context, fb *Feedback) *outcome {
 	if s.inQueue() {
 		return rest()
 	}
+	// What a shared re-run carries says nothing of a round with more to answer.
+	if !fb.ciOnly() && carriesNoChange(b) {
+		b.LastError, b.MalformedNoChange = "", 0
+	}
 	malformedReport := b.MalformedNoChange == 1
 	directed := ""
 	if b.DirectionPending {
