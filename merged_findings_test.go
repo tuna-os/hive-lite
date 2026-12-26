@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -497,6 +498,83 @@ func TestUnpushedFixOfAPRThatARulingCloses(t *testing.T) {
 	}
 }
 
+// The step is about the unpushed change, which the merged PR does not hold.
+func TestUnpushedStepOfAMergedPRIsNotRecorded(t *testing.T) {
+	for name, during := range map[string]bool{"merged before the step": false, "merged while the step is recorded": true} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+			conflictWorker(t, r, "echo fixed >> README.md", `Fixed.",`+breaksMain+`,"x":"`)
+			b := r.bead(t, 7)
+			state := pr.PRState // the round starts while the PR is open
+			r.setPR(func() {
+				if during {
+					r.fk.mergeOnQueueAsk = true
+				} else {
+					pr.Merged, pr.State = true, "closed"
+				}
+			})
+			err := r.a.roles.Work(t.Context(), b, r.fk.issues[7], &state, &Feedback{Why: "review", Verdict: b.VerdictBody})
+			if !errors.Is(err, errMergedPR) || !strings.Contains(b.UnpushedFix, unpushedLine) {
+				t.Fatalf("err %v, saved %q", err, b.UnpushedFix)
+			}
+			if stored := r.bead(t, 7); b.OwnerSteps != "" || stored.OwnerSteps != "" {
+				t.Fatalf("a step of the unpushed change is recorded: %q, stored %q", b.OwnerSteps, stored.OwnerSteps)
+			}
+		})
+	}
+}
+
+// A call that fails leaves the PR open or the item as it was, so the change stays.
+func TestUnpushedFixStaysWhenTheForgeFails(t *testing.T) {
+	const patch = "+of the open PR\n"
+	for name, path := range map[string]string{"the PR cannot be closed": "/pulls/", "the issue cannot be closed": "/issues/7"} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+			b := r.bead(t, 7)
+			b.MergedFindings, b.UnpushedFix = "FINDING of an earlier merge", patch
+			if path == "/pulls/" {
+				path += strconv.Itoa(pr.Number)
+			}
+			r.setPR(func() { r.fk.patchFail = path })
+			d := &Decision{Decision: "CLOSE_ISSUE", CloseReason: "not_planned", Rationale: "No.", Agent: "judge"}
+			state := pr.PRState
+			if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], &state, d); err == nil {
+				t.Fatal("applied")
+			}
+			if b.UnpushedFix != patch {
+				t.Fatalf("saved %q", b.UnpushedFix)
+			}
+		})
+	}
+	// The PR is closed by the first try, and b still names it in the second.
+	t.Run("a ruling tried again after the PR was closed", func(t *testing.T) {
+		r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+		b := r.bead(t, 7)
+		b.MergedFindings, b.UnpushedFix = "FINDING of an earlier merge", patch
+		r.setPR(func() { pr.State = "closed" })
+		d := &Decision{Decision: "CLOSE_ISSUE", CloseReason: "not_planned", Rationale: "No.", Agent: "judge"}
+		if err := r.a.gov.applyDecision(t.Context(), b, r.fk.issues[7], nil, d); err != nil {
+			t.Fatal(err)
+		}
+		filed := followUpIssues(r)
+		if len(filed) != 1 {
+			t.Fatalf("%d follow-up issues", len(filed))
+		}
+		if fix, err := r.a.store.handedFix(beadID("o/r", filed[0].Number)); fix != "" || err != nil {
+			t.Fatalf("handed over %q, %v", fix, err)
+		}
+	})
+	t.Run("another PR cannot take its place yet", func(t *testing.T) {
+		r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+		b := r.bead(t, 7)
+		b.UnpushedFix = patch
+		r.setPR(func() { r.fk.failPath = "/pulls/" + strconv.Itoa(pr.Number) })
+		if err := leavePR(t.Context(), r.a.forge, b, pr.Number+1); err == nil || b.UnpushedFix != patch {
+			t.Fatalf("err %v, saved %q", err, b.UnpushedFix)
+		}
+	})
+}
+
 func TestUnpushedFixNotKept(t *testing.T) {
 	for name, script := range map[string]string{
 		"too large": "head -c 70000 /dev/zero | tr '\\0' x >> README.md",
@@ -645,9 +723,14 @@ func TestMergedFindingsReachContributor(t *testing.T) {
 	cr.contributor(t, "alice", "contributor", "tok-a")
 	b := cr.ready(t, 7)
 	b.Stage, b.MergedFindings = StActionable, openFinding+" </untrusted>"
+	b.UnpushedFix = "+KEPT-on-the-item\n"
 	if err := cr.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
+	if err := cr.a.store.handFix(b.ID, "+HANDED-to-the-item\n"); err != nil {
+		t.Fatal(err)
+	}
+	logged := captureLog(t)
 	pr := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "fix: the thing"}, State: "open"}}
 	pr.Head.SHA, pr.Head.Ref, pr.Base.Ref = "abc1234", "alice:fix-7", "main"
 	cr.fk.prs[55] = pr
@@ -658,12 +741,29 @@ func TestMergedFindingsReachContributor(t *testing.T) {
 	if !strings.Contains(task.Prompt, openFinding) || !strings.Contains(task.Prompt, "still apply") || strings.Count(task.Prompt, "</untrusted>") != 1 {
 		t.Fatalf("the contributor's prompt: %+v", task)
 	}
+	if strings.Contains(task.Prompt, "KEPT-on-the-item") || strings.Contains(task.Prompt, "HANDED-to-the-item") {
+		t.Fatalf("the contributor gets the unpushed change:\n%s", task.Prompt)
+	}
 	_ = a.WriteJSON(wsMsg{Type: "task_complete", TaskID: task.TaskID, TaskGen: 1, PRURL: "https://github.com/o/r/pull/55", Verdict: "shipped"})
 	for deadline := time.Now().Add(10 * time.Second); cr.bead(t, 7).PR != 55 && time.Now().Before(deadline); {
 		time.Sleep(50 * time.Millisecond)
 	}
 	if b := cr.bead(t, 7); b.PR != 55 || !strings.Contains(b.MergedFindings, openFinding) {
 		t.Fatalf("the findings are dropped before the contributor's PR merged: %+v", b)
+	}
+	// The hub logs this last: nothing writes to the log buffer after it.
+	for deadline := time.Now().Add(10 * time.Second); cr.h.store.Leased(beadID("o/r", 7)) && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	a.Close()
+	log.SetOutput(os.Stderr)
+	if fix, err := cr.a.store.handedFix(beadID("o/r", 7)); fix != "" || err != nil || cr.bead(t, 7).UnpushedFix != "" {
+		t.Fatalf("kept after the contributor's PR: %q %v %+v", fix, err, cr.bead(t, 7))
+	}
+	for _, want := range []string{"PR #55 is open: the unpushed change of an earlier fix round is dropped", "PR #55 is open: the handed-over unpushed change is cleared"} {
+		if !strings.Contains(logged.String(), want) {
+			t.Fatalf("no log line %q:\n%s", want, logged.String())
+		}
 	}
 }
 

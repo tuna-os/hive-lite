@@ -120,17 +120,22 @@ func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
 		return nil
 	}
 	b.unjudge()
-	if b.UnpushedFix != "" {
-		log.Printf("%s: PR #%d takes the place of #%d: the unpushed change of an earlier fix round is dropped", b.ID, n, b.PR)
-		b.UnpushedFix = ""
-	}
 	if _, err := keepIfMerged(ctx, forge, b); err != nil {
 		return err
 	}
+	b.dropFix(n)
 	if b.openFindings() {
 		b.clearVerdict()
 	}
 	return nil
+}
+
+// dropFix drops the kept change as PR n takes the place of what b had.
+func (b *Bead) dropFix(n int) {
+	if b.UnpushedFix != "" {
+		log.Printf("%s: PR #%d is open: the unpushed change of an earlier fix round is dropped", b.ID, n)
+		b.UnpushedFix = ""
+	}
 }
 
 // maxFindings bounds the findings that are passed on: far above a real review,

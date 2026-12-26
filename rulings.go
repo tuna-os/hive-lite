@@ -198,18 +198,20 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if d.Decision == "DIRECT" {
 		b.unjudge() // it overrules the worker
 	}
+	merged := false
 	if d.Decision == "CLOSE_ISSUE" {
 		// A person may have merged while the decider ran.
-		merged, err := keepIfMerged(ctx, g.forge, b)
-		if err != nil {
+		var err error
+		if merged, err = keepIfMerged(ctx, g.forge, b); err != nil {
 			return err
-		}
-		if closeNow && pr != nil && !merged {
-			b.UnpushedFix = "" // of the PR that this closes
 		}
 	}
 	if closeNow && d.Decision == "CLOSE_ISSUE" && b.MergedFindings != "" && !b.judged() {
-		d.FollowUps = append(d.FollowUps, closingFindings(b))
+		f := closingFindings(b)
+		if b.PR != 0 && !merged {
+			f.fix = "" // it is of an unmerged PR, which goes with the issue
+		}
+		d.FollowUps = append(d.FollowUps, f)
 	}
 	// An escalation is about the held steps while their PR is ready: else it may
 	// name another obstacle, and the steps stay with the decider. An operator who

@@ -632,6 +632,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		fix := wt.roundFix(ctx, b.ID, parent, merging)
 		// The change is finished: whatever stops the round from here on, it is
 		// kept where the PR is queued or has merged.
+		var stepsBefore *string // the steps on record before the round's own
 		defer func() {
 			switch {
 			case errors.Is(err, errQueued):
@@ -643,9 +644,16 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 					err = merged
 				}
 			}
+			// A merged PR does not hold the change that the round's step is about.
+			if stepsBefore != nil && errors.Is(err, errMergedPR) {
+				b.OwnerSteps = *stepsBefore
+				if serr := r.store.saveOwnerSteps(b); serr != nil {
+					log.Printf("%s: save the owner steps: %v", b.ID, serr)
+				}
+			}
 		}()
 		// A merge moved the base, so following it could fail and lose the change.
-		if err := r.refuseMerged(ctx, b, pr.Number); err != nil && !ans.OwnerStep.holds() {
+		if err := r.refuseMerged(ctx, b, pr.Number); err != nil {
 			return err
 		}
 		if fb.Why == "conflict" || mergesBase(fb.Why) {
@@ -662,6 +670,11 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		// may lift a hold, so it waits until the change is on the PR.
 		holds := ans.OwnerStep.holds()
 		if holds {
+			if err := r.refuseMerged(ctx, b, pr.Number); err != nil {
+				return err
+			}
+			before := b.OwnerSteps
+			stepsBefore = &before
 			if err := r.reportStep(ctx, b, byWorker, "", &pushed, ans.OwnerStep); err != nil {
 				return err
 			}

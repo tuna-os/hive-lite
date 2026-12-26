@@ -512,6 +512,7 @@ func (h *ContributeHub) complete(s *contribSession, task *wsMsg, m wsMsg) {
 		if b.openFindings() {
 			b.moveFindings("may have merged (hive-lite could not tell) while")
 		}
+		b.dropFix(pr) // the contributor's PR takes the place all the same
 	}
 	b.PR, b.HeadSHA = pr, p.Head.SHA
 	b.clearVerdict()
