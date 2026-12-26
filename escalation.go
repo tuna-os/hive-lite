@@ -34,6 +34,11 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 	if !b.Escalated {
 		b.DoneProbe = ""
 	}
+	// An approved PR that waits for its steps is parked for them, so that the
+	// operator is told which.
+	if step := b.rulingSteps(); step != "" && b.StepHeld && b.Stage != StMerged && g.deciderOn() {
+		why = b.askOperatorWhy(step, why)
+	}
 	g.escalateWith(ctx, b, who, why, "", false)
 }
 
@@ -45,6 +50,10 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why, extra st
 	}
 	b.Stage, b.LastError, b.DecideWhy, b.MergeWait = StNeedsHuman, why, "", ""
 	b.moveSteps(stepAnswered, stepAsked)
+	// The owner is asked for something else: that park is not about the steps.
+	if who == whoOwner && !strings.HasPrefix(why, ownerStepWhy) {
+		b.StepHeld = false
+	}
 	probe := probeNote(b)
 	m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker)
 	mWho, mWhy, _ := strings.Cut(m.Key, "\x00")

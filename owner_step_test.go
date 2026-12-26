@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1545,7 +1546,7 @@ func TestOwnerStepWithdrawnWhileParked(t *testing.T) {
 	t.Run("parked for another reason", func(t *testing.T) {
 		r, pr := parked(t, "", "")
 		b := r.bead(t, 7)
-		b.LastError = "the owner must choose a name"
+		b.LastError, b.StepHeld = "the owner must choose a name", false
 		if err := r.a.store.Save(b); err != nil {
 			t.Fatal(err)
 		}
@@ -2902,7 +2903,7 @@ func TestOwnerStepRuledAfterAnEscalationWhileCIWasRed(t *testing.T) {
 		r.fk.syncHeads(t, r.remote, "failure")
 		r.clearBackoff(t)
 		r.tick(t) // the ruling
-		if b := r.bead(t, 7); !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || strings.HasPrefix(b.LastError, operatorStepWhy) {
+		if b := r.bead(t, 7); !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || strings.HasPrefix(b.LastError, operatorStepWhy) || b.StepHeld {
 			t.Fatalf("not with an operator for another reason: %+v\n%s", b, comments(r, 7))
 		}
 		return r
@@ -2933,5 +2934,161 @@ func TestOwnerStepCarriedAfterADismissal(t *testing.T) {
 	b.setOwnerSteps(b.carried())
 	if ds := b.ownerSteps(); len(ds) != 1 || ds[0].holds() || !ds[0].Asked {
 		t.Fatalf("the owner settled it: %s", b.OwnerSteps)
+	}
+}
+
+const nonsense = `{"decision":"NONSENSE"}`
+
+// failedLater are the ways in which the decider comes to be asked about a held
+// step again, with another question than the merge gate's, and then fails.
+var failedLater = map[string]func(t *testing.T) *rig{
+	"after an operator's comment": func(t *testing.T) *rig {
+		r := heldByOperator(t)
+		r.a.cfg.Agents["fake"].Env["STEP_RULING"] = nonsense
+		r.says(t, "colleague", "MEMBER", "Done.")
+		r.settle(t)
+		return r
+	},
+	"after a wait": func(t *testing.T) *rig {
+		r := heldByTriage(t, `{"decision":"WAIT_UNTIL","until":"`+time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339)+
+			`","then":"look","rationale":"Later.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`)
+		r.settle(t)
+		b := r.bead(t, 7)
+		if b.Stage != StWaiting {
+			t.Fatalf("not waiting: %+v", b)
+		}
+		b.WaitUntil = time.Now().Add(-time.Minute).Unix()
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.a.cfg.Agents["fake"].Env["STEP_RULING"] = nonsense
+		r.settle(t)
+		return r
+	},
+	"after a run": func(t *testing.T) *rig {
+		r := heldByTriage(t, nonsense)
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "success")
+		r.tick(t) // both reviews
+		r.clearBackoff(t)
+		r.tick(t) // the merge gate
+		b := r.bead(t, 7)
+		j, _ := json.Marshal(plumbing{RunSpec: RunSpec{Workflow: "sign.yml", Ref: "main", Dispatch: true}, Since: time.Now().Add(-plumbWait - time.Hour).Unix()})
+		b.Plumb, b.DecideWhy = string(j), ""
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.settle(t)
+		if got := r.stepPrompts(); len(got) == 0 || !strings.Contains(got[0], "run you asked for") {
+			t.Fatalf("not asked after the run: %d prompts", len(got))
+		}
+		return r
+	},
+	"after a done-probe": func(t *testing.T) *rig {
+		r := heldByOperator(t)
+		r.fk.mu.Lock()
+		r.fk.issues[90] = &Issue{Number: 90, State: "closed"}
+		r.fk.closed[90] = "completed"
+		r.fk.mu.Unlock()
+		b := r.bead(t, 7)
+		j, _ := json.Marshal(pendingProbe{DoneProbe: DoneProbe{Kind: probeIssueClosed, Repo: "o/r", Number: 90}, Who: whoOperator})
+		b.DoneProbe = string(j)
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.a.cfg.Agents["fake"].Env["STEP_RULING"] = nonsense
+		r.settle(t)
+		if b := r.bead(t, 7); b.DoneProbe != "" {
+			t.Fatalf("the probe did not pass: %+v", b)
+		}
+		return r
+	},
+}
+
+// withdrawn takes triage's step off and checks that the PR merges.
+func (r *rig) withdrawn(t *testing.T) {
+	t.Helper()
+	if err := r.a.store.setTriageStep(beadID("o/r", 7), &ownerStep{}); err != nil {
+		t.Fatal(err)
+	}
+	// Not settle: the fake leaves the issue open, which starts it again.
+	for i := 0; i < 4 && !r.fk.onlyPR().Merged; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if !r.fk.onlyPR().Merged || hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) {
+		t.Fatalf("still parked: %+v", r.bead(t, 7))
+	}
+}
+
+// mergedByAPerson merges the PR by hand and checks that the item's wait ends.
+func (r *rig) mergedByAPerson(t *testing.T) {
+	t.Helper()
+	pr := r.fk.onlyPR()
+	r.fk.mu.Lock()
+	pr.Merged, pr.State = true, "closed"
+	r.fk.mu.Unlock()
+	r.tick(t)
+	r.tick(t)
+	is, b := r.fk.issues[7], r.bead(t, 7)
+	if b.Stage != StMerged || b.Escalated || hasLabel(is.Labels, r.a.cfg.Labels.Operator) || hasLabel(is.Labels, r.a.cfg.Labels.NeedsHuman) {
+		t.Fatalf("still parked: %v %+v", is.Labels, b)
+	}
+}
+
+func TestOwnerStepWithARulingThatFailsLaterIsParkedForTheStep(t *testing.T) {
+	for name, reach := range failedLater {
+		parked := func(t *testing.T) *rig {
+			t.Helper()
+			r := reach(t)
+			b, c := r.bead(t, 7), comments(r, 7)
+			if r.fk.onlyPR().Merged || !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || strings.Contains(c, "@boss") {
+				t.Fatalf("not with an operator: %+v\n%s", b, c)
+			}
+			return r
+		}
+		t.Run(name+": the operator is told the step", func(t *testing.T) {
+			r := parked(t)
+			if b, c := r.bead(t, 7), comments(r, 7); !strings.HasPrefix(b.LastError, operatorStepWhy) || !strings.Contains(b.LastError, moveSecret) || !strings.Contains(c, "no valid ruling: ") {
+				t.Fatalf("the step is not named: %s\n%s", b.LastError, c)
+			}
+		})
+		t.Run(name+": triage withdraws the step", func(t *testing.T) { parked(t).withdrawn(t) })
+		t.Run(name+": a person merges the PR", func(t *testing.T) { parked(t).mergedByAPerson(t) })
+	}
+}
+
+// Triage withdraws the step while the decider is asked about it, and the ruling
+// fails: nothing holds the PR, so it goes on.
+func TestOwnerStepWithdrawnBeforeTheRulingFailed(t *testing.T) {
+	r := heldByTriage(t, nonsense)
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	r.tick(t) // both reviews
+	r.clearBackoff(t)
+	r.tick(t) // the merge gate
+	// Nor does it rule once the step is gone.
+	r.a.cfg.Agents["judge"].Cmd = []string{"sh", "-c", "cat >/dev/null; echo '" + nonsense + "'"}
+	if err := r.a.store.setTriageStep(beadID("o/r", 7), &ownerStep{}); err != nil {
+		t.Fatal(err)
+	}
+	r.settle(t)
+	if !r.fk.onlyPR().Merged {
+		t.Fatalf("still parked: %+v", r.bead(t, 7))
+	}
+}
+
+// Back in the pipeline, the PR waits for no step any more: a later park is about
+// something else, and a step's withdrawal does not lift it.
+func TestOwnerStepParkDoesNotOutliveTheReturnToThePipeline(t *testing.T) {
+	r := heldByOperator(t)
+	r.fk.mu.Lock()
+	r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+	r.fk.mu.Unlock()
+	r.fk.syncHeads(t, r.remote, "failure")
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); b.StepHeld {
+		t.Fatalf("still marked as held for a step: %+v", b)
 	}
 }

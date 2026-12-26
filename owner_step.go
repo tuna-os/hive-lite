@@ -183,6 +183,7 @@ func (b *Bead) carryOver() []declaredStep {
 // endPRSteps takes the steps of b's PR, which is gone without a merge, off the
 // record. For a bundle, releaseBundle hands them to its issues.
 func (g *Governor) endPRSteps(b *Bead) {
+	b.StepHeld = false
 	if g.store.bundleState(b.ID) == "open" {
 		b.setOwnerSteps(b.carryOver())
 	} else {
@@ -397,6 +398,7 @@ func (g *Governor) holdForOwner(ctx context.Context, b *Bead) bool {
 		return true
 	}
 	step := b.openSteps(declaredStep.holds)
+	b.StepHeld = step != ""
 	if step == "" {
 		// The caller merges now, and may be a run that saves b only when it
 		// ends. dequeueForSteps goes by the store: a settled step must not hold
@@ -453,28 +455,35 @@ func (b *Bead) askOperatorWhy(step, ruling string) string {
 		operatorStepWhy, b.PR, mentionRE.ReplaceAllString(step+"\n\nThe decider: "+ruling, "$1@\u200b$2"))
 }
 
-// parkedForStep: b is parked for a step that holds its PR, with the owner, or
-// with an operator by the decider's ruling. A ruling that failed since leaves the
-// question with the operator as it was.
+// parkedForStep: b is parked for a step that holds its PR: by the reason, or
+// because the PR has waited for its steps since the merge gate held it
+// (StepHeld), whatever the decider was asked later and however that ended.
 func (g *Governor) parkedForStep(b *Bead) bool {
-	if strings.HasPrefix(b.LastError, ownerStepWhy) || strings.HasPrefix(b.LastError, operatorStepWhy) {
+	if strings.HasPrefix(b.LastError, ownerStepWhy) || strings.HasPrefix(b.LastError, operatorStepWhy) || b.StepHeld && decidable(b) {
 		return true
 	}
+	// The operator's escalation stands while the decider is asked again.
 	_, why, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
 	return strings.HasPrefix(why, operatorStepWhy) && !strings.HasPrefix(b.LastError, deciderEscalated) && decidable(b)
 }
 
+// rulingSteps are the holding steps that are with the decider, or with an
+// operator by its ruling.
+func (b *Bead) rulingSteps() string {
+	return b.openSteps(func(d declaredStep) bool { return d.holds() && d.State == stepRuling })
+}
+
 // stepWithdrawn: b is parked only for a step, and what was asked for is on
-// record no more: for the owner, no step holds the PR; for an operator, none that
-// is with the decider, as the owner's are asked for separately.
+// record no more: for an operator, none that is with the decider, as the owner's
+// are asked for separately; else no step holds the PR.
 func (g *Governor) stepWithdrawn(b *Bead) bool {
 	if b.Stage != StNeedsHuman || !b.Escalated || !g.parkedForStep(b) {
 		return false
 	}
-	if strings.HasPrefix(b.LastError, ownerStepWhy) {
-		return b.openSteps(declaredStep.holds) == ""
+	if strings.HasPrefix(b.LastError, operatorStepWhy) || !strings.HasPrefix(b.LastError, ownerStepWhy) && !b.StepHeld {
+		return b.rulingSteps() == ""
 	}
-	return b.openSteps(func(d declaredStep) bool { return d.holds() && d.State == stepRuling }) == ""
+	return b.openSteps(declaredStep.holds) == ""
 }
 
 // releaseWithdrawn puts such a PR back into the pipeline with its review, and

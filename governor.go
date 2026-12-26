@@ -688,14 +688,11 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 	return true
 }
 
-// giveUpRuling parks b when the decider has failed to rule too often. A question
-// about a held step stays parked for that step: an operator is told it, and its
-// withdrawal or a merge by a person ends the wait.
+// giveUpRuling parks b when the decider has failed to rule too often.
 func (g *Governor) giveUpRuling(ctx context.Context, b *Bead) {
 	why := b.LastError
-	if strings.HasPrefix(b.DecideWhy, fmt.Sprintf(stepRuleWhy, b.PR)) && b.stepsToRule() != "" {
-		step := b.openSteps(func(d declaredStep) bool { return d.holds() && d.State == stepRuling })
-		why = b.askOperatorWhy(step, "no valid ruling: "+b.LastError)
+	if b.StepHeld && b.rulingSteps() != "" {
+		why = "no valid ruling: " + why
 	}
 	b.DecideWhy = ""
 	g.escalate(ctx, b, why)

@@ -387,7 +387,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if g.store.Paused("close") {
 			_ = g.forge.Comment(ctx, d.RunID, b.Repo, b.Issue, strings.Replace(body,
 				"hive-lite ruled, on the maintainer's behalf: close.", "hive-lite proposes closing this. Closes are paused, so a person decides.", 1))
-			b.Decisions, b.DecideWhy = g.cfg.Governor.MaxDecisions, ""
+			b.Decisions, b.DecideWhy, b.StepHeld = g.cfg.Governor.MaxDecisions, "", false
 			g.escalate(ctx, b, "closes are paused: the decider proposes closing this ("+reason+"); a person decides")
 			return nil
 		}
@@ -448,7 +448,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		case askOwner:
 			why = b.askOwnerWhy(b.openSteps(declaredStep.holds), d.Rationale)
 		case aboutStep:
-			why = b.askOperatorWhy(b.openSteps(func(s declaredStep) bool { return s.holds() && s.State == stepRuling }), d.Rationale)
+			why = b.askOperatorWhy(b.rulingSteps(), d.Rationale)
 			b.operatorsSteps()
 		}
 		if pr != nil && d.who() == whoOwner && strings.HasSuffix(b.DecideWhy, guardedAsk) {
@@ -458,6 +458,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			g.setProbe(b, d.DoneProbe, d.who())
 		}
 		b.DecideWhy = ""
+		// A ruling on something else: the park that follows is not about the steps.
+		b.StepHeld = b.StepHeld && aboutStep
 		wasEscalated := b.Escalated
 		if g.escalateWith(ctx, b, d.who(), why, formatFollowUps(filed), continuing) && askOwner {
 			b.askedSteps()
