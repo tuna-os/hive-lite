@@ -101,7 +101,21 @@ func (r *Roles) workerOrder(b *Bead) ([]string, error) {
 	}
 	hitLimit := func(n string) bool { return last[n].Status == api.StepTimeout || last[n].Watchdog }
 	sort.SliceStable(names, func(i, j int) bool { return !hitLimit(names[i]) && hitLimit(names[j]) })
-	return names, nil
+	if len(names) == 0 || slices.ContainsFunc(names, func(n string) bool { return !hitLimit(n) }) {
+		return names, nil
+	}
+	// Every ready agent hit a run limit on b: a free fallback that did not goes
+	// first. order gives the main agents only, so ask for the fallbacks alone.
+	var fallbacks []string
+	for _, n := range r.cfg.Roles.Worker {
+		if r.cfg.Agents[n].Fallback && !slices.Contains(names, n) {
+			fallbacks = append(fallbacks, n)
+		}
+	}
+	fallbacks = slices.DeleteFunc(r.order("worker", fallbacks), func(n string) bool {
+		return hitLimit(n) || r.agentFull(r.cfg.Agents[n])
+	})
+	return append(fallbacks, names...), nil
 }
 
 type AgentState struct {
