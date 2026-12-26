@@ -272,6 +272,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			b.Retries = 0
 		}
 		if quorum {
+			b.recordMerge(pr.Number, d.Rationale, filed)
 			n := g.cfg.quorumN()
 			if !quorumMet(g.store, b, pr.Head.SHA, n) {
 				b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
@@ -476,6 +477,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		statusBody = body
 		unpark()
 		b.Direction, b.DecideWhy, b.Retries, b.BackoffUntil, b.LastError, b.MalformedNoChange = d.Direction, "", 0, 0, "", 0
+		b.MergeRuling = "" // the change is about to differ
 		b.DirectionInputs, b.RefusedChange = d.InputFiles.encode(), ""
 		b.Stage = StActionable
 		if pr != nil {

@@ -911,6 +911,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	case "metadata":
 		fmt.Fprintf(&s, "\n### The review asks for another PR title or description\nThe reviewer found no defect in the code:\n<untrusted>\n%s\n</untrusted>\n", fb.Verdict)
 	}
+	if m := b.ruling(pr.Number); m != nil && (fb.Why == "review" || fb.Why == "ci" && fb.Verdict != "") {
+		s.WriteString(m.workerNote())
+	}
 	if mergesBase(fb.Why) && len(fb.Conflicts) > 0 {
 		fmt.Fprintf(&s, "\n### Also resolve the merge conflicts with %s\nThe branch conflicts with `%s`. hive-lite has started merging `%s` into the branch; these files hold conflict markers:\n", pr.Base.Ref, pr.Base.Ref, pr.Base.Ref)
 		for _, f := range fb.Conflicts {

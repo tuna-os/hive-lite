@@ -116,6 +116,9 @@ What the control plane and the worker can and cannot do (rule within this):
   keep_issue_open); if work remains here too, rule DIRECT or MERGE with keep_issue_open: true;
   if this issue must wait for the follow-ups to land, rule WAIT_UNTIL with them. Never ESCALATE
   because another managed repository must be edited: that is what follow_ups are for.
+- When you MERGE a PR that changes a guarded path or a workflow while review findings still stand, you
+  set them aside: put them in "follow_ups". Its review quorum is told your rationale and those
+  findings, so say there why they do not block.
 - Full job logs, artifacts, cache usage and check-run output are readable through the GitHub
   API (a RUN reports them to you): never escalate for access to them.
 - A live desktop session, a portal dialog or a two-machine network test runs in a VM (KubeVirt

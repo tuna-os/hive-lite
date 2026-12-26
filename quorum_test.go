@@ -477,3 +477,45 @@ func TestExtraQuorumRulingHandledRedCIGoesToTheOwner(t *testing.T) {
 	}
 	ownerQueued(t, r, 7)
 }
+
+// #463: fix rounds do not converge, the decider rules MERGE, and the quorum
+// reviewer keeps refusing.
+func TestQuorumRefusalsAfterAMergeRulingGoToAnOperator(t *testing.T) {
+	r, log := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge,
+		`VERDICT_JSON={"verdict":"REQUEST_CHANGES","summary":"OLDGAP: main has this gap too"}`)
+	r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+	openedPR(t, r)
+	for i := 0; i < 30 && roleRuns(t, r, "decider") == 0; i++ {
+		directTick(t, r)
+	}
+	if n := roleRuns(t, r, "decider"); n != 1 {
+		t.Fatalf("%d decider runs, want the MERGE ruling: %+v", n, r.bead(t, 7))
+	}
+	workers, reviews := roleRuns(t, r, "worker"), roleRuns(t, r, "reviewer")
+	before, _ := os.ReadFile(log)
+	for i := 0; i < 12; i++ {
+		directTick(t, r)
+	}
+	b := r.bead(t, 7)
+	if !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) {
+		t.Fatalf("not with an operator: %+v", b)
+	}
+	for _, want := range []string{"Sound change.", "OLDGAP"} {
+		if !strings.Contains(b.LastError, want) {
+			t.Errorf("the escalation lacks %q: %s", want, b.LastError)
+		}
+	}
+	if w, v := roleRuns(t, r, "worker")-workers, roleRuns(t, r, "reviewer")-reviews; w != 1 || v != 2 {
+		t.Errorf("after the MERGE: %d fix rounds and %d reviews, want 1 and 2", w, v)
+	}
+	if n := roleRuns(t, r, "decider"); n != 1 {
+		t.Errorf("%d decider runs, want 1", n)
+	}
+	all, _ := os.ReadFile(log)
+	after := string(all[len(before):])
+	for _, want := range []string{"## The decider ruled MERGE", "only for a regression against", "a security problem", "Sound change.", "## Findings the decider set aside", "Fix only what the review raises beyond this ruling"} {
+		if !strings.Contains(after, want) {
+			t.Errorf("prompts after the ruling lack %q", want)
+		}
+	}
+}

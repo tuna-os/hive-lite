@@ -209,6 +209,11 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		log.Printf("%s: quorum reviewer %s (%s): %s", b.ID, name, fam, v.Verdict)
 		if v.Verdict != "APPROVE" {
 			_ = r.store.ClearApprovals(b.ID, sha)
+			// One with "needs" starts no fix round.
+			if m := b.ruling(pr.Number); m != nil && needs == "" {
+				m.Refusals++
+				b.setRuling(m)
+			}
 			b.ReviewSHA, b.Verdict, b.VerdictBody, b.ReviewNeeds = sha, v.Verdict, body, needs
 			r.store.VerdictRecorded(b.ID)
 			if r.cfg.Governor.PostReviews == "all" {
@@ -255,6 +260,10 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		body += "\n\n---\n" + strings.Join(bodies, "\n\n---\n")
 	}
 	b.ReviewSHA, b.Verdict, b.VerdictBody = sha, "APPROVE", body
+	if m := b.ruling(pr.Number); m != nil {
+		m.Refusals = 0
+		b.setRuling(m)
+	}
 	r.store.VerdictRecorded(b.ID)
 	if err := r.forge.PostReview(ctx, "", b.Repo, pr.Number, sha, body); err != nil {
 		log.Printf("%s: post review: %v", b.ID, err)
@@ -310,7 +319,24 @@ func quorumWhy(pr *PRState, s gateState, n int) string {
 }
 
 func quorumParked(lastErr string) bool {
+	// Its text quotes a ruling and a review, which may say anything.
+	if strings.HasPrefix(lastErr, quorumDeadlockWhy) {
+		return false
+	}
 	return strings.Contains(lastErr, "changes the guarded path") || strings.Contains(lastErr, "MERGE refused: workflow safety check")
+}
+
+// quorumDeadlock hands an item to an operator, not to a third fix round, when its
+// quorum keeps refusing what the decider ruled to merge.
+func (g *Governor) quorumDeadlock(ctx context.Context, b *Bead, pr *PRState) {
+	m := b.ruling(pr.Number)
+	if m == nil || m.Refusals < maxMergeRefusals {
+		return
+	}
+	why := m.deadlockWhy(b.VerdictBody)
+	m.Refusals = 0
+	b.setRuling(m)
+	g.escalateWith(ctx, b, whoOperator, why, "", false)
 }
 
 func (g *Governor) unparkForQuorum(ctx context.Context, b *Bead, is *Issue, pr *PRState) bool {
