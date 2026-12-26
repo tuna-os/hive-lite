@@ -105,13 +105,18 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why string, f
 			body += ". No agent touches it until you act: " + act
 		}
 	}
+	views := ""
+	if m := b.ruling(b.PR); m != nil && strings.HasPrefix(why, quorumDeadlockWhy) {
+		views = m.views(b.VerdictBody)
+		body += views
+	}
 	if !parked || continuing {
 		body += formatFollowUps(filed)
 	}
 	if probe != "" {
 		body += "\n\n" + probe
 	}
-	if b.VerdictBody != "" && b.PostedReviewSHA != b.ReviewSHA {
+	if views == "" && b.VerdictBody != "" && b.PostedReviewSHA != b.ReviewSHA {
 		body += "\n\n<details><summary>last review</summary>\n\n" + b.VerdictBody + "\n</details>"
 	}
 	if b.MergedFindings != "" {
