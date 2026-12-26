@@ -656,6 +656,7 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	if fb.Why == "ci" && len(fb.Shared) > 0 {
 		prompt += "\n\n" + alikeNote(fb.Shared)
 	}
+	prompt += b.rulingNote(n, fb)
 	now := time.Now()
 	id := "hl_" + randomHex(8)
 	if _, err := h.store.db.Exec(`INSERT INTO contrib_tasks (task_id, task_gen, contributor, bead, kind, assigned_at, progress_at, conflict_head) VALUES (?,1,?,?,'fix-pr',?,?,?)`,
@@ -692,6 +693,11 @@ func (h *ContributeHub) adopt(ctx context.Context, b *Bead, pr *PRState, login s
 		return err
 	}
 	_, _ = h.store.db.Exec(`UPDATE contrib_prs SET adopted = 1 WHERE bead = ?`, b.ID)
+	// The new PR has the same change, so a ruling on the old one is about it.
+	if m := b.ruling(pr.Number); m != nil {
+		m.PR = np.Number
+		b.setRuling(m)
+	}
 	b.PR, b.HeadSHA, b.AuthorAgent = np.Number, np.Head.SHA, "adopted:"+login
 	b.UnpushedFix = "" // of the PR that was closed
 	log.Printf("contribute: %s adopted %s's PR #%d as #%d", b.ID, login, pr.Number, np.Number)

@@ -380,6 +380,7 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	cr.contributor(t, "alice", "contributor", "tok-a")
 	b := cr.ready(t, 7)
 	b.PR, b.Stage = 55, StPROpen
+	b.recordMerge(55, "Sound change.", nil)
 	_ = cr.a.store.Save(b)
 	_, _ = cr.a.store.db.Exec(`INSERT INTO contrib_prs (bead, contributor, login, pr) VALUES ('o/r#7','c_alice','alice',55)`)
 	pr := &PRState{PR: PR{Number: 55, Title: "fix: the thing"}}
@@ -392,6 +393,9 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	m := next(t, a)
 	if m.Type != "task_assign" || m.Kind != "fix-pr" || len(m.FixPRs) != 1 || m.FixPRs[0].Number != 55 || !strings.Contains(m.FixPRs[0].ReviewAsks[0], "add a test") {
 		t.Fatalf("fix-pr task: %+v", m)
+	}
+	if !strings.Contains(m.Prompt, "## The decider ruled MERGE") || !strings.Contains(m.Prompt, "Sound change.") {
+		t.Fatalf("the author is not told of the ruling: %s", m.Prompt)
 	}
 	a.Close()
 	time.Sleep(100 * time.Millisecond)
@@ -409,6 +413,9 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	}
 	if b.UnpushedFix != "" {
 		t.Fatalf("the closed PR's unpushed change stays: %q", b.UnpushedFix)
+	}
+	if m := b.ruling(b.PR); m == nil {
+		t.Fatalf("the ruling did not follow the PR to #%d: %s", b.PR, b.MergeRuling)
 	}
 	np := cr.fk.prs[b.PR]
 	if np == nil || !strings.Contains(np.Body, "Co-authored-by: alice") || !strings.Contains(np.Body, "Continues #55") || cr.fk.prs[55].State != "closed" {

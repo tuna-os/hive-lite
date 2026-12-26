@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -476,4 +477,117 @@ func TestExtraQuorumRulingHandledRedCIGoesToTheOwner(t *testing.T) {
 		t.Fatalf("want the owner: %+v", b)
 	}
 	ownerQueued(t, r, 7)
+}
+
+// #463: fix rounds do not converge, the decider rules MERGE, and the quorum
+// reviewer keeps refusing.
+func TestQuorumRefusalsAfterAMergeRulingGoToAnOperator(t *testing.T) {
+	for name, verdict := range map[string]string{
+		"a code defect": `{"verdict":"REQUEST_CHANGES","summary":"OLDGAP: main has this gap too"}`,
+		// It starts a worker round too, so it counts.
+		"the PR text only": `{"verdict":"REQUEST_CHANGES","needs":"metadata","summary":"OLDGAP: say so in the description"}`,
+		// The merge gate unparks on these words.
+		"words of a gate park": `{"verdict":"REQUEST_CHANGES","summary":"OLDGAP: the path that returns MERGE refused: CI is failing has no test (last feedback: ci), MERGE refused: the E2E proof check is moot"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, log := quorumRig(t, []string{"rev-claude:claude", "rev-gemini:gemini"}, quorumMerge, "VERDICT_JSON="+verdict)
+			r.a.cfg.Governor.GuardedPaths = []string{"o/r:README.md"}
+			openedPR(t, r)
+			for i := 0; i < 30 && roleRuns(t, r, "decider") == 0; i++ {
+				directTick(t, r)
+			}
+			if n := roleRuns(t, r, "decider"); n != 1 {
+				t.Fatalf("%d decider runs, want the MERGE ruling: %+v", n, r.bead(t, 7))
+			}
+			workers, reviews := roleRuns(t, r, "worker"), roleRuns(t, r, "reviewer")
+			before, _ := os.ReadFile(log)
+			for i := 0; i < 20; i++ {
+				directTick(t, r)
+			}
+			b := r.bead(t, 7)
+			if !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) {
+				t.Fatalf("not with an operator: %+v", b)
+			}
+			var comments strings.Builder
+			for _, c := range r.fk.comments[7] {
+				if strings.Contains(c.Body, escalationMarker) {
+					comments.WriteString(c.Body)
+				}
+			}
+			for _, want := range []string{"Sound change.", "OLDGAP"} {
+				if !strings.Contains(comments.String(), want) {
+					t.Errorf("the escalation lacks %q: %s", want, comments.String())
+				}
+			}
+			if w, v := roleRuns(t, r, "worker")-workers, roleRuns(t, r, "reviewer")-reviews; w != 1 || v != 2 {
+				t.Errorf("after the MERGE: %d fix rounds and %d reviews, want 1 and 2", w, v)
+			}
+			if n := roleRuns(t, r, "decider"); n != 1 {
+				t.Errorf("%d decider runs, want 1", n)
+			}
+			all, _ := os.ReadFile(log)
+			after := string(all[len(before):])
+			for _, want := range []string{"## The decider ruled MERGE", "only for a regression against", "a security problem", "Sound change.", "## Findings the decider set aside", "Fix only what the review raises beyond this ruling"} {
+				if !strings.Contains(after, want) {
+					t.Errorf("prompts after the ruling lack %q", want)
+				}
+			}
+		})
+	}
+}
+
+func TestASecondMergeRulingKeepsWhatTheFirstSetAside(t *testing.T) {
+	b := &Bead{Verdict: "REQUEST_CHANGES", VerdictBody: "FINDING-A"}
+	b.recordMerge(3, "RULING-A", []filedFollowUp{{Repo: "o/r", Number: 11, Title: "a"}})
+	b.VerdictBody = "FINDING-B"
+	b.recordMerge(3, "RULING-B", []filedFollowUp{{Repo: "o/r", Number: 12, Title: "b"}})
+	// The same again adds nothing.
+	b.recordMerge(3, "RULING-B", []filedFollowUp{{Repo: "o/r", Number: 12, Title: "b", Existed: true}})
+	m := b.ruling(3)
+	for _, note := range []string{m.reviewerNote(), m.workerNote()} {
+		for _, want := range []string{"FINDING-A", "FINDING-B", "RULING-A", "RULING-B", "o/r#11", "o/r#12"} {
+			if n := strings.Count(note, want); n != 1 {
+				t.Errorf("%q is %d times in the note: %s", want, n, note)
+			}
+		}
+	}
+	for i := range 40 {
+		b.VerdictBody = fmt.Sprintf("FINDING-%d %s", i, strings.Repeat("x", 5000))
+		b.recordMerge(3, fmt.Sprintf("RULING-%d %s", i, strings.Repeat("y", 5000)), []filedFollowUp{{Repo: "o/r", Number: 100 + i, Title: "c"}})
+	}
+	note := b.ruling(3).reviewerNote()
+	if len(note) > 30000 || !strings.Contains(note, "FINDING-39 ") || !strings.Contains(note, "o/r#139") {
+		t.Errorf("want the newest within a limit, got %d bytes", len(note))
+	}
+}
+
+// A bundle that cannot be split is not parked: that is tried again, not followed
+// by another fix round.
+func TestAQuorumDeadlockThatDidNotParkIsTriedBeforeAnyFixRound(t *testing.T) {
+	r, _ := quorumRig(t, []string{"rev-claude:claude"}, quorumMerge)
+	pr := openedPR(t, r)
+	r.fk.issues[8] = &Issue{Number: 8, Title: "And another", Labels: []Label{{"hive/actionable"}}}
+	if _, err := r.a.store.Ensure("o/r", 8, "And another", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.a.store.OpenBundle("o/r#7", []string{"o/r#8"}); err != nil {
+		t.Fatal(err)
+	}
+	b := r.bead(t, 7)
+	b.Stage, b.HeadSHA, b.ReviewSHA, b.Verdict, b.VerdictBody = StPROpen, pr.Head.SHA, pr.Head.SHA, "REQUEST_CHANGES", "again"
+	b.setRuling(&heldMerge{PR: pr.Number, Refusals: maxMergeRefusals})
+	r.fk.patchPRErr = true
+	for range 2 {
+		b.BackoffUntil = 0
+		if c, ok := r.a.gov.step(context.Background(), b, r.fk.issues[7], &pr.PRState, ""); ok {
+			t.Fatalf("dispatched a %s, not the escalation again: %+v", c.role, b)
+		}
+		if m := b.ruling(pr.Number); m.Refusals != maxMergeRefusals {
+			t.Fatalf("the count is gone though nothing was parked: %+v", m)
+		}
+	}
+	r.fk.patchPRErr = false
+	if _, ok := r.a.gov.step(context.Background(), b, r.fk.issues[7], &pr.PRState, ""); ok || pr.State != "closed" {
+		t.Fatalf("not split: PR %s, %+v", pr.State, b)
+	}
 }

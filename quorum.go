@@ -209,6 +209,12 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		log.Printf("%s: quorum reviewer %s (%s): %s", b.ID, name, fam, v.Verdict)
 		if v.Verdict != "APPROVE" {
 			_ = r.store.ClearApprovals(b.ID, sha)
+			// "rerun" and "proof" start no fix round: a re-run of CI or the decider
+			// answers them. "metadata" starts one, for the PR's text.
+			if m := b.ruling(pr.Number); m != nil && (needs == "" || v.Needs == "metadata") {
+				m.Refusals++
+				b.setRuling(m)
+			}
 			b.ReviewSHA, b.Verdict, b.VerdictBody, b.ReviewNeeds = sha, v.Verdict, body, needs
 			r.store.VerdictRecorded(b.ID)
 			if r.cfg.Governor.PostReviews == "all" {
@@ -255,6 +261,10 @@ func (r *Roles) quorumReview(ctx context.Context, b *Bead, pr *PRState, dir, pro
 		body += "\n\n---\n" + strings.Join(bodies, "\n\n---\n")
 	}
 	b.ReviewSHA, b.Verdict, b.VerdictBody = sha, "APPROVE", body
+	if m := b.ruling(pr.Number); m != nil {
+		m.Refusals = 0
+		b.setRuling(m)
+	}
 	r.store.VerdictRecorded(b.ID)
 	if err := r.forge.PostReview(ctx, "", b.Repo, pr.Number, sha, body); err != nil {
 		log.Printf("%s: post review: %v", b.ID, err)
@@ -311,6 +321,24 @@ func quorumWhy(pr *PRState, s gateState, n int) string {
 
 func quorumParked(lastErr string) bool {
 	return strings.Contains(lastErr, "changes the guarded path") || strings.Contains(lastErr, "MERGE refused: workflow safety check")
+}
+
+// quorumDeadlock hands an item to an operator, not to a third fix round, when its
+// quorum keeps refusing what the decider ruled to merge. It reports whether that
+// was due. The count stands until the item is parked, so that an escalation which
+// did not park it (a bundle that did not split) is tried again.
+func (g *Governor) quorumDeadlock(ctx context.Context, b *Bead, pr *PRState) bool {
+	m := b.ruling(pr.Number)
+	if m == nil || m.Refusals < maxMergeRefusals {
+		return false
+	}
+	why := fmt.Sprintf("%s on %s: a person decides between the two", quorumDeadlockWhy, short(pr.Head.SHA))
+	g.escalateWith(ctx, b, whoOperator, why, nil, false)
+	if b.Stage == StNeedsHuman {
+		m.Refusals = 0
+		b.setRuling(m)
+	}
+	return true
 }
 
 func (g *Governor) unparkForQuorum(ctx context.Context, b *Bead, is *Issue, pr *PRState) bool {

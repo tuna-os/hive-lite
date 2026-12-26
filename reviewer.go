@@ -161,6 +161,9 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	fmt.Fprintf(&s, "\n## Commits\n```\n%s```\n\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", commitLog(commits), pr.Base.Ref, fence(trunc(diff, 80000)))
 	if quorum {
 		s.WriteString(quorumBrief(b.Repo, gs, r.cfg.quorumN()))
+		if m := b.ruling(pr.Number); m != nil {
+			s.WriteString(m.reviewerNote())
+		}
 		return r.quorumReview(ctx, b, pr, wt.Dir, s.String(), r.cfg.quorumN())
 	}
 

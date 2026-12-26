@@ -535,7 +535,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		}
 		switch c.role {
 		case "reviewer":
-			err = g.roles.Review(ctx, b, c.issue, c.pr)
+			if err = g.roles.Review(ctx, b, c.issue, c.pr); err == nil {
+				g.quorumDeadlock(ctx, b, c.pr)
+			}
 		case "decider":
 			var d *Decision
 			if d, err = g.roles.Decide(ctx, b, c.issue, c.pr); err == nil {
