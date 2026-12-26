@@ -151,13 +151,15 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	}
 	// An escalation is about the held steps while their PR is ready: else it may
 	// name another obstacle, and the steps stay with the decider. An operator who
-	// has them already keeps them. When the owner must act instead, the item is
-	// taken off the operators first.
+	// has them already keeps them. An item that is with the operators is taken
+	// off them first when the owner must act, or when an operator has it for
+	// another reason and is now to be told the step.
 	aboutStep := false
 	if d.Decision == "ESCALATE" {
-		operators := b.Escalated && is != nil && hasLabel(is.Labels, g.cfg.Labels.Operator) && g.parkedForStep(b)
+		onOperator := b.Escalated && is != nil && hasLabel(is.Labels, g.cfg.Labels.Operator)
+		forStep := onOperator && g.parkedForStep(b)
 		if pr != nil && b.stepsToRule() != "" {
-			aboutStep = operators && d.who() == whoOperator
+			aboutStep = forStep && d.who() == whoOperator
 			if !aboutStep && b.Verdict == "APPROVE" && b.ReviewSHA == pr.Head.SHA {
 				now, err := g.forge.CIState(ctx, b.Repo, pr.Base.Ref, pr.Head.SHA)
 				if err != nil {
@@ -166,7 +168,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				aboutStep = now.State == "success"
 			}
 		}
-		if operators && d.who() == whoOwner {
+		toOwner := d.who() == whoOwner && (forStep || aboutStep && onOperator)
+		toOperator := d.who() == whoOperator && aboutStep && onOperator && !forStep
+		if toOwner || toOperator {
 			if err := g.handToOwner(ctx, b); err != nil {
 				return err
 			}

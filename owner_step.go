@@ -148,7 +148,19 @@ func (d declaredStep) isCarried() bool { return d.By != byTriage && d.Head == ""
 // over to b from a bundle. The PR's own end with it, and triage's come back
 // from the triage row (syncTriageSteps).
 func (b *Bead) carried() []declaredStep {
-	return slices.DeleteFunc(b.ownerSteps(), func(d declaredStep) bool { return !d.isCarried() })
+	ds := slices.DeleteFunc(b.ownerSteps(), func(d declaredStep) bool { return !d.isCarried() })
+	for i := range ds {
+		ds[i].reopenDismissed()
+	}
+	return ds
+}
+
+// reopenDismissed makes a step that the decider dismissed hold again: it ruled
+// on one change. A step the owner settled stays settled.
+func (d *declaredStep) reopenDismissed() {
+	if d.State == stepSettled && d.Ruled != "" {
+		d.State, d.Ruled = "", ""
+	}
 }
 
 // carryOver are the steps that each issue of b's bundle takes along when the
@@ -160,10 +172,10 @@ func (b *Bead) carryOver() []declaredStep {
 	ds := slices.DeleteFunc(b.ownerSteps(), func(d declaredStep) bool { return d.By == byTriage })
 	for i := range ds {
 		ds[i].Head, ds[i].Operator = "", false
-		// The decider ruled on one change, the owner on the step.
-		if ds[i].State != stepSettled || ds[i].Ruled != "" {
+		if ds[i].State != stepSettled {
 			ds[i].State, ds[i].Ruled = "", ""
 		}
+		ds[i].reopenDismissed()
 	}
 	return ds
 }
@@ -420,9 +432,10 @@ func (b *Bead) askOwnerWhy(step, ruling string) string {
 		ownerStepWhy, b.PR, step, ruling)
 }
 
-// handToOwner takes an item off the operators when the owner must act now, so
-// that the escalation which follows reaches them. Else it would count as the one
-// already made, and nobody would tell the owner.
+// handToOwner takes an item off the operators, so that the escalation which
+// follows is posted to who must act now: the owner, or an operator who has the
+// item for another reason. Else it would count as the one already made, and
+// nobody would be told.
 func (g *Governor) handToOwner(ctx context.Context, b *Bead) error {
 	if err := g.forge.RemoveLabel(ctx, "", b.Repo, b.Issue, g.cfg.Labels.Operator); err != nil {
 		return err

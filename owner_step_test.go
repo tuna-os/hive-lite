@@ -2787,3 +2787,151 @@ func TestOwnerStepOfAnOperatorWithdrawnBesideTheOwners(t *testing.T) {
 		t.Fatalf("still parked: %s", b.OwnerSteps)
 	}
 }
+
+// heldUnruled is heldByTriage with a decider that never returns a valid ruling.
+func heldUnruled(t *testing.T) *rig {
+	t.Helper()
+	r := heldByTriage(t, `{"decision":"NONSENSE"}`)
+	r.settle(t)
+	if b := r.bead(t, 7); r.fk.onlyPR().Merged || !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || strings.Contains(comments(r, 7), "@boss") {
+		t.Fatalf("not with an operator: %+v\n%s", b, comments(r, 7))
+	}
+	return r
+}
+
+// A decider that fails to rule on a held step leaves the item parked for it.
+func TestOwnerStepWithFailedRulingsIsParkedForTheStep(t *testing.T) {
+	t.Run("the operator is told the step", func(t *testing.T) {
+		r := heldUnruled(t)
+		if c := comments(r, 7); !strings.Contains(c, "needs an operator") || !strings.Contains(c, moveSecret) || !strings.Contains(c, "no valid ruling: ") {
+			t.Fatalf("the step is not named:\n%s", c)
+		}
+		if ds := r.bead(t, 7).ownerSteps(); len(ds) != 1 || ds[0].Operator {
+			t.Fatalf("nobody ruled it an operator's: %+v", ds)
+		}
+	})
+	t.Run("triage withdraws the step", func(t *testing.T) {
+		r := heldUnruled(t)
+		if err := r.a.store.setTriageStep(beadID("o/r", 7), &ownerStep{}); err != nil {
+			t.Fatal(err)
+		}
+		// Not settle: the fake leaves the issue open, which starts it again.
+		for i := 0; i < 4 && !r.fk.onlyPR().Merged; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		if !r.fk.onlyPR().Merged || hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) {
+			t.Fatalf("still parked: %+v", r.bead(t, 7))
+		}
+	})
+	t.Run("a person merges the PR", func(t *testing.T) {
+		r := heldUnruled(t)
+		pr := r.fk.onlyPR()
+		r.fk.mu.Lock()
+		pr.Merged, pr.State = true, "closed"
+		r.fk.mu.Unlock()
+		r.tick(t)
+		r.tick(t)
+		is, b := r.fk.issues[7], r.bead(t, 7)
+		if b.Stage != StMerged || b.Escalated || hasLabel(is.Labels, r.a.cfg.Labels.Operator) {
+			t.Fatalf("still parked: %v %+v", is.Labels, b)
+		}
+		if left := r.ownerIssues(); len(left) != 1 || !hasLabel(left[0].Labels, r.a.cfg.Labels.NeedsHuman) {
+			t.Fatalf("want the step filed as with no ruling, got %d", len(left))
+		}
+	})
+}
+
+// ownerAsked checks that the step moved from the operators to the owner, and
+// that only the owner's comment releases the PR.
+func (r *rig) ownerAsked(t *testing.T) {
+	t.Helper()
+	is, c := r.fk.issues[7], comments(r, 7)
+	if strings.Count(c, "@boss") != 1 || !hasLabel(is.Labels, r.a.cfg.Labels.NeedsHuman) || hasLabel(is.Labels, r.a.cfg.Labels.Operator) {
+		t.Fatalf("the owner was not asked: %v %+v\n%s", is.Labels, r.bead(t, 7), c)
+	}
+	r.says(t, "colleague", "MEMBER", "Done.")
+	r.settle(t)
+	if r.fk.onlyPR().Merged {
+		t.Fatal("someone else's comment counted")
+	}
+	r.says(t, "boss", "OWNER", "Done.")
+	r.settle(t)
+	if !r.fk.onlyPR().Merged {
+		t.Fatalf("not merged after their answer: %+v\n%s", r.bead(t, 7), comments(r, 7))
+	}
+}
+
+// operatorTold checks that an operator has the step, by the decider's ruling.
+func (r *rig) operatorTold(t *testing.T) {
+	t.Helper()
+	is, b, c := r.fk.issues[7], r.bead(t, 7), comments(r, 7)
+	if !b.Escalated || !hasLabel(is.Labels, r.a.cfg.Labels.Operator) || strings.Contains(c, "@boss") ||
+		!strings.HasPrefix(b.LastError, operatorStepWhy) || !strings.Contains(c, "a step on record holds the merge") || !strings.Contains(c, moveSecret) {
+		t.Fatalf("the operator was not told the step: %v %+v\n%s", is.Labels, b, c)
+	}
+	if ds := b.ownerSteps(); len(ds) != 1 || !ds[0].Operator {
+		t.Fatalf("not on record as an operator's: %+v", ds)
+	}
+}
+
+func TestOwnerStepRuledAfterFailedRulings(t *testing.T) {
+	t.Run("the owner's", func(t *testing.T) {
+		r := heldUnruled(t)
+		r.operatorSilent(t, ownerRuling)
+		r.ownerAsked(t)
+	})
+	t.Run("an operator's", func(t *testing.T) {
+		r := heldUnruled(t)
+		r.operatorSilent(t, operatorRuling)
+		r.operatorTold(t)
+	})
+}
+
+// CI goes red while the decider rules: the operator has the item for another
+// reason. Once CI is green, a ruling on the step still reaches who must act.
+func TestOwnerStepRuledAfterAnEscalationWhileCIWasRed(t *testing.T) {
+	redThenOperator := func(t *testing.T) *rig {
+		t.Helper()
+		r := heldByTriage(t, operatorRuling)
+		r.tick(t)
+		r.fk.syncHeads(t, r.remote, "success")
+		r.tick(t) // both reviews
+		r.clearBackoff(t)
+		r.tick(t) // the merge gate
+		r.fk.syncHeads(t, r.remote, "failure")
+		r.clearBackoff(t)
+		r.tick(t) // the ruling
+		if b := r.bead(t, 7); !b.Escalated || !hasLabel(r.fk.issues[7].Labels, r.a.cfg.Labels.Operator) || strings.HasPrefix(b.LastError, operatorStepWhy) {
+			t.Fatalf("not with an operator for another reason: %+v\n%s", b, comments(r, 7))
+		}
+		return r
+	}
+	t.Run("the owner's", func(t *testing.T) {
+		r := redThenOperator(t)
+		r.operatorSilent(t, ownerRuling)
+		r.ownerAsked(t)
+	})
+	t.Run("an operator's", func(t *testing.T) {
+		r := redThenOperator(t)
+		r.operatorSilent(t, operatorRuling)
+		r.operatorTold(t)
+	})
+}
+
+// A dismissal is about one PR, also for a carried step; the owner's word is not.
+func TestOwnerStepCarriedAfterADismissal(t *testing.T) {
+	b := &Bead{OwnerSteps: `[{"step":"a","by":"worker","head":""}]`}
+	b.rulingDue()
+	b.dismissSteps("h1")
+	b.setOwnerSteps(b.carried())
+	if got := b.openSteps(declaredStep.holds); got != "a" {
+		t.Fatalf("the next PR is not held: %s", b.OwnerSteps)
+	}
+	b.moveSteps("", stepAsked)
+	b.moveSteps(stepAsked, stepSettled)
+	b.setOwnerSteps(b.carried())
+	if ds := b.ownerSteps(); len(ds) != 1 || ds[0].holds() || !ds[0].Asked {
+		t.Fatalf("the owner settled it: %s", b.OwnerSteps)
+	}
+}

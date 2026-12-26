@@ -569,8 +569,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			b.LastError = fmt.Sprintf("%s%d): %s", evidenceRejectMark, n, err.Error())
 			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
 			if n >= maxDeciderRejections {
-				b.DecideWhy = ""
-				g.escalate(ctx, b, b.LastError)
+				g.giveUpRuling(ctx, b)
 			}
 			log.Printf("%s: decider's evidence rejected (%d in a row): %v", b.ID, n, err)
 		} else if err != nil && c.role == "decider" && waitRejected(err) {
@@ -578,8 +577,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			b.LastError = fmt.Sprintf("%s%d): %s", waitRejectMark, n, err.Error())
 			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
 			if n >= maxDeciderRejections {
-				b.DecideWhy = ""
-				g.escalate(ctx, b, b.LastError)
+				g.giveUpRuling(ctx, b)
 			}
 			log.Printf("%s: decider's wait rejected (%d in a row): %v", b.ID, n, err)
 		} else if err != nil && c.role == "decider" && runRefRejected(err) {
@@ -587,8 +585,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			b.LastError = fmt.Sprintf("%s%d): %s", runRefRejectMark, n, err.Error())
 			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
 			if n >= maxDeciderRejections {
-				b.DecideWhy = ""
-				g.escalate(ctx, b, b.LastError)
+				g.giveUpRuling(ctx, b)
 			}
 			log.Printf("%s: decider's RUN ref rejected (%d in a row): %v", b.ID, n, err)
 		} else if err != nil && c.role == "decider" {
@@ -604,8 +601,7 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 				b.DecideWhy = ""
 				g.escalateWith(ctx, b, whoOwner, b.LastError, "", false)
 			} else if b.Decisions >= g.cfg.Governor.MaxDecisions {
-				b.DecideWhy = ""
-				g.escalate(ctx, b, b.LastError)
+				g.giveUpRuling(ctx, b)
 			}
 			log.Printf("%s: decider failed: %v", b.ID, err)
 		} else if errors.Is(err, errInputs) && c.role == "worker" {
@@ -690,6 +686,19 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		g.Poke()
 	}()
 	return true
+}
+
+// giveUpRuling parks b when the decider has failed to rule too often. A question
+// about a held step stays parked for that step: an operator is told it, and its
+// withdrawal or a merge by a person ends the wait.
+func (g *Governor) giveUpRuling(ctx context.Context, b *Bead) {
+	why := b.LastError
+	if strings.HasPrefix(b.DecideWhy, fmt.Sprintf(stepRuleWhy, b.PR)) && b.stepsToRule() != "" {
+		step := b.openSteps(func(d declaredStep) bool { return d.holds() && d.State == stepRuling })
+		why = b.askOperatorWhy(step, "no valid ruling: "+b.LastError)
+	}
+	b.DecideWhy = ""
+	g.escalate(ctx, b, why)
 }
 
 func (g *Governor) countMalformed(ctx context.Context, b *Bead, kind string, err error) {
