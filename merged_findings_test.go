@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -1112,5 +1113,94 @@ func TestMergedFindingsDroppedByAMergeRulingOnAnUnseenHead(t *testing.T) {
 				t.Fatalf("a findings round after an approved merge: %+v", b)
 			}
 		})
+	}
+}
+
+// mergedByHandFiles: a person merges pr, which closes the issue, and the findings are filed.
+func mergedByHandFiles(t *testing.T, r *rig, pr *fakePR) {
+	t.Helper()
+	r.setPR(func() {
+		pr.Merged, pr.State = true, "closed"
+		r.fk.closed[7] = "completed"
+	})
+	for range 4 {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if f := followUpIssues(r); len(f) != 1 || !strings.Contains(f[0].Body, openFinding) {
+		t.Fatalf("%d follow-up issues, want 1 with the findings: %+v", len(f), r.bead(t, 7))
+	}
+}
+
+// reviewedAgain: the verdict no longer counts for the head, so the next tick
+// reviews it, and no fix round acts on the old findings.
+func reviewedAgain(t *testing.T, r *rig, pr *fakePR) {
+	t.Helper()
+	b := r.bead(t, 7)
+	if b.ReviewSHA == pr.Head.SHA {
+		t.Fatalf("the head still counts as reviewed: %+v", b)
+	}
+	reviews, work := roleRuns(t, r, "reviewer"), roleRuns(t, r, "worker")
+	r.clearBackoff(t)
+	r.tick(t)
+	if roleRuns(t, r, "reviewer") == reviews || roleRuns(t, r, "worker") != work {
+		t.Fatalf("want a new review and no worker run: %+v", r.bead(t, 7))
+	}
+}
+
+// The verdict is dropped to have the PR reviewed again: a person may merge it first.
+func TestMergedFindingsSurviveAVerdictDroppedForANewReview(t *testing.T) {
+	guard := func(r *rig) {
+		r.a.cfg.Governor.GuardedPaths, r.a.cfg.Governor.GuardedReviews = []string{"o/r:README.md"}, 2
+		// The author does not count towards the quorum.
+		rev := *r.a.cfg.Agents["fake"]
+		rev.Name, rev.Family = "rev", "claude"
+		r.a.cfg.Agents["rev"], r.a.cfg.Roles.Reviewer = &rev, []string{"rev"}
+	}
+	merge := &Decision{Decision: "MERGE", Rationale: "ship it"}
+	for name, drop := range map[string]func(*testing.T, *rig, *Bead, *fakePR){
+		"a MERGE ruling on a guarded PR": func(t *testing.T, r *rig, b *Bead, pr *fakePR) {
+			guard(r)
+			if err := r.a.gov.applyDecision(context.Background(), b, nil, &pr.PRState, merge); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a parked guarded PR goes to its quorum": func(t *testing.T, r *rig, b *Bead, pr *fakePR) {
+			guard(r)
+			b.Stage, b.Escalated, b.BackoffUntil = StNeedsHuman, true, 0
+			if !r.a.gov.unparkForQuorum(context.Background(), b, r.fk.issues[7], &pr.PRState) {
+				t.Fatal("not unparked")
+			}
+		},
+	} {
+		for _, again := range []bool{false, true} {
+			t.Run(name+map[bool]string{false: ", merged by hand", true: ", reviewed"}[again], func(t *testing.T) {
+				r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+				b := r.bead(t, 7)
+				drop(t, r, b, pr)
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				if again {
+					reviewedAgain(t, r, pr)
+				} else {
+					mergedByHandFiles(t, r, pr)
+				}
+			})
+		}
+	}
+}
+
+// The workflow safety check reads no earlier review, so it must not replace one's findings.
+func TestMergedFindingsSurviveAWorkflowRefusal(t *testing.T) {
+	b := &Bead{PR: 3, HeadSHA: "b", ReviewSHA: "a", Verdict: "REQUEST_CHANGES", VerdictBody: openFinding}
+	for _, finding := range []string{"first refusal", "second refusal"} {
+		b.refuseWorkflow("b", []string{finding})
+	}
+	if b.ReviewSHA != "b" || !strings.Contains(b.VerdictBody, "second refusal") || strings.Contains(b.VerdictBody, "first refusal") {
+		t.Fatalf("not the latest refusal of this head: %+v", b)
+	}
+	if n := strings.Count(b.VerdictBody, openFinding); n != 1 {
+		t.Fatalf("the earlier review's findings appear %d times: %s", n, b.VerdictBody)
 	}
 }

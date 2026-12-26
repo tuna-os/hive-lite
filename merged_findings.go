@@ -30,7 +30,11 @@ func (b *Bead) keepMergedFindings() {
 // moveFindings takes the open findings off the verdict into MergedFindings. how
 // says what is known of the PR.
 func (b *Bead) moveFindings(how string) {
-	found := fmt.Sprintf("PR #%d %s the review of %s requested changes:\n\n%s", b.PR, how, short(b.ReviewSHA), b.VerdictBody)
+	review := "an earlier review"
+	if b.ReviewSHA != "" { // see reviewAgain
+		review = "the review of " + short(b.ReviewSHA)
+	}
+	found := fmt.Sprintf("PR #%d %s %s requested changes:\n\n%s", b.PR, how, review, b.VerdictBody)
 	if b.MergedFindings != "" {
 		found += "\n\n" + b.MergedFindings
 	}
@@ -40,6 +44,33 @@ func (b *Bead) moveFindings(how string) {
 
 func (b *Bead) clearVerdict() {
 	b.Verdict, b.ReviewSHA, b.VerdictBody, b.ReviewNeeds = "", "", "", ""
+}
+
+// reviewAgain makes b's head count as not reviewed, so that it is reviewed
+// again. Open findings stay on the verdict, without their head: no fix round acts
+// on them, a new verdict replaces them, and a merge before that one keeps them.
+func (b *Bead) reviewAgain() {
+	if !b.openFindings() {
+		b.Verdict = ""
+	}
+	b.ReviewSHA = ""
+}
+
+// uncheckedReview separates a workflow refusal from the review before it.
+const uncheckedReview = "\n\n---\n\nThe review before it, not checked since:\n\n"
+
+// refuseWorkflow records the workflow safety check's refusal of the head sha.
+// The check reads no review, so the open findings of one stay with it.
+func (b *Bead) refuseWorkflow(sha string, findings []string) {
+	earlier := ""
+	if b.openFindings() {
+		if _, kept, ok := strings.Cut(b.VerdictBody, uncheckedReview); ok {
+			earlier = uncheckedReview + kept
+		} else if !strings.HasPrefix(b.VerdictBody, wfRefusal) {
+			earlier = uncheckedReview + b.VerdictBody
+		}
+	}
+	b.ReviewSHA, b.Verdict, b.VerdictBody, b.ReviewNeeds = sha, "REQUEST_CHANGES", wfFindingsBody(findings)+earlier, ""
 }
 
 // leavesFindings says whether merging b's PR would leave findings for a worker.

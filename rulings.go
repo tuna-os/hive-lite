@@ -304,7 +304,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if quorum {
 			n := g.cfg.quorumN()
 			if !quorumMet(g.store, b, pr.Head.SHA, n) {
-				b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
+				b.Stage, b.DecideWhy = StPROpen, ""
+				b.reviewAgain()
 				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d independent reviews approve this head and the decider rules MERGE again.", n)
 				unpark()
 				log.Printf("%s: decider MERGE of a guarded PR: to its review quorum first", b.ID)
@@ -353,7 +354,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return nil
 		}
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
-			b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
+			b.Stage, b.DecideWhy = StPROpen, ""
+			b.reviewAgain()
 			statusBody = body + "\n\nIt changes a workflow, so it merges once the reviewer and the workflow security review approve this head."
 			unpark()
 			log.Printf("%s: decider MERGE of a workflow change: to the reviews first", b.ID)
