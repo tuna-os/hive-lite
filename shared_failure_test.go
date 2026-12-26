@@ -335,3 +335,217 @@ func TestSharedFailureWaitKeepsWhatLastErrorHolds(t *testing.T) {
 		})
 	}
 }
+
+// A commit status has no log, and its description reads alike for unrelated
+// failures. Neither has a check whose text marks no failure.
+func TestFailuresWithoutALogAreNotShared(t *testing.T) {
+	for name, fail := range map[string]func(r *rig, sha string){
+		"commit status": func(r *rig, sha string) {
+			r.fk.statuses[sha] = []commitStatus{{Context: "ci/ext", State: "failure", Description: "Your tests failed"}}
+		},
+		"summary only": func(r *rig, sha string) {
+			c := CheckRun{ID: 5, Name: "ext", Status: "completed", Conclusion: "failure", DetailsURL: "https://github.com/o/r/actions/runs/500/job/5"}
+			c.Output.Summary = "Error: your tests failed"
+			r.fk.checkRuns[sha] = []CheckRun{c}
+		},
+		"no failure line": func(r *rig, sha string) {
+			c := CheckRun{ID: 5, Name: "ext", Status: "completed", Conclusion: "failure", DetailsURL: "https://github.com/o/r/actions/runs/500/job/5"}
+			c.Output.Text = "See the dashboard for details."
+			r.fk.checkRuns[sha] = []CheckRun{c}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, prs, _ := sharedRig(t, `DECISION_JSON={"decision":"ESCALATE","reason":"r"}`)
+			withDecider(r)
+			r.fk.mu.Lock()
+			r.fk.statuses, r.fk.checkRuns = map[string][]commitStatus{}, map[string][]CheckRun{}
+			for _, pr := range prs {
+				r.fk.checkRuns[pr.Head.SHA] = []CheckRun{}
+				fail(r, pr.Head.SHA)
+			}
+			r.fk.mu.Unlock()
+			r.tick(t)
+			for _, n := range []int{7, 8} {
+				if b := r.bead(t, n); b.Retries != 1 || b.Decisions != 0 || b.DecideWhy != "" || rerunCount(r) != 0 {
+					t.Fatalf("#%d: want a fix round at once: %d re-runs, %+v", n, rerunCount(r), b)
+				}
+			}
+		})
+	}
+}
+
+// A fail-fast matrix cancels the siblings of the job that failed, and a
+// cancelled job says nothing about the PR.
+func TestSharedFailureBesideCancelledSiblingsIsRerun(t *testing.T) {
+	for name, siblings := range map[string]int{"one": 1, "more than are compared": maxSharedChecks} {
+		for _, required := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, required %v", name, required), func(t *testing.T) {
+				r, prs, _ := sharedRig(t)
+				checks := map[string]string{"sailfin:tuna": sailfinLog(1)}
+				for i := range siblings {
+					checks[fmt.Sprintf("sailfin:arm-%d", i)] = "##[error]The operation was canceled."
+				}
+				if required {
+					r.fk.required = slices.Sorted(maps.Keys(checks))
+				}
+				failChecks(r, prs, map[int]map[string]string{7: checks, 8: checks})
+				r.fk.mu.Lock()
+				for _, pr := range prs {
+					for i, c := range r.fk.checkRuns[pr.Head.SHA] {
+						if c.Name != "sailfin:tuna" {
+							r.fk.checkRuns[pr.Head.SHA][i].Conclusion = "cancelled"
+						}
+					}
+				}
+				r.fk.mu.Unlock()
+				r.tick(t)
+				for _, n := range []int{7, 8} {
+					if b := r.bead(t, n); b.Retries != 0 || !rerunTried(b, prs[n].Head.SHA) {
+						t.Fatalf("#%d: want a re-run and no worker: %+v", n, b)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSharedTimeoutIsRerun(t *testing.T) {
+	r, prs, _ := sharedRig(t)
+	failSailfin(r, prs, map[int]string{7: sailfinLog(7), 8: sailfinLog(8)})
+	r.fk.mu.Lock()
+	for _, pr := range prs {
+		r.fk.checkRuns[pr.Head.SHA][0].Conclusion = "timed_out"
+	}
+	r.fk.mu.Unlock()
+	r.tick(t)
+	for _, n := range []int{7, 8} {
+		if b := r.bead(t, n); b.Retries != 0 || !rerunTried(b, prs[n].Head.SHA) {
+			t.Fatalf("#%d: want a re-run and no worker: %+v", n, b)
+		}
+	}
+}
+
+// failLater makes #8 fail the check that #7 fails, after #7's first tick.
+func failLater(r *rig, prs map[int]*fakePR) {
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	c := CheckRun{ID: 8, Name: "sailfin:tuna", Status: "completed", Conclusion: "failure", DetailsURL: "https://github.com/o/r/actions/runs/800/job/8"}
+	c.Output.Text = sailfinLog(8)
+	r.fk.checkRuns[prs[8].Head.SHA] = []CheckRun{c}
+}
+
+// A worker that made no change on this head is not sent again after the re-run:
+// the decider is asked.
+func TestSharedFailureKeepsTheNoChangeResult(t *testing.T) {
+	for name, env := range map[string][]string{
+		"no change":    nil,
+		"already done": {`WORKER_ANSWER={"summary":"It is already there.","already_done":true}`},
+	} {
+		for _, waits := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, waits %v", name, waits), func(t *testing.T) {
+				r, prs, _ := sharedRig(t, `DECISION_JSON={"decision":"ESCALATE","reason":"r"}`)
+				withDecider(r)
+				for k, v := range map[string]string{"WORKER_NOCHANGE": "1"} {
+					r.a.cfg.Agents["fake"].Env[k] = v
+				}
+				for _, e := range env {
+					k, v, _ := strings.Cut(e, "=")
+					r.a.cfg.Agents["fake"].Env[k] = v
+				}
+				failChecks(r, prs, map[int]map[string]string{7: {"sailfin:tuna": sailfinLog(7)}})
+				r.tick(t)
+				if b := r.bead(t, 7); b.Retries != 1 || !strings.Contains(b.LastError, errNoChange.Error()) {
+					t.Fatalf("#7: want a fix round without a change: %+v", b)
+				}
+				if waits {
+					r.fk.runs = []WorkflowRun{{ID: 700, Status: "waiting"}}
+				}
+				failLater(r, prs)
+				r.clearBackoff(t)
+				r.tick(t)
+				if waits {
+					r.fk.mu.Lock()
+					r.fk.runs[0].Status = "completed"
+					r.fk.mu.Unlock()
+					r.clearBackoff(t)
+					r.tick(t)
+				}
+				if b := r.bead(t, 7); !rerunTried(b, prs[7].Head.SHA) || !strings.Contains(b.LastError, errNoChange.Error()) {
+					t.Fatalf("#7: want a re-run that keeps the result: %+v", b)
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+				if b := r.bead(t, 7); b.Retries != 1 || b.Decisions == 0 && b.DecideWhy == "" {
+					t.Fatalf("#7: want the decider and no second worker: %+v", b)
+				}
+			})
+		}
+	}
+}
+
+// Once the re-run passes, the failure the worker could not fix is gone.
+func TestSharedFailureThatPassesDropsTheNoChangeResult(t *testing.T) {
+	r, prs, _ := sharedRig(t)
+	r.a.cfg.Agents["fake"].Env["WORKER_NOCHANGE"] = "1"
+	failChecks(r, prs, map[int]map[string]string{7: {"sailfin:tuna": sailfinLog(7)}})
+	r.tick(t)
+	failLater(r, prs)
+	r.clearBackoff(t)
+	r.tick(t)
+	r.fk.mu.Lock()
+	r.fk.checkRuns[prs[7].Head.SHA][0].Conclusion = "success"
+	r.fk.mu.Unlock()
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); strings.Contains(b.LastError, errNoChange.Error()) {
+		t.Fatalf("#7: the check passed: %+v", b)
+	}
+}
+
+// The failure stays evidence when hive-lite itself moves the head: by a branch
+// update, or by a conflict round.
+func TestSharedFailureIsRecordedBeforeTheHeadMoves(t *testing.T) {
+	for name, move := range map[string]func(*rig, *fakePR){
+		"branch update":  func(r *rig, _ *fakePR) { r.fk.behind = 3 },
+		"conflict round": func(r *rig, pr *fakePR) { r.fk.conflict, pr.MergeableState = true, "dirty" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, prs, _ := sharedRig(t)
+			failChecks(r, prs, map[int]map[string]string{7: {"sailfin:tuna": sailfinLog(7)}})
+			head := prs[7].Head.SHA
+			r.fk.mu.Lock()
+			move(r, prs[7])
+			r.fk.mu.Unlock()
+			r.tick(t)
+			r.fk.mu.Lock()
+			// The new head takes the failure off GitHub's list.
+			delete(r.fk.checkRuns, head)
+			r.fk.behind, r.fk.conflict, prs[7].MergeableState = 0, false, ""
+			r.fk.mu.Unlock()
+			r.fk.syncHeads(t, r.remote, "")
+			failLater(r, prs)
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 8); b.Retries != 0 || !rerunTried(b, prs[8].Head.SHA) {
+				t.Fatalf("#8: want a re-run and no worker: %+v", b)
+			}
+		})
+	}
+}
+
+// A passed re-run for another reason says nothing about what a worker could not
+// change, such as a review's finding.
+func TestPassedRerunKeepsAnUnsharedNoChangeResult(t *testing.T) {
+	r, prs, _ := sharedRig(t)
+	failChecks(r, prs, map[int]map[string]string{})
+	b := r.bead(t, 7)
+	b.LastError, b.Retries = errNoChange.Error(), 1
+	markRerun(b, prs[7].Head.SHA)
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); !strings.Contains(b.LastError, errNoChange.Error()) && b.Decisions == 0 && b.DecideWhy == "" {
+		t.Fatalf("the result is gone: %+v", b)
+	}
+}

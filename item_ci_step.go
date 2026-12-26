@@ -98,6 +98,8 @@ func (s *itemStep) fixConflictBehindRedCI(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	if s.ci.State == "failure" && b.CIHandledSHA != pr.Head.SHA {
 		if p, err := g.forge.GetPR(ctx, b.Repo, pr.Number); err == nil && p.MergeableState == "dirty" {
+			// The round moves the head, which takes the failures off GitHub's list.
+			g.recordFailures(ctx, b.Repo, pr.Base.Ref, pr.Number, pr.Head.SHA, s.ci.HeadFailures)
 			return s.conflictRound(ctx, " and its checks failed")
 		}
 	}
@@ -142,6 +144,11 @@ func (s *itemStep) actOnCI(ctx context.Context) *outcome {
 			return s.ciFix(ctx, s.ci.Failed)
 		}
 		return rest()
+	case "success":
+		// The re-run passed, so what the worker could not change is gone.
+		if s.ci.Idle && strings.HasPrefix(b.LastError, sharedRerunMark) {
+			b.LastError, b.MalformedNoChange = "", 0
+		}
 	}
 	return nil
 }
