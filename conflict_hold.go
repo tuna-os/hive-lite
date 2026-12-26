@@ -179,7 +179,7 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 	}
 	// Its own round must be able to run, and be what comes next.
 	if o.ConflictTurn == turnMark(o.PR, turnFailed, head) || conflictNoChange(o, head) || g.conflictCap(o, head) != "" ||
-		g.otherRoundNext(ctx, o, p, reviewed) {
+		g.otherRoundNext(ctx, o, p, reviewed) || !conflicted(o, head) && !g.roundComes(ctx, o, p, approved) {
 		return false
 	}
 	// A parked PR holds nothing, and neither does one whose author's round at this head
@@ -196,6 +196,48 @@ func (g *Governor) ahead(ctx context.Context, o, b *Bead, pr *PRState) bool {
 		return approved
 	}
 	return o.PR < pr.Number
+}
+
+// roundComes says whether something still starts the conflict round of o's PR, which has no
+// mark. A marked one gets it before anything looks at its checks (resolveConflict).
+func (g *Governor) roundComes(ctx context.Context, o *Bead, p *PRState, approved bool) bool {
+	// A fix round for something else was chosen.
+	if o.Stage == StFixing && !o.hasTurn(o.PR) {
+		return false
+	}
+	head := p.Head.SHA
+	ci, err := g.forge.CIState(ctx, o.Repo, p.Base.Ref, head)
+	if err != nil {
+		return false
+	}
+	// A refused check gets a CI fix round, which does not merge the base in.
+	refused := len(refusedChecks(o, head)) > 0
+	switch ci.State {
+	case "failure":
+		// Failed checks start it once (fixConflictBehindRedCI).
+		if !refused && o.CIHandledSHA != head {
+			return true
+		}
+	case "pending":
+		// It starts while the checks run, or once they end.
+		if !refused {
+			return true
+		}
+	default:
+		// The review comes first and starts it.
+		if !approved {
+			return true
+		}
+		// Only the merge gate is left to start it. It neither queues such a head again nor
+		// gets to see a conflict while GitHub refuses the merge for another reason.
+		if strings.HasPrefix(o.LastError, queueCauseMark) || strings.HasPrefix(o.LastError, mergeRefusedMark) {
+			return false
+		}
+	}
+	// What is left rules out a merge, and with it the merge gate's round, unless an E2E
+	// proof can still turn it around.
+	_, ok := g.checksMayPass(ctx, o, p, ci)
+	return ok
 }
 
 // conflictRunning says whether a worker runs a conflict round for bead.

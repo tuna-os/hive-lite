@@ -91,6 +91,12 @@ checks pass: merges are not paused, and GitHub has not refused the merge. An E2E
 passed, or still be able to: its gate is queued or runs, or has yet to report while other checks run, or hive-lite
 can still get it a green run.
 
+A conflicting PR whose conflict round was not yet chosen counts only while something will still start that round.
+It does not once hive-lite has acted on its failed checks, or while a fix round for something else is under way.
+An approved one, when its checks have finished, gets its round from the merge gate, so the rules above for the
+E2E proof and a refused merge apply to it too. Once a round is chosen, also one that waits, it comes before these
+checks.
+
 A contributor's PR takes the same turn when its author gets the conflict round. While it still conflicts, others
 wait only as long as that task is leased: not while hive-lite waits for the author to be free. Once a task at this
 head ended without a push, a retry holds nothing and waits behind the PRs whose rounds can run. A round that is

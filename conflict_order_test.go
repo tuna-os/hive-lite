@@ -819,3 +819,91 @@ func TestAChangeRequestEndsTheWaitWhenItsRoundIsNext(t *testing.T) {
 		})
 	}
 }
+
+// A conflicting PR without the mark holds others only while something still starts its
+// conflict round.
+func TestAnUnmarkedPRHoldsOnlyWhileItsRoundComes(t *testing.T) {
+	green := CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "success"}
+	red := CheckRun{ID: 1, Name: "test", Status: "completed", Conclusion: "failure"}
+	gate := func(status, conclusion string) CheckRun {
+		return CheckRun{ID: 2, Name: proofGateName, Status: status, Conclusion: conclusion}
+	}
+	configured := func(r *rig) {
+		r.a.cfg.E2EProof = map[string]*E2EProof{"o/r": {Check: proofGateName, Workflow: "e2e.yml", Prefix: "E2E:"}}
+	}
+	needsProof := func(pr *fakePR) { pr.Labels = append(pr.Labels, Label{"needs-e2e"}) }
+	approve := func(b *Bead, head string) {
+		b.Stage, b.Verdict, b.ReviewSHA, b.HeadSHA = StMergeReady, "APPROVE", head, head
+	}
+	for name, c := range map[string]struct {
+		checks []CheckRun
+		set    func(r *rig, pr *fakePR, b *Bead)
+		held   bool
+	}{
+		"failed checks, not handled":   {[]CheckRun{red}, nil, true},
+		"failed checks, handled":       {[]CheckRun{red}, func(r *rig, pr *fakePR, b *Bead) { b.CIHandledSHA = pr.Head.SHA }, false},
+		"approved, failed and handled": {[]CheckRun{red}, func(r *rig, pr *fakePR, b *Bead) { approve(b, pr.Head.SHA); b.CIHandledSHA = pr.Head.SHA }, false},
+		"a CI fix round was chosen":    {[]CheckRun{red}, func(r *rig, pr *fakePR, b *Bead) { b.Stage = StFixing }, false},
+		"the gate refused a check": {[]CheckRun{green}, func(r *rig, pr *fakePR, b *Bead) {
+			approve(b, pr.Head.SHA)
+			b.LastError = refusedCIMark(pr.Head.SHA, []string{"lint"})
+		}, false},
+		"approved, checks passed":      {[]CheckRun{green}, func(r *rig, pr *fakePR, b *Bead) { approve(b, pr.Head.SHA) }, true},
+		"approved, the merge refused":  {[]CheckRun{green}, func(r *rig, pr *fakePR, b *Bead) { approve(b, pr.Head.SHA); b.LastError = mergeRefusedMark + "no" }, false},
+		"approved, not queued again":   {[]CheckRun{green}, func(r *rig, pr *fakePR, b *Bead) { approve(b, pr.Head.SHA); b.LastError = queueCauseMark + pr.Head.SHA }, false},
+		"approved, the label's proof":  {[]CheckRun{green}, func(r *rig, pr *fakePR, b *Bead) { approve(b, pr.Head.SHA); needsProof(pr) }, false},
+		"approved, the config's proof": {[]CheckRun{green}, func(r *rig, pr *fakePR, b *Bead) { approve(b, pr.Head.SHA); configured(r) }, false},
+		"approved, the proof can come": {[]CheckRun{green}, func(r *rig, pr *fakePR, b *Bead) {
+			approve(b, pr.Head.SHA)
+			configured(r)
+			r.a.cfg.E2EProof["o/r"].Dispatch = true
+		}, true},
+		"approved, the proof runs":      {[]CheckRun{green, gate("in_progress", "")}, func(r *rig, pr *fakePR, b *Bead) { approve(b, pr.Head.SHA); needsProof(pr) }, true},
+		"approved, the proof passed":    {[]CheckRun{green, gate("completed", "success")}, func(r *rig, pr *fakePR, b *Bead) { approve(b, pr.Head.SHA); needsProof(pr) }, true},
+		"not reviewed, the proof lacks": {[]CheckRun{green}, func(r *rig, pr *fakePR, b *Bead) { needsProof(pr) }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, prs := rivals(t, 2)
+			low, high := lowest(prs)
+			one := prs[low]
+			r.fk.checkRuns = map[string][]CheckRun{one.Head.SHA: c.checks}
+			save(t, r, low, func(b *Bead) {
+				b.LastError = ""
+				if c.set != nil {
+					c.set(r, one, b)
+				}
+			})
+			if got := holds(t, r, prs[high], high); got != c.held {
+				t.Fatalf("held = %v, want %v", got, c.held)
+			}
+		})
+	}
+}
+
+// The reviewer's two states: neither PR ever got a round.
+func TestAPRWithoutARoundOfItsOwnDoesNotStopTheOther(t *testing.T) {
+	for name, set := range map[string]func(r *rig, pr *fakePR, b *Bead){
+		"released after its failed checks": func(r *rig, pr *fakePR, b *Bead) {
+			r.fk.checks[pr.Head.SHA] = "failure"
+			b.CIHandledSHA = pr.Head.SHA
+		},
+		"approved without its proof": func(r *rig, pr *fakePR, b *Bead) {
+			r.fk.checks[pr.Head.SHA] = "success"
+			pr.Labels = append(pr.Labels, Label{"needs-e2e"})
+			b.Stage, b.Verdict, b.ReviewSHA, b.HeadSHA = StMergeReady, "APPROVE", pr.Head.SHA, pr.Head.SHA
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, prs := rivals(t, 2)
+			low, high := lowest(prs)
+			save(t, r, low, func(b *Bead) {
+				b.LastError = ""
+				set(r, prs[low], b)
+			})
+			r.tick(t)
+			if got := moved(t, r, prs); len(got) != 1 || got[0] != high {
+				t.Fatalf("rounds for %v, want %d: %+v %+v", got, high, r.bead(t, 7), r.bead(t, 8))
+			}
+		})
+	}
+}
