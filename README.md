@@ -90,12 +90,36 @@ too. A worker that reports that none applies (`already_done`) has them dropped o
 
 ## Conflict rounds
 
-A conflict round waits while another PR of the repository changes one of the same files and is about to merge:
-it is approved or in the merge queue, and it has no conflict itself. A round before that merge would have to be
-repeated. The wait ends when that PR merges, closes, leaves the queue, is parked or gets a hold label, and after
-2 hours for one head at the latest. When a file list cannot be read, or has 300 files, the round does not wait.
-A PR outside the queue counts only while the merge gate could merge it: its checks and E2E proof pass, merges are
-not paused, and GitHub has not refused the merge.
+A conflict round waits while another PR of the repository, on the same base, changes one of the same files and
+is ahead of it. A round before that PR merges would have to be repeated. A PR is ahead when:
+
+- it has no conflict, and it is approved or in the merge queue;
+- it had its conflict round, and its new head still has CI, its E2E proof or a review to pass;
+- it conflicts too and comes first: a PR whose round already started, then an approved one, then the lower number.
+  This order is strict, so two PRs never wait for each other.
+
+The wait ends when that PR merges, closes, leaves the queue, is parked or put on hold, fails its checks, gets
+changes requested or a ruling to act on, or its round fails or changes nothing, and after 2 hours for one head at
+the latest. For a PR that still conflicts, a change request or a ruling ends it only when its fix round comes
+next: a running conflict round, or one that starts first, keeps the others waiting. While merges are paused, or a
+step that the PR declared holds its merge, it holds nothing. A PR in the merge queue keeps its place also when its issue is put on hold, because GitHub merges it
+anyway. A failed check that is not required counts too, unless `required_checks_only` names the
+repository or the check also fails on the base. When a file list cannot be read, or has 300 files, the round does
+not wait. An approved PR outside the queue counts only while the merge gate could merge it, now or when its running
+checks pass: merges are not paused, and GitHub has not refused the merge. An E2E proof that the PR needs must have
+passed, or still be able to: its gate is queued or runs, or has yet to report while other checks run, or hive-lite
+can still get it a green run.
+
+A conflicting PR whose conflict round was not yet chosen counts only while something will still start that round.
+It does not once hive-lite has acted on its failed checks, or while a fix round for something else is under way.
+An approved one, when its checks have finished, gets its round from the merge gate, so the rules above for the
+E2E proof and a refused merge apply to it too. Once a round is chosen, also one that waits, it comes before these
+checks.
+
+A contributor's PR takes the same turn when its author gets the conflict round. While it still conflicts, others
+wait only as long as that task is leased: not while hive-lite waits for the author to be free. Once a task at this
+head ended without a push, a retry holds nothing and waits behind the PRs whose rounds can run. A round that is
+running, a worker's or an author's, is ahead of every PR that still conflicts and waits.
 
 The wait delays only the conflict round. A person's change request, a ruling or a review that asks for changes
 starts its fix round at once, and that round merges the base in. Failed checks start the conflict round at once.
