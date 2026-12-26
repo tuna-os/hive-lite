@@ -457,6 +457,52 @@ func TestMergedFindingsAfterAnEditRound(t *testing.T) {
 	}
 }
 
+// The same edit with no merge: the head is to be reviewed again, not fixed
+// again, whether or not the forge could say that the PR is still open. The
+// findings stay until that review.
+func TestMergedFindingsAfterAnEditToAnOpenPR(t *testing.T) {
+	for _, down := range []bool{true, false} {
+		t.Run(fmt.Sprint("forge down=", down), func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r, pr := reviewedWithFindings(t, plog)
+			env := r.a.cfg.Agents["fake"].Env
+			env["WORKER_ANSWER"] = `{"summary":"A better description.","title":"docs: better","edit_pr":true}`
+			if down {
+				r.setPR(func() { r.fk.onEdit = func() { r.fk.prErr = pr.Number } })
+			}
+			b := r.bead(t, 7)
+			is, err := r.a.forge.GetIssue(t.Context(), "o/r", 7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.a.roles.Work(t.Context(), b, is, &pr.PRState, &Feedback{Why: "review", Verdict: b.VerdictBody}); err != nil {
+				t.Fatal(err)
+			}
+			if b.ReviewSHA != "" || !b.openFindings() {
+				t.Fatalf("not to be reviewed again with its findings kept: %+v", b)
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.setPR(func() { r.fk.prErr = 0 })
+			fixRounds := func() int {
+				prompts, err := os.ReadFile(plog)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return strings.Count(string(prompts), "The independent reviewer requested changes")
+			}
+			before := fixRounds()
+			env["VERDICT_JSON"] = `{"verdict":"APPROVE","summary":"Fine now."}`
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != b.HeadSHA || fixRounds() != before {
+				t.Fatalf("no review came next (%d fix rounds, %d before): %+v", fixRounds(), before, b)
+			}
+		})
+	}
+}
+
 // The verdict of a PR that was closed without a merge is not the next PR's.
 func TestMergedFindingsNotFromAClosedPR(t *testing.T) {
 	r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))

@@ -296,10 +296,13 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 					if fb.Why == "human" && fb.Human != nil {
 						b.HumanReviewID = fb.Human.ID
 					}
+					// A merge made meanwhile takes the findings. Without one, or
+					// with no answer, the head is to be reviewed again.
 					if _, err := keepIfMerged(ctx, r.forge, b); err != nil {
-						log.Printf("%s: keeps its verdict: %v", b.ID, err)
-					} else {
-						b.clearVerdict()
+						log.Printf("%s: %v", b.ID, err)
+					}
+					if b.reviewAgain(); b.Verdict == "" {
+						b.clearVerdict() // nothing is left open: drop the whole review
 					}
 					b.Stage, b.LastError, b.RefusedChange = StPROpen, "", ""
 					return nil
