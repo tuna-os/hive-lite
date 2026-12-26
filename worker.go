@@ -296,7 +296,14 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 					if fb.Why == "human" && fb.Human != nil {
 						b.HumanReviewID = fb.Human.ID
 					}
-					b.Verdict, b.ReviewSHA, b.VerdictBody, b.ReviewNeeds = "", "", "", ""
+					// A merge made meanwhile takes the findings. Without one, or
+					// with no answer, the head is to be reviewed again.
+					if _, err := keepIfMerged(ctx, r.forge, b); err != nil {
+						log.Printf("%s: %v", b.ID, err)
+					}
+					if b.reviewAgain(); b.Verdict == "" {
+						b.clearVerdict() // nothing is left open: drop the whole review
+					}
 					b.Stage, b.LastError, b.RefusedChange = StPROpen, "", ""
 					return nil
 				}
@@ -310,6 +317,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			if errors.Is(res.Err, errNoChange) && ans.Summary != "" {
 				res.Err = fmt.Errorf("%w; the agent said: %s", res.Err, trunc(ans.Summary, 1500))
 				if ans.AlreadyDone {
+					if fb == nil {
+						b.judgeFindings()
+					}
 					res.Err = fmt.Errorf("%w; %s", res.Err, alreadyDoneMark)
 				} else if (fb == nil || fb.Why != "metadata") && malformedNoChangeSummary(ans.Summary) {
 					res.Err = fmt.Errorf("%w; %w", res.Err, errMalformedNoChange)
@@ -687,6 +697,8 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		return err
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
+	b.clearVerdict()
+	b.unjudge()
 	b.setOwnerSteps(b.carried())
 	b.declareStep(byWorker, "", b.HeadSHA, ans.OwnerStep)
 	log.Printf("%s: opened %s", b.ID, p.HTMLURL)
@@ -829,7 +841,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			fmt.Fprintf(&s, "\n## Base branch\nThis checkout is of the branch `%s`, not of the default branch: the PR merges into `%s`. Judge what is already done, and what fits, by this checkout.\n", base, base)
 		}
 		s.WriteString("\n## Objective\nResolve the issue.\n")
-		if n := nextPartAfter(b); n != 0 {
+		if b.MergedFindings != "" {
+			s.WriteString(findingsNote(b.MergedFindings) + "Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change, set \"already_done\": true and say why for each finding.\n")
+		} else if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}
 		if r.store != nil {

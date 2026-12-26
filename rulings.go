@@ -125,6 +125,52 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if err != nil {
 			return err
 		}
+		// The ruling is about pr: an older PR of the item may have merged, and
+		// its verdict is not pr's.
+		if pr.Number != b.PR {
+			if err := leavePR(ctx, g.forge, b, pr.Number); err != nil {
+				return err
+			}
+			b.clearVerdict()
+			b.PR, b.HeadSHA = pr.Number, pr.Head.SHA
+		}
+		// A person may have merged meanwhile. A ruling made without knowing that
+		// approves nothing: the item goes on as a merged one.
+		merged, err := keepIfMerged(ctx, g.forge, b)
+		if err != nil {
+			return err
+		}
+		if merged || now.Merged {
+			b.mergedHead(now)
+			b.keepMergedFindings()
+			// The rest of the ruling still holds.
+			if _, err := g.fileFollowUps(ctx, b, d); err != nil {
+				return err
+			}
+			if d.KeepOpen {
+				if err := g.forge.KeepIssueOpen(ctx, d.RunID, b.Repo, pr.Number, b.Issue); err != nil {
+					log.Printf("%s: keep issue open: %v", b.ID, err)
+				}
+			}
+			b.moveSteps(stepAnswered, stepSettled)
+			b.DecideWhy, b.Direction, b.DirectionPending = "", "", false
+			if b.Escalated || (is != nil && g.cfg.parkedFor(is.Labels)) {
+				if err := g.unlabel(ctx, d.RunID, b, is); err != nil {
+					return err
+				}
+				g.queue(ctx, b, "", false)
+				b.Escalated = false
+			}
+			// Left parked without a reason, it would be ruled on again at once.
+			// Where the owner steps cannot be read, reconcile tries again.
+			b.PR, b.Stage, b.WaitUntil, b.WaitThen = pr.Number, StPROpen, 0, ""
+			if g.stepsBeforeMerged(b) {
+				b.Stage = StMerged
+			}
+			b.resetConflicts()
+			log.Printf("%s: PR #%d merged while the decider ran: its MERGE ruling is dropped", b.ID, pr.Number)
+			return nil
+		}
 		if proof := g.missingProof(b.Repo, now.Labels, ci); proof != "" {
 			return fmt.Errorf("%s %q has not passed at %s (CI: %s)", proofRefused, proof, short(pr.Head.SHA), ci.State)
 		}
@@ -148,6 +194,18 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if blockers, err = g.admitBlockers(ctx, b, d); err != nil {
 			return err
 		}
+	}
+	if d.Decision == "DIRECT" {
+		b.unjudge() // it overrules the worker
+	}
+	if d.Decision == "CLOSE_ISSUE" {
+		// A person may have merged while the decider ran.
+		if _, err := keepIfMerged(ctx, g.forge, b); err != nil {
+			return err
+		}
+	}
+	if closeNow && d.Decision == "CLOSE_ISSUE" && b.MergedFindings != "" && !b.judged() {
+		d.FollowUps = append(d.FollowUps, closingFindings(b))
 	}
 	// An escalation is about the held steps while their PR is ready: else it may
 	// name another obstacle, and the steps stay with the decider. An operator who
@@ -271,10 +329,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		if !baseMerged {
 			b.Retries = 0
 		}
+		// A push that no tick saw: the approval below is of this head.
+		b.newHead(pr.Head.SHA)
 		if quorum {
 			n := g.cfg.quorumN()
 			if !quorumMet(g.store, b, pr.Head.SHA, n) {
-				b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
+				b.Stage, b.DecideWhy = StPROpen, ""
+				b.reviewAgain()
 				statusBody = body + fmt.Sprintf("\n\nIt changes a guarded path or a workflow, so it merges once %d independent reviews approve this head and the decider rules MERGE again.", n)
 				unpark()
 				log.Printf("%s: decider MERGE of a guarded PR: to its review quorum first", b.ID)
@@ -323,7 +384,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			return nil
 		}
 		if touched && (b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA) {
-			b.Stage, b.Verdict, b.ReviewSHA, b.DecideWhy = StPROpen, "", "", ""
+			b.Stage, b.DecideWhy = StPROpen, ""
+			b.reviewAgain()
 			statusBody = body + "\n\nIt changes a workflow, so it merges once the reviewer and the workflow security review approve this head."
 			unpark()
 			log.Printf("%s: decider MERGE of a workflow change: to the reviews first", b.ID)
@@ -402,6 +464,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 		unpark()
 		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending, b.RefusedChange = StClosed, "", "", false, ""
+		b.MergedFindings = "" // filed above
 	case "RUN":
 		b.Decisions--
 		b.RunsUsed, b.RunsTotal = b.RunsUsed+1, b.RunsTotal+1
