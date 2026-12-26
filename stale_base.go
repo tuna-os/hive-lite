@@ -36,7 +36,7 @@ func (g *Governor) prsOwnFailure(ctx context.Context, b *Bead, pr *PRState, fail
 	if file == "" || g.failedOn(ctx, b.Repo, mergeBase, failed) {
 		return false
 	}
-	log.Printf("%s: PR #%d: CI failed on %s, which only the PR changes: no branch update", b.ID, pr.Number, file)
+	log.Printf("%s: PR #%d: CI failed on %s, which only the PR changes", b.ID, pr.Number, file)
 	return true
 }
 

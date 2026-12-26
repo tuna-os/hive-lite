@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -163,14 +164,17 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	if proofOnly {
 		return decided(g.park(ctx, b, is, pr, g.proofNeeds(ctx, p, b.Repo, pr)))
 	}
-	shared := g.sharedFailures(ctx, b, pr, failed)
-	if o := s.retrySharedFailure(ctx, failed, shared); o != nil {
-		return o
-	}
 	// Without an e2e_proof entry the gate is known by its name on the head, where
 	// it need not be required.
 	head, _ := g.cfg.proofGate(b.Repo, s.ci.HeadFailures).split(s.ci.HeadFailures)
 	behind := g.forge.behindGate(ctx, b.Repo, pr.Base.Ref, gating, head)
+	// A gate that only collects results reads alike on every PR, so the jobs
+	// behind it must be shared too.
+	red := slices.Concat(failed, behind)
+	shared := g.sharedFailures(ctx, b, pr, red)
+	if o := s.retrySharedFailure(ctx, red, shared); o != nil {
+		return o
+	}
 	fb := &Feedback{Why: "ci", Checks: failed, Behind: behind, Shared: shared}
 	// An early review of this head goes with the failed checks: one push answers both.
 	// One that only has needs asks for what no push can supply.
