@@ -15,7 +15,7 @@ func (f *Forge) CheckLog(ctx context.Context, repo string, c CheckRun) string {
 
 func (f *Forge) CheckLogTail(ctx context.Context, repo string, c CheckRun, n int) string {
 	if c.App == nil || c.App.Slug != "github-actions" || c.ID == 0 {
-		t := checkText(c.Output.Text, 12000)
+		t := checkText(c.Output.Text, max(n, 12000))
 		if isPaCCheck(c, "", f.cfg.PaC()) && !showsFailure(t) {
 			if f.pacNeverStarted(ctx, repo, c) {
 				return neverStartedNote

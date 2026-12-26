@@ -22,6 +22,7 @@ type itemStep struct {
 	reviewAgain bool
 	inQueue     func() bool
 	ci          CI
+	ciUnread    bool // ci was asked for and could not be read
 }
 
 type outcome struct {

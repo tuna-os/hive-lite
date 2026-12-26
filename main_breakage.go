@@ -163,7 +163,12 @@ func (g *Governor) mainBreakageSignature(ctx context.Context, repo string, c Che
 	return mainBreakageTextSignature(text)
 }
 
-func mainBreakageTextSignature(text string) string {
+// The signatures are part of the issues' markers, so the cut stays as it is.
+func mainBreakageTextSignature(text string) string { return textSignature(text, 4000) }
+
+// textSignature hashes the text without its times, SHAs and spacing, cut to max
+// bytes unless max is 0.
+func textSignature(text string, max int) string {
 	if text == "" {
 		return ""
 	}
@@ -171,8 +176,8 @@ func mainBreakageTextSignature(text string) string {
 	text = mainBreakageDateTime.ReplaceAllString(text, "<time>")
 	text = mainBreakageSHA.ReplaceAllString(text, "<sha>")
 	text = strings.Join(strings.Fields(text), " ")
-	if len(text) > 4000 {
-		text = text[:4000]
+	if max > 0 && len(text) > max {
+		text = text[:max]
 	}
 	sum := sha256.Sum256([]byte(text))
 	return hex.EncodeToString(sum[:])

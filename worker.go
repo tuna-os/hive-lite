@@ -106,6 +106,7 @@ type Feedback struct {
 	Why       string
 	Checks    []CheckRun
 	Behind    []CheckRun // red on the head but not required: see behindGate
+	Shared    []sharedFailure
 	Verdict   string
 	Human     *Review
 	Conflicts []string
@@ -327,6 +328,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 					res.Err = fmt.Errorf("%w; %w", res.Err, errMalformedNoChange)
 				}
 			}
+		}
+		if errors.Is(res.Err, errNoChange) && fb != nil && fb.ciOnly() {
+			res.Err = fmt.Errorf("%w; %s", res.Err, ciOnlyMark)
 		}
 		if res.Err == nil {
 			res.Err = r.verify(ctx, b.Repo, wt.Dir)
@@ -887,6 +891,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 				fmt.Fprintf(&s, "\nLog tail:\n```\n%s\n```\n", inUntrusted(fence(lg)))
 			}
 			s.WriteString("</untrusted>\n")
+		}
+		if len(fb.Shared) > 0 {
+			s.WriteString("\n" + alikeNote(fb.Shared))
 		}
 		if rest := failedCheckNames(fb.Behind[len(behind):]); len(rest) > 0 {
 			s.WriteString("\nOther checks that are not required and failed on this head:\n<untrusted>\n")

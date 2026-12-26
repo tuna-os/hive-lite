@@ -377,6 +377,9 @@ func openStore(path string) (*Store, error) {
 	if _, err := db.Exec(capSchema); err != nil {
 		return nil, fmt.Errorf("store: caps: %w", err)
 	}
+	if _, err := db.Exec(sharedSchema); err != nil {
+		return nil, fmt.Errorf("store: failure sightings: %w", err)
+	}
 	if err := migrate(db); err != nil {
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}

@@ -652,6 +652,9 @@ func (h *ContributeHub) fix(ctx context.Context, b *Bead, pr *PRState, fb *Feedb
 	if fb.Why == "metadata" {
 		prompt = fmt.Sprintf("Edit the title or description of your PR %s#%d on GitHub as its review asks. The code needs no change and a push cannot fix this; do not open a new PR.", b.Repo, n)
 	}
+	if fb.Why == "ci" && len(fb.Shared) > 0 {
+		prompt += "\n\n" + alikeNote(fb.Shared)
+	}
 	prompt += b.rulingNote(n, fb)
 	now := time.Now()
 	id := "hl_" + randomHex(8)
