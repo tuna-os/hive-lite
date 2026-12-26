@@ -560,6 +560,29 @@ func TestUnpushedStepOfAMergedPRIsNotRecorded(t *testing.T) {
 	}
 }
 
+func TestUnpushedQueuedFixRestoresOwnerSteps(t *testing.T) {
+	r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+	b := r.bead(t, 7)
+	b.declareStep(byWorker, "", "previous-head", &ownerStep{Step: "Keep the existing worker step.", MainWorks: true})
+	if err := r.a.store.saveOwnerSteps(b); err != nil {
+		t.Fatal(err)
+	}
+	before := b.OwnerSteps
+	conflictWorker(t, r, "echo fixed >> README.md", `Fixed.",`+breaksMain+`,"x":"`)
+	refusePushes(t, r)
+
+	got, err := fixRound(t, r, pr)
+	if !errors.Is(err, errQueued) {
+		t.Fatalf("err %v, want queued push refusal", err)
+	}
+	if got.OwnerSteps != before {
+		t.Fatalf("owner steps in memory changed from %q to %q", before, got.OwnerSteps)
+	}
+	if stored := r.bead(t, 7).OwnerSteps; stored != before {
+		t.Fatalf("stored owner steps changed from %q to %q", before, stored)
+	}
+}
+
 // A call that fails leaves the PR open or the item as it was, so the change stays.
 func TestUnpushedFixStaysWhenTheForgeFails(t *testing.T) {
 	const patch = "+of the open PR\n"

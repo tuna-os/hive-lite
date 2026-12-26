@@ -648,8 +648,8 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 					err = merged
 				}
 			}
-			// A merged PR does not hold the change that the round's step is about.
-			if stepsBefore != nil && errors.Is(err, errMergedPR) {
+			// The PR does not hold the change of a round that failed to publish.
+			if stepsBefore != nil && err != nil {
 				b.OwnerSteps = *stepsBefore
 				if serr := r.store.saveOwnerSteps(b); serr != nil {
 					log.Printf("%s: save the owner steps: %v", b.ID, serr)
