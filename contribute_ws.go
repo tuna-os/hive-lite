@@ -685,6 +685,7 @@ func (h *ContributeHub) adopt(ctx context.Context, b *Bead, pr *PRState, login s
 	}
 	_, _ = h.store.db.Exec(`UPDATE contrib_prs SET adopted = 1 WHERE bead = ?`, b.ID)
 	b.PR, b.HeadSHA, b.AuthorAgent = np.Number, np.Head.SHA, "adopted:"+login
+	b.UnpushedFix = "" // of the PR that was closed
 	log.Printf("contribute: %s adopted %s's PR #%d as #%d", b.ID, login, pr.Number, np.Number)
 	return nil
 }

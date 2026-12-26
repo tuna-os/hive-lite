@@ -25,6 +25,9 @@ func (b *Bead) keepMergedFindings() {
 	if b.openFindings() {
 		b.moveFindings("merged while")
 	}
+	if b.MergedFindings == "" {
+		b.UnpushedFix = "" // nothing is left that it was made for
+	}
 }
 
 // moveFindings takes the open findings off the verdict into MergedFindings. how
@@ -117,6 +120,7 @@ func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
 		return nil
 	}
 	b.unjudge()
+	b.UnpushedFix = "" // of the PR that n replaces
 	if _, err := keepIfMerged(ctx, forge, b); err != nil {
 		return err
 	}
@@ -210,7 +214,7 @@ func (g *Governor) fileFindings(ctx context.Context, b *Bead) error {
 	for _, n := range filed {
 		log.Printf("%s: PR #%d merged with open review findings and the issue is closed: follow-up %s#%d", b.ID, b.PR, n.Repo, n.Number)
 	}
-	b.MergedFindings = ""
+	b.MergedFindings, b.UnpushedFix = "", ""
 	return g.store.Save(b)
 }
 

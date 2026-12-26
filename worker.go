@@ -621,10 +621,17 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	refs := strings.Trim(strings.ReplaceAll(fmt.Sprint(nums), " ", ", #"), "[]")
 	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%s\nHive-Lite-Agent: %s\n", keep(trunc(subject, 72), nums), keep(trunc(ans.Summary, 4000), nums), refs, agent)
+	parent, merging := wt.Base, wt.mergeParent != ""
 	if err := wt.Commit(ctx, msg); err != nil {
 		return err
 	}
 	if fb != nil {
+		// Taken before followBase, whose merges are no part of the round's change.
+		fix := wt.roundFix(ctx, b.ID, parent, merging)
+		// A merge moved the base, so following it could fail and lose the change.
+		if err := r.refuseMerged(ctx, b, pr.Number, fix); err != nil && !ans.OwnerStep.holds() {
+			return err
+		}
 		if fb.Why == "conflict" || mergesBase(fb.Why) {
 			step, err := r.followBase(ctx, b, issue, pr, fb, wt)
 			if err != nil {
@@ -643,6 +650,9 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 				return err
 			}
 		}
+		if err := r.refuseMerged(ctx, b, pr.Number, fix); err != nil {
+			return err
+		}
 		edit, err := r.editPR(ctx, runID, b, pr.Number, r.newPRText(b, pr, others, fb, agent, ans))
 		if err != nil {
 			return err
@@ -651,9 +661,13 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			if edit != nil {
 				edit.undo()
 			}
+			if errors.Is(err, errQueued) {
+				b.UnpushedFix = fix
+			}
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
+		b.UnpushedFix = ""
 		if !holds {
 			b.declareStep(byWorker, "", pushed.Head.SHA, ans.OwnerStep)
 		}
@@ -697,6 +711,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		return err
 	}
 	b.PR, b.HeadSHA, b.AuthorAgent, b.Stage, b.LastError = p.Number, wt.Head(ctx), agent, StPROpen, ""
+	b.UnpushedFix = ""
 	b.clearVerdict()
 	b.unjudge()
 	b.setOwnerSteps(b.carried())
@@ -843,6 +858,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if b.MergedFindings != "" {
 			s.WriteString(findingsNote(b.MergedFindings) + "Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change, set \"already_done\": true and say why for each finding.\n")
+			s.WriteString(unpushedNote(b.UnpushedFix))
 		} else if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}

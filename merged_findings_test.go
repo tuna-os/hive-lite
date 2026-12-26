@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -106,17 +107,174 @@ func TestMergedWithFindingsIssueOpen(t *testing.T) {
 		if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'branch is queued for merging cannot be updated' >&2\nexit 1\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		r.setPR(func() { r.fk.inQueue[pr.Number] = true })
+		fixWorker(t, r, "echo fixed >> README.md")
 		r.clearBackoff(t)
 		r.tick(t)
-		if b := r.bead(t, 7); !queued(b, pr.Head.SHA) {
+		r.a.cfg.Roles.Worker = []string{"fake"}
+		if b := r.bead(t, 7); !queued(b, pr.Head.SHA) || b.UnpushedFix == "" {
 			t.Fatalf("the push was not refused: %+v", b)
 		}
 		if err := os.Remove(hook); err != nil {
 			t.Fatal(err)
 		}
 		nextRoundOnFindings(t, r, pr, plog)
+		promptHasUnpushed(t, plog)
+		if b := r.bead(t, 7); b.UnpushedFix != "" {
+			t.Fatalf("the unpushed change stays after the follow-up PR: %q", b.UnpushedFix)
+		}
 	})
+}
+
+// unpushedLine is what the fix round of reviewedWithFindings adds.
+const unpushedLine = "+fixed\n"
+
+func promptHasUnpushed(t *testing.T, plog string) {
+	t.Helper()
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, _ := strings.Cut(string(prompts), "\n=====\n")
+	for _, want := range []string{"never merged or reviewed", "git apply --3way", "<untrusted>\ndiff --git", unpushedLine} {
+		if !strings.Contains(first, want) {
+			t.Fatalf("the worker's prompt lacks %q:\n%s", want, first)
+		}
+	}
+}
+
+// fixRound runs a fix round for the open findings of pr, as the governor does.
+func fixRound(t *testing.T, r *rig, pr *fakePR) (*Bead, error) {
+	t.Helper()
+	b := r.bead(t, 7)
+	state := pr.PRState
+	err := r.a.roles.Work(t.Context(), b, r.fk.issues[7], &state, &Feedback{Why: "review", Verdict: b.VerdictBody})
+	if serr := r.a.store.Save(b); serr != nil {
+		t.Fatal(serr)
+	}
+	return r.bead(t, 7), err
+}
+
+// fixWorker makes the next worker runs run script.
+func fixWorker(t *testing.T, r *rig, script string) {
+	t.Helper()
+	conflictWorker(t, r, script, "Fixed.")
+}
+
+func refusePushes(t *testing.T, r *rig) (accept func()) {
+	t.Helper()
+	hook := filepath.Join(r.remote, "hooks", "pre-receive")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho 'branch is queued for merging cannot be updated' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(hook); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMergedDuringTheFixRoundIsNotPushed(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(map[bool]string{false: "base unmoved", true: "base moved into a conflict"}[moved], func(t *testing.T) {
+			plog := filepath.Join(t.TempDir(), "prompts")
+			r, pr := reviewedWithFindings(t, plog)
+			workers := r.a.cfg.Roles.Worker
+			script := "echo fixed >> README.md"
+			if moved { // as a squash merge during the run does
+				script += "\nd=$(mktemp -d) && git clone -q " + r.remote + " $d && cd $d && echo squashed >> README.md && git -c user.name=m -c user.email=m@x commit -qam squashed && git push -q origin main"
+			}
+			fixWorker(t, r, script)
+			head := func() string { return strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)) }
+			old := head()
+			b := r.bead(t, 7)
+			state := pr.PRState // the round starts while the PR is open
+			r.setPR(func() { pr.Merged, pr.State = true, "closed" })
+			err := r.a.roles.Work(t.Context(), b, r.fk.issues[7], &state, &Feedback{Why: "review", Verdict: b.VerdictBody})
+			if !errors.Is(err, errQueued) || head() != old {
+				t.Fatalf("err %v, pushed = %v", err, head() != old)
+			}
+			if !strings.Contains(b.UnpushedFix, unpushedLine) || strings.Contains(b.UnpushedFix, "squashed") {
+				t.Fatalf("saved %q", b.UnpushedFix)
+			}
+			b.Stage, b.LastError = StMergeReady, queuedMark(old)
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.a.cfg.Roles.Worker = workers
+			nextRoundOnFindings(t, r, pr, plog)
+			promptHasUnpushed(t, plog)
+		})
+	}
+}
+
+func TestUnpushedFixLifetime(t *testing.T) {
+	refused := func(t *testing.T) (*rig, *fakePR, func()) {
+		r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+		fixWorker(t, r, "echo fixed >> README.md")
+		accept := refusePushes(t, r)
+		b, err := fixRound(t, r, pr)
+		if !errors.Is(err, errQueued) || !strings.Contains(b.UnpushedFix, unpushedLine) {
+			t.Fatalf("err %v, saved %q", err, b.UnpushedFix)
+		}
+		return r, pr, accept
+	}
+	t.Run("a later push to the PR", func(t *testing.T) {
+		r, pr, accept := refused(t)
+		accept()
+		if b, err := fixRound(t, r, pr); err != nil || b.UnpushedFix != "" {
+			t.Fatalf("err %v, saved %q", err, b.UnpushedFix)
+		}
+	})
+	t.Run("the PR is closed unmerged", func(t *testing.T) {
+		r, pr, accept := refused(t)
+		accept()
+		r.setPR(func() { pr.State = "closed" })
+		r.tick(t)
+		if b := r.bead(t, 7); b.UnpushedFix != "" {
+			t.Fatalf("saved %q: %+v", b.UnpushedFix, b)
+		}
+	})
+	t.Run("another PR takes its place", func(t *testing.T) {
+		r, pr, _ := refused(t)
+		b := r.bead(t, 7)
+		if err := leavePR(t.Context(), r.a.forge, b, pr.Number+1); err != nil || b.UnpushedFix != "" {
+			t.Fatalf("err %v, saved %q", err, b.UnpushedFix)
+		}
+	})
+	t.Run("kept by a reset of the item", func(t *testing.T) {
+		b := &Bead{MergedFindings: openFinding, UnpushedFix: "patch"}
+		freeBead(b)
+		if b.UnpushedFix != "patch" {
+			t.Fatalf("dropped: %+v", b)
+		}
+		b.PR = 4 // its PR was closed
+		freeBead(b)
+		if b.UnpushedFix != "" {
+			t.Fatalf("kept: %+v", b)
+		}
+	})
+	t.Run("dropped with the findings", func(t *testing.T) {
+		b := &Bead{PR: 4, Verdict: "APPROVE", ReviewSHA: "a", HeadSHA: "a", MergedFindings: openFinding, UnpushedFix: "patch"}
+		if b.keepMergedFindings(); b.UnpushedFix != "" {
+			t.Fatalf("kept: %+v", b)
+		}
+	})
+}
+
+func TestUnpushedFixNotKept(t *testing.T) {
+	for name, script := range map[string]string{
+		"too large": "head -c 70000 /dev/zero | tr '\\0' x >> README.md",
+		"binary":    "printf 'a\\0b' > blob.bin",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+			fixWorker(t, r, script)
+			refusePushes(t, r)
+			if b, err := fixRound(t, r, pr); !errors.Is(err, errQueued) || b.UnpushedFix != "" {
+				t.Fatalf("err %v, saved %d bytes", err, len(b.UnpushedFix))
+			}
+		})
+	}
 }
 
 func TestMergedWithFindingsIssueClosed(t *testing.T) {
@@ -1263,5 +1421,19 @@ func TestWorkOnFindingsReleasesTheStepHold(t *testing.T) {
 	g.workOnFindings(b)
 	if b.StepHeld {
 		t.Fatal("the item is still held for the merged PR's steps")
+	}
+}
+
+// The round's commit is then the base merge too: what git merged alone is not
+// part of the change.
+func TestUnpushedFixOfAConflictingMergeLacksTheBase(t *testing.T) {
+	r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+	r.pushToMain(t, "README.md", "from main")
+	r.pushToMain(t, "base.txt", "only on main")
+	fixWorker(t, r, "printf 'hello\\nresolved\\n' > README.md")
+	refusePushes(t, r)
+	b, err := fixRound(t, r, pr)
+	if !errors.Is(err, errQueued) || !strings.Contains(b.UnpushedFix, "+resolved") || strings.Contains(b.UnpushedFix, "base.txt") {
+		t.Fatalf("err %v, saved %q", err, b.UnpushedFix)
 	}
 }

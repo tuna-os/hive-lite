@@ -78,6 +78,10 @@ that round. A `MERGE` ruling that arrives after the merge approves nothing; its 
 findings stay until a PR merges with an approved head; its reviewer
 is told to request changes for those that still apply. A PR that is closed without a merge does not drop them.
 
+A fix round that could not be pushed, because the PR was queued or had merged, is not lost: the next round on those
+findings gets its diff in the prompt, to apply where it still fits. A diff that is binary or over 60000 bytes is not
+kept.
+
 If the issue is closed when hive-lite looks after the merge (by the merge, or by hand right after), hive-lite files
 them as one actionable follow-up issue. So does a later ruling that closes the issue while they are still open; a
 ruling or an escalation on the item shows them. A later merge without an approval that closes the issue files them

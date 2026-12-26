@@ -466,7 +466,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {
 			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
-			b.RefusedChange = ""
+			b.RefusedChange, b.UnpushedFix = "", ""
 			g.endPRSteps(b)
 			b.clearVerdict()
 		}
@@ -627,7 +627,11 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			log.Printf("%s: %s waits: %v", b.ID, c.kind(), err)
 		} else if errors.Is(err, errQueued) && c.role == "worker" && c.pr != nil {
 			b.Stage, b.LastError, b.BackoffUntil = StMergeReady, queuedMark(c.pr.Head.SHA), 0
-			log.Printf("%s: PR #%d is in the merge queue: the %s round was not pushed", b.ID, c.pr.Number, c.kind())
+			where := "is in the merge queue"
+			if errors.Is(err, errMergedPR) {
+				where = "has merged"
+			}
+			log.Printf("%s: PR #%d %s: the %s round was not pushed", b.ID, c.pr.Number, where, c.kind())
 		} else if firstMove {
 			b.LastError, b.BackoffUntil = err.Error(), time.Now().Add(movedHeadWait).Unix()
 			log.Printf("%s: PR #%d moved past %s during the %s round: it runs again on the new head", b.ID, c.pr.Number, short(c.pr.Head.SHA), c.kind())

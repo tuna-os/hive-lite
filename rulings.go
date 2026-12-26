@@ -464,7 +464,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 		unpark()
 		b.Stage, b.DecideWhy, b.Direction, b.DirectionPending, b.RefusedChange = StClosed, "", "", false, ""
-		b.MergedFindings = "" // filed above
+		b.MergedFindings, b.UnpushedFix = "", "" // filed above
 	case "RUN":
 		b.Decisions--
 		b.RunsUsed, b.RunsTotal = b.RunsUsed+1, b.RunsTotal+1
