@@ -196,6 +196,8 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			b.ConflictRuns++
 			b.countBaseMerged(pr.Head.SHA, wt.mergedTip)
 			b.LastError, b.BackoffUntil = errBaseMerged, time.Now().Add(2*time.Minute).Unix()
+			// The round made no change and returns no error, so it ends its turn here.
+			b.ConflictTurn = turnMark(pr.Number, turnFailed, pr.Head.SHA)
 			return nil
 		}
 		if err != nil {

@@ -66,6 +66,10 @@ func (s *itemStep) fix(ctx context.Context, fb *Feedback) *outcome {
 			fb.Dirty = true
 		}
 	}
+	// A fix round for anything else ends the PR's conflict turn.
+	if fb.Why != "conflict" {
+		b.ConflictTurn = ""
+	}
 	b.Stage = StFixing
 	return s.send("worker", fb)
 }
@@ -94,7 +98,11 @@ func (s *itemStep) conflictRound(ctx context.Context, cause string) *outcome {
 		}
 		g.markConflict(b, pr.Head.SHA)
 	}
-	return s.fix(ctx, &Feedback{Why: "conflict", Cause: cause})
+	o := s.fix(ctx, &Feedback{Why: "conflict", Cause: cause})
+	if o.act && o.next.role == "worker" {
+		b.ConflictTurn = turnMark(pr.Number, turnRuns, pr.Head.SHA)
+	}
+	return o
 }
 
 // pendingWork is what a hold of the conflict round must not delay. fb is a fix round that

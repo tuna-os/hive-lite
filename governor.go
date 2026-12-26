@@ -552,6 +552,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 		if firstMove {
 			b.MovedHead = c.pr.Head.SHA
 		}
+		if err != nil && c.role == "worker" && c.fb != nil && c.fb.Why == "conflict" {
+			b.ConflictTurn = turnMark(c.pr.Number, turnFailed, c.pr.Head.SHA)
+		}
 		if err != nil && ctx.Err() != nil {
 			b.LastError = "interrupted by a restart: " + err.Error()
 			if b.Stage == StClaimed {
