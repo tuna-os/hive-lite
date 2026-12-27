@@ -110,6 +110,9 @@ type declaredStep struct {
 	State string `json:"state,omitempty"`
 	Ruled string `json:"ruled,omitempty"` // the PR head the decider dismissed it at; "" when the owner settled it
 	Asked bool   `json:"asked,omitempty"` // the owner was asked: only their answer releases it
+	// Unpushed: a fix round reported it for Head before pushing, and the push has
+	// not happened. It holds the PR, but is not on main if the PR merges at another head.
+	Unpushed bool `json:"unpushed,omitempty"`
 	// Operator: the decider ruled it an operator's; no issue about it goes to the owner.
 	Operator bool `json:"operator,omitempty"`
 }
@@ -244,6 +247,29 @@ func (b *Bead) declareStep(by, voice, head string, s *ownerStep) {
 		out = append(out, n)
 	}
 	b.setOwnerSteps(out)
+}
+
+// markUnpushed sets or clears the mark of the steps that were reported for head.
+func (b *Bead) markUnpushed(head string, on bool) {
+	ds := b.ownerSteps()
+	for i := range ds {
+		if ds[i].Head == head && head != "" {
+			ds[i].Unpushed = on
+		}
+	}
+	b.setOwnerSteps(ds)
+}
+
+// dropUnpushedSteps takes off the record the steps of a head that was never
+// pushed when the PR merged at merged: the change they belong to is not on main.
+func (b *Bead) dropUnpushedSteps(merged string) {
+	if merged == "" {
+		return
+	}
+	ds := b.ownerSteps()
+	if n := len(ds); n > 0 {
+		b.setOwnerSteps(slices.DeleteFunc(ds, func(d declaredStep) bool { return d.Unpushed && d.Head != merged }))
+	}
 }
 
 // openSteps is openStepList as one text.
@@ -659,10 +685,19 @@ func (f *Forge) setDraft(ctx context.Context, repo string, p *PRState, draft boo
 // step is stored at once too, so that each tick beside the run enforces it. On
 // an error the hold is not secured, and the run must end.
 func (r *Roles) reportStep(ctx context.Context, b *Bead, by, voice string, pr *PRState, s *ownerStep) error {
+	return r.reportStepFor(ctx, b, by, voice, pr, s, false)
+}
+
+// reportStepFor is reportStep for a head that is pushed after the report when
+// unpushed is set: the step is marked until the push is done (pushedStep).
+func (r *Roles) reportStepFor(ctx context.Context, b *Bead, by, voice string, pr *PRState, s *ownerStep, unpushed bool) error {
 	if s == nil {
 		return nil
 	}
 	b.declareStep(by, voice, pr.Head.SHA, s)
+	if unpushed {
+		b.markUnpushed(pr.Head.SHA, true)
+	}
 	if err := r.store.saveOwnerSteps(b); err != nil {
 		return fmt.Errorf("save the owner steps: %w", err)
 	}

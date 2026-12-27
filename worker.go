@@ -679,7 +679,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			}
 			before := b.OwnerSteps
 			stepsBefore = &before
-			if err := r.reportStep(ctx, b, byWorker, "", &pushed, ans.OwnerStep); err != nil {
+			if err := r.reportStepFor(ctx, b, byWorker, "", &pushed, ans.OwnerStep, true); err != nil {
 				return err
 			}
 		}
@@ -700,7 +700,9 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		if fb.answersReview() {
 			b.UnpushedFix = "" // this push answers what it was made for
 		}
-		if !holds {
+		if holds {
+			b.markUnpushed(pushed.Head.SHA, false)
+		} else {
 			b.declareStep(byWorker, "", pushed.Head.SHA, ans.OwnerStep)
 		}
 		b.EditWait = ""
