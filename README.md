@@ -290,5 +290,5 @@ The JSON is in each run's summary and its `ci-cost` artifact, kept for 90 days.
 ## Test
 
 ```sh
-go test -race -timeout 40m ./...
+go test -race -timeout 25m ./...
 ```
