@@ -198,6 +198,8 @@ name: "This belongs on `release-2`" or `base:release-2`.
 Off by default. **Before you turn it on for a real repo, a person must review the disclosure path, and
 the App needs `repository_advisories: write`.**
 
+Decide `security_osv` for each deployment, and keep it false if any scanned repository is private.
+
 ```toml
 [intake]
 security_scan_hours   = 24
