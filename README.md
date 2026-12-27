@@ -187,8 +187,15 @@ name: "This belongs on `release-2`" or `base:release-2`.
 
 ## Security scan
 
-Off by default. **Before you turn it on for a real repo, a person must review the disclosure path, and
-the App needs `repository_advisories: write`.**
+Off by default. **The disclosure path was reviewed and signed off for the maintainer on 2026-12-27 at
+commit 34b91c1 (#354).** The review covered `parseSecurityScan` and `file` in `security_scan.go`;
+`fileFindings`, `public`, `private` and `createAdvisory` in `commit_review_file.go`; and the tests
+`TestSecurityScanFilesByTheBar`, `TestSecurityScanFailsClosed` and
+`TestSecurityScanKeepsATellingFindingPrivate`. A change to any of these needs a new review before the
+scan stays on. **Before you turn it on, the App still needs `repository_advisories: write` (#281).**
+Without it, findings at or above the bar are not filed, and the scan fails closed.
+
+Decide `security_osv` for each deployment, and keep it false if any scanned repository is private.
 
 ```toml
 [intake]
