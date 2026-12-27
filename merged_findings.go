@@ -81,10 +81,12 @@ func (b *Bead) leavesFindings() bool {
 }
 
 // mergedHead records the head that merged, as the forge has it: a push that no
-// tick saw is not the head an approval was given for.
+// tick saw is not the head an approval was given for. The steps of a head that
+// a fix round never pushed are not on main, and go.
 func (b *Bead) mergedHead(p *PRState) {
 	if p.Head.SHA != "" {
 		b.HeadSHA = p.Head.SHA
+		b.dropUnpushedSteps(p.Head.SHA)
 	}
 }
 

@@ -1180,6 +1180,33 @@ func TestOwnerStepLeavesTheQueueWhenAWorkerPublishes(t *testing.T) {
 		}
 		held(t, r, pr)
 	})
+	// The PR merges at the head that was never pushed: its step is not on main.
+	// A step on the pushed head is, and is filed.
+	for _, refused := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a fix round, push refused = %v, then the PR merges", refused), func(t *testing.T) {
+			r, pr, _, work := fix(t, breaksMain)
+			if refused {
+				hook := "#!/bin/sh\necho 'branch is queued for merging cannot be updated' >&2\nexit 1\n"
+				if err := os.WriteFile(filepath.Join(r.remote, "hooks", "pre-receive"), []byte(hook), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := work(); !errors.Is(err, errQueued) {
+					t.Fatalf("the push was not refused: %v", err)
+				}
+				held(t, r, pr)
+			} else if err := work(); err != nil {
+				t.Fatal(err)
+			}
+			r.fk.syncHeads(t, r.remote, "success")
+			r.fk.mu.Lock()
+			pr.Merged, pr.State = true, "closed"
+			r.fk.mu.Unlock()
+			r.tick(t)
+			if got := r.ownerIssues(); len(got) != 0 != !refused {
+				t.Fatalf("issues filed for the step = %d, want one only when it was pushed", len(got))
+			}
+		})
+	}
 	t.Run("a fix round that cannot secure the hold", func(t *testing.T) {
 		r, pr, old, work := fix(t, breaksMain)
 		r.fk.dequeueErr, r.fk.draftErr = true, true
