@@ -238,3 +238,31 @@ func TestTriageSaysNothingWhenClosesArePaused(t *testing.T) {
 		t.Fatalf("closed=%v verdict=%s comments=%d", gone, v.Verdict, len(r.fk.comments[5]))
 	}
 }
+
+func TestBacklogHonorsTriageMaintainerOnly(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		log := filepath.Join(t.TempDir(), "prompts")
+		r := backlogRig(t, `{"verdict":"ACTIONABLE","done_when":"go test ./parser covers the empty file","rationale":"small and local"}`, "PROMPT_LOG="+log)
+		r.a.cfg.Intake.TriageMaintainer = on
+		r.a.cfg.Intake.BacklogPerTick = 10
+		lbl := []Label{{"stage/010-actionable"}}
+		r.fk.issues[5] = &Issue{Number: 5, Title: "mine", User: User{"boss"}, Labels: lbl, UpdatedAt: "2026-01-01T00:00:00Z"}
+		r.fk.issues[6] = &Issue{Number: 6, Title: "theirs", User: User{"stranger"}, Labels: lbl, UpdatedAt: "2026-01-01T00:00:00Z"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "a bot's", User: User{"boss[bot]"}, Labels: lbl, UpdatedAt: "2026-01-01T00:00:00Z"}
+		r.intake(t)
+		r.intake(t)
+		r.intake(t)
+		want := 3
+		if on {
+			want = 1
+		}
+		if n := triageRuns(t, log); n != want {
+			t.Errorf("on=%v: %d backlog triage runs, want %d", on, n, want)
+		}
+		for _, n := range []int{6, 7} {
+			if v, _, _ := r.a.store.Triage(beadID("o/r", n)); on && v != "" {
+				t.Errorf("on=%v: issue %d was triaged: %q", on, n, v)
+			}
+		}
+	}
+}
