@@ -34,6 +34,9 @@ key_file = "/var/home/james/.config/hive-lite/reef/gh-app-key.pem"
 
 [intake]
 actionable_label = "hive-lite/actionable"
+# #499: owner-only intake; other authors' unlabeled issues still need a person to add the admission label.
+triage                 = true
+triage_maintainer_only = true
 
 [labels]
 actionable  = "hive-lite/actionable"
@@ -42,6 +45,7 @@ needs_human = "hive-lite/needs-human"
 pr          = ["hive-pause/reef"]
 
 [governor]
+maintainer       = "hanthor"
 autonomy_mode    = "auto-merge"
 max_open_prs     = 3
 max_parallel     = 2

@@ -203,6 +203,10 @@ An unlabeled issue by the maintainer (case-insensitive, never a `[bot]` account)
 `stage/010-actionable` or another stage. Other authors' issues are left alone until a person adds the
 admission label. With no maintainer set, no issue qualifies.
 
+Both deploy configs enable this mode, and because the deploy script does not copy `deploy/hive.toml.*`
+to the host, it takes effect only once the same keys are in each live `hive.toml` and the spokes are
+restarted.
+
 ## Security scan
 
 Off by default. **Before you turn it on for a real repo, a person must review the disclosure path, and
