@@ -345,6 +345,33 @@ func TestMergedFindingsKeptAcrossCarryOnAndReopen(t *testing.T) {
 	})
 }
 
+// The findings of a PR that closed without a merge are not the carried-on PR's.
+func TestMergedFindingsNotKeptWhenALeftPRIsCarriedOnFromAClosedPR(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	sh(t, r.remote, "git", "update-ref", "refs/pull/55/head", "main")
+	p := &fakePR{PRState: PRState{PR: PR{Number: 55, Title: "feat: x", Body: "Closes #7"}, State: "open"}}
+	p.Head.Ref, p.Head.SHA, p.Base.Ref = "feat/x", "abc", "main"
+	p.Head.Repo = &struct {
+		FullName string `json:"full_name"`
+	}{"o/r"}
+	p.User, p.UpdatedAt = User{"boss"}, time.Now().Add(-72*time.Hour)
+	r.fk.prs[55] = p
+	r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "closed"}}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "issue", Body: "x", State: "open"}
+	b, err := r.a.store.Ensure("o/r", 7, "issue", beadID("o/r", 7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Stage, b.PR, b.Verdict, b.ReviewSHA, b.VerdictBody = StMerged, 41, "REQUEST_CHANGES", "abc", openFinding
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); b.PR == 41 || b.Verdict != "" || b.ReviewSHA != "" || b.VerdictBody != "" || b.ReviewNeeds != "" || b.MergedFindings != "" {
+		t.Fatalf("the findings of the closed PR #41 stay: %+v", b)
+	}
+}
+
 func TestKeepMergedFindings(t *testing.T) {
 	b := &Bead{PR: 3, Verdict: "APPROVE", ReviewSHA: "abc", VerdictBody: "one part is left"}
 	b.keepMergedFindings()
@@ -501,6 +528,28 @@ func TestMergedFindingsAfterAnEditToAnOpenPR(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The edit-only round leaves the findings held, so that a merge by hand before
+// the new review files them.
+func TestMergedFindingsFiledAfterAnEditToAnOpenPRMerges(t *testing.T) {
+	r, pr := reviewedWithFindings(t, filepath.Join(t.TempDir(), "prompts"))
+	r.a.cfg.Agents["fake"].Env["WORKER_ANSWER"] = `{"summary":"A better description.","title":"docs: better","edit_pr":true}`
+	b := r.bead(t, 7)
+	is, err := r.a.forge.GetIssue(t.Context(), "o/r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.a.roles.Work(t.Context(), b, is, &pr.PRState, &Feedback{Why: "review", Verdict: b.VerdictBody}); err != nil {
+		t.Fatal(err)
+	}
+	if b.ReviewSHA != "" || !b.openFindings() {
+		t.Fatalf("not to be reviewed again with its findings kept: %+v", b)
+	}
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	mergedByHandFiles(t, r, pr)
 }
 
 // The verdict of a PR that was closed without a merge is not the next PR's.
