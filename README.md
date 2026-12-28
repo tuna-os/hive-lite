@@ -185,6 +185,24 @@ name: "This belongs on `release-2`" or `base:release-2`.
 - GitHub closes issues only for merges into the default branch, so hive-lite closes the issue after the merge,
   unless the PR says `Refs`.
 
+## Owner-only intake
+
+With `[intake] triage = true`, hive-lite triages every author's unlabeled issues. To triage only the
+maintainer's, set `triage_maintainer_only = true` (off by default) and `[governor] maintainer`:
+
+```toml
+[governor]
+maintainer = "hanthor"
+
+[intake]
+triage                 = true
+triage_maintainer_only = true
+```
+
+An unlabeled issue by the maintainer (case-insensitive, never a `[bot]` account) is triaged and labeled
+`stage/010-actionable` or another stage. Other authors' issues are left alone until a person adds the
+admission label. With no maintainer set, no issue qualifies.
+
 ## Security scan
 
 Off by default. **Before you turn it on for a real repo, a person must review the disclosure path, and

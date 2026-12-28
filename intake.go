@@ -229,7 +229,7 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 		in.mu.Lock()
 		busy := in.running[id]
 		in.mu.Unlock()
-		if busy || !in.untriaged(is) || in.securityFinding(ctx, repo, is) {
+		if busy || !in.untriaged(is) || !in.triageAuthor(is) || in.securityFinding(ctx, repo, is) {
 			continue
 		}
 		verdict, updated, at := in.store.Triage(id)
@@ -267,6 +267,16 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 		return is
 	}
 	return nil
+}
+
+// triageAuthor reports whether intake may triage the issue on its own. With
+// triage_maintainer_only, only the governor's maintainer counts, and never a bot.
+func (in *Intake) triageAuthor(is *Issue) bool {
+	if !in.cfg.Intake.TriageMaintainer {
+		return true
+	}
+	m, u := in.cfg.Governor.Maintainer, is.User.Login
+	return m != "" && strings.EqualFold(m, u) && !strings.HasSuffix(strings.ToLower(u), "[bot]")
 }
 
 func (in *Intake) untriaged(is *Issue) bool {

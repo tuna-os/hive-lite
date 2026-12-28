@@ -83,6 +83,7 @@ type Config struct {
 
 	Intake struct {
 		Triage              bool     `toml:"triage"`
+		TriageMaintainer    bool     `toml:"triage_maintainer_only"`
 		ScanHours           int      `toml:"scan_hours"`
 		ScanBelow           int      `toml:"scan_below"`
 		MaxFindings         int      `toml:"max_findings"`

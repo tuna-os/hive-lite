@@ -307,3 +307,35 @@ func TestAdmissionLabelsFollowIntake(t *testing.T) {
 		})
 	}
 }
+
+func TestTriageMaintainer(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		log := filepath.Join(t.TempDir(), "prompts")
+		r := newRig(t, "auto-merge", "PROMPT_LOG="+log,
+			`TRIAGE_JSON={"verdict":"ACTIONABLE","done_when":"go test ./... covers the parser","rationale":"small and local"}`)
+		r.a.cfg.Intake.Triage = true
+		r.a.cfg.Intake.TriageMaintainer = on
+		r.a.cfg.Governor.Maintainer = "Hanthor"
+		r.fk.issues[5] = &Issue{Number: 5, Title: "mine", User: User{"hanthor"}, UpdatedAt: "t1"}
+		r.fk.issues[6] = &Issue{Number: 6, Title: "theirs", User: User{"stranger"}, UpdatedAt: "t1"}
+		r.fk.issues[7] = &Issue{Number: 7, Title: "a bot's", User: User{"hanthor[bot]"}, UpdatedAt: "t1"}
+		r.intake(t)
+		r.intake(t)
+		r.intake(t)
+		got := func(n int) bool { return hasLabel(r.fk.issues[n].Labels, "stage/010-actionable") }
+		if !got(5) {
+			t.Errorf("on=%v: the maintainer's issue was not triaged: %v", on, r.fk.issues[5].Labels)
+		}
+		if got(6) == on || got(7) == on {
+			t.Errorf("on=%v: others' issues: 6 labelled %v, 7 labelled %v", on, got(6), got(7))
+		}
+		p, _ := os.ReadFile(log)
+		want := 3
+		if on {
+			want = 1
+		}
+		if n := strings.Count(string(p), "You triage issue"); n != want {
+			t.Errorf("on=%v: %d triage runs, want %d", on, n, want)
+		}
+	}
+}
