@@ -59,7 +59,7 @@ func (in *Intake) backlogOrder() []string {
 func (in *Intake) backlogCandidate(ctx context.Context, repo string, issues []Issue) *Issue {
 	var cands []*Issue
 	for i := range issues {
-		if is := &issues[i]; !in.untriaged(is) && in.backlogOK(is) && !in.securityFinding(ctx, repo, is) {
+		if is := &issues[i]; !in.untriaged(is) && in.backlogOK(is) && in.triageAuthor(is) && !in.securityFinding(ctx, repo, is) {
 			cands = append(cands, is)
 		}
 	}

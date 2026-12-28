@@ -201,7 +201,12 @@ triage_maintainer_only = true
 
 An unlabeled issue by the maintainer (case-insensitive, never a `[bot]` account) is triaged and labeled
 `stage/010-actionable` or another stage. Other authors' issues are left alone until a person adds the
-admission label. With no maintainer set, no issue qualifies.
+admission label. The backlog pass, which re-judges already-labelled issues, applies the same author
+check. With no maintainer set, no issue qualifies.
+
+Both deploy configs enable this mode, and because the deploy script does not copy `deploy/hive.toml.*`
+to the host, it takes effect only once the same keys are in each live `hive.toml` and the spokes are
+restarted.
 
 ## Security scan
 

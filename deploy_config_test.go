@@ -242,3 +242,23 @@ func TestDeployConfigsEarlyReviewTrial(t *testing.T) {
 		}
 	}
 }
+
+// #499: both deployments auto-triage the maintainer's unlabeled issues, while
+// other authors' issues still need a person to add the admission label.
+func TestDeployConfigsOwnerOnlyIntake(t *testing.T) {
+	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
+		var c Config
+		if _, err := toml.DecodeFile(f, &c); err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+		if !c.Intake.Triage {
+			t.Errorf("%s: intake.triage = false, want true", f)
+		}
+		if !c.Intake.TriageMaintainer {
+			t.Errorf("%s: intake.triage_maintainer_only = false, want true", f)
+		}
+		if !strings.EqualFold(c.Governor.Maintainer, "hanthor") {
+			t.Errorf("%s: governor.maintainer = %q, want hanthor", f, c.Governor.Maintainer)
+		}
+	}
+}
