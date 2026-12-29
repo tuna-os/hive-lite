@@ -387,7 +387,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				b.Stage, b.LastError = StMergeReady, "merges are paused"
 				return nil
 			}
-			if err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
+			if err := g.merge(ctx, b, pr.Number, pr.Head.SHA); errors.Is(err, errQueued) {
 				b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA)
 			} else if errors.Is(err, errConflict) {
 				if g.conflictCapped(ctx, b, pr.Head.SHA) {
@@ -437,7 +437,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			b.Stage, b.LastError = StMergeReady, "merges are paused"
 			return nil
 		}
-		err := g.forge.Merge(ctx, b.Repo, pr.Number, pr.Head.SHA, g.cfg.Governor.MergeMethod)
+		err := g.merge(ctx, b, pr.Number, pr.Head.SHA)
 		if errors.Is(err, errQueued) {
 			b.Stage, b.LastError = StMergeReady, queuedMark(pr.Head.SHA)
 			log.Printf("%s: decider enqueued PR #%d", b.ID, pr.Number)

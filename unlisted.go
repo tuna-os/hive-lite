@@ -27,6 +27,11 @@ func (g *Governor) offList(ctx context.Context, repo string, n int) (string, err
 	case !slices.ContainsFunc(g.cfg.admissionLabels(), func(l string) bool { return hasLabel(is.Labels, l) }):
 		return "the issue is no longer labelled actionable", nil
 	}
+	if edited, err := g.forge.EditedSinceAdmitted(ctx, repo, is); err != nil {
+		return "", err
+	} else if edited {
+		return editedSinceAdmitted, nil
+	}
 	return "", nil
 }
 
