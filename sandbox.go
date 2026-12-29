@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -32,9 +31,6 @@ type Sandbox struct {
 
 	tuneKube func(*kubejob.Launcher)
 	idlePoll time.Duration
-
-	targetMu sync.Mutex
-	targets  map[string]bool // leased CARGO_TARGET_DIRs
 }
 
 const sandboxHome = "/home/lite"
@@ -113,14 +109,13 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 		delete(env, "PATH")
 		delete(env, "TMPDIR")
 	}
-	var cache string
+	var lease *targetLease
 	if !m.private {
-		c, release, err := s.cacheEnv(repo, env)
-		if err != nil {
+		var err error
+		if lease, err = s.cacheEnv(ctx, repo, env); err != nil {
 			return StepResult{Err: err}
 		}
-		defer release()
-		cache = c
+		defer lease.release()
 	}
 	for k, v := range a.Env {
 		env[k] = v
@@ -181,7 +176,7 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	if walled && gate == nil {
 		return StepResult{Err: errors.New("a private run needs a provider: nothing but the proxy can be reached")}
 	}
-	l := &watchLauncher{s: s, g: g, home: home, cache: cache, readOnly: m.readOnly, gate: gate, deps: deps}
+	l := &watchLauncher{s: s, g: g, home: home, lease: lease, readOnly: m.readOnly, gate: gate, deps: deps}
 	host := agentstep.Host{
 		Run: runID, RunDir: runDir, Workspace: dir, Env: env,
 		Image: s.cfg.Sandbox.Image, Network: s.cfg.Sandbox.Network,
@@ -258,7 +253,7 @@ type watchLauncher struct {
 	s                *Sandbox
 	g                *grant
 	home             string
-	cache            string
+	lease            *targetLease
 	readOnly         bool
 	gate             http.Handler
 	deps             []sandbox.Mount // downloaded dependencies, under home
@@ -269,7 +264,34 @@ type watchLauncher struct {
 	foot             Footprint
 }
 
+// Run launches spec. Under a lease it notes the launch first and drops the note
+// once the launch is known to be over: killing the podman client on a timeout,
+// by the watchdog or at a cancel leaves the container running.
 func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
+	// A local run's processes hold the lease's lock themselves.
+	if l.lease == nil || !l.s.cfg.containerized() {
+		return l.launch(ctx, spec)
+	}
+	if err := l.lease.use(spec.Name); err != nil {
+		return sandbox.Result{}, err
+	}
+	res, err := l.launch(ctx, spec)
+	over := err == nil
+	if !over && l.s.cfg.Sandbox.Engine == "podman" {
+		serr := l.s.stopLaunch(ctx, spec.Name)
+		if over = serr == nil; !over {
+			log.Printf("sandbox: %s stays taken: %v", l.lease.target, serr)
+		}
+	}
+	if over {
+		if ferr := l.lease.forget(spec.Name); ferr != nil {
+			log.Printf("sandbox: %s: %v", l.lease.target, ferr)
+		}
+	}
+	return res, err
+}
+
+func (l *watchLauncher) launch(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	l.notStarted = nil
@@ -328,12 +350,19 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 		if in != "" {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: in, Target: in, ReadOnly: true})
 		}
+		var caches []string
+		if l.lease != nil {
+			caches = l.lease.dirs()
+		}
 		if l.home != "" {
-			if err := makeTmp(l.home, gd, in, l.cache); err != nil {
+			if err := makeTmp(l.home, append(caches, gd, in)...); err != nil {
 				return sandbox.Result{}, err
 			}
 		}
-		spec.VenvEntryDir = l.cache
+		// Each by itself, not cache_dir: the other target directories stay out.
+		for _, d := range caches {
+			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: d, Target: d, Shared: true})
+		}
 		if l.readOnly {
 			spec.Mounts = append(spec.Mounts, sandbox.Mount{Source: spec.Workspace, Target: sandbox.DefaultWorkspaceMount, ReadOnly: true})
 			spec = cruxDirOnly(spec)
@@ -477,9 +506,11 @@ func (l *watchLauncher) kubeLauncher(spec sandbox.LaunchSpec) (*kubejob.Launcher
 			return nil, err
 		}
 	}
-	if l.cache != "" {
-		if err := mount(l.cache, false); err != nil {
-			return nil, err
+	if l.lease != nil {
+		for _, d := range l.lease.dirs() {
+			if err := mount(d, false); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return &kubejob.Launcher{Options: o}, nil
@@ -490,6 +521,9 @@ func (l *watchLauncher) local(ctx context.Context, spec sandbox.LaunchSpec) (san
 	cmd.Dir = spec.Workspace
 	for k, v := range spec.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	if l.lease != nil {
+		cmd.ExtraFiles = []*os.File{l.lease.lock}
 	}
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
@@ -622,51 +656,32 @@ func (s *Sandbox) Prewarm(ctx context.Context) {
 	log.Printf("sandbox prewarm: %s ready in %s", s.cfg.Sandbox.Image, time.Since(start).Round(time.Millisecond))
 }
 
-// leaseTarget takes the first of the repo's target directories that no run holds.
-// Cargo locks a target directory while it builds and writes the binaries there,
-// so two runs must not have the same one at once. A released directory is leased
-// again and is still warm, and there are never more than the most runs that
-// overlapped. The leases are in memory: a restart drops them all.
-func (s *Sandbox) leaseTarget(base string) (string, func()) {
-	s.targetMu.Lock()
-	defer s.targetMu.Unlock()
-	if s.targets == nil {
-		s.targets = map[string]bool{}
-	}
-	dir := base
-	for n := 1; s.targets[dir]; n++ {
-		dir = base + "@" + strconv.Itoa(n) // no repo name has an @
-	}
-	s.targets[dir] = true
-	return dir, func() {
-		s.targetMu.Lock()
-		defer s.targetMu.Unlock()
-		delete(s.targets, dir)
-	}
-}
-
 // cacheEnv points env at the shared caches and leases the caller a target
-// directory, which it holds until it calls release.
-func (s *Sandbox) cacheEnv(repo string, env map[string]string) (cache string, release func(), err error) {
+// directory, which it holds until it releases the lease. Without a cache_dir
+// the lease is nil.
+func (s *Sandbox) cacheEnv(ctx context.Context, repo string, env map[string]string) (*targetLease, error) {
 	dir := s.cfg.Sandbox.CacheDir
 	if dir == "" {
-		return "", func() {}, nil
+		return nil, nil
 	}
-	target, release := s.leaseTarget(filepath.Join(dir, "target", strings.NewReplacer("/", "_").Replace(repo)))
-	for _, d := range []string{filepath.Join(dir, "rustup"), filepath.Join(dir, "cargo"), target, filepath.Join(dir, "gomod"), filepath.Join(dir, "gobuild"), filepath.Join(dir, "gopath")} {
+	lease, err := s.leaseTarget(ctx, dir, repo)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range lease.dirs() {
 		if err := os.MkdirAll(d, 0o755); err != nil {
-			release()
-			return "", nil, err
+			lease.release()
+			return nil, err
 		}
 	}
 	env["RUSTUP_HOME"] = filepath.Join(dir, "rustup")
 	env["CARGO_HOME"] = filepath.Join(dir, "cargo")
-	env["CARGO_TARGET_DIR"] = target
+	env["CARGO_TARGET_DIR"] = lease.target
 	env["GOMODCACHE"] = filepath.Join(dir, "gomod")
 	env["GOCACHE"] = filepath.Join(dir, "gobuild")
 	env["GOFLAGS"] = "-modcacherw"
 	env["GOPATH"] = filepath.Join(dir, "gopath")
-	return dir, release, nil
+	return lease, nil
 }
 
 func copyHomeFiles(a *Agent, home string) error {

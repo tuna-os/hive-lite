@@ -779,13 +779,14 @@ func (r *Roles) verify(ctx context.Context, repo, dir string) error {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.runTimeout())
 	defer cancel()
 	env := map[string]string{"CI": "1"}
-	cache, release, err := r.sb.cacheEnv(repo, env)
+	lease, err := r.sb.cacheEnv(ctx, repo, env)
 	if err != nil {
 		return err
 	}
-	defer release()
-	l := &watchLauncher{s: r.sb, cache: cache}
-	res, err := l.Run(ctx, sandbox.LaunchSpec{Image: r.cfg.Sandbox.Image, Workspace: dir, Command: argv,
+	defer lease.release()
+	l := &watchLauncher{s: r.sb, lease: lease}
+	// Named like a step's container, so that it can be removed and Reap sees it.
+	res, err := l.Run(ctx, sandbox.LaunchSpec{Image: r.cfg.Sandbox.Image, Name: "crux-step-v-" + newRunID(), Workspace: dir, Command: argv,
 		NetworkMode: r.cfg.Sandbox.Network, EnvAllowlist: podmanHostEnv, Env: env})
 	if err == nil && res.ExitCode != 0 {
 		err = refusedChange{fmt.Errorf(verifyExited+" %d: %s", res.ExitCode, tail(res.Stdout+res.Stderr, 600))}
