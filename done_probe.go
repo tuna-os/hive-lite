@@ -252,12 +252,12 @@ func (f *Forge) upstreamIssue(ctx context.Context, p pendingProbe) (bool, string
 		return false, "", fmt.Errorf("governor.maintainer is not set, so nobody's post counts")
 	}
 	var repo struct {
-		Private bool `json:"private"`
+		Private *bool `json:"private"`
 	}
 	if err := f.gh.Do(ctx, "GET", "/repos/"+p.Repo, nil, &repo); err != nil {
 		return false, "", err
 	}
-	if repo.Private {
+	if repo.Private == nil || *repo.Private {
 		return false, "", fmt.Errorf("%s is not public", p.Repo)
 	}
 	since := time.Unix(p.Since, 0)

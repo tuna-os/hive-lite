@@ -278,6 +278,7 @@ func TestUpstreamIssueProbe(t *testing.T) {
 		is         *Issue
 		maintainer string
 		private    bool
+		noPrivate  bool
 		done, fail bool
 	}{
 		{name: "posted", is: issue("Boss", "bug: portal FAILS on boot", time.Minute), maintainer: "boss", done: true},
@@ -288,12 +289,13 @@ func TestUpstreamIssueProbe(t *testing.T) {
 		{name: "nothing yet", maintainer: "boss"},
 		{name: "no maintainer set", is: issue("boss", "Portal fails on boot", time.Minute), fail: true},
 		{name: "a private repo", is: issue("boss", "Portal fails on boot", time.Minute), maintainer: "boss", private: true, fail: true},
+		{name: "visibility not told", is: issue("boss", "Portal fails on boot", time.Minute), maintainer: "boss", noPrivate: true, fail: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t, "auto-merge")
 			r.a.cfg.Governor.Maintainer = tc.maintainer
 			up := r.fk.addRepo("up/stream")
-			up.private = tc.private
+			up.private, up.noPrivate = tc.private, tc.noPrivate
 			if tc.is != nil {
 				up.issues[tc.is.Number] = tc.is
 			}
@@ -638,5 +640,15 @@ func TestFailedCommentEditIsMadeLater(t *testing.T) {
 				t.Fatalf("%d rulings, %d more edits of a correct comment", rulings(), r.fk.edits-edits)
 			}
 		})
+	}
+}
+
+func TestDeciderPromptLetsAnUpstreamProbeLeaveTheRoster(t *testing.T) {
+	cfg := &Config{}
+	cfg.Forge.Repos = []string{"o/r"}
+	p := deciderPrompt(cfg, deciderInput{Repo: "o/r", Issue: &Issue{Number: 1}, Now: time.Now()})
+	const want = "## Managed repositories (follow_ups and done_probe may target only these, except an upstream_issue probe)\no/r\n"
+	if !strings.Contains(p, want) {
+		t.Fatalf("the roster heading forbids an upstream_issue probe:\n%s", p)
 	}
 }

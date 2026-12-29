@@ -386,7 +386,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	}
 	section("rules")
 	if repos := cfg.allManagedRepos(); len(repos) > 0 {
-		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups and done_probe may target only these)\n%s\n", strings.Join(repos, ", "))
+		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups and done_probe may target only these, except an upstream_issue probe)\n%s\n", strings.Join(repos, ", "))
 	}
 	section("repos")
 	if in.Facts != "" {
