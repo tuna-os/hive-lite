@@ -20,6 +20,7 @@ type FollowUp struct {
 	Fingerprint string `json:"fingerprint,omitempty"`
 
 	labels []string
+	fix    string // the unpushed change made for its findings: not posted (handFix)
 }
 
 type Decision struct {

@@ -97,7 +97,7 @@ func (s *Store) splitOff(id string) error {
 func bundledWith(lead string) string { return "shares the PR of " + lead }
 
 func freeBead(b *Bead) {
-	*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: b.RunsTotal, MergedFindings: b.MergedFindings}
+	*b = Bead{ID: b.ID, Ref: b.Ref, Title: b.Title, Repo: b.Repo, Issue: b.Issue, Stage: StActionable, RunsTotal: b.RunsTotal, MergedFindings: b.MergedFindings, UnpushedFix: b.pendingFix()}
 }
 
 var (

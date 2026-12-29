@@ -66,6 +66,8 @@ type fakeGH struct {
 	queueEvents                                []map[string]any
 	queueEventsErr                             bool
 	failPath                                   string            // GETs of paths ending so answer 502
+	patchFail                                  string            // PATCHes of paths ending so answer 502
+	mergeOnQueueAsk                            bool              // a PR merges as its queue state is asked
 	issueErr                                   map[int]HTTPError // reads of these issues fail so
 	messages                                   map[string]string // commit messages by SHA
 	prCommits                                  map[int][]string  // the messages of each PR's commits
@@ -229,6 +231,8 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		w.Header().Set("X-RateLimit-Remaining", "4000")
 		http.Error(w, `{"message":"no"}`, f.dispatchCode)
 	case f.checksErr && len(seg) == 3 && seg[0] == "commits" && seg[2] == "check-runs":
+		http.Error(w, `{"message":"bad gateway"}`, 502)
+	case f.patchFail != "" && r.Method == "PATCH" && strings.HasSuffix(p, f.patchFail):
 		http.Error(w, `{"message":"bad gateway"}`, 502)
 	case f.failPath != "" && r.Method == "GET" && strings.HasSuffix(p, f.failPath):
 		http.Error(w, `{"message":"bad gateway"}`, 502)
@@ -881,6 +885,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 				return
 			}
 			n := int(in["variables"].(map[string]any)["number"].(float64))
+			if f.mergeOnQueueAsk {
+				f.prs[n].Merged, f.prs[n].State, f.inQueue[n] = true, "closed", false
+			}
 			state := strings.ToUpper(f.prs[n].State)
 			if f.prs[n].Merged {
 				state = "MERGED"

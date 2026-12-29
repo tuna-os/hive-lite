@@ -404,11 +404,15 @@ func TestContributeFixRoundGoesToTheAuthorThenAdopts(t *testing.T) {
 	sh(t, cr.remote, "git", "update-ref", "refs/pull/55/head", "main")
 	cr.fk.prs[55] = &fakePR{PRState: *pr}
 	cr.fk.prs[55].State = "open"
+	b.UnpushedFix = "+of #55\n"
 	if !cr.h.fix(context.Background(), b, pr, &Feedback{Why: "review", Verdict: "add a test"}) {
 		t.Fatal("not handled")
 	}
 	if b.PR == 55 || b.AuthorAgent != "adopted:alice" {
 		t.Fatalf("not adopted: %+v", b)
+	}
+	if b.UnpushedFix != "" {
+		t.Fatalf("the closed PR's unpushed change stays: %q", b.UnpushedFix)
 	}
 	if m := b.ruling(b.PR); m == nil {
 		t.Fatalf("the ruling did not follow the PR to #%d: %s", b.PR, b.MergeRuling)
