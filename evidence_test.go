@@ -511,6 +511,14 @@ func TestAgentNoteIsNotTheMaintainersAnswer(t *testing.T) {
 		{"footer with, emoji", ask + "🤖 Generated with [Claude Code]", true},
 		{"footer with, bare", ask + "Generated with Claude Code", true},
 
+		{"claim passed over, escaped newline", `This needs the owner to choose the target branch and push the banner change in hanthor/rune-adwaita. The issue is already marked ` + "`hive-lite/needs-human`" + `, and the follow-up pin and parity-limit updates wait on that revision. No repository change is possible here first.\n\nPassing without a claim or label change.`, true},
+		{"claim passed over, two repositories", `This needs owner changes in hanthor/rune-adwaita and possibly anomalyco/rune before the Runa pin and parity checks can run here. The issue is already marked ` + "`hive-lite/needs-human`" + `, and no local repository change can finish the acceptance first.\n\nPassing without a claim or label change.`, true},
+		{"claim passed over, own paragraph", "This is in the waiting window.\n\nPassing without a claim or label change.\n", true},
+
+		{"short answer", "Done", false},
+		{"approval", "Yes, go ahead", false},
+		{"answer about passing over", "Passing without a claim is fine for the agents.\nThe key pair is in the vault.", false},
+		{"answer quoting the pass", "> Passing without a claim or label change.\n\nUse the branch that Runa pins.", false},
 		{"plain answer", "Done, the key pair is in the vault.", false},
 		{"answer quoting the sweep", "> Owner-action sweep: still open. Exact step: generate the backup key pair.\n>\n> 🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nDone.", false},
 		{"answer mentioning the tool", "Generated with Claude Code on my laptop, the key pair is in the vault.", false},

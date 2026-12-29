@@ -123,6 +123,7 @@ var (
 	agentWordRE  = regexp.MustCompile(`(?i)\b(agent|bot|hive|decider|automat)`)
 	agentSigRE   = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]|^Deliberated on \S+ behalf` +
 		`|\A[\s*_#]*Owner-action sweep:` +
+		`|(?i:(?:\b|\\n)Passing without a claim\b[^\n]*\s*\z)` +
 		`|^[ \t*_]*(?:🤖[ \t*_]*)?Generated (?:by|with) \[?Claude Code\]?(?:\([^()\s]*\))?[ \t*_.]*\r?$`)
 )
 
