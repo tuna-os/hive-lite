@@ -334,6 +334,48 @@ func TestUnpushedFixLifetime(t *testing.T) {
 	})
 }
 
+func TestUnpushedFixReachesTheSamePRAfterItLeavesTheQueue(t *testing.T) {
+	plog := filepath.Join(t.TempDir(), "prompts")
+	r, pr := reviewedWithFindings(t, plog)
+	workers := r.a.cfg.Roles.Worker
+	fixWorker(t, r, "echo fixed >> README.md")
+	accept := refusePushes(t, r)
+	r.clearBackoff(t)
+	r.tick(t)
+	if b := r.bead(t, 7); !queued(b, pr.Head.SHA) || b.UnpushedFix == "" {
+		t.Fatalf("the push was not refused: %+v", b)
+	}
+	accept()
+	r.a.cfg.Roles.Worker = workers
+	if err := os.WriteFile(plog, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r.setPR(func() { r.fk.inQueue[pr.Number] = false })
+	old := pr.Head.SHA
+	for range 5 {
+		r.clearBackoff(t)
+		r.tick(t)
+		if r.bead(t, 7).HeadSHA != old {
+			break
+		}
+	}
+	b := r.bead(t, 7)
+	if b.PR != pr.Number || b.HeadSHA == old {
+		t.Fatalf("no fix round on the same PR: %+v", b)
+	}
+	promptHasUnpushed(t, plog)
+	prompts, err := os.ReadFile(plog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompts), "An earlier fix round on this PR made the change below") {
+		t.Fatalf("the prompt does not say whose change it is:\n%s", prompts)
+	}
+	if b.UnpushedFix != "" {
+		t.Fatalf("the unpushed change stays after the push: %q", b.UnpushedFix)
+	}
+}
+
 // A round that does not answer the review leaves the fix that does.
 func TestUnpushedFixStaysThroughOtherRounds(t *testing.T) {
 	moveMain := func(t *testing.T, r *rig) {
