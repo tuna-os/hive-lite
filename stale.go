@@ -107,7 +107,8 @@ func (g *Governor) carryOnLeft(ctx context.Context, repo string, ours, all map[i
 		_ = g.forge.AddLabel(ctx, "", repo, issue, g.cfg.Labels.Actionable)
 		b.unjudge()
 		b.PR, b.HeadSHA, b.AuthorAgent, b.Stage = np.Number, np.Head.SHA, "adopted:"+p.User.Login, StPROpen
-		b.Retries, b.Escalated, b.LastError, b.Verdict, b.ReviewSHA, b.MalformedNoChange, b.RefusedChange = 0, false, "", "", "", 0, ""
+		b.Retries, b.Escalated, b.LastError, b.MalformedNoChange, b.RefusedChange = 0, false, "", 0, ""
+		b.clearVerdict()
 		if err := g.store.Save(b); err != nil {
 			log.Printf("%s: save: %v", b.ID, err)
 		}
