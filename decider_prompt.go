@@ -148,7 +148,8 @@ Rule exactly one way:
   what was asked for (your last ruling included) and only a red check the diff cannot cause is
   left, there is nothing to tell it: rule RUN to re-run that check ("workflow":
   ".tekton/<file>.yaml" for a Pipelines-as-Code check, "rerun": true for an Actions run), not DIRECT.
-  Once the worker made no change under a DIRECT, hive-lite refuses another DIRECT on that PR head.
+  Once the worker made no change under a DIRECT, hive-lite refuses another DIRECT on that PR head,
+  or on an issue with no PR until something new arrives (an answer, a run, the end of a wait).
   When the work needs files that a CI run or a release holds (screenshots to look at, a baseline
   to compare with), name them: "input_files": {"artifacts": [{"repo": "owner/name",
   "run_id": 123456, "names": ["<artifact name>"]}], "releases": [{"repo": "owner/name",
@@ -537,6 +538,10 @@ func rejectedNote(lastErr string) string {
 	}
 	if i := strings.Index(lastErr, "wait refused: "); i >= 0 {
 		return "\nYour last ruling was a WAIT_UNTIL that hive-lite refused: " + lastErr[i+len("wait refused: "):] + ".\n"
+	}
+	if strings.Contains(lastErr, directRefusedOnIssue) {
+		return "\nA DIRECT ruling was refused by hive-lite: the worker already made no change under the last one on this issue, and another DIRECT will be refused again. " +
+			"Rule on what the worker reported: CLOSE_ISSUE (only on evidence you checked), RUN, WAIT_UNTIL or ESCALATE with a precise question.\n"
 	}
 	if strings.Contains(lastErr, directRefused) {
 		return "\nA DIRECT ruling was refused by hive-lite: the worker already made no change under the last one at this head, and another DIRECT here will be refused again. " +

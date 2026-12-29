@@ -33,7 +33,7 @@ func evidenceRejected(err error) bool {
 		return true
 	}
 	m := err.Error()
-	return strings.Contains(m, directRefused) || strings.Contains(m, errInputs.Error()+": ") || strings.Contains(m, errBase.Error()+": ") || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+	return strings.Contains(m, directRefused) || strings.Contains(m, directRefusedOnIssue) || strings.Contains(m, errInputs.Error()+": ") || strings.Contains(m, errBase.Error()+": ") || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
 }
 
 func waitRejected(err error) bool {
@@ -525,6 +525,7 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		}
 		statusBody = body
 		unpark()
+		b.forgetIssueDirect() // what the run shows is new
 	case "WAIT_UNTIL":
 		until, why := checkWaitUntil(d, time.Now())
 		if why != "" {
@@ -668,13 +669,39 @@ const (
 
 func alreadyDone(b *Bead) bool { return strings.Contains(b.LastError, alreadyDoneMark) }
 
-func directedNoChangeWhy(sha string) string {
-	return "the worker made no change under the decider's DIRECT ruling (head " + sha + "): "
+// directedOnIssue stands in DirectedNoChangeSHA for an item with no PR, which
+// has no head to compare. New facts lift it: see forgetIssueDirect.
+const directedOnIssue = "no-pr"
+
+func (b *Bead) forgetIssueDirect() {
+	if b.DirectedNoChangeSHA == directedOnIssue {
+		b.DirectedNoChangeSHA = ""
+	}
 }
 
-const directRefused = "DIRECT refused: the worker already made no change under your last DIRECT ruling at this head"
+// directedNoChangeWhy takes the PR's head, or directedOnIssue.
+func directedNoChangeWhy(sha string) string {
+	at := "head " + sha
+	if sha == directedOnIssue {
+		at = "no PR"
+	}
+	return "the worker made no change under the decider's DIRECT ruling (" + at + "): "
+}
+
+const (
+	directRefused        = "DIRECT refused: the worker already made no change under your last DIRECT ruling at this head"
+	directRefusedOnIssue = "DIRECT refused: the worker already made no change under your last DIRECT ruling on this issue"
+)
+
+// directedAt is what DirectedNoChangeSHA is compared with.
+func directedAt(pr *PRState) string {
+	if pr == nil {
+		return directedOnIssue
+	}
+	return pr.Head.SHA
+}
 
 func refuseDirect(b *Bead, pr *PRState) bool {
 	rerunRefused := evidenceRejections(b.LastError) > 0 && strings.Contains(b.LastError, errRerunRefused.Error())
-	return pr != nil && !rerunRefused && b.DirectedNoChangeSHA != "" && b.DirectedNoChangeSHA == pr.Head.SHA
+	return !rerunRefused && b.DirectedNoChangeSHA != "" && b.DirectedNoChangeSHA == directedAt(pr)
 }

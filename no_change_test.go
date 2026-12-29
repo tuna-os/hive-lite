@@ -410,22 +410,137 @@ func TestFixPushClearsNoChange(t *testing.T) {
 	}
 }
 
-func TestNoChangeAfterRulingEscalates(t *testing.T) {
+// directedIssueNoChange leaves issue 7, which has no PR, after a worker run that
+// changed nothing under the decider's DIRECT.
+func directedIssueNoChange(t *testing.T) *rig {
+	t.Helper()
 	r := withDecider(newRig(t, "auto-merge", "WORKER_NOCHANGE=1", "WORKER_NOCHANGE_ALWAYS=1"))
+	r.pushToMain(t, ".github/workflows/lab.yml", "on:\n  workflow_dispatch:\njobs: {}")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Do the thing", Body: "x", Labels: []Label{{"hive/actionable"}}}
 	r.tick(t)
 	r.clearBackoff(t)
 	r.tick(t)
-	if b := r.bead(t, 7); b.Decisions != 1 || b.Stage != StActionable {
+	if b := r.bead(t, 7); b.Decisions != 1 || b.Stage != StActionable || b.Direction == "" {
 		t.Fatalf("after ruling: %+v", b)
 	}
 	r.tick(t)
+	if b := r.bead(t, 7); b.Retries != 1 || !strings.Contains(b.LastError, errNoChange.Error()) {
+		t.Fatalf("the ruling's round did not end without a change: %+v", b)
+	}
+	return r
+}
+
+// A decider that only answers DIRECT ends in an escalation, with no further
+// worker run.
+func TestNoChangeAfterRulingEscalates(t *testing.T) {
+	r := directedIssueNoChange(t)
+	workers := roleRuns(t, r, "worker")
 	r.clearBackoff(t)
 	r.tick(t)
 	b := r.bead(t, 7)
-	if b.Stage != StNeedsHuman || !b.Escalated || b.Decisions != 1 {
-		t.Fatalf("not escalated without a further ruling: %+v", b)
+	if b.Stage != StNeedsHuman || b.Escalated || b.Decisions != 1 {
+		t.Fatalf("not sent to the decider first: %+v", b)
 	}
+	for _, want := range []string{"made no change under the decider's DIRECT ruling", "already merged in #41"} {
+		if !strings.Contains(b.DecideWhy, want) {
+			t.Fatalf("the decider is not told %q: %q", want, b.DecideWhy)
+		}
+	}
+	if note := rejectedNote(b.LastError); !strings.Contains(note, "DIRECT") || !strings.Contains(note, "CLOSE_ISSUE") || strings.Contains(note, "MERGE") {
+		t.Fatalf("the decider is not told why, or what to rule instead: %q", note)
+	}
+	for i := 0; i < 8; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !b.Escalated || roleRuns(t, r, "worker") != workers || roleRuns(t, r, "decider") != 1+maxDeciderRejections {
+		t.Fatalf("still looping: %d worker runs, want %d; %d decider runs; %+v", roleRuns(t, r, "worker"), workers, roleRuns(t, r, "decider"), b)
+	}
+}
+
+func TestNoChangeAfterDirectOnAnIssueTakesOtherRulings(t *testing.T) {
+	const evidence = `"evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`
+	for _, tc := range []struct {
+		name, decision string
+		ok             func(r *rig, b *Bead) bool
+	}{
+		{"CLOSE_ISSUE", `{"decision":"CLOSE_ISSUE","rationale":"Done.",` + evidence,
+			func(r *rig, b *Bead) bool { return b.Stage == StClosed }},
+		{"RUN", `{"decision":"RUN","run":{"workflow":"lab.yml","ref":"main","dispatch":true},"rationale":"A run settles it.",` + evidence,
+			func(r *rig, b *Bead) bool { return b.Plumb != "" && b.RunsUsed == 1 && b.DirectedNoChangeSHA == "" }},
+		{"WAIT_UNTIL", `{"decision":"WAIT_UNTIL","until":"` + time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339) + `","then":"look again","rationale":"Not yet.",` + evidence,
+			func(r *rig, b *Bead) bool { return b.Stage == StWaiting }},
+		{"ESCALATE", `{"decision":"ESCALATE","who":"operator","rationale":"Run it on the lab host.",` + evidence,
+			func(r *rig, b *Bead) bool {
+				return b.Escalated && strings.Contains(b.LastError, "Run it on the lab host.")
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := directedIssueNoChange(t)
+			r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = tc.decision
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); !tc.ok(r, b) {
+				t.Fatalf("%s not applied: %+v", tc.name, b)
+			}
+		})
+	}
+}
+
+// What is new since the worker's run lets the decider DIRECT again.
+func TestNoChangeAfterDirectOnAnIssueMayBeDirectedOnNewFacts(t *testing.T) {
+	escalated := func(t *testing.T) *rig {
+		r := directedIssueNoChange(t)
+		for i := 0; i < 8; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		if b := r.bead(t, 7); !b.Escalated {
+			t.Fatalf("not escalated: %+v", b)
+		}
+		return r
+	}
+	directed := func(t *testing.T, r *rig) {
+		t.Helper()
+		for i := 0; i < 3; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+			if b := r.bead(t, 7); b.Stage == StActionable && !b.Escalated && b.DirectedNoChangeSHA == "" {
+				return
+			}
+		}
+		t.Fatalf("DIRECT still refused: %+v", r.bead(t, 7))
+	}
+	t.Run("the issue's text changed", func(t *testing.T) {
+		r := escalated(t)
+		r.fk.mu.Lock()
+		r.fk.issues[7].Body = "y"
+		r.fk.mu.Unlock()
+		directed(t, r)
+	})
+	t.Run("the label was removed", func(t *testing.T) {
+		r := escalated(t)
+		r.fk.mu.Lock()
+		r.fk.issues[7].Labels = []Label{{"hive/actionable"}}
+		r.fk.mu.Unlock()
+		r.tick(t)
+		if b := r.bead(t, 7); b.DirectedNoChangeSHA != "" || b.Escalated {
+			t.Fatalf("mark kept: %+v", b)
+		}
+	})
+	t.Run("a wait ended", func(t *testing.T) {
+		r := directedIssueNoChange(t)
+		r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = `{"decision":"WAIT_UNTIL","until":"` + time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339) + `","then":"look again","rationale":"Not yet.","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`
+		r.clearBackoff(t)
+		r.tick(t)
+		delete(r.a.cfg.Agents["judge"].Env, "DECISION_JSON")
+		b := r.bead(t, 7)
+		b.WaitUntil = time.Now().Add(-time.Minute).Unix()
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		directed(t, r)
+	})
 }
 
 func TestNoChangeAfterLastRulingEscalates(t *testing.T) {
