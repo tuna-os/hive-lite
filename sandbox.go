@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -31,6 +32,9 @@ type Sandbox struct {
 
 	tuneKube func(*kubejob.Launcher)
 	idlePoll time.Duration
+
+	targetMu sync.Mutex
+	targets  map[string]bool // leased CARGO_TARGET_DIRs
 }
 
 const sandboxHome = "/home/lite"
@@ -111,10 +115,12 @@ func (s *Sandbox) run(ctx context.Context, runID, repo string, a *Agent, dir, pr
 	}
 	var cache string
 	if !m.private {
-		var err error
-		if cache, err = s.cacheEnv(repo, env); err != nil {
+		c, release, err := s.cacheEnv(repo, env)
+		if err != nil {
 			return StepResult{Err: err}
 		}
+		defer release()
+		cache = c
 	}
 	for k, v := range a.Env {
 		env[k] = v
@@ -616,15 +622,41 @@ func (s *Sandbox) Prewarm(ctx context.Context) {
 	log.Printf("sandbox prewarm: %s ready in %s", s.cfg.Sandbox.Image, time.Since(start).Round(time.Millisecond))
 }
 
-func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
+// leaseTarget takes the first of the repo's target directories that no run holds.
+// Cargo locks a target directory while it builds and writes the binaries there,
+// so two runs must not have the same one at once. A released directory is leased
+// again and is still warm, and there are never more than the most runs that
+// overlapped. The leases are in memory: a restart drops them all.
+func (s *Sandbox) leaseTarget(base string) (string, func()) {
+	s.targetMu.Lock()
+	defer s.targetMu.Unlock()
+	if s.targets == nil {
+		s.targets = map[string]bool{}
+	}
+	dir := base
+	for n := 1; s.targets[dir]; n++ {
+		dir = base + "@" + strconv.Itoa(n) // no repo name has an @
+	}
+	s.targets[dir] = true
+	return dir, func() {
+		s.targetMu.Lock()
+		defer s.targetMu.Unlock()
+		delete(s.targets, dir)
+	}
+}
+
+// cacheEnv points env at the shared caches and leases the caller a target
+// directory, which it holds until it calls release.
+func (s *Sandbox) cacheEnv(repo string, env map[string]string) (cache string, release func(), err error) {
 	dir := s.cfg.Sandbox.CacheDir
 	if dir == "" {
-		return "", nil
+		return "", func() {}, nil
 	}
-	target := filepath.Join(dir, "target", strings.NewReplacer("/", "_").Replace(repo))
+	target, release := s.leaseTarget(filepath.Join(dir, "target", strings.NewReplacer("/", "_").Replace(repo)))
 	for _, d := range []string{filepath.Join(dir, "rustup"), filepath.Join(dir, "cargo"), target, filepath.Join(dir, "gomod"), filepath.Join(dir, "gobuild"), filepath.Join(dir, "gopath")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
-			return "", err
+			release()
+			return "", nil, err
 		}
 	}
 	env["RUSTUP_HOME"] = filepath.Join(dir, "rustup")
@@ -634,7 +666,7 @@ func (s *Sandbox) cacheEnv(repo string, env map[string]string) (string, error) {
 	env["GOCACHE"] = filepath.Join(dir, "gobuild")
 	env["GOFLAGS"] = "-modcacherw"
 	env["GOPATH"] = filepath.Join(dir, "gopath")
-	return dir, nil
+	return dir, release, nil
 }
 
 func copyHomeFiles(a *Agent, home string) error {

@@ -779,10 +779,11 @@ func (r *Roles) verify(ctx context.Context, repo, dir string) error {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.runTimeout())
 	defer cancel()
 	env := map[string]string{"CI": "1"}
-	cache, err := r.sb.cacheEnv(repo, env)
+	cache, release, err := r.sb.cacheEnv(repo, env)
 	if err != nil {
 		return err
 	}
+	defer release()
 	l := &watchLauncher{s: r.sb, cache: cache}
 	res, err := l.Run(ctx, sandbox.LaunchSpec{Image: r.cfg.Sandbox.Image, Workspace: dir, Command: argv,
 		NetworkMode: r.cfg.Sandbox.Network, EnvAllowlist: podmanHostEnv, Env: env})
