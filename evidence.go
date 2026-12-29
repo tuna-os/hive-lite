@@ -123,7 +123,12 @@ var (
 	agentWordRE  = regexp.MustCompile(`(?i)\b(agent|bot|hive|decider|automat)`)
 	agentSigRE   = regexp.MustCompile(`(?m)^-- hive: backend=|🐝 \*\*Hive Agent\*\*|🐝 \*{0,2}hive-lite|<!--\s*hive[-:]|^Deliberated on \S+ behalf` +
 		`|\A[\s*_#]*Owner-action sweep:` +
-		`|^[ \t*_]*(?:🤖[ \t*_]*)?Generated (?:by|with) \[?Claude Code\]?(?:\([^()\s]*\))?[ \t*_.]*\r?$`)
+		`|^[ \t*_]*(?:🤖[ \t*_]*)?Generated (?:by|with) \[?Claude Code\]?(?:\([^()\s]*\))?[ \t*_.]*\r?$` +
+		// Pass notes of an agent that signs nothing (#508). Quoted lines are the person quoting one.
+		`|(?m:^(?:[^>\n].*)?\bPassing without a claim or label change\b)` +
+		`|(?m:^(?:[^>\n].*)?\bissue is already marked \x60?hive-lite/needs-human\b)` +
+		// A one-line body with "\n\n" spelled out between sentences was posted by a script, not typed.
+		`|\A[^>\n][^\n]*[.!?]\\n\\n[A-Z][^\n]*\s*\z`)
 )
 
 const (

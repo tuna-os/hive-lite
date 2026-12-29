@@ -510,10 +510,19 @@ func TestAgentNoteIsNotTheMaintainersAnswer(t *testing.T) {
 		{"footer with, link", ask + "Generated with [Claude Code](https://claude.com/claude-code)", true},
 		{"footer with, emoji", ask + "🤖 Generated with [Claude Code]", true},
 		{"footer with, bare", ask + "Generated with Claude Code", true},
+		// The unsigned pass notes of #508: the text of tuna-desktop#3619 as the issue quotes it, then each sign alone.
+		{"pass note", "This needs owner changes in hanthor/rune-adwaita ... The issue is already marked `hive-lite/needs-human`, and no local repository change can finish the acceptance first.\\n\\nPassing without a claim or label change.", true},
+		{"pass sentence", ask + "Passing without a claim or label change.", true},
+		{"label report", "The issue is already marked `hive-lite/needs-human`, so there is nothing to change here.", true},
+		{"escaped line breaks", "This still needs the owner.\\n\\nNothing to do here.", true},
 
 		{"plain answer", "Done, the key pair is in the vault.", false},
 		{"answer quoting the sweep", "> Owner-action sweep: still open. Exact step: generate the backup key pair.\n>\n> 🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nDone.", false},
 		{"answer mentioning the tool", "Generated with Claude Code on my laptop, the key pair is in the vault.", false},
+		{"short answer", "Done", false},
+		{"short approval", "Yes, go ahead", false},
+		{"answer quoting a pass note", "> The issue is already marked `hive-lite/needs-human`.\\n\\nPassing without a claim or label change.\n\nDone.", false},
+		{"answer naming escaped line breaks", "Yes, split on `\\n\\n` and go ahead.", false},
 		{"answer mentioning the sweep", "The Owner-action sweep: ignore it. The key pair is in the vault.", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
