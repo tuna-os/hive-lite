@@ -185,3 +185,5 @@ not a gain by itself: `ci-gate` can take its place with the same `ci_run`.
   required check or review, and add no service or daemon. Report the `check`, `check-scripts` and `ci-gate`
   timings before and after to tuna-os/hive-lite#407. Before, from the report: `ci_run` 0.24 h, `cycle_h`
   1.25 h.
+
+After measurement: [speed-jobs-2026-12-25.md](speed-jobs-2026-12-25.md) (job timing before and after, run 52290811218).
