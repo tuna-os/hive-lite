@@ -893,7 +893,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		s.WriteString("\n## Objective\nResolve the issue.\n")
 		if b.MergedFindings != "" {
 			s.WriteString(findingsNote(b.MergedFindings) + "Set \"partial\": true if the issue asks for more than this PR does. If none applies and nothing else is left, make no change, set \"already_done\": true and say why for each finding.\n")
-			s.WriteString(unpushedNote(b.UnpushedFix, "these findings"))
+			s.WriteString(unpushedNote(b.UnpushedFix, "the PR that left these findings"))
 		} else if n := nextPartAfter(b); n != 0 {
 			fmt.Fprintf(&s, "Earlier PRs for this issue have merged (the last was #%d), and the issue is still open: do the next part of what is left. If nothing is left, make no change and say so.\n", n)
 		}
@@ -919,6 +919,10 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		return "", err
 	}
 	s.WriteString(handed)
+	// Only such a round's push clears the change (publish).
+	if fb.answersReview() {
+		s.WriteString(unpushedNote(b.UnpushedFix, "this PR"))
+	}
 	switch fb.Why {
 	case "ci":
 		where := ".github/workflows"

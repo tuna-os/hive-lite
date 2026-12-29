@@ -84,7 +84,8 @@ findings stay until a PR merges with an approved head; its reviewer
 is told to request changes for those that still apply. A PR that is closed without a merge does not drop them.
 
 A fix round that could not be pushed, because the PR was queued or had merged, is not lost: the next round on those
-findings gets its diff in the prompt, to apply where it still fits. Where the findings are filed as a follow-up
+findings, on the same PR if it left the queue unmerged or in a follow-up after a merge, gets its diff in the prompt,
+to apply where it still fits. Where the findings are filed as a follow-up
 issue, its worker gets the diff the same way; it is not posted in the issue. A diff that is binary or over 60000 bytes is not
 kept. Of several rounds that were not pushed, the last one that was given the review's findings counts, and a
 push of such a round clears the diff; a conflict or CI round does neither. Only hive-lite's own workers get
