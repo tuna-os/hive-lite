@@ -33,5 +33,12 @@ if ! systemctl --user is-active --quiet $units; then
 	echo "$new" > "$D/deployed"
 	exit 1
 fi
+
+for s in $SPOKES; do
+	live_cfg="$HOME/.config/hive-lite/$s/hive.toml"
+	dep_cfg="$SRC/deploy/hive.toml.$s"
+	[ -f "$dep_cfg" ] || continue
+	cp -p "$dep_cfg" "$live_cfg"
+done
 echo "$new" > "$D/deployed"
 echo "deployed $new"
