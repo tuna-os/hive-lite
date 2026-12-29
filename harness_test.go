@@ -36,6 +36,7 @@ type fakeGH struct {
 	issues                                     map[int]*Issue
 	prs                                        map[int]*fakePR
 	listPRs                                    []PRState
+	history                                    map[int]map[string]any // issue: what editedQuery answers
 	comments                                   map[int][]Comment
 	checks                                     map[string]string
 	checkRuns                                  map[string][]CheckRun
@@ -210,6 +211,12 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	out := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	var in map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&in)
+	// The admission check reads over GraphQL, so it is not one of the writes.
+	if q, _ := in["query"].(string); p == "/graphql" || r.URL.Path == "/graphql" {
+		if strings.Contains(q, "viewerDidAuthor") && len(f.writes) > 0 {
+			f.writes = f.writes[:len(f.writes)-1]
+		}
+	}
 	switch {
 	case r.URL.Path == "/user" && r.Method == "GET":
 		login, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer gh-")
@@ -854,6 +861,14 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			id := fmt.Sprintf("P%d", len(f.boards)+1)
 			f.boards = append(f.boards, id)
 			out(map[string]any{"data": map[string]any{"createProjectV2": map[string]any{"projectV2": map[string]any{"id": id, "url": "https://example/projects/" + id}}}})
+			return
+		}
+		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "viewerDidAuthor") {
+			h := f.history[int(in["variables"].(map[string]any)["number"].(float64))]
+			if h == nil { // never edited
+				h = map[string]any{"createdAt": "2020-01-01T00:00:00Z", "author": map[string]any{"login": "someone"}}
+			}
+			out(map[string]any{"data": map[string]any{"repository": map[string]any{"issue": h}}})
 			return
 		}
 		if r.URL.Path == "/graphql" && r.Method == "POST" && strings.Contains(in["query"].(string), "userContentEdits") {

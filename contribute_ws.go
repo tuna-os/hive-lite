@@ -361,6 +361,11 @@ func (h *ContributeHub) lease(c *Contributor) *wsMsg {
 		if covered, err := h.forge.OpenPRCovers(context.Background(), b.Repo, b.Issue); covered || err != nil {
 			continue
 		}
+		if now, err := h.forge.GetIssue(context.Background(), b.Repo, b.Issue); err != nil {
+			continue
+		} else if edited, err := h.forge.EditedSinceAdmitted(context.Background(), b.Repo, now); edited || err != nil {
+			continue
+		}
 		base, err := h.forge.BaseBranch(context.Background(), b)
 		if err != nil {
 			log.Printf("contribute: %s is not offered: %v", b.ID, err)
