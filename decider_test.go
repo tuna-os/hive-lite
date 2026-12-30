@@ -99,6 +99,21 @@ func TestDeciderIsToldItsTimeLimit(t *testing.T) {
 	}
 }
 
+func TestDeciderPromptRequiresProvenUpstreamBug(t *testing.T) {
+	p := strings.Join(strings.Fields(deciderPrompt(&Config{}, deciderInput{Repo: "o/r", Issue: &Issue{}, Now: time.Now()})), " ")
+	for _, want := range []string{
+		"A bug report for another project goes to the owner only with the version tested, the steps, and the output or log that shows the fault",
+		"A cause read from source is named as that, not as a reproduction",
+		"When an agent can get what is missing, for example in a VM, rule DIRECT or RUN to get it",
+		"When the fault does not reproduce, drop the step and say so in the rationale",
+		"When only the owner's own hardware can show the fault, ESCALATE for that test, not for the post",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the decider prompt lacks %q", want)
+		}
+	}
+}
+
 func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	until := time.Now().UTC().Add(maxWait + 10*time.Minute).Truncate(time.Second).Format(time.RFC3339)
