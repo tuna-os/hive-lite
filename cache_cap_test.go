@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,6 +112,20 @@ func (c capTest) put(path string, age time.Duration) string {
 	return path
 }
 
+// write writes a file. path is under the cache unless it is absolute.
+func (c capTest) write(path, content string) {
+	c.t.Helper()
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(c.cache, path)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		c.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
 func (c capTest) age(path string, age time.Duration) {
 	c.t.Helper()
 	at := time.Now().Add(-age)
@@ -199,10 +214,7 @@ func TestCapKeepsWarmTargetWhenSharedCachesAreTheExcess(t *testing.T) {
 func TestCapKeepsWhatIsNotFetchedAgain(t *testing.T) {
 	c := newCapTest(t)
 	settings := filepath.Join(c.cache, "rustup", "settings.toml")
-	c.put(settings, 0)
-	if err := os.WriteFile(settings, []byte("default_toolchain = \"stable-x86_64\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	c.write(settings, "default_toolchain = \"stable-x86_64\"\n")
 	keep := []string{settings,
 		c.put("rustup/toolchains/stable-x86_64/bin/rustc", 0),
 		c.put("rustup/update-hashes/stable-x86_64", 0),
@@ -226,24 +238,96 @@ func TestCapKeepsWhatIsNotFetchedAgain(t *testing.T) {
 }
 
 // Agents write the shared caches, so a link in one must not lead the cleanup
-// out of it.
+// out of it, neither while a run holds a lease nor when none does.
 func TestCapDoesNotFollowLinks(t *testing.T) {
-	c := newCapTest(t)
-	outside := t.TempDir()
-	kept := c.put(filepath.Join(outside, "a-d"), 96*time.Hour)
-	for _, link := range []string{"gobuild/00", "cargo/registry", "gopath/pkg", "rustup/toolchains", "rustup/downloads"} {
-		path := filepath.Join(c.cache, link)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(outside, path); err != nil {
-			t.Fatal(err)
+	links := []string{
+		"gobuild", "gobuild/00", "gomod", "gopath", "gopath/pkg", "cargo", "cargo/registry", "cargo/git",
+		"rustup", "rustup/toolchains", "rustup/downloads", "rustup/tmp",
+	}
+	for _, link := range links {
+		for _, held := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s held=%v", link, held), func(t *testing.T) {
+				c := newCapTest(t)
+				c.put("filler", 0) // over the limit, and nothing removes it
+				var lease *targetLease
+				if held {
+					lease = c.hold("o/held")
+				}
+				// Whatever the link stands for, outside has something to lose.
+				outside := t.TempDir()
+				var kept []string
+				for _, path := range []string{"a-d", "00/a-d", "m/a", "pkg/a", "registry/a", "git/a", "downloads/a", "tmp/a", "toolchains/1.90.0/a"} {
+					kept = append(kept, c.put(filepath.Join(outside, path), 96*time.Hour))
+				}
+				c.write(filepath.Join(outside, "settings.toml"), "default_toolchain = \"stable\"\n")
+				path := filepath.Join(c.cache, link)
+				// The lease has made the shared caches.
+				if err := os.RemoveAll(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, path); err != nil {
+					t.Fatal(err)
+				}
+				if link == "rustup/toolchains" {
+					c.write(filepath.Join(c.cache, "rustup", "settings.toml"), "default_toolchain = \"stable\"\n")
+				}
+
+				c.reap(0.000001)
+				c.check(true, kept...)
+				lease.release()
+			})
 		}
 	}
-	c.put("gomod/m/a", 0)
+}
 
-	c.reap(0.001)
-	c.check(true, kept)
+// Without knowing the default toolchain, none may go: rustup does not install
+// it again unasked.
+func TestCapKeepsToolchainsWithoutKnownDefault(t *testing.T) {
+	for name, settings := range map[string]string{
+		"no settings.toml": "",
+		"no default":       "version = \"12\"\n",
+		"empty default":    "default_toolchain = \"\"\n",
+		"unreadable":       "default_toolchain = \n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCapTest(t)
+			if settings != "" {
+				c.write("rustup/settings.toml", settings)
+			}
+			kept := c.put("rustup/toolchains/stable-x86_64/bin/rustc", 0)
+			mod := c.put("gomod/m/a", 0)
+
+			c.reap(0.000001)
+			c.check(true, kept)
+			c.check(false, mod)
+		})
+	}
+}
+
+// When the leases cannot be listed, a run may hold one.
+func TestCapKeepsSharedCachesWhenLeasesCannotBeListed(t *testing.T) {
+	c := newCapTest(t)
+	c.write("leases", "not a directory")
+	mod := c.put("gomod/m/a", 0)
+
+	c.reap(0.000001)
+	c.check(true, mod)
+}
+
+func TestCapMeasuresCacheDirBehindLink(t *testing.T) {
+	c := newCapTest(t)
+	link := filepath.Join(t.TempDir(), "cache")
+	if err := os.Symlink(c.cache, link); err != nil {
+		t.Fatal(err)
+	}
+	c.s.cfg.Sandbox.CacheDir = link
+	mod := c.put("gomod/m/a", 0)
+
+	c.reap(0.5)
+	c.check(false, mod)
 }
 
 func TestLeaseSaysWhenTheCacheIsBeingCapped(t *testing.T) {

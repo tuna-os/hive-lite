@@ -29,13 +29,19 @@ func (s *Sandbox) capCache(ctx context.Context) {
 	if cache == "" || limit <= 0 {
 		return
 	}
-	size := diskUsage(cache)
+	// cache_dir may be a link, which diskUsage would not follow.
+	dir, err := filepath.EvalSymlinks(cache)
+	if err != nil {
+		log.Printf("sandbox: capping %s: %v", cache, err)
+		return
+	}
+	size := diskUsage(dir)
 	if size <= limit {
 		return
 	}
 	// Older than this, no run that works now has used it: Go notes a use in the
 	// entry's mtime when that is an hour old, and no step outlasts runTimeout.
-	size -= trimGoBuild(filepath.Join(cache, "gobuild"), size-limit, time.Now().Add(-s.cfg.runTimeout()-2*time.Hour))
+	size -= trimGoBuild(cache, size-limit, time.Now().Add(-s.cfg.runTimeout()-2*time.Hour))
 	if size <= limit {
 		return
 	}
@@ -99,7 +105,12 @@ func (s *Sandbox) lockFreeTargets(ctx context.Context, cache string) (free []fre
 	for _, e := range targets {
 		slots[strings.TrimSuffix(e.Name(), "@pruned")] = true
 	}
-	leases, _ := os.ReadDir(filepath.Join(cache, "leases"))
+	leases, err := os.ReadDir(filepath.Join(cache, "leases"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// A run may hold one of those that cannot be listed.
+		log.Printf("sandbox: capping %s: %v", cache, err)
+		busy = true
+	}
 	for _, e := range leases {
 		slots[e.Name()] = true
 	}
@@ -124,14 +135,23 @@ func (s *Sandbox) lockFreeTargets(ctx context.Context, cache string) (free []fre
 
 // trimGoBuild removes entries of the Go build cache last used before cutoff,
 // the oldest first, until need bytes are freed, and returns what it freed. Runs
-// may use the cache at the same time and may have put links in it, so it works
-// through a root that no link leads out of.
-func trimGoBuild(dir string, need int64, cutoff time.Time) (freed int64) {
-	root, err := os.OpenRoot(dir)
+// may use the cache at the same time and may have put links in it, or in its
+// place, so it works through a root that no link leads out of.
+func trimGoBuild(cache string, need int64, cutoff time.Time) (freed int64) {
+	top, err := os.OpenRoot(cache)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = top.Close() }()
+	if !realDir(top, "gobuild") {
+		return 0
+	}
+	root, err := top.OpenRoot("gobuild")
 	if err != nil {
 		return 0
 	}
 	defer func() { _ = root.Close() }()
+	dir := filepath.Join(cache, "gobuild")
 	type entry struct {
 		path string
 		at   time.Time
@@ -209,14 +229,14 @@ func emptyShared(cache string, size, target int64) int64 {
 
 // emptyRustup removes the downloads and the toolchains other than the default
 // one, which settings.toml names and which rustup does not install unasked. A
-// repo's pinned toolchain is installed again when a run needs it.
+// repo's pinned toolchain is installed again when a run needs it. While no
+// default is known, every toolchain stays.
 func emptyRustup(root *os.Root, cache string) {
 	var settings struct {
 		Default string `toml:"default_toolchain"`
 	}
 	path := filepath.Join(cache, "rustup", "settings.toml")
 	if fi, err := os.Lstat(path); err == nil {
-		// Without knowing the default, no toolchain can go.
 		if !fi.Mode().IsRegular() {
 			return
 		}
@@ -229,14 +249,15 @@ func emptyRustup(root *os.Root, cache string) {
 	}
 	emptyCacheDir(root, cache, "rustup/downloads")
 	emptyCacheDir(root, cache, "rustup/tmp")
-	if !realDir(root, "rustup/toolchains") {
+	def := settings.Default
+	if def == "" || !realDir(root, "rustup/toolchains") {
 		return
 	}
 	es, _ := os.ReadDir(filepath.Join(cache, "rustup", "toolchains"))
 	for _, e := range es {
-		name, def := e.Name(), settings.Default
+		name := e.Name()
 		// A link is a toolchain someone built: it cannot be fetched again.
-		if !e.IsDir() || def != "" && (name == def || strings.HasPrefix(name, def+"-")) {
+		if !e.IsDir() || name == def || strings.HasPrefix(name, def+"-") {
 			continue
 		}
 		if err := removeTree(filepath.Join(cache, "rustup", "toolchains", name)); err != nil {
