@@ -22,6 +22,9 @@ import (
 // is removed. A repo's first one is kept, so that its builds stay warm.
 const extraTargetIdle = 24 * time.Hour
 
+// errCapping says that no lease is given while the cache is being capped.
+var errCapping = errors.New("the cache is being capped")
+
 // sharedCaches are the caches under cache_dir that all runs write to at once.
 var sharedCaches = []string{"rustup", "cargo", "gomod", "gobuild", "gopath"}
 
@@ -117,10 +120,13 @@ func (s *Sandbox) leaseTarget(ctx context.Context, cache, repo string) (*targetL
 	expired := time.After(s.cfg.runTimeout())
 	for waiting := false; ; waiting = true {
 		t, err := s.tryRepo(ctx, cache, base, limit)
-		if t != nil || err != nil {
+		if t != nil || err != nil && !errors.Is(err, errCapping) {
 			return t, err
 		}
 		taken := fmt.Sprintf("all %d target directories of %s are taken", limit, repo)
+		if err != nil {
+			taken = fmt.Sprintf("no target directory for %s: %v", repo, err)
+		}
 		if !waiting {
 			log.Printf("sandbox: %s, waiting for one", taken)
 		}
@@ -134,11 +140,14 @@ func (s *Sandbox) leaseTarget(ctx context.Context, cache, repo string) (*targetL
 	}
 }
 
-// tryRepo leases the first free one of a repo's target directories. There is
-// none while the cache is being capped.
+// tryRepo leases the first free one of a repo's target directories. While the
+// cache is being capped, it returns errCapping.
 func (s *Sandbox) tryRepo(ctx context.Context, cache, base string, limit int) (*targetLease, error) {
 	gate, err := lockGate(cache, syscall.LOCK_SH)
 	if gate == nil {
+		if err == nil {
+			err = errCapping
+		}
 		return nil, err
 	}
 	defer func() { _ = gate.Close() }()

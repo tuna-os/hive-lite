@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"log"
@@ -11,17 +12,30 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/BurntSushi/toml"
 )
 
-// capCache keeps cache_dir at or under cache_max_gb. Free target directories go
-// first, the least recently used before the others. The shared caches are
-// emptied only if that is not enough and no run holds a lease.
+// capCache keeps cache_dir at or under cache_max_gb, as far as runs allow:
+//
+//  1. Old build cache entries go, the oldest first, also while runs work.
+//  2. Free target directories go, the least recently used first. If all of them
+//     together are not enough and no run holds a lease, the shared caches are
+//     emptied before them.
+//  3. If it cannot get under the limit, a recently used target directory stays:
+//     removing it would only make the next build cold.
 func (s *Sandbox) capCache(ctx context.Context) {
 	cache, limit := s.cfg.Sandbox.CacheDir, int64(s.cfg.Sandbox.CacheMaxGB*(1<<30))
 	if cache == "" || limit <= 0 {
 		return
 	}
 	size := diskUsage(cache)
+	if size <= limit {
+		return
+	}
+	// Older than this, no run that works now has used it: Go notes a use in the
+	// entry's mtime when that is an hour old, and no step outlasts runTimeout.
+	size -= trimGoBuild(filepath.Join(cache, "gobuild"), size-limit, time.Now().Add(-s.cfg.runTimeout()-2*time.Hour))
 	if size <= limit {
 		return
 	}
@@ -36,28 +50,60 @@ func (s *Sandbox) capCache(ctx context.Context) {
 	}
 	defer func() { _ = gate.Close() }()
 
-	used := map[string]time.Time{} // by slot; zero without a lease file
+	free, busy := s.lockFreeTargets(ctx, cache)
+	var freeable int64
+	for _, f := range free {
+		freeable += f.size
+	}
+	// Looking is no use of a directory: its age is put back.
+	defer func() {
+		for _, f := range free {
+			_ = os.Chtimes(f.lock.Name(), f.used, f.used)
+			_ = f.lock.Close()
+		}
+	}()
+
+	if !busy {
+		size = emptyShared(cache, size, limit+freeable)
+	}
+	hopeless := size-freeable > limit
+	for _, f := range free {
+		if size <= limit {
+			break
+		}
+		if f.size == 0 || hopeless && time.Since(f.used) < extraTargetIdle {
+			continue
+		}
+		if err := removeTarget(f.target); err != nil {
+			log.Printf("sandbox: capping %s: %v", cache, err)
+			continue
+		}
+		size -= f.size
+		log.Printf("sandbox: removed %s to keep %s under its limit", f.target, cache)
+	}
+	if size > limit {
+		log.Printf("sandbox: %s is still %d MiB over its limit; runs may use what is left or it cannot be removed", cache, (size-limit)>>20)
+	}
+}
+
+type freeTarget struct {
+	*targetLease
+	size int64
+}
+
+// lockFreeTargets leases every target directory that nobody holds, the least
+// recently used first. busy says that one of them is taken.
+func (s *Sandbox) lockFreeTargets(ctx context.Context, cache string) (free []freeTarget, busy bool) {
+	slots := map[string]bool{}
 	targets, _ := os.ReadDir(filepath.Join(cache, "target"))
 	for _, e := range targets {
-		used[strings.TrimSuffix(e.Name(), "@pruned")] = time.Time{}
+		slots[strings.TrimSuffix(e.Name(), "@pruned")] = true
 	}
 	leases, _ := os.ReadDir(filepath.Join(cache, "leases"))
 	for _, e := range leases {
-		if fi, err := e.Info(); err == nil {
-			used[e.Name()] = fi.ModTime()
-		}
+		slots[e.Name()] = true
 	}
-	var slots []string
-	for slot := range used {
-		slots = append(slots, slot)
-	}
-	slices.SortFunc(slots, func(a, b string) int { return used[a].Compare(used[b]) })
-
-	busy := false
-	for _, slot := range slots {
-		if size <= limit {
-			return
-		}
+	for slot := range slots {
 		t, err := s.trySlot(ctx, cache, slot)
 		if t == nil {
 			if err != nil {
@@ -67,35 +113,153 @@ func (s *Sandbox) capCache(ctx context.Context) {
 			continue
 		}
 		n := diskUsage(t.target) + diskUsage(t.target+"@pruned")
-		if err := removeTarget(t.target); err != nil {
-			log.Printf("sandbox: capping %s: %v", cache, err)
-		} else if n > 0 {
-			size -= n
-			log.Printf("sandbox: removed %s to keep %s under its limit", t.target, cache)
+		if n == 0 {
+			t.used = time.Time{}
 		}
-		// Looking is no use of the directory: its age is put back.
-		_ = os.Chtimes(t.lock.Name(), t.used, t.used)
-		_ = t.lock.Close()
+		free = append(free, freeTarget{t, n})
 	}
-	// The build cache first, the toolchains last: they cost the most to get back.
-	for _, name := range []string{"gobuild", "gomod", "gopath", "cargo", "rustup"} {
-		if size <= limit || busy {
+	slices.SortFunc(free, func(a, b freeTarget) int { return a.used.Compare(b.used) })
+	return free, busy
+}
+
+// trimGoBuild removes entries of the Go build cache last used before cutoff,
+// the oldest first, until need bytes are freed, and returns what it freed. Runs
+// may use the cache at the same time and may have put links in it, so it works
+// through a root that no link leads out of.
+func trimGoBuild(dir string, need int64, cutoff time.Time) (freed int64) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = root.Close() }()
+	type entry struct {
+		path string
+		at   time.Time
+		size int64
+	}
+	var old []entry
+	subs, _ := fs.ReadDir(root.FS(), ".")
+	for _, sub := range subs {
+		// Entries are under 00 to ff. An executable's is a directory.
+		if _, err := hex.DecodeString(sub.Name()); err != nil || len(sub.Name()) != 2 || !sub.IsDir() {
+			continue
+		}
+		es, _ := fs.ReadDir(root.FS(), sub.Name())
+		for _, e := range es {
+			fi, err := e.Info()
+			if err != nil || !fi.ModTime().Before(cutoff) {
+				continue
+			}
+			path := filepath.Join(sub.Name(), e.Name())
+			old = append(old, entry{path, fi.ModTime(), diskUsage(filepath.Join(dir, path))})
+		}
+	}
+	slices.SortFunc(old, func(a, b entry) int { return a.at.Compare(b.at) })
+	n := 0
+	for _, e := range old {
+		if freed >= need {
 			break
 		}
-		// The directory stays, with its owner.
-		dir := filepath.Join(cache, name)
-		n := diskUsage(dir)
-		es, _ := os.ReadDir(dir)
-		for _, e := range es {
-			if err := removeTree(filepath.Join(dir, e.Name())); err != nil {
-				log.Printf("sandbox: capping %s: %v", cache, err)
-			}
+		if err := root.RemoveAll(e.path); err != nil {
+			log.Printf("sandbox: trimming %s: %v", dir, err)
+			continue
 		}
-		size -= n - diskUsage(dir)
-		log.Printf("sandbox: emptied %s to keep %s under its limit", dir, cache)
+		freed += e.size
+		n++
 	}
-	if size > limit {
-		log.Printf("sandbox: %s is still %d MiB over its limit; runs hold what is left or it cannot be removed", cache, (size-limit)>>20)
+	if n > 0 {
+		log.Printf("sandbox: removed %d old entries, %d MiB, from %s", n, freed>>20, dir)
+	}
+	return freed
+}
+
+// emptyShared removes what runs fetch or build again from the shared caches,
+// until size is at most target, and returns the new size. The caller makes sure
+// that no run holds a lease. Installed tools (cargo/bin, gopath/bin) and the
+// default Rust toolchain stay, as nothing brings them back.
+func emptyShared(cache string, size, target int64) int64 {
+	root, err := os.OpenRoot(cache)
+	if err != nil {
+		log.Printf("sandbox: capping %s: %v", cache, err)
+		return size
+	}
+	defer func() { _ = root.Close() }()
+	// The build cache first, the toolchains last: they cost the most to get back.
+	for _, part := range []string{"gobuild", "gomod", "gopath/pkg", "cargo/registry", "cargo/git", "rustup"} {
+		if size <= target {
+			break
+		}
+		dir := filepath.Join(cache, part)
+		if !realDir(root, part) {
+			continue
+		}
+		n := diskUsage(dir)
+		if part == "rustup" {
+			emptyRustup(root, cache)
+		} else {
+			emptyCacheDir(root, cache, part)
+		}
+		if freed := n - diskUsage(dir); freed > 0 {
+			size -= freed
+			log.Printf("sandbox: removed %d MiB from %s to keep %s under its limit", freed>>20, dir, cache)
+		}
+	}
+	return size
+}
+
+// emptyRustup removes the downloads and the toolchains other than the default
+// one, which settings.toml names and which rustup does not install unasked. A
+// repo's pinned toolchain is installed again when a run needs it.
+func emptyRustup(root *os.Root, cache string) {
+	var settings struct {
+		Default string `toml:"default_toolchain"`
+	}
+	path := filepath.Join(cache, "rustup", "settings.toml")
+	if fi, err := os.Lstat(path); err == nil {
+		// Without knowing the default, no toolchain can go.
+		if !fi.Mode().IsRegular() {
+			return
+		}
+		if _, err := toml.DecodeFile(path, &settings); err != nil {
+			log.Printf("sandbox: keeping %s: %v", filepath.Dir(path), err)
+			return
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	emptyCacheDir(root, cache, "rustup/downloads")
+	emptyCacheDir(root, cache, "rustup/tmp")
+	if !realDir(root, "rustup/toolchains") {
+		return
+	}
+	es, _ := os.ReadDir(filepath.Join(cache, "rustup", "toolchains"))
+	for _, e := range es {
+		name, def := e.Name(), settings.Default
+		// A link is a toolchain someone built: it cannot be fetched again.
+		if !e.IsDir() || def != "" && (name == def || strings.HasPrefix(name, def+"-")) {
+			continue
+		}
+		if err := removeTree(filepath.Join(cache, "rustup", "toolchains", name)); err != nil {
+			log.Printf("sandbox: capping %s: %v", cache, err)
+		} else if realDir(root, "rustup/update-hashes") {
+			_ = os.Remove(filepath.Join(cache, "rustup", "update-hashes", name))
+		}
+	}
+}
+
+// emptyCacheDir removes what is in the directory rel of the cache. The directory
+// stays, with its owner. Agents write the shared caches: a link on the way to
+// rel must not lead the removal out.
+func emptyCacheDir(root *os.Root, cache, rel string) {
+	if !realDir(root, rel) {
+		return
+	}
+	dir := filepath.Join(cache, rel)
+	es, _ := os.ReadDir(dir)
+	for _, e := range es {
+		if err := removeTree(filepath.Join(dir, e.Name())); err != nil {
+			log.Printf("sandbox: capping %s: %v", cache, err)
+		}
 	}
 }
 

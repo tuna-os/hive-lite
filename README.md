@@ -306,9 +306,14 @@ no_training = true
 
 ## Cache size
 
-`sandbox.cache_max_gb` caps `cache_dir` (off by default). Every 10 minutes, a cache over it loses free target
-directories, least recently used first. If that is not enough and no run holds one, the shared Go, Cargo and
-rustup caches are emptied too. Running builds can take it over the cap until they end.
+`sandbox.cache_max_gb` caps `cache_dir` (off by default). Every 10 minutes, a cache over it loses:
+
+1. Go build cache entries unused for `run_timeout_sec` plus 2 hours, oldest first, also while runs work.
+2. Free target directories, least recently used first. If they are not enough and no run holds one, the Go module
+   and build caches, Cargo's `registry` and `git`, and the non-default Rust toolchains go before them.
+
+`cargo/bin`, `gopath/bin` and the default toolchain stay. If the cap cannot be reached, target directories used in
+the last 24 hours stay too. The cap is not a hard quota: what running builds use can keep the cache over it.
 
 ## CI cost
 
