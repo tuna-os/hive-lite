@@ -357,3 +357,87 @@ func TestSkipVerdictReleasesOnlyWithoutLivePR(t *testing.T) {
 		})
 	}
 }
+
+func skipVerdict(r *rig) {
+	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = `{"verdict":"SKIP","rationale":"r"}`
+}
+
+func deletes(t *testing.T, r *rig) (n int) {
+	t.Helper()
+	rows, err := r.a.store.AuditTail(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range rows {
+		if a.Method == "DELETE" {
+			n++
+		}
+	}
+	return n
+}
+
+// Advisory mode forbids removing a label: nothing tries, and a SKIP is stored.
+func TestAdvisoryModeKeepsCoveredLabelAndSkip(t *testing.T) {
+	for name, c := range map[string]struct {
+		setup        func(r *rig)
+		verdict, why string
+	}{
+		"SKIP verdict": {skipVerdict, "SKIP", "r"},
+		"stored SKIP":  {func(r *rig) { r.a.store.SetTriage(beadID("o/r", 6), "o/r", 6, "t1", "SKIP", "why") }, "SKIP", "why"},
+		"bot's issue": {func(r *rig) {
+			r.a.cfg.Intake.TriageMaintainer, r.a.cfg.Governor.Maintainer = true, "ann"
+			r.fk.issues[6].User = User{"renovate[bot]"}
+		}, "", ""},
+		"tracker title": {func(r *rig) { r.fk.issues[6].Title = "[Epic] all" }, "SKIP", "tracker title"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := coverRig(t)
+			r.a.cfg.Governor.AutonomyMode = "advisory"
+			c.setup(r)
+			r.intake(t)
+			r.intake(t)
+			if verdict, why := r.a.store.TriageNote(beadID("o/r", 6)); verdict != c.verdict || why != c.why {
+				t.Fatalf("stored %q %q", verdict, why)
+			}
+			if n := deletes(t, r); n != 0 || !hasLabel(r.fk.issues[6].Labels, "stage/040-covered-by-pr") {
+				t.Fatalf("%d removals tried, labels: %v", n, r.fk.issues[6].Labels)
+			}
+		})
+	}
+}
+
+func TestSkipIsStoredWhenTheReleaseFails(t *testing.T) {
+	r := coverRig(t)
+	r.fk.touchOnUnlabel = true
+	r.fk.removeLabelFailures = 1
+	skipVerdict(r)
+	r.intake(t)
+	id := beadID("o/r", 6)
+	if verdict, why := r.a.store.TriageNote(id); verdict != "SKIP" || why != "r" {
+		t.Fatalf("stored %q %q", verdict, why)
+	}
+	// Another triage would answer this.
+	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = `{"verdict":"ACTIONABLE","done_when":"x","rationale":"again"}`
+	r.intake(t)
+	if hasLabel(r.fk.issues[6].Labels, "stage/040-covered-by-pr") {
+		t.Fatalf("not released, labels: %v", r.fk.issues[6].Labels)
+	}
+	if verdict, why := r.a.store.TriageNote(id); verdict != "SKIP" || why != "r" {
+		t.Fatalf("triaged again: %q %q", verdict, why)
+	}
+}
+
+// A removal that fails changes nothing, so the cached list stays good.
+func TestFailedReleaseKeepsTheCachedList(t *testing.T) {
+	r := coverRig(t)
+	r.a.store.SetTriage(beadID("o/r", 6), "o/r", 6, "t1", "SKIP", "why")
+	r.fk.removeLabelFailures = 1
+	issues, err := r.a.intake.list(t.Context(), "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.a.intake.candidate(t.Context(), "o/r", issues)
+	if _, ok := r.a.intake.lists["o/r"]; !ok || deletes(t, r) != 1 {
+		t.Fatalf("list cached %v, %d removals tried", ok, deletes(t, r))
+	}
+}

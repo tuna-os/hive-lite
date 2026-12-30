@@ -487,15 +487,7 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 		}
 	case "SKIP":
 	}
-	release := covered && verdict != "SKIP"
-	if err == nil && covered && verdict == "SKIP" && in.cfg.mayAdmit(is.Labels) {
-		live, lerr := in.forge.OpenPRCovers(ctx, repo, is.Number)
-		if lerr != nil {
-			log.Printf("%s: triage: it keeps the covered label: %v", id, lerr)
-		}
-		release = lerr == nil && !live
-	}
-	if err == nil && release {
+	if err == nil && covered && verdict != "SKIP" {
 		err = in.forge.RemoveLabel(ctx, runID, repo, is.Number, in.cfg.Intake.Covered)
 	}
 	if err == nil && verdict == "ACTIONABLE" && hasLabel(is.Labels, in.cfg.Intake.Decision) {
@@ -503,6 +495,17 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 	}
 	if err != nil {
 		return err
+	}
+	if covered && verdict == "SKIP" && in.cfg.mayUncover(is.Labels) {
+		// Only cleanup: a failure must not lose the verdict, and candidate
+		// tries the release again without another triage.
+		live, err := in.forge.OpenPRCovers(ctx, repo, is.Number)
+		if err == nil && !live {
+			err = in.forge.RemoveLabel(ctx, runID, repo, is.Number, in.cfg.Intake.Covered)
+		}
+		if err != nil {
+			log.Printf("%s: triage: it keeps the covered label: %v", id, err)
+		}
 	}
 	updated := is.UpdatedAt
 	if now, err := in.forge.GetIssue(ctx, repo, is.Number); err == nil && now.UpdatedAt != "" {

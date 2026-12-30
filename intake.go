@@ -234,8 +234,8 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 			continue
 		}
 		covered := hasLabel(is.Labels, in.cfg.Intake.Covered)
-		// The labels that keep the covered label on a SKIP verdict keep it here too.
-		releasable := covered && in.cfg.mayAdmit(is.Labels)
+		// What keeps the covered label on a SKIP verdict keeps it here too.
+		releasable := covered && in.cfg.mayUncover(is.Labels)
 		if !in.triageAuthor(is) {
 			if releasable {
 				in.release(ctx, repo, is, &timelines)
@@ -325,13 +325,14 @@ func (in *Intake) uncover(ctx context.Context, repo string, is *Issue) error {
 		return err
 	}
 	// The list may be old: what changed since is for the next one to judge.
-	defer in.forget(repo)
 	if now.UpdatedAt != is.UpdatedAt {
+		in.forget(repo)
 		return nil
 	}
 	if err := in.forge.RemoveLabel(ctx, "", repo, is.Number, in.cfg.Intake.Covered); err != nil {
 		return err
 	}
+	defer in.forget(repo)
 	if verdict, updated, _ := in.store.Triage(id); verdict != "SKIP" || updated != is.UpdatedAt {
 		return nil
 	}
@@ -401,6 +402,12 @@ func (in *Intake) login(ctx context.Context) (string, error) {
 	in.self = self
 	in.mu.Unlock()
 	return self, nil
+}
+
+// mayUncover reports whether an issue with these labels may lose the covered
+// label without a verdict that admits or closes it. Advisory mode removes none.
+func (c *Config) mayUncover(ls []Label) bool {
+	return c.mode() != "advisory" && c.mayAdmit(ls)
 }
 
 func (c *Config) mayAdmit(ls []Label) bool {
