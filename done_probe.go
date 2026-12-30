@@ -350,6 +350,9 @@ func (g *Governor) setProbe(b *Bead, p *DoneProbe, who string) {
 	if why == "" && slices.Contains(g.spentProbes(b), p.key()) {
 		why = "it passed on this item before"
 	}
+	if why == "" && p.Kind == probeUpstreamIssue && g.cfg.Governor.Maintainer == "" {
+		why = "governor.maintainer is not set, so nobody's post counts"
+	}
 	if why != "" {
 		log.Printf("%s: done_probe dropped: %s", b.ID, why)
 		return

@@ -24,25 +24,27 @@ type FollowUp struct {
 }
 
 type Decision struct {
-	Decision     string     `json:"decision"`
-	Direction    string     `json:"direction"`
-	CloseReason  string     `json:"close_reason"`
-	KeepOpen     bool       `json:"keep_issue_open"`
-	Who          string     `json:"who,omitempty"`
-	DoneProbe    *DoneProbe `json:"done_probe,omitempty"`
-	Until        string     `json:"until,omitempty"`
-	Then         string     `json:"then,omitempty"`
-	WaitsOn      []string   `json:"waits_on,omitempty"`
-	FollowUps    []FollowUp `json:"follow_ups,omitempty"`
-	Rationale    string     `json:"rationale"`
-	Evidence     []Evidence `json:"evidence"`
-	Run          *RunSpec   `json:"run,omitempty"`
-	Base         string     `json:"base,omitempty"`
-	InputFiles   *InputSpec `json:"input_files,omitempty"`
-	Agent        string     `json:"-"`
-	RunID        string     `json:"-"`
-	waitDeadline time.Time  `json:"-"`
-	waitRun      int64      `json:"-"`
+	Decision    string     `json:"decision"`
+	Direction   string     `json:"direction"`
+	CloseReason string     `json:"close_reason"`
+	KeepOpen    bool       `json:"keep_issue_open"`
+	Who         string     `json:"who,omitempty"`
+	DoneProbe   *DoneProbe `json:"done_probe,omitempty"`
+	Until       string     `json:"until,omitempty"`
+	Then        string     `json:"then,omitempty"`
+	WaitsOn     []string   `json:"waits_on,omitempty"`
+	FollowUps   []FollowUp `json:"follow_ups,omitempty"`
+	// Post is the report an ESCALATE asks the owner to post upstream.
+	Post         *UpstreamPost `json:"post,omitempty"`
+	Rationale    string        `json:"rationale"`
+	Evidence     []Evidence    `json:"evidence"`
+	Run          *RunSpec      `json:"run,omitempty"`
+	Base         string        `json:"base,omitempty"`
+	InputFiles   *InputSpec    `json:"input_files,omitempty"`
+	Agent        string        `json:"-"`
+	RunID        string        `json:"-"`
+	waitDeadline time.Time     `json:"-"`
+	waitRun      int64         `json:"-"`
 	// watch is what the run read, for the park of an ESCALATE.
 	watch *CommentMark
 }
@@ -191,6 +193,13 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			if why := checkFollowUps(r.cfg, &d); why != "" {
 				res.Err = errors.New("follow_ups refused: " + why)
 				infra = false
+			}
+		}
+		if res.Err == nil {
+			if why := checkPost(&d); why != "" {
+				res.Err = errors.New("post refused: " + why)
+				infra = false
+				prompt += rejectedNote(res.Err.Error())
 			}
 		}
 		if res.Err == nil {

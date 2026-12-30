@@ -370,6 +370,10 @@ func (g *Governor) noteMergeWait(ctx context.Context, b *Bead, mw *mergeWait, no
 
 func (g *Governor) writeMergeWait(ctx context.Context, b *Bead, why, note string) bool {
 	body := fmt.Sprintf("%s\n🙋 **hive-lite needs the owner here.** %s\n\n%s\n\n%s", escalationMarker, why, note, mergeWaitHelp(g.cfg.Labels.NeedsHuman))
+	post := g.postRecord(b)
+	if post.Post != nil {
+		body += "\n\n" + renderPost(post.Post, g.postChecked(b, post.Post))
+	}
 	probe := probeNote(b)
 	if probe != "" {
 		body += "\n\n" + probe
@@ -378,6 +382,7 @@ func (g *Governor) writeMergeWait(ctx context.Context, b *Bead, why, note string
 		log.Printf("%s: escalation comment: %v", b.ID, err)
 		return false
 	}
+	g.savePost(b, postRecord{Why: post.Why, Post: post.Post}) // the comment shows it now
 	if m := g.store.CommentMark(b.Repo, b.Issue, escalationMarker); m.ID != 0 {
 		who, rest, _ := strings.Cut(m.Key, "\x00")
 		reason, _, _ := strings.Cut(rest, "\x00")
