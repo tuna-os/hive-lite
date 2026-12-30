@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -33,6 +34,9 @@ type Sandbox struct {
 	idlePoll time.Duration
 	// leasePoll is how often a run that waits for a target directory looks again.
 	leasePoll time.Duration
+	// stuck is what was last logged for each target directory that launches
+	// keep taken.
+	stuck sync.Map
 }
 
 const sandboxHome = "/home/lite"
