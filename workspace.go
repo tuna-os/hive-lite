@@ -40,9 +40,16 @@ func (g *Git) command(ctx context.Context, dir string, args ...string) (*exec.Cm
 		}
 		pre = append(pre, "-c", "http.extraheader=AUTHORIZATION: basic "+base64.StdEncoding.EncodeToString([]byte("x-access-token:"+tok)))
 	}
+	gitDir, worktree := pinnedGitDir(dir)
+	if worktree {
+		pre = append(pre, worktreeGitConfig...)
+	}
 	cmd := exec.CommandContext(ctx, "git", append(pre, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if worktree {
+		cmd.Env = append(cmd.Env, "GIT_DIR="+gitDir, "GIT_WORK_TREE="+dir)
+	}
 	return cmd, nil
 }
 
@@ -183,12 +190,16 @@ func (g *Git) Checkout(ctx context.Context, repo, ref, name string) (*Worktree, 
 		return nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
 	dir := filepath.Join(g.cfg.DataDir, "work", name)
+	unpinGitDir(dir)
 	if err := removeTree(dir); err != nil {
 		return nil, fmt.Errorf("clear the old worktree: %w", err)
 	}
 	_, _ = g.runInMirror(ctx, mirror, "worktree", "unlock", dir)
 	_, _ = g.runInMirror(ctx, mirror, "worktree", "prune")
 	if _, err := g.runInMirror(ctx, mirror, "worktree", "add", "--force", "--detach", dir, ref); err != nil {
+		return nil, err
+	}
+	if err := pinGitDir(dir); err != nil {
 		return nil, err
 	}
 	w := &Worktree{g: g, Dir: dir, mirror: mirror}
@@ -259,6 +270,8 @@ func (g *Git) PRChange(ctx context.Context, repo string, pr *PRState) (files []s
 }
 
 func (w *Worktree) Remove() {
+	defer unpinGitDir(w.Dir)
+	_ = scrubWorktree(w.Dir)
 	_, _ = w.g.runInMirror(context.Background(), w.mirror, "worktree", "remove", "--force", w.Dir)
 	_ = removeTree(w.Dir)
 }

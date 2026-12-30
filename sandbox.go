@@ -275,7 +275,9 @@ type watchLauncher struct {
 // Run launches spec. Under a lease it notes the launch first and drops the note
 // once the launch is known to be over: killing the podman client on a timeout,
 // by the watchdog or at a cancel leaves the container running.
-func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandbox.Result, error) {
+func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (res sandbox.Result, err error) {
+	// Before the daemon or a later agent reads the worktree again.
+	defer func() { err = errors.Join(err, scrubWorktree(spec.Workspace)) }()
 	// A local run's processes hold the lease's lock themselves.
 	if l.lease == nil || !l.s.cfg.containerized() {
 		return l.launch(ctx, spec)
@@ -283,7 +285,7 @@ func (l *watchLauncher) Run(ctx context.Context, spec sandbox.LaunchSpec) (sandb
 	if err := l.lease.use(spec.Name); err != nil {
 		return sandbox.Result{}, err
 	}
-	res, err := l.launch(ctx, spec)
+	res, err = l.launch(ctx, spec)
 	over := err == nil
 	if !over && l.s.cfg.Sandbox.Engine == "podman" {
 		serr := l.s.stopLaunch(ctx, spec.Name)
@@ -737,13 +739,9 @@ func writeSchema(home string, schema json.RawMessage) error {
 }
 
 func gitCommonDir(dir string) string {
-	b, err := os.ReadFile(filepath.Join(dir, ".git"))
-	if err != nil {
-		return ""
-	}
-	gd, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir: ")
-	if !ok || !filepath.IsAbs(gd) {
-		return ""
+	gd, ok := pinnedGitDir(dir)
+	if !ok {
+		gd = readGitDir(dir)
 	}
 	if wt := filepath.Dir(gd); filepath.Base(wt) == "worktrees" {
 		return filepath.Dir(wt)
