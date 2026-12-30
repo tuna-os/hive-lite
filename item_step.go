@@ -269,6 +269,8 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			return s.ruleAgain(ctx, unansweredWhy+"; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act.")
 		} else if pr != nil && quorumParked(b.parkedWhy()) && g.unparkForQuorum(ctx, b, is, pr) {
 			s.needsHuman = false
+		} else if pr != nil && g.releaseApproved(ctx, b, is, pr) {
+			return rest()
 		} else if pr != nil && (b.MergeWait != "" || mergeOnly(b.LastError)) {
 			return decided(g.keepMergeable(ctx, b, is, pr))
 		} else if !gateParked(b.LastError) || pr == nil {

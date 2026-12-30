@@ -301,6 +301,9 @@ func (g *Governor) reconcileBundles(ctx context.Context, repo string, issues []I
 			continue
 		}
 		_, mainWait := mainBreakageWaitIssue(b.WaitThen)
+		// A wait for a code owner keeps the bundle, also while a ruling on the
+		// owner's answer is due: that ruling splits it if it escalates.
+		held := b.Stage == StNeedsHuman && (b.waitsForCodeOwner() || b.DecideWhy != "")
 		switch {
 		case b.Stage == StMerged:
 			err = g.bundleMerged(ctx, b, comps)
@@ -308,7 +311,7 @@ func (g *Governor) reconcileBundles(ctx context.Context, repo string, issues []I
 			err = g.store.EndBundle(b.ID, "")
 		case b.PR == 0 && prs[b.Issue] == nil:
 			err = g.releaseBundle(b, comps)
-		case b.Stage == StNeedsHuman || b.Stage == StClosed || (b.Stage == StWaiting && !mainWait):
+		case b.Stage == StNeedsHuman && !held || b.Stage == StClosed || (b.Stage == StWaiting && !mainWait):
 			err = g.splitListed(ctx, b, firstNonEmpty(b.LastError, b.DecideWhy), prs, follow)
 		default:
 			if why := g.bundleBlocked(ctx, append([]*Bead{b}, comps...), listed); why != "" {
@@ -346,7 +349,7 @@ func (g *Governor) splitListed(ctx context.Context, b *Bead, why string, prs map
 }
 
 func (g *Governor) bundleBlocked(ctx context.Context, beads []*Bead, listed map[int]*Issue) string {
-	for _, b := range beads {
+	for i, b := range beads {
 		is, off := listed[b.Issue], ""
 		if is == nil {
 			var err error
@@ -357,7 +360,8 @@ func (g *Governor) bundleBlocked(ctx context.Context, beads []*Bead, listed map[
 		switch {
 		case off != "":
 			return fmt.Sprintf("#%d is closed or no longer labelled actionable", b.Issue)
-		case is != nil && (hasLabel(is.Labels, g.cfg.Labels.Hold) || g.cfg.parkedFor(is.Labels)):
+		// The first is the lead, whose park label hive-lite set itself.
+		case is != nil && (hasLabel(is.Labels, g.cfg.Labels.Hold) || g.cfg.parkedFor(is.Labels) && !(i == 0 && b.Stage == StNeedsHuman && b.waitsForCodeOwner())):
 			return fmt.Sprintf("#%d was put on hold", b.Issue)
 		}
 	}
@@ -425,6 +429,14 @@ func (g *Governor) splitBundle(ctx context.Context, b *Bead, why string) bool {
 			}
 			_ = g.forge.Comment(ctx, "", b.Repo, b.PR, fmt.Sprintf("🐝 hive-lite: this PR took on %s together and did not get through (%s). Each issue now gets a PR of its own.", strings.Join(nums, ", "), why))
 		}
+	}
+	// A lead that was parked for a code owner goes back to work with its issue.
+	if b.Escalated && b.waitsForCodeOwner() {
+		if err := g.unlabel(ctx, "", b, nil); err != nil {
+			log.Printf("%s: splitting the bundle: remove the park's label: %v", b.ID, err)
+			return true
+		}
+		g.queue(ctx, b, "", false)
 	}
 	if err := g.store.EndBundle(b.ID, "split"); err != nil {
 		log.Printf("%s: splitting the bundle: %v", b.ID, err)
