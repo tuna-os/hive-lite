@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -11,9 +12,14 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/hivecommons/hive/crux/kubejob"
 )
+
+// extraTargetIdle is how long an extra target directory goes unleased before it
+// is removed. A repo's first one is kept, so that its builds stay warm.
+const extraTargetIdle = 24 * time.Hour
 
 // sharedCaches are the caches under cache_dir that all runs write to at once.
 var sharedCaches = []string{"rustup", "cargo", "gomod", "gobuild", "gopath"}
@@ -30,6 +36,7 @@ type targetLease struct {
 	cache, target string
 	lock          *os.File
 	live          []string
+	used          time.Time // when it was last leased or released, before this lease
 }
 
 // dirs are what a run may write under cache_dir.
@@ -65,56 +72,156 @@ func (t *targetLease) forget(name string) error {
 // local run's process that still has it open keeps the directory.
 func (t *targetLease) release() {
 	if t != nil {
+		now := time.Now()
+		_ = os.Chtimes(t.lock.Name(), now, now) // idle from here on
 		_ = t.lock.Close()
 	}
 }
 
+// maxTargets is how many target directories a repo can have: one for each run
+// at the configured parallelism, and one so that a launch that cannot be
+// cleared does not stop the repo.
+func (s *Sandbox) maxTargets() int {
+	n := max(s.cfg.Governor.MaxParallel, 1)
+	if s.cfg.Tune.Enabled {
+		n = max(n, s.cfg.Tune.Max)
+	}
+	return n + 1
+}
+
 // leaseTarget takes the first of the repo's target directories that nobody
 // holds and nothing may still build in. A released directory is leased again
-// and is still warm.
+// and is still warm. While all of them are taken, it waits for one, at most as
+// long as a run lasts.
 func (s *Sandbox) leaseTarget(ctx context.Context, cache, repo string) (*targetLease, error) {
-	leases := filepath.Join(cache, "leases")
-	if err := os.MkdirAll(leases, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(cache, "leases"), 0o700); err != nil {
 		return nil, err
 	}
 	base := strings.NewReplacer("/", "_").Replace(repo)
-	for n := 0; ; n++ {
-		slot := base
-		if n > 0 {
-			slot += "@" + strconv.Itoa(n) // no repo name has an @
-		}
-		f, err := os.OpenFile(filepath.Join(leases, slot), os.O_RDWR|os.O_CREATE, 0o600)
-		if err != nil {
-			return nil, err
-		}
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			_ = f.Close()
-			if errors.Is(err, syscall.EWOULDBLOCK) {
-				continue
+	if base == "" {
+		base = "@probe" // an agent's probe; no repo name has an @
+	}
+	poll := s.leasePoll
+	if poll <= 0 {
+		poll = 5 * time.Second
+	}
+	limit := s.maxTargets()
+	expired := time.After(s.cfg.runTimeout())
+	for waiting := false; ; waiting = true {
+		for n := range limit {
+			slot := base
+			if n > 0 {
+				slot += "@" + strconv.Itoa(n)
 			}
-			return nil, err
-		}
-		b, err := io.ReadAll(f)
-		if err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		t := &targetLease{cache: cache, target: filepath.Join(cache, "target", slot), lock: f}
-		// Whoever noted these no longer holds the lock, so they are leftovers.
-		for _, name := range strings.Fields(string(b)) {
-			if err := s.stopLaunch(ctx, name); err != nil {
-				log.Printf("sandbox: %s stays taken: %v", t.target, err)
-				t.live = append(t.live, name)
+			t, err := s.trySlot(ctx, cache, slot)
+			if t != nil || err != nil {
+				return t, err
 			}
 		}
-		if err := t.write(); err != nil || len(t.live) > 0 {
-			t.release()
-			if err != nil {
-				return nil, err
-			}
+		taken := fmt.Sprintf("all %d target directories of %s are taken", limit, repo)
+		if !waiting {
+			log.Printf("sandbox: %s, waiting for one", taken)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("%s: %w", taken, ctx.Err())
+		case <-expired:
+			return nil, errors.New(taken)
+		case <-time.After(poll):
+		}
+	}
+}
+
+// trySlot leases one target directory. It returns neither a lease nor an error
+// when the directory is taken.
+func (s *Sandbox) trySlot(ctx context.Context, cache, slot string) (*targetLease, error) {
+	f, err := os.OpenFile(filepath.Join(cache, "leases", slot), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	t := &targetLease{cache: cache, target: filepath.Join(cache, "target", slot), lock: f, used: fi.ModTime()}
+	// Whoever noted these no longer holds the lock, so they are leftovers.
+	for _, name := range strings.Fields(string(b)) {
+		if err := s.stopLaunch(ctx, name); err != nil {
+			log.Printf("sandbox: %s stays taken: %v", t.target, err)
+			t.live = append(t.live, name)
+		}
+	}
+	if err := t.write(); err != nil || len(t.live) > 0 {
+		// Closed, not released: a failed attempt is no use of the directory.
+		_ = f.Close()
+		return nil, err
+	}
+	return t, nil
+}
+
+// pruneTargets removes the extra target directories that have been idle for
+// extraTargetIdle. It holds each one's lock while it does, and keeps one that a
+// launch may still build in.
+func (s *Sandbox) pruneTargets(ctx context.Context) {
+	cache := s.cfg.Sandbox.CacheDir
+	if cache == "" {
+		return
+	}
+	es, _ := os.ReadDir(filepath.Join(cache, "leases"))
+	for _, e := range es {
+		slot := e.Name()
+		i := strings.LastIndex(slot, "@")
+		if i < 0 {
 			continue
 		}
-		return t, nil
+		if _, err := strconv.Atoi(slot[i+1:]); err != nil {
+			continue // a first directory
+		}
+		dir := filepath.Join(cache, "target", slot)
+		// What an interrupted removal left.
+		trash := dir + "@pruned"
+		_, derr := os.Lstat(dir)
+		_, terr := os.Lstat(trash)
+		fi, err := e.Info()
+		if err != nil || (derr != nil && terr != nil) || time.Since(fi.ModTime()) < extraTargetIdle {
+			continue
+		}
+		t, err := s.trySlot(ctx, cache, slot)
+		if err != nil {
+			log.Printf("sandbox: pruning %s: %v", dir, err)
+		}
+		if t == nil {
+			continue
+		}
+		// Leased and released since the look above: not idle after all.
+		if time.Since(t.used) >= extraTargetIdle {
+			// Renamed first, so that no lease finds half a cache.
+			err := removeTree(trash)
+			if err == nil && derr == nil {
+				if err = os.Rename(dir, trash); err == nil {
+					err = removeTree(trash)
+				}
+			}
+			if err != nil {
+				log.Printf("sandbox: pruning %s: %v", dir, err)
+			} else {
+				log.Printf("sandbox: removed %s, idle since %s", dir, t.used.UTC().Format(time.RFC3339))
+			}
+		}
+		_ = t.lock.Close()
 	}
 }
 

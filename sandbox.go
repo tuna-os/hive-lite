@@ -31,6 +31,8 @@ type Sandbox struct {
 
 	tuneKube func(*kubejob.Launcher)
 	idlePoll time.Duration
+	// leasePoll is how often a run that waits for a target directory looks again.
+	leasePoll time.Duration
 }
 
 const sandboxHome = "/home/lite"
@@ -49,6 +51,8 @@ type StepResult struct {
 	Limited    bool
 	Err        error
 }
+
+var lchown = os.Lchown
 
 const watchdogMark = "watchdog: "
 
@@ -245,7 +249,7 @@ func (s *Sandbox) own(path string) error {
 		if err != nil {
 			return err
 		}
-		return os.Lchown(p, int(s.cfg.Sandbox.UID), int(s.cfg.Sandbox.GID))
+		return lchown(p, int(s.cfg.Sandbox.UID), int(s.cfg.Sandbox.GID))
 	})
 }
 
@@ -588,6 +592,7 @@ func facts(cfg *Config, dir string) string {
 }
 
 func (s *Sandbox) Reap(ctx context.Context) {
+	s.pruneTargets(ctx)
 	if s.cfg.Sandbox.Engine == "kube" {
 		s.reapKube(ctx, &kubejob.Launcher{})
 		return
@@ -668,11 +673,9 @@ func (s *Sandbox) cacheEnv(ctx context.Context, repo string, env map[string]stri
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range lease.dirs() {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			lease.release()
-			return nil, err
-		}
+	if err := s.makeCacheDirs(lease); err != nil {
+		lease.release()
+		return nil, err
 	}
 	env["RUSTUP_HOME"] = filepath.Join(dir, "rustup")
 	env["CARGO_HOME"] = filepath.Join(dir, "cargo")
@@ -682,6 +685,27 @@ func (s *Sandbox) cacheEnv(ctx context.Context, repo string, env map[string]stri
 	env["GOFLAGS"] = "-modcacherw"
 	env["GOPATH"] = filepath.Join(dir, "gopath")
 	return lease, nil
+}
+
+// makeCacheDirs makes what the lease's holder writes to. A new target directory
+// is handed to the user that local runs are started as; only the directory
+// itself, as walking a warm one on every lease would be slow.
+func (s *Sandbox) makeCacheDirs(lease *targetLease) error {
+	_, err := os.Lstat(lease.target)
+	fresh := errors.Is(err, fs.ErrNotExist)
+	for _, d := range lease.dirs() {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
+	}
+	if !fresh || s.cfg.Sandbox.Engine != "local" || s.cfg.Sandbox.UID == 0 {
+		return nil
+	}
+	if err := lchown(lease.target, int(s.cfg.Sandbox.UID), int(s.cfg.Sandbox.GID)); err != nil {
+		_ = os.Remove(lease.target) // so that the next lease tries again
+		return err
+	}
+	return nil
 }
 
 func copyHomeFiles(a *Agent, home string) error {

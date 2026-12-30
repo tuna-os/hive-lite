@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -490,5 +491,175 @@ func TestKubeTargetStaysTakenWhileItsPodRuns(t *testing.T) {
 	defer next.release()
 	if next.target != first.target {
 		t.Errorf("target %s once the pod ended, want %s", next.target, first.target)
+	}
+}
+
+// Launches that cannot be cleared keep their directories, but must not make
+// ever more of them.
+func TestStuckContainersDoNotGrowTargets(t *testing.T) {
+	p := newPodmanFake(t)
+	cache := t.TempDir()
+	s := podmanSandbox(t, cache)
+	s.cfg.Governor.RunTimeoutSec, s.cfg.Governor.MaxParallel, s.leasePoll = 1, 1, 50*time.Millisecond
+	p.set("stuck", true)
+	var last StepResult
+	for range 4 {
+		last = processRun(t, s, context.Background())
+	}
+	dirs, err := filepath.Glob(filepath.Join(cache, "target", "*"))
+	if err != nil || len(dirs) != 2 {
+		t.Fatalf("target directories %v (%v), want max_parallel+1 = 2", dirs, err)
+	}
+	if last.Err == nil || !strings.Contains(last.Err.Error(), "all 2 target directories of o/r are taken") {
+		t.Errorf("err = %v", last.Err)
+	}
+}
+
+// With every directory taken, a lease waits for one, and no longer than its
+// context. A tuner's higher limit raises the number of directories.
+func TestLeaseWaitsForAFreeTarget(t *testing.T) {
+	cfg := &Config{}
+	cfg.Sandbox.Engine, cfg.Sandbox.CacheDir = "local", t.TempDir()
+	cfg.Governor.RunTimeoutSec, cfg.Governor.MaxParallel = 60, 1
+	cfg.Tune.Enabled, cfg.Tune.Max = true, 2
+	s := &Sandbox{cfg: cfg, leasePoll: 10 * time.Millisecond}
+	take := func(ctx context.Context) (*targetLease, error) { return s.cacheEnv(ctx, "o/r", map[string]string{}) }
+	var held []*targetLease
+	for range 3 {
+		l, err := take(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.release()
+		held = append(held, l)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if l, err := take(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lease %v err %v, want the context's end", l, err)
+	}
+	time.AfterFunc(100*time.Millisecond, held[1].release)
+	l, err := take(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.release()
+	if l.target != held[1].target {
+		t.Errorf("target %s, want the released %s", l.target, held[1].target)
+	}
+}
+
+// An extra directory that nobody has leased for a while is removed. The first
+// one, a held one and one that a launch may still build in are kept.
+func TestIdleExtraTargetsArePruned(t *testing.T) {
+	p := newPodmanFake(t)
+	cache := t.TempDir()
+	s := podmanSandbox(t, cache)
+	s.cfg.Governor.MaxParallel = 5
+	var leases []*targetLease
+	for range 6 {
+		l, err := s.cacheEnv(context.Background(), "o/r", map[string]string{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.release()
+		leases = append(leases, l)
+	}
+	first, idle, held, stuck, recent, leftover := leases[0], leases[1], leases[2], leases[3], leases[4], leases[5]
+	for _, l := range []*targetLease{stuck, leftover} {
+		if err := l.use("crux-step-old-" + filepath.Base(l.target)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	age := func(l *targetLease) {
+		old := time.Now().Add(-48 * time.Hour)
+		if err := os.Chtimes(filepath.Join(cache, "leases", filepath.Base(l.target)), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(when string, l *targetLease, want bool) {
+		t.Helper()
+		_, err := os.Stat(l.target)
+		if got := err == nil; got != want {
+			t.Errorf("%s: %s exists = %v, want %v", when, l.target, got, want)
+		}
+	}
+	for _, l := range []*targetLease{first, idle, stuck, recent, leftover} {
+		l.release()
+	}
+	for _, l := range []*targetLease{first, idle, held, stuck, leftover} {
+		age(l)
+	}
+	// As an interrupted removal of idle's directory would have left.
+	trash := idle.target + "@pruned"
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p.set("stuck", true)
+	s.Reap(context.Background())
+	if _, err := os.Stat(trash); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("leftover of an interrupted removal: %v", err)
+	}
+	check("removals fail", first, true)
+	check("removals fail", idle, false)
+	check("removals fail", held, true)
+	check("removals fail", stuck, true)
+	check("removals fail", recent, true)
+	check("removals fail", leftover, true)
+
+	// Once the old container can be removed, the directory goes too.
+	p.set("stuck", false)
+	age(leftover)
+	s.Reap(context.Background())
+	check("removals work", leftover, false)
+	check("removals work", first, true)
+	check("removals work", held, true)
+
+	// A release counts as a use, however long the lease lasted.
+	age(held)
+	held.release()
+	s.Reap(context.Background())
+	check("just released", held, true)
+}
+
+// A new directory is handed to the user that local runs are started as.
+func TestNewLocalTargetIsOwnedByTheRunsUser(t *testing.T) {
+	var owned []string
+	old := lchown
+	lchown = func(path string, uid, gid int) error {
+		owned = append(owned, fmt.Sprintf("%s %d:%d", path, uid, gid))
+		return nil
+	}
+	t.Cleanup(func() { lchown = old })
+	cfg := &Config{}
+	cfg.Sandbox.Engine, cfg.Sandbox.CacheDir = "local", t.TempDir()
+	cfg.Sandbox.UID, cfg.Sandbox.GID = 1234, 5678
+	s := &Sandbox{cfg: cfg}
+	take := func() *targetLease {
+		l, err := s.cacheEnv(context.Background(), "o/r", map[string]string{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	a, b := take(), take()
+	a.release()
+	b.release()
+	take().release() // not new: it is not handed over again
+	want := []string{a.target + " 1234:5678", b.target + " 1234:5678"}
+	if !slices.Equal(owned, want) {
+		t.Errorf("owned %v, want %v", owned, want)
+	}
+}
+
+// An agent's probe belongs to no repo.
+func TestRunWithoutARepoLeasesATarget(t *testing.T) {
+	cfg := &Config{DataDir: t.TempDir()}
+	cfg.Sandbox.Engine, cfg.Sandbox.CacheDir = "local", t.TempDir()
+	cfg.Governor.RunTimeoutSec = 60
+	a := &Agent{Name: "a", Backend: "process", Cmd: []string{"sh", "-c", "echo '{}'"}}
+	res := (&Sandbox{cfg: cfg}).Run(context.Background(), "probe", "", a, t.TempDir(), "p", json.RawMessage(`{"type":"object"}`), 0)
+	if res.Err != nil {
+		t.Fatal(res.Err)
 	}
 }

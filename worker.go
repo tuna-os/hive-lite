@@ -776,14 +776,16 @@ func (r *Roles) verify(ctx context.Context, repo, dir string) error {
 	if len(argv) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.cfg.runTimeout())
-	defer cancel()
 	env := map[string]string{"CI": "1"}
+	// Before the timeout starts: waiting for a target directory is not the
+	// command's time.
 	lease, err := r.sb.cacheEnv(ctx, repo, env)
 	if err != nil {
 		return err
 	}
 	defer lease.release()
+	ctx, cancel := context.WithTimeout(ctx, r.cfg.runTimeout())
+	defer cancel()
 	l := &watchLauncher{s: r.sb, lease: lease}
 	// Named like a step's container, so that it can be removed and Reap sees it.
 	res, err := l.Run(ctx, sandbox.LaunchSpec{Image: r.cfg.Sandbox.Image, Name: "crux-step-v-" + newRunID(), Workspace: dir, Command: argv,
