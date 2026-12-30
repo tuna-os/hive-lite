@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -115,15 +116,9 @@ func (s *Sandbox) leaseTarget(ctx context.Context, cache, repo string) (*targetL
 	limit := s.maxTargets()
 	expired := time.After(s.cfg.runTimeout())
 	for waiting := false; ; waiting = true {
-		for n := range limit {
-			slot := base
-			if n > 0 {
-				slot += "@" + strconv.Itoa(n)
-			}
-			t, err := s.trySlot(ctx, cache, slot)
-			if t != nil || err != nil {
-				return t, err
-			}
+		t, err := s.tryRepo(ctx, cache, base, limit)
+		if t != nil || err != nil {
+			return t, err
 		}
 		taken := fmt.Sprintf("all %d target directories of %s are taken", limit, repo)
 		if !waiting {
@@ -137,6 +132,27 @@ func (s *Sandbox) leaseTarget(ctx context.Context, cache, repo string) (*targetL
 		case <-time.After(poll):
 		}
 	}
+}
+
+// tryRepo leases the first free one of a repo's target directories. There is
+// none while the cache is being capped.
+func (s *Sandbox) tryRepo(ctx context.Context, cache, base string, limit int) (*targetLease, error) {
+	gate, err := lockGate(cache, syscall.LOCK_SH)
+	if gate == nil {
+		return nil, err
+	}
+	defer func() { _ = gate.Close() }()
+	for n := range limit {
+		slot := base
+		if n > 0 {
+			slot += "@" + strconv.Itoa(n)
+		}
+		t, err := s.trySlot(ctx, cache, slot)
+		if t != nil || err != nil {
+			return t, err
+		}
+	}
+	return nil, nil
 }
 
 // trySlot leases one target directory. It returns neither a lease nor an error
@@ -208,10 +224,8 @@ func (s *Sandbox) pruneTargets(ctx context.Context) {
 			continue // a first directory
 		}
 		dir := filepath.Join(cache, "target", slot)
-		// What an interrupted removal left.
-		trash := dir + "@pruned"
 		_, derr := os.Lstat(dir)
-		_, terr := os.Lstat(trash)
+		_, terr := os.Lstat(dir + "@pruned")
 		fi, err := e.Info()
 		if err != nil || (derr != nil && terr != nil) || time.Since(fi.ModTime()) < extraTargetIdle {
 			continue
@@ -225,14 +239,7 @@ func (s *Sandbox) pruneTargets(ctx context.Context) {
 		}
 		// Leased and released since the look above: not idle after all.
 		if time.Since(t.used) >= extraTargetIdle {
-			// Renamed first, so that no lease finds half a cache.
-			err := removeTree(trash)
-			if err == nil && derr == nil {
-				if err = os.Rename(dir, trash); err == nil {
-					err = removeTree(trash)
-				}
-			}
-			if err != nil {
+			if err := removeTarget(dir); err != nil {
 				log.Printf("sandbox: pruning %s: %v", dir, err)
 			} else {
 				log.Printf("sandbox: removed %s, idle since %s", dir, t.used.UTC().Format(time.RFC3339))
@@ -240,6 +247,22 @@ func (s *Sandbox) pruneTargets(ctx context.Context) {
 		}
 		_ = t.lock.Close()
 	}
+}
+
+// removeTarget removes a target directory, whose lock the caller holds, and
+// what an interrupted removal of it left. It is renamed first, so that no lease
+// finds half a cache.
+func removeTarget(dir string) error {
+	trash := dir + "@pruned"
+	if err := removeTree(trash); err != nil {
+		return err
+	}
+	if err := os.Rename(dir, trash); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return removeTree(trash)
 }
 
 // stopLaunch ends a launch's container or Job, and succeeds only once nothing

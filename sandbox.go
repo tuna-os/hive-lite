@@ -597,6 +597,7 @@ func facts(cfg *Config, dir string) string {
 
 func (s *Sandbox) Reap(ctx context.Context) {
 	s.pruneTargets(ctx)
+	s.capCache(ctx)
 	if s.cfg.Sandbox.Engine == "kube" {
 		s.reapKube(ctx, &kubejob.Launcher{})
 		return

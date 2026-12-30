@@ -144,6 +144,7 @@ type Config struct {
 		ProxyHost   string  `toml:"proxy_host"`
 		MemoryMB    int64   `toml:"memory_mb"`
 		CacheDir    string  `toml:"cache_dir"`
+		CacheMaxGB  float64 `toml:"cache_max_gb"` // 0: no limit
 		CPUs        float64 `toml:"cpus"`
 		NoFootprint bool    `toml:"no_footprint"`
 		UID         uint32  `toml:"uid"`
@@ -489,6 +490,9 @@ func (c *Config) validate() error {
 	}
 	if d := c.Sandbox.CacheDir; d != "" && !filepath.IsAbs(d) {
 		return fmt.Errorf("sandbox.cache_dir %q: must be an absolute path", d)
+	}
+	if c.Sandbox.CacheMaxGB < 0 {
+		return fmt.Errorf("sandbox.cache_max_gb must not be negative")
 	}
 	for _, r := range c.Forge.Repos {
 		if strings.Count(r, "/") != 1 {

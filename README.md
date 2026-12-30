@@ -304,6 +304,12 @@ no_training = true
 - If the log says `NEEDS A PERSON NOW`, a result may be on a published or closed advisory: remove it.
 - Before you publish, reload the advisory page, so that you see a result written while it was open.
 
+## Cache size
+
+`sandbox.cache_max_gb` caps `cache_dir` (off by default). Every 10 minutes, a cache over it loses free target
+directories, least recently used first. If that is not enough and no run holds one, the shared Go, Cargo and
+rustup caches are emptied too. Running builds can take it over the cap until they end.
+
 ## CI cost
 
 The [CI cost workflow](.github/workflows/ci-cost.yml) publishes heads and runner-minutes per merged PR, and stale-base
