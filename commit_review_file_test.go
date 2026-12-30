@@ -47,7 +47,7 @@ func fileRig(t *testing.T, fs ...SecurityFinding) (*rig, *CommitReview) {
 }
 
 func (r *rig) auth(perms map[string]string) {
-	r.fk.tokenPerms, r.a.gh.tok = perms, ""
+	r.fk.tokenPerms, r.a.gh.toks = perms, nil
 }
 
 func fileReview(r *rig, rep *CommitReview, bar string) ([]FiledFinding, error) {

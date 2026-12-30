@@ -201,7 +201,8 @@ func (rf *reviewFiler) public(ctx context.Context, fd SecurityFinding, filed *Fi
 }
 
 func (rf *reviewFiler) draftsUnseen() string {
-	switch access, known := rf.f.gh.permission("repository_advisories"); {
+	owner, _, _ := strings.Cut(rf.repo, "/")
+	switch access, known := rf.f.gh.permission(owner, "repository_advisories"); {
 	case !known:
 		return "GitHub does not say whether hive-lite's token can see them"
 	case access == "":
@@ -516,13 +517,15 @@ func listLinked[T any](ctx context.Context, g *GH, path string) ([]T, error) {
 	}
 	var all []T
 	seen := map[string]bool{}
+	// A next link names the repository by id, so only path names the owner.
+	owner := g.ownerOf(ctx, path, nil)
 	for next := g.api + path; next != ""; {
 		u, err := url.Parse(next)
 		if err != nil || u.Scheme != api.Scheme || u.Host != api.Host || seen[next] {
 			return nil, errors.New("github: the list's next page is not a new page of the API")
 		}
 		seen[next] = true
-		tok, err := g.Token(ctx)
+		tok, err := g.TokenFor(ctx, owner)
 		if err != nil {
 			return nil, err
 		}

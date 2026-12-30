@@ -257,10 +257,11 @@ func (t *AdvisoryTriage) repo(ctx context.Context, repo string) error {
 	if t.forge.Renamed(ctx, repo) {
 		return nil
 	}
-	if _, err := t.forge.gh.Token(ctx); err != nil {
+	owner, _, _ := strings.Cut(repo, "/")
+	if _, err := t.forge.gh.TokenFor(ctx, owner); err != nil {
 		return bare(err)
 	}
-	if access, known := t.forge.gh.permission("repository_advisories"); known && access != "write" {
+	if access, known := t.forge.gh.permission(owner, "repository_advisories"); known && access != "write" {
 		return errors.New("the App lacks the permission `repository_advisories: write`")
 	}
 	all, err := listLinked[advisoryReport](ctx, t.forge.gh, "/repos/"+repo+"/security-advisories?per_page=100")
@@ -444,7 +445,7 @@ func noID(err error, ghsa string) string {
 }
 
 func (t *AdvisoryTriage) read(ctx context.Context, repo, ghsa string) (*advisoryReport, error) {
-	tok, err := t.forge.gh.Token(ctx)
+	tok, err := t.forge.gh.TokenFor(ctx, t.forge.gh.ownerOf(ctx, advisoryPath(repo, ghsa), nil))
 	if err != nil {
 		return nil, err
 	}

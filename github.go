@@ -29,14 +29,47 @@ type GH struct {
 	hc   *http.Client
 	cfg  *Config
 	mu   sync.Mutex
-	tok  string
-	exp  time.Time
-	perm map[string]string
+	toks map[int64]appToken // by installation
 	key  *rsa.PrivateKey
 	tags map[string]etagEntry
 
 	Stats       APIStats
 	pausedUntil time.Time
+}
+
+type appToken struct {
+	tok  string
+	exp  time.Time
+	perm map[string]string
+}
+
+// installation is the App installation that covers owner's repositories.
+func (g *GH) installation(owner string) int64 {
+	for account, id := range g.cfg.Forge.Installations {
+		if strings.EqualFold(account, owner) {
+			return id
+		}
+	}
+	return g.cfg.Forge.InstallationID
+}
+
+type repoKey struct{}
+
+// ownerOf is the account a request is about, or "" when nothing names one. A
+// GraphQL mutation names only node ids, so audited puts the repo in ctx.
+func (g *GH) ownerOf(ctx context.Context, path string, in any) string {
+	if repo, ok := ctx.Value(repoKey{}).(string); ok {
+		owner, _, _ := strings.Cut(repo, "/")
+		return owner
+	}
+	if rest, ok := strings.CutPrefix(strings.TrimPrefix(path, g.api), "/repos/"); ok {
+		owner, _, _ := strings.Cut(rest, "/")
+		return owner
+	}
+	q, _ := in.(map[string]any)
+	vars, _ := q["variables"].(map[string]any)
+	owner, _ := vars["owner"].(string)
+	return owner
 }
 
 type APIStats struct {
@@ -157,20 +190,25 @@ func appJWT(appID int64, key *rsa.PrivateKey, now time.Time) (string, error) {
 	return signing + "." + enc.EncodeToString(sig), nil
 }
 
-func (g *GH) Token(ctx context.Context) (string, error) {
+// Token is the token of the default installation.
+func (g *GH) Token(ctx context.Context) (string, error) { return g.TokenFor(ctx, "") }
+
+// TokenFor is the token that reaches owner's repositories.
+func (g *GH) TokenFor(ctx context.Context, owner string) (string, error) {
 	if g.key == nil {
 		return os.Getenv(g.cfg.Forge.TokenEnv), nil
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.tok != "" && time.Until(g.exp) > 5*time.Minute {
-		return g.tok, nil
+	id := g.installation(owner)
+	if t := g.toks[id]; t.tok != "" && time.Until(t.exp) > 5*time.Minute {
+		return t.tok, nil
 	}
 	jwt, err := appJWT(g.cfg.Forge.AppID, g.key, time.Now())
 	if err != nil {
 		return "", err
 	}
-	req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/app/installations/%d/access_tokens", g.api, g.cfg.Forge.InstallationID), nil)
+	req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/app/installations/%d/access_tokens", g.api, id), nil)
 	req.Header.Set("Authorization", "Bearer "+jwt)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := g.hc.Do(req)
@@ -190,24 +228,28 @@ func (g *GH) Token(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(b, &out); err != nil {
 		return "", err
 	}
-	g.tok, g.exp, g.perm = out.Token, out.ExpiresAt, out.Permissions
-	return g.tok, nil
+	if g.toks == nil {
+		g.toks = map[int64]appToken{}
+	}
+	g.toks[id] = appToken{out.Token, out.ExpiresAt, out.Permissions}
+	return out.Token, nil
 }
 
-func (g *GH) permission(name string) (access string, known bool) {
+func (g *GH) permission(owner, name string) (access string, known bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.key == nil || g.perm == nil {
+	perm := g.toks[g.installation(owner)].perm
+	if g.key == nil || perm == nil {
 		return "", false
 	}
-	return g.perm[name], true
+	return perm[name], true
 }
 
 func (g *GH) Do(ctx context.Context, method, path string, in, out any) error {
 	if g.paused() {
 		return errQuota
 	}
-	tok, err := g.Token(ctx)
+	tok, err := g.TokenFor(ctx, g.ownerOf(ctx, path, in))
 	if err != nil {
 		return err
 	}
@@ -264,7 +306,7 @@ func (g *GH) Do(ctx context.Context, method, path string, in, out any) error {
 }
 
 func (g *GH) Raw(ctx context.Context, path string, max int64) (string, error) {
-	tok, err := g.Token(ctx)
+	tok, err := g.TokenFor(ctx, g.ownerOf(ctx, path, nil))
 	if err != nil {
 		return "", err
 	}
@@ -294,7 +336,7 @@ func (g *GH) Download(ctx context.Context, path, accept string, w io.Writer, mos
 	if g.paused() {
 		return 0, errQuota
 	}
-	tok, err := g.Token(ctx)
+	tok, err := g.TokenFor(ctx, g.ownerOf(ctx, path, nil))
 	if err != nil {
 		return 0, err
 	}

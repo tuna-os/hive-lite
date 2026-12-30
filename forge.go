@@ -74,7 +74,7 @@ func (f *Forge) write(ctx context.Context, runID, method, path, repo string, in,
 
 // audited writes in any mode. Only write, after its check, and Dequeue call it.
 func (f *Forge) audited(ctx context.Context, runID, method, path, repo string, in, out any) error {
-	err := f.gh.Do(ctx, method, path, in, out)
+	err := f.gh.Do(context.WithValue(ctx, repoKey{}, repo), method, path, in, out)
 	reason := "ok"
 	if err != nil {
 		reason = err.Error()

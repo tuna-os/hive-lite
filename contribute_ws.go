@@ -741,9 +741,9 @@ func (g *GH) ScopedToken(ctx context.Context, repo string, perms map[string]stri
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	_, name, _ := strings.Cut(repo, "/")
+	owner, name, _ := strings.Cut(repo, "/")
 	body, _ := json.Marshal(map[string]any{"repositories": []string{name}, "permissions": perms})
-	req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/app/installations/%d/access_tokens", g.api, g.cfg.Forge.InstallationID), strings.NewReader(string(body)))
+	req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/app/installations/%d/access_tokens", g.api, g.installation(owner)), strings.NewReader(string(body)))
 	req.Header.Set("Authorization", "Bearer "+jwt)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Content-Type", "application/json")

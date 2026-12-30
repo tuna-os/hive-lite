@@ -23,10 +23,13 @@ type Config struct {
 		TokenEnv        string   `toml:"token_env"`
 		AppID           int64    `toml:"app_id"`
 		InstallationID  int64    `toml:"installation_id"`
-		KeyFile         string   `toml:"key_file"`
-		WebhookSecret   string   `toml:"webhook_secret_env"`
-		PaCAppID        int64    `toml:"pac_app_id"`
-		PaCCheckPrefix  string   `toml:"pac_check_prefix"`
+		// Installations names the App installation of each account that
+		// installation_id does not cover.
+		Installations  map[string]int64 `toml:"installations"`
+		KeyFile        string           `toml:"key_file"`
+		WebhookSecret  string           `toml:"webhook_secret_env"`
+		PaCAppID       int64            `toml:"pac_app_id"`
+		PaCCheckPrefix string           `toml:"pac_check_prefix"`
 	} `toml:"forge"`
 
 	Labels struct {
@@ -502,6 +505,14 @@ func (c *Config) validate() error {
 	}
 	if c.Forge.AppID != 0 && (c.Forge.InstallationID == 0 || c.Forge.KeyFile == "") {
 		return fmt.Errorf("forge: app auth needs installation_id and key_file")
+	}
+	accounts := map[string]bool{}
+	for a, id := range c.Forge.Installations {
+		k := strings.ToLower(a)
+		if c.Forge.AppID == 0 || a == "" || strings.Contains(a, "/") || id <= 0 || accounts[k] {
+			return fmt.Errorf("forge.installations: %q: want one installation id above 0 per account name, with app_id set", a)
+		}
+		accounts[k] = true
 	}
 	switch c.Governor.AutonomyMode {
 	case "advisory", "pr-hold", "auto-merge":
