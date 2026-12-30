@@ -159,6 +159,10 @@ func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
 			}
 			b.WaitUntil, b.WaitThen = 0, ""
 			b.Stage = StPROpen
+			// Else parkStalled counts the time it waited.
+			if err := g.store.RestartStage(b.ID); err != nil {
+				log.Printf("%s: restart its stage: %v", b.ID, err)
+			}
 			b.LastError = why + "; checking this item again"
 			log.Printf("%s: %s: resuming", b.ID, why)
 			if !resolves && s.pr != nil && g.store.tracksFailureIn(b.Repo, s.pr.Number, issue) && g.freshCI(ctx, b, s.pr) {

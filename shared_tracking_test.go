@@ -418,3 +418,92 @@ func TestPlantedMarkerDoesNotExemptItsItem(t *testing.T) {
 	failChecks(r, prs, map[int]map[string]string{7: {"check-lint": sailfinLog(7)}, 8: {"check-lint": sailfinLog(8)}})
 	waitOnShared(t, r)
 }
+
+// The time an item waited for a tracking issue is not time it stalled.
+func TestEndedIssueWaitIsNotAStall(t *testing.T) {
+	// closed closes the tracking issue, green passes every check of both heads.
+	closed := func(r *rig, issue int) {
+		r.fk.mu.Lock()
+		defer r.fk.mu.Unlock()
+		r.fk.closed[issue] = "completed"
+	}
+	green := func(r *rig, prs map[int]*fakePR) {
+		r.fk.mu.Lock()
+		defer r.fk.mu.Unlock()
+		for _, pr := range prs {
+			for i := range r.fk.checkRuns[pr.Head.SHA] {
+				r.fk.checkRuns[pr.Head.SHA][i].Conclusion = "success"
+			}
+		}
+	}
+	for name, tc := range map[string]struct {
+		mainRed bool // a main-breakage wait, not a shared-failure one
+		end     func(t *testing.T, r *rig, prs map[int]*fakePR, issue int)
+		next    func(b *Bead) bool // what the pass that ends the wait does
+	}{
+		"its PR resolves the issue": {
+			end: func(t *testing.T, r *rig, prs map[int]*fakePR, issue int) {
+				resolvers["its PR body closes it"](t, r, r.bead(t, 7), prs[7], issue)
+			},
+			next: func(b *Bead) bool { return b.Stage == StPROpen },
+		},
+		"closed, head green": {
+			end: func(_ *testing.T, r *rig, prs map[int]*fakePR, issue int) {
+				closed(r, issue)
+				green(r, prs)
+			},
+			next: func(b *Bead) bool { return b.Stage == StPROpen || b.Stage == StMergeReady || b.Stage == StMerged },
+		},
+		"closed, base merge conflicts": {
+			end: func(_ *testing.T, r *rig, _ map[int]*fakePR, issue int) {
+				closed(r, issue)
+				r.fk.mu.Lock()
+				defer r.fk.mu.Unlock()
+				r.fk.behind, r.fk.updateRefuse, r.fk.conflict = 3, true, true
+			},
+			next: func(b *Bead) bool { return b.ConflictRuns == 1 },
+		},
+		"main breakage": {
+			mainRed: true,
+			end: func(_ *testing.T, r *rig, prs map[int]*fakePR, issue int) {
+				closed(r, issue)
+				green(r, prs)
+				r.fk.mu.Lock()
+				defer r.fk.mu.Unlock()
+				r.fk.checkRuns["main"][0].Conclusion = "success"
+			},
+			next: func(b *Bead) bool { return b.Stage == StPROpen || b.Stage == StMergeReady || b.Stage == StMerged },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, prs, _ := sharedRig(t)
+			var issue int
+			if tc.mainRed {
+				r.fk.required = []string{"check-lint"}
+				failChecks(r, prs, map[int]map[string]string{7: {"check-lint": sailfinLog(1)}, 8: {"check-lint": sailfinLog(1)}})
+				r.fk.mu.Lock()
+				main := CheckRun{ID: 1, Name: "check-lint", Status: "completed", Conclusion: "failure"}
+				main.Output.Text = sailfinLog(1)
+				r.fk.checkRuns["main"] = []CheckRun{main}
+				r.fk.mu.Unlock()
+				r.tick(t)
+				var ok bool
+				if issue, ok = mainBreakageWaitIssue(r.bead(t, 7).WaitThen); !ok {
+					t.Fatalf("#7: want it parked: %+v", r.bead(t, 7))
+				}
+			} else {
+				failChecks(r, prs, map[int]map[string]string{7: {"check-lint": sailfinLog(7)}, 8: {"check-lint": sailfinLog(8)}})
+				issue = waitOnShared(t, r).Number
+			}
+			b := r.bead(t, 7)
+			if err := r.a.store.setStageSince(b.ID, time.Now().Add(-stallAfter-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			tc.end(t, r, prs, issue)
+			wake(t, r)
+			if b := r.bead(t, 7); b.Stage == StNeedsHuman || strings.Contains(b.LastError, "stalled") || !tc.next(b) {
+				t.Fatalf("#7: want its next step, not a stall: %+v", b)
+			}
+		})
+	}
+}
