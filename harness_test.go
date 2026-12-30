@@ -404,6 +404,10 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 		}
 		f.issues[is.Number] = is
+		if f.history == nil {
+			f.history = map[int]map[string]any{}
+		}
+		f.history[is.Number] = hiveWrote()
 		w.WriteHeader(201)
 		out(is)
 	case len(seg) == 3 && seg[0] == "issues" && seg[2] == "timeline":
@@ -1492,4 +1496,9 @@ func roleRuns(t *testing.T, r *rig, role string) int {
 		}
 	}
 	return n
+}
+
+// hiveWrote is what editedQuery answers for an issue that hive-lite opened.
+func hiveWrote() map[string]any {
+	return map[string]any{"createdAt": "2020-01-01T00:00:00Z", "viewerDidAuthor": true, "author": map[string]any{"login": "hive-lite"}}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -81,4 +82,10 @@ func webURL(c *Config) string {
 func isNotFound(err error) bool {
 	var h *HTTPError
 	return errors.As(err, &h) && h.Status == 404
+}
+
+// isGone also takes a deleted issue, for which GitHub may answer 410.
+func isGone(err error) bool {
+	var h *HTTPError
+	return isNotFound(err) || errors.As(err, &h) && h.Status == http.StatusGone
 }

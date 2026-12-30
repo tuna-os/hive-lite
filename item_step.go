@@ -134,23 +134,40 @@ func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
 	g, b := s.g, s.b
 	if b.Stage == StWaiting {
 		if issue, ok := mainBreakageWaitIssue(b.WaitThen); ok {
-			if s.needsHuman || time.Now().Unix() < b.WaitUntil {
+			if s.needsHuman {
 				return rest()
 			}
-			dependency, err := g.forge.GetIssue(ctx, b.Repo, issue)
-			if err != nil {
-				log.Printf("%s: check main-wide breakage issue #%d: %v", b.ID, issue, err)
-				b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
-				return rest()
-			}
-			if dependency.State != "closed" {
-				b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
-				return rest()
+			// Asked on every pass: the PR body can be edited during the wait.
+			resolves := g.resolvesIssue(b.ID, b.Repo, s.pr, issue)
+			why := fmt.Sprintf("tracking issue #%d closed", issue)
+			if resolves {
+				why = fmt.Sprintf("this item's PR resolves tracking issue #%d", issue)
+			} else {
+				if time.Now().Unix() < b.WaitUntil {
+					return rest()
+				}
+				dependency, err := g.forge.GetIssue(ctx, b.Repo, issue)
+				if err != nil && !isGone(err) {
+					log.Printf("%s: check tracking issue #%d: %v", b.ID, issue, err)
+					b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
+					return rest()
+				}
+				if err == nil && dependency.State != "closed" {
+					b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
+					return rest()
+				}
 			}
 			b.WaitUntil, b.WaitThen = 0, ""
 			b.Stage = StPROpen
-			b.LastError = fmt.Sprintf("main-wide breakage issue #%d closed; checking this item again", issue)
-			log.Printf("%s: main-wide breakage issue #%d closed: resuming", b.ID, issue)
+			// Else parkStalled counts the time it waited.
+			if err := g.store.RestartStage(b.ID); err != nil {
+				log.Printf("%s: restart its stage: %v", b.ID, err)
+			}
+			b.LastError = why + "; checking this item again"
+			log.Printf("%s: %s: resuming", b.ID, why)
+			if !resolves && s.pr != nil && g.store.tracksFailureIn(b.Repo, s.pr.Number, issue) && g.freshCI(ctx, b, s.pr) {
+				return rest()
+			}
 		} else {
 			early := time.Now().Unix() < b.WaitUntil
 			if s.needsHuman || early && !g.waitOver(ctx, b) {
