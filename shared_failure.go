@@ -13,8 +13,8 @@ import (
 
 // sharedFailure is a failed check that other open PRs fail in the same way.
 type sharedFailure struct {
-	Check string
-	PRs   []int
+	Check, Signature string
+	PRs              []int
 }
 
 // maxSharedPeers bounds how many other PRs are named for one check, and
@@ -65,6 +65,14 @@ CREATE TABLE IF NOT EXISTS failure_waits (
     head TEXT NOT NULL,
     at INTEGER NOT NULL,             -- when the item began to wait
     PRIMARY KEY (repo, pr, head)
+);
+CREATE TABLE IF NOT EXISTS failure_tracked (
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    check_name TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    issue INTEGER NOT NULL,          -- the issue the PR waited on for this failure
+    PRIMARY KEY (repo, pr, check_name, signature)
 );`
 
 func (s *Store) sawFailure(repo, base, check, sig string, pr int, head string) {
@@ -206,7 +214,7 @@ func (g *Governor) sharedFailures(ctx context.Context, b *Bead, pr *PRState, fai
 		if sigs[i] == "" {
 			continue
 		}
-		s := sharedFailure{Check: c.Name}
+		s := sharedFailure{Check: c.Name, Signature: sigs[i]}
 		for _, n := range g.store.failedAlike(b.Repo, pr.Base.Ref, c.Name, sigs[i], pr.Number, pr.Head.SHA) {
 			ok, read := unrelated[n]
 			if !read {
@@ -267,23 +275,32 @@ func alikeNote(shared []sharedFailure) string {
 }
 
 // retrySharedFailure holds back the fix round when other PRs share every red
-// check that is not cancelled: the PR may not have caused any. It re-runs the red
-// checks once per head, and asks the decider when they cannot be re-run. nil lets
+// check that is not cancelled, gates that only collect their results aside: the
+// PR may not have caused any. It re-runs the red checks once per head, tracks in
+// an issue what is still red then, and asks the decider when they cannot be
+// re-run. nil lets
 // the fix round go ahead. LastError keeps what fix() reads, such as a worker's
 // "made no change".
-func (s *itemStep) retrySharedFailure(ctx context.Context, red []CheckRun, shared []sharedFailure) *outcome {
+func (s *itemStep) retrySharedFailure(ctx context.Context, gating, behind []CheckRun, shared []sharedFailure) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	sha := pr.Head.SHA
+	red := slices.Concat(gating, behind)
 	if strings.HasPrefix(b.LastError, sharedWaitMark) {
 		b.LastError = ""
 	}
 	failures := notCancelled(red)
-	if len(shared) == 0 || len(shared) < len(failures) || rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
+	if len(shared) == 0 || slices.ContainsFunc(failures, func(c CheckRun) bool {
+		gate := slices.ContainsFunc(gating, func(r CheckRun) bool { return r.Name == c.Name })
+		return !isShared(shared, c.Name) && !(gate && g.collectsOnly(ctx, b.Repo, c, behind, shared))
+	}) {
 		return nil
 	}
 	// One by one: prsOwnFailure reads only so many logs together.
 	if slices.ContainsFunc(failures, func(c CheckRun) bool { return g.prsOwnFailure(ctx, b, pr, []CheckRun{c}) }) {
 		return nil
+	}
+	if rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
+		return s.trackSharedFailure(ctx, shared, behind)
 	}
 	note := peersNote(shared)
 	ids, pipelines, cannot := rerunTargets(red, g.cfg.PaC().Prefix)

@@ -139,7 +139,7 @@ func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
 			}
 			dependency, err := g.forge.GetIssue(ctx, b.Repo, issue)
 			if err != nil {
-				log.Printf("%s: check main-wide breakage issue #%d: %v", b.ID, issue, err)
+				log.Printf("%s: check tracking issue #%d: %v", b.ID, issue, err)
 				b.WaitUntil = time.Now().Add(mainBreakageRecheck).Unix()
 				return rest()
 			}
@@ -149,8 +149,11 @@ func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
 			}
 			b.WaitUntil, b.WaitThen = 0, ""
 			b.Stage = StPROpen
-			b.LastError = fmt.Sprintf("main-wide breakage issue #%d closed; checking this item again", issue)
-			log.Printf("%s: main-wide breakage issue #%d closed: resuming", b.ID, issue)
+			b.LastError = fmt.Sprintf("tracking issue #%d closed; checking this item again", issue)
+			log.Printf("%s: tracking issue #%d closed: resuming", b.ID, issue)
+			if s.pr != nil && g.store.tracksFailureIn(b.Repo, s.pr.Number, issue) && g.freshCI(ctx, b, s.pr) {
+				return rest()
+			}
 		} else {
 			early := time.Now().Unix() < b.WaitUntil
 			if s.needsHuman || early && !g.waitOver(ctx, b) {

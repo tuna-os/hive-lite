@@ -197,12 +197,18 @@ func (g *Governor) mainBreakageIssue(ctx context.Context, repo, base string, key
 	fmt.Fprintf(&body, "\n%s", marker)
 	content := body.String()
 
+	return g.trackingIssue(ctx, repo, fp, marker, title, content, true, items[0])
+}
+
+// trackingIssue gives the open issue with this marker, or files it, and makes it
+// actionable. rewrite brings an open one up to the title and content.
+func (g *Governor) trackingIssue(ctx context.Context, repo, fp, marker, title, content string, rewrite bool, source int) (int, error) {
 	n := g.store.FollowUp(repo, fp)
 	var existing *Issue
 	if n > 0 {
 		is, err := g.forge.GetIssue(ctx, repo, n)
 		if err != nil && !isNotFound(err) {
-			return 0, fmt.Errorf("main-wide failure: read issue #%d: %w", n, err)
+			return 0, fmt.Errorf("tracking issue: read issue #%d: %w", n, err)
 		}
 		if err == nil && is.State != "closed" {
 			existing = is
@@ -211,7 +217,7 @@ func (g *Governor) mainBreakageIssue(ctx context.Context, repo, base string, key
 	if existing == nil {
 		open, err := g.forge.OpenIssues(ctx, repo, 5)
 		if err != nil {
-			return 0, fmt.Errorf("main-wide failure: find existing issue: %w", err)
+			return 0, fmt.Errorf("tracking issue: find existing issue: %w", err)
 		}
 		for i := range open {
 			if strings.Contains(open[i].Body, marker) {
@@ -222,34 +228,41 @@ func (g *Governor) mainBreakageIssue(ctx context.Context, repo, base string, key
 	}
 	if existing != nil {
 		n = existing.Number
-		if existing.Body != content || existing.Title != title {
+		if rewrite && (existing.Body != content || existing.Title != title) {
 			if err := g.forge.UpdateIssue(ctx, "", repo, n, title, content); err != nil {
-				return 0, fmt.Errorf("main-wide failure: update issue #%d: %w", n, err)
+				return 0, fmt.Errorf("tracking issue: update issue #%d: %w", n, err)
 			}
 		}
 		if !hasLabel(existing.Labels, g.cfg.Labels.Actionable) {
 			if err := g.forge.AddLabel(ctx, "", repo, n, g.cfg.Labels.Actionable); err != nil {
-				return 0, fmt.Errorf("main-wide failure: label issue #%d actionable: %w", n, err)
+				return 0, fmt.Errorf("tracking issue: label issue #%d actionable: %w", n, err)
 			}
 		}
 	} else {
 		var err error
 		n, err = g.forge.CreateIssue(ctx, "", repo, title, content, []string{g.cfg.Labels.Actionable})
 		if err != nil {
-			return 0, fmt.Errorf("main-wide failure: create issue: %w", err)
+			return 0, fmt.Errorf("tracking issue: create issue: %w", err)
 		}
 	}
-	g.store.SetFollowUp(repo, fp, n, repo, items[0])
+	g.store.SetFollowUp(repo, fp, n, repo, source)
 	return n, nil
 }
 
 func (g *Governor) parkForMainBreakage(ctx context.Context, b *Bead, is *Issue, issue int) {
+	g.parkOnIssue(ctx, b, is, issue,
+		fmt.Sprintf("waiting for main-wide breakage issue #%d to close", issue),
+		fmt.Sprintf("This item shares a required-check failure with the default branch. The main-wide breakage is tracked in issue #%d; this item waits for it to close.", issue))
+}
+
+// parkOnIssue makes the item wait until the issue closes.
+func (g *Governor) parkOnIssue(ctx context.Context, b *Bead, is *Issue, issue int, lastError, status string) {
 	if waitingOn, ok := mainBreakageWaitIssue(b.WaitThen); ok && waitingOn == issue && b.Stage == StWaiting {
 		return
 	}
 	if b.Escalated {
 		if err := g.unlabel(ctx, "", b, is); err != nil {
-			log.Printf("%s: park for main-wide breakage issue #%d: remove park labels: %v", b.ID, issue, err)
+			log.Printf("%s: park for tracking issue #%d: remove park labels: %v", b.ID, issue, err)
 			return
 		}
 		g.queue(ctx, b, "", false)
@@ -260,6 +273,6 @@ func (g *Governor) parkForMainBreakage(ctx context.Context, b *Bead, is *Issue, 
 	b.WaitThen = fmt.Sprintf("%s%d", mainBreakageWaitMark, issue)
 	b.DecideWhy = ""
 	b.forgetVerifyRefusal()
-	b.LastError = fmt.Sprintf("waiting for main-wide breakage issue #%d to close", issue)
-	g.status(ctx, "", b, fmt.Sprintf("This item shares a required-check failure with the default branch. The main-wide breakage is tracked in issue #%d; this item waits for it to close.", issue), "")
+	b.LastError = lastError
+	g.status(ctx, "", b, status, "")
 }

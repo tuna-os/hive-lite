@@ -195,7 +195,7 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	if proofOnly {
 		return decided(g.park(ctx, b, is, pr, g.proofNeeds(ctx, p, b.Repo, pr)))
 	}
-	if o := s.retrySharedFailure(ctx, red, shared); o != nil {
+	if o := s.retrySharedFailure(ctx, failed, behind, shared); o != nil {
 		return o
 	}
 	fb := &Feedback{Why: "ci", Checks: failed, Behind: behind, Shared: shared}
