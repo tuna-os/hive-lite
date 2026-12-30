@@ -517,13 +517,15 @@ func listLinked[T any](ctx context.Context, g *GH, path string) ([]T, error) {
 	}
 	var all []T
 	seen := map[string]bool{}
+	// A next link names the repository by id, so only path names the owner.
+	owner := g.ownerOf(ctx, path, nil)
 	for next := g.api + path; next != ""; {
 		u, err := url.Parse(next)
 		if err != nil || u.Scheme != api.Scheme || u.Host != api.Host || seen[next] {
 			return nil, errors.New("github: the list's next page is not a new page of the API")
 		}
 		seen[next] = true
-		tok, err := g.TokenFor(ctx, g.ownerOf(ctx, next, nil))
+		tok, err := g.TokenFor(ctx, owner)
 		if err != nil {
 			return nil, err
 		}

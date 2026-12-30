@@ -14,7 +14,8 @@ import (
 
 func TestTokenPerAccountInstallation(t *testing.T) {
 	var used []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var id int64
 		if _, err := fmt.Sscanf(r.URL.Path, "/app/installations/%d/access_tokens", &id); err == nil {
 			w.WriteHeader(http.StatusCreated)
@@ -23,6 +24,12 @@ func TestTokenPerAccountInstallation(t *testing.T) {
 		}
 		used = append(used, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 		if strings.HasSuffix(r.URL.Path, "/list") {
+			// GitHub's next links name the repository by id, not by owner.
+			w.Header().Set("Link", "<"+srv.URL+`/repositories/5/list2>; rel="next"`)
+			fmt.Fprint(w, `[]`)
+			return
+		}
+		if r.URL.Path == "/repositories/5/list2" {
 			fmt.Fprint(w, `[]`)
 			return
 		}
@@ -61,6 +68,9 @@ func TestTokenPerAccountInstallation(t *testing.T) {
 		_, err = g.Download(ctx, "/repos/"+repo+"/x", "", &strings.Builder{}, 100)
 		check("download", err)
 		_, err = listLinked[Issue](ctx, g, "/repos/"+repo+"/list")
+		if len(used) != 2 || used[0] != want {
+			t.Errorf("list %s used %v, want %s on both pages", repo, used, want)
+		}
 		check("list", err)
 		check("graphql query", g.Do(ctx, "POST", "/graphql", map[string]any{"variables": map[string]any{"owner": owner, "name": name}}, nil))
 		check("graphql mutation", f.write(ctx, "", "POST", "/graphql", repo, map[string]any{"variables": map[string]string{"id": "n"}}, nil))
