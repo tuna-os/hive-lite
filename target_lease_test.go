@@ -676,9 +676,9 @@ func TestLeaseFileAfterForget(t *testing.T) {
 		do         func(string) error
 		name, want string
 	}{
-		{l.use, "a-long-launch-name", "a-long-launch-name"},
-		{l.use, "b", "a-long-launch-name\nb"},
-		{l.forget, "a-long-launch-name", "b"},
+		{l.use, "a-long-launch-name", "a-long-launch-name\n"},
+		{l.use, "b", "a-long-launch-name\nb\n"},
+		{l.forget, "a-long-launch-name", "b\n"},
 		{l.forget, "b", ""},
 	} {
 		if err := step.do(step.name); err != nil {
@@ -719,8 +719,8 @@ func TestFailedLeaseWriteKeepsTheNote(t *testing.T) {
 	if !errors.Is(werr, syscall.EFBIG) {
 		t.Errorf("err = %v, want the write refused", werr)
 	}
-	if b, err := os.ReadFile(l.lock.Name()); err != nil || string(b) != "old" {
-		t.Errorf("lease file %q (%v), want %q", b, err, "old")
+	if b, err := os.ReadFile(l.lock.Name()); err != nil || string(b) != "old\n" {
+		t.Errorf("lease file %q (%v), want %q", b, err, "old\n")
 	}
 }
 
@@ -854,5 +854,59 @@ func TestRunWithoutARepoLeasesATarget(t *testing.T) {
 	res := (&Sandbox{cfg: cfg}).Run(context.Background(), "probe", "", a, t.TempDir(), "p", json.RawMessage(`{"type":"object"}`), 0)
 	if res.Err != nil {
 		t.Fatal(res.Err)
+	}
+}
+
+// A rewrite that stops before the truncate leaves the end of the longer note
+// behind the new one. The names in the new one stay whole.
+func TestLeaseNoteWithLeftoverTail(t *testing.T) {
+	p := newPodmanFake(t)
+	s := podmanSandbox(t, t.TempDir())
+	path := filepath.Join(t.TempDir(), "note")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	read := func() []byte {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// The dropped name is the shorter one, so the tail holds no whole copy of
+	// the kept name.
+	gone, kept := "crux-step-gone-1-1", "crux-step-kept-100-100"
+	lease := &targetLease{lock: f}
+	for _, name := range []string{gone, kept} {
+		if err := lease.use(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	long := read()
+	if err := lease.forget(gone); err != nil {
+		t.Fatal(err)
+	}
+	short := read()
+
+	slot := filepath.Join(s.cfg.Sandbox.CacheDir, "leases", "o_r")
+	if err := os.MkdirAll(filepath.Dir(slot), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(slot, append(short, long[len(short):]...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing can be removed, so the note keeps every name that was read.
+	p.set("stuck", true)
+	if got, err := s.trySlot(context.Background(), s.cfg.Sandbox.CacheDir, "o_r"); err != nil || got != nil {
+		t.Fatalf("trySlot = %v, %v; want the directory taken", got, err)
+	}
+	b, err := os.ReadFile(slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names := strings.Fields(string(b)); !slices.Contains(names, kept) {
+		t.Errorf("names read: %q, want %s among them", names, kept)
 	}
 }
