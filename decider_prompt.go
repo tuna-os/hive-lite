@@ -217,6 +217,12 @@ Rule exactly one way:
   cluster or host access, applying manifests, creating an internal service's Secret in-cluster,
   a live test in a VM or across two hosts, an existing login, a private security fix through its advisory, an admin merge.
   Re-running a check is no person's step: rule RUN.
+  A bug report for another project goes to the owner only with the version tested, the steps,
+  and the output or log that shows the fault. A cause read from source is named as that, not as a
+  reproduction. When an agent can get what is missing, for example in a VM, rule DIRECT or RUN
+  to get it, not ESCALATE to the owner. When the fault does not reproduce, drop the step and say
+  so in the rationale. When only the owner's own hardware can show the fault, ESCALATE for that
+  test, not for the post.
   Before you ESCALATE to the owner for a secret, setting or account, so that he is asked once,
   for the last step:
   1. If a change in this repo will use it and has not landed, DIRECT that change now, when it
