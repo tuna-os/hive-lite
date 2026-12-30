@@ -179,6 +179,15 @@ func TestCheckDoneProbe(t *testing.T) {
 		{"flatpark, dots", DoneProbe{Kind: probeFlatparkPR, App: "org.tunaos..."}, false},
 		{"flatpark, no app", DoneProbe{Kind: probeFlatparkPR}, false},
 		{"flatpark opens no other kind", DoneProbe{Kind: probePRMerged, Repo: flatparkRepo, Number: 5}, false},
+		{"upstream", DoneProbe{Kind: probeUpstreamIssue, Repo: "flatpak/flatpak", Phrase: "portal fails"}, true},
+		{"upstream, dotted name", DoneProbe{Kind: probeUpstreamIssue, Repo: "o/.github", Phrase: "x y"}, true},
+		{"upstream, no repo", DoneProbe{Kind: probeUpstreamIssue, Phrase: "portal fails"}, false},
+		{"upstream, no owner", DoneProbe{Kind: probeUpstreamIssue, Repo: "flatpak", Phrase: "portal fails"}, false},
+		{"upstream, a URL", DoneProbe{Kind: probeUpstreamIssue, Repo: "https://github.com/o/r", Phrase: "portal fails"}, false},
+		{"upstream, a path", DoneProbe{Kind: probeUpstreamIssue, Repo: "o/r/issues", Phrase: "portal fails"}, false},
+		{"upstream, traversal", DoneProbe{Kind: probeUpstreamIssue, Repo: "o/..", Phrase: "portal fails"}, false},
+		{"upstream, a query", DoneProbe{Kind: probeUpstreamIssue, Repo: "o/r?x=1", Phrase: "portal fails"}, false},
+		{"upstream, no phrase", DoneProbe{Kind: probeUpstreamIssue, Repo: "o/r", Phrase: "  "}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if why := checkDoneProbe(cfg, &tc.p); (why == "") != tc.ok {
@@ -252,6 +261,67 @@ func TestGitHubProbes(t *testing.T) {
 				t.Fatalf("a probe wrote: %v", r.fk.writes)
 			}
 		})
+	}
+}
+
+func TestUpstreamIssueProbe(t *testing.T) {
+	since := time.Now().Add(-time.Hour)
+	const url = "https://github.com/up/stream/issues/9"
+	issue := func(login, title string, at time.Duration) *Issue {
+		return &Issue{Number: 9, Title: title, State: "open", User: User{login}, HTMLURL: url,
+			CreatedAt: since.Add(at).UTC().Format(time.RFC3339)}
+	}
+	asPR := issue("boss", "Portal fails on boot", time.Minute)
+	asPR.PullRequest = &struct{}{}
+	for _, tc := range []struct {
+		name       string
+		is         *Issue
+		maintainer string
+		private    bool
+		noPrivate  bool
+		done, fail bool
+	}{
+		{name: "posted", is: issue("Boss", "bug: portal FAILS on boot", time.Minute), maintainer: "boss", done: true},
+		{name: "by someone else", is: issue("eve", "Portal fails on boot", time.Minute), maintainer: "boss"},
+		{name: "older than the escalation", is: issue("boss", "Portal fails on boot", -time.Minute), maintainer: "boss"},
+		{name: "without the phrase", is: issue("boss", "Portal works", time.Minute), maintainer: "boss"},
+		{name: "a pull request", is: asPR, maintainer: "boss"},
+		{name: "nothing yet", maintainer: "boss"},
+		{name: "no maintainer set", is: issue("boss", "Portal fails on boot", time.Minute), fail: true},
+		{name: "a private repo", is: issue("boss", "Portal fails on boot", time.Minute), maintainer: "boss", private: true, fail: true},
+		{name: "visibility not told", is: issue("boss", "Portal fails on boot", time.Minute), maintainer: "boss", noPrivate: true, fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, "auto-merge")
+			r.a.cfg.Governor.Maintainer = tc.maintainer
+			up := r.fk.addRepo("up/stream")
+			up.private, up.noPrivate = tc.private, tc.noPrivate
+			if tc.is != nil {
+				up.issues[tc.is.Number] = tc.is
+			}
+			p := DoneProbe{Kind: probeUpstreamIssue, Repo: "up/stream", Phrase: "portal fails"}
+			done, detail, err := r.a.forge.runProbe(context.Background(), pendingProbe{DoneProbe: p, Since: since.Unix()})
+			if done != tc.done || (err != nil) != tc.fail {
+				t.Fatalf("done=%v (%s) err=%v, want done=%v fail=%v", done, detail, err, tc.done, tc.fail)
+			}
+			if done && !strings.Contains(detail, url) {
+				t.Fatalf("the detail does not name the issue: %q", detail)
+			}
+			if len(up.writes) != 0 {
+				t.Fatalf("a probe wrote: %v", up.writes)
+			}
+		})
+	}
+}
+
+func TestSpentUpstreamProbeIsRemembered(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	b, _ := r.a.store.Ensure("o/r", 7, "x", "u")
+	p := DoneProbe{Kind: probeUpstreamIssue, Repo: "up/stream", Phrase: "portal fails on boot"}
+	r.a.store.SetCommentMark(b.Repo, b.Issue, spentProbesMark, CommentMark{Key: p.key()})
+	r.a.gov.setProbe(b, &p, whoOwner)
+	if b.DoneProbe != "" {
+		t.Fatalf("a spent probe was set again: %s", b.DoneProbe)
 	}
 }
 
@@ -570,5 +640,15 @@ func TestFailedCommentEditIsMadeLater(t *testing.T) {
 				t.Fatalf("%d rulings, %d more edits of a correct comment", rulings(), r.fk.edits-edits)
 			}
 		})
+	}
+}
+
+func TestDeciderPromptLetsAnUpstreamProbeLeaveTheRoster(t *testing.T) {
+	cfg := &Config{}
+	cfg.Forge.Repos = []string{"o/r"}
+	p := deciderPrompt(cfg, deciderInput{Repo: "o/r", Issue: &Issue{Number: 1}, Now: time.Now()})
+	const want = "## Managed repositories (follow_ups and done_probe may target only these, except an upstream_issue probe)\no/r\n"
+	if !strings.Contains(p, want) {
+		t.Fatalf("the roster heading forbids an upstream_issue probe:\n%s", p)
 	}
 }

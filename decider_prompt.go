@@ -33,12 +33,13 @@ var deciderSchema = json.RawMessage(`{
     "keep_issue_open": {"type": "boolean"},
     "who":          {"type": "string", "enum": ["owner", "operator"]},
     "done_probe":   {"type": "object", "required": ["kind"],
-                     "properties": {"kind":     {"type": "string", "enum": ["pr_merged", "issue_closed", "workflow_succeeded", "manifest_present", "manifest_refused", "flatpark_pr"]},
+                     "properties": {"kind":     {"type": "string", "enum": ["pr_merged", "issue_closed", "workflow_succeeded", "manifest_present", "manifest_refused", "flatpark_pr", "upstream_issue"]},
                                     "repo":     {"type": "string"},
                                     "number":   {"type": "integer"},
                                     "workflow": {"type": "string"},
                                     "image":    {"type": "string"},
-                                    "app":      {"type": "string"}}},
+                                    "app":      {"type": "string"},
+                                    "phrase":   {"type": "string"}}},
     "follow_ups":   {"type": "array", "items": {"type": "object", "required": ["repo", "title", "body"],
                      "properties": {"repo":        {"type": "string"},
                                     "title":       {"type": "string"},
@@ -237,9 +238,13 @@ Rule exactly one way:
   {"kind": "workflow_succeeded", "repo": "owner/name", "workflow": "<file in .github/workflows>"}
   (the latest run on the default branch, started after your ruling),
   {"kind": "manifest_present" | "manifest_refused", "image": "ghcr.io/owner/name:tag"} (an anonymous
-  pull works, or is refused; always name a tag that exists now or will, since a wrong one reads as refused), or
-  {"kind": "flatpark_pr", "app": "org.tunaos.<Name>"} (a PR for that app in flatpark/flatpark is open or merged).
-  Otherwise only managed repositories and their owners' ghcr.io packages. Leave it out when none of these
+  pull works, or is refused; always name a tag that exists now or will, since a wrong one reads as refused),
+  {"kind": "flatpark_pr", "app": "org.tunaos.<Name>"} (a PR for that app in flatpark/flatpark is open or merged), or
+  {"kind": "upstream_issue", "repo": "owner/name", "phrase": "<a few words>"} (the maintainer opened an issue,
+  after your ruling, in that public GitHub repo, any project's, with the phrase in its title; when you ask him
+  to post there, give him the title and take the phrase from it. Once it passes, DIRECT an agent to record
+  the issue's URL, or close the item when nothing else is left).
+  Apart from upstream_issue, only managed repositories and their owners' ghcr.io packages. Leave it out when none of these
   shows that this step is done, or when it already holds now.
 
 Evidence (required for every ruling except ESCALATE): list what your ruling rests on, as items
@@ -382,7 +387,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	}
 	section("rules")
 	if repos := cfg.allManagedRepos(); len(repos) > 0 {
-		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups and done_probe may target only these)\n%s\n", strings.Join(repos, ", "))
+		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups and done_probe may target only these, except an upstream_issue probe)\n%s\n", strings.Join(repos, ", "))
 	}
 	section("repos")
 	if in.Facts != "" {
