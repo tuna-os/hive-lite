@@ -48,11 +48,17 @@ func (t *targetLease) dirs() []string {
 	return append(dirs, t.target)
 }
 
+// write replaces the note. Every name ends with a newline, so that bytes left
+// over from a longer note are read as entries of their own.
 func (t *targetLease) write() error {
 	if err := t.lock.Truncate(0); err != nil {
 		return err
 	}
-	_, err := t.lock.WriteAt([]byte(strings.Join(t.live, "\n")), 0)
+	var b strings.Builder
+	for _, name := range t.live {
+		b.WriteString(name + "\n")
+	}
+	_, err := t.lock.WriteAt([]byte(b.String()), 0)
 	return err
 }
 
