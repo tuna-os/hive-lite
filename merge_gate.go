@@ -76,9 +76,10 @@ func (g *Governor) mergeGate(ctx context.Context) {
 	for _, repo := range g.cfg.Forge.Repos {
 		g.dequeueForSteps(ctx, repo)
 		ready, err := g.store.Beads("repo = ? AND stage = ?", repo, StMergeReady)
-		if err != nil || len(ready) == 0 {
+		if err != nil || (len(ready) == 0 && g.cfg.Governor.BatchSize < 2) {
 			continue
 		}
+		var batch []member
 		for _, b := range ready {
 			if g.running(b.ID) || b.BackoffUntil > time.Now().Unix() {
 				continue
@@ -224,29 +225,44 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if g.store.Paused("merge") {
 				continue
 			}
-			if err := g.merge(ctx, b, b.PR, p.Head.SHA); errors.Is(err, errQueued) {
-				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
-				b.LastError = queuedMark(p.Head.SHA)
-			} else if errors.Is(err, errConflict) {
-				if !g.gateConflict(ctx, b, p) {
-					_ = g.store.Save(b)
-					continue
-				}
-			} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
-			} else if err != nil {
-				log.Printf("%s: merge: %v", b.ID, err)
-				b.LastError = mergeRefusedMark + err.Error()
-				b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
-			} else {
-				log.Printf("%s: merged PR #%d", b.ID, b.PR)
-				b.Stage = StMerged
-
-				b.resetConflicts()
+			if g.mayBatch(ctx, repo, p, gs) {
+				batch = append(batch, member{b, p})
+				continue
 			}
-			_ = g.store.Save(b)
-			break
+			if g.mergeNow(ctx, b, p) {
+				break
+			}
+		}
+		if g.cfg.Governor.BatchSize > 1 && !g.store.Paused("merge") {
+			g.mergeBatch(ctx, repo, batch)
 		}
 	}
+}
+
+// mergeNow merges one PR that passed the gate. false: nothing was tried that
+// should stop the next PR of this tick.
+func (g *Governor) mergeNow(ctx context.Context, b *Bead, p *PRState) bool {
+	if err := g.merge(ctx, b, b.PR, p.Head.SHA); errors.Is(err, errQueued) {
+		log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
+		b.LastError = queuedMark(p.Head.SHA)
+	} else if errors.Is(err, errConflict) {
+		if !g.gateConflict(ctx, b, p) {
+			_ = g.store.Save(b)
+			return false
+		}
+	} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
+	} else if err != nil {
+		log.Printf("%s: merge: %v", b.ID, err)
+		b.LastError = mergeRefusedMark + err.Error()
+		b.BackoffUntil = time.Now().Add(mergeRetryWait).Unix()
+	} else {
+		log.Printf("%s: merged PR #%d", b.ID, b.PR)
+		b.Stage = StMerged
+
+		b.resetConflicts()
+	}
+	_ = g.store.Save(b)
+	return true
 }
 
 var requiredCheckRefusalRE = regexp.MustCompile(`(?i)required status check "([^"]+)" is failing`)

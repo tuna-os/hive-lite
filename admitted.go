@@ -170,6 +170,14 @@ func (f *Forge) asAdmitted(ctx context.Context, repo string, issues []Issue) []I
 // merge merges the item's PR only while every issue the item works on still reads as admitted. Every merge passes
 // here: the list of issues was read earlier in the tick, or a ruling merges without reading it.
 func (g *Governor) merge(ctx context.Context, b *Bead, pr int, sha string) error {
+	if err := g.admitted(ctx, b); err != nil {
+		return err
+	}
+	return g.forge.Merge(ctx, b.Repo, pr, sha, g.cfg.Governor.MergeMethod)
+}
+
+// admitted: every issue that the item works on still reads as admitted.
+func (g *Governor) admitted(ctx context.Context, b *Bead) error {
 	items := []*Bead{b}
 	comps, err := g.store.companions(b.ID)
 	if err != nil {
@@ -191,5 +199,5 @@ func (g *Governor) merge(ctx context.Context, b *Bead, pr int, sha string) error
 			return fmt.Errorf("#%d: %s", c.Issue, editedSinceAdmitted)
 		}
 	}
-	return g.forge.Merge(ctx, b.Repo, pr, sha, g.cfg.Governor.MergeMethod)
+	return nil
 }

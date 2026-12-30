@@ -48,7 +48,7 @@ type fakeGH struct {
 	next                                       int
 	writes                                     []string
 	closed                                     map[int]string
-	mq                                         bool
+	mq, noMergeCommit                          bool
 	enqueueRefuse                              string
 	ruleset                                    string
 	merges                                     int
@@ -234,7 +234,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case f.noRuns && strings.HasPrefix(p, "/actions/workflows/") && seg[len(seg)-1] == "runs":
 		http.Error(w, `{"message":"Not Found"}`, 404)
 	case p == "" && r.Method == "GET":
-		meta := map[string]any{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo), "private": f.private}
+		meta := map[string]any{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo), "private": f.private, "allow_merge_commit": !f.noMergeCommit}
 		if f.noPrivate {
 			delete(meta, "private")
 		}
