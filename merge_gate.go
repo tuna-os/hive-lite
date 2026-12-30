@@ -251,6 +251,8 @@ func (g *Governor) mergeNow(ctx context.Context, b *Bead, p *PRState) bool {
 			return false
 		}
 	} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
+	} else if owners, ok := codeOwnerRefusal(err); ok {
+		g.parkForCodeOwner(ctx, b, p, owners)
 	} else if err != nil {
 		log.Printf("%s: merge: %v", b.ID, err)
 		b.LastError = mergeRefusedMark + err.Error()
@@ -267,7 +269,8 @@ func (g *Governor) mergeNow(ctx context.Context, b *Bead, p *PRState) bool {
 
 var requiredCheckRefusalRE = regexp.MustCompile(`(?i)required status check "([^"]+)" is failing`)
 
-func refusedRequiredChecks(err error) []string {
+// refusalMessage is GitHub's text of a refused merge, or "" for another error.
+func refusalMessage(err error) string {
 	var he *HTTPError
 	var qr queueRefusal
 	var msg string
@@ -284,9 +287,12 @@ func refusedRequiredChecks(err error) []string {
 		} else {
 			msg = strings.ReplaceAll(msg, `\"`, `"`)
 		}
-	default:
-		return nil
 	}
+	return msg
+}
+
+func refusedRequiredChecks(err error) []string {
+	msg := refusalMessage(err)
 	var names []string
 	seen := map[string]bool{}
 	for _, m := range requiredCheckRefusalRE.FindAllStringSubmatch(msg, -1) {

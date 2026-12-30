@@ -398,6 +398,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 				}
 				b.Stage = StPROpen
 				g.markConflict(b, pr.Head.SHA)
+			} else if owners, ok := codeOwnerRefusal(err); ok {
+				g.parkForCodeOwner(ctx, b, pr, owners)
 			} else if err != nil {
 				b.Stage = StPROpen
 				return fmt.Errorf("merge: %w", err)
@@ -456,6 +458,10 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			}
 			b.Stage = StPROpen
 			g.markConflict(b, pr.Head.SHA)
+			return nil
+		}
+		if owners, ok := codeOwnerRefusal(err); ok {
+			g.parkForCodeOwner(ctx, b, pr, owners)
 			return nil
 		}
 		if err != nil {

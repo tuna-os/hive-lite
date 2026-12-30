@@ -33,6 +33,8 @@ type mergeWait struct {
 	Note    string `json:"note,omitempty"`
 	Noted   string `json:"noted,omitempty"`
 	Refused string `json:"refused,omitempty"` // the head whose branch update GitHub refused over a conflict
+	// The newest approval that was there when GitHub last refused the merge for a code owner's review.
+	Approval int64 `json:"approval,omitempty"`
 }
 
 func mergeOnly(lastErr string) bool {
