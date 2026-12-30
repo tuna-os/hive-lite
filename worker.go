@@ -76,6 +76,8 @@ type workerAnswer struct {
 	Description string     `json:"description"`
 
 	TargetBranch string `json:"target_branch"`
+
+	mergeOnly bool // the round pushes its base merge, and no change of the agent's
 }
 
 const workerRules = `You are the worker for %s. You run once, in a fresh checkout, on one objective.
@@ -242,6 +244,8 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 	var errs []string
 	limited := true
 	capacityBlocked := false
+	// mergeBase committed a base merge that the PR's head does not have.
+	localMerge := fb != nil && fb.Merged && len(fb.Conflicts) == 0
 	for _, name := range order {
 		a := r.cfg.Agents[name]
 		if r.cooling(name) {
@@ -268,6 +272,13 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
 			if res.Err == nil && note != "" {
 				res.Err = wt.copiedInput(ctx, inputs)
+			}
+			// The claim is about head + base, so it holds for the PR only once
+			// the merge is on it. The push answers no review by itself.
+			if errors.Is(res.Err, errNoChange) && localMerge && ans.AlreadyDone {
+				res.Err, ans.mergeOnly = nil, true
+				wt.Reset(ctx)
+				log.Printf("%s: PR #%d: worker %s reports the %s feedback satisfied with %s merged in: pushing the merge", b.ID, pr.Number, name, fb.Why, pr.Base.Ref)
 			}
 			if errors.Is(res.Err, errNoChange) && fb != nil {
 				if err := r.reportStep(ctx, b, byWorker, "", pr, ans.OwnerStep); err != nil {
@@ -336,6 +347,9 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			res.Err = r.verify(ctx, b.Repo, wt.Dir)
 		}
 		if res.Err != nil {
+			if ans.mergeOnly {
+				res.Err = mergeNotPushed(res.Err, pr)
+			}
 			noteRefusal(b, res.Err)
 			errs = append(errs, name+": "+res.Err.Error())
 			limited = limited && errors.Is(res.Err, errLimit)
@@ -356,12 +370,22 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			ans.Summary, ans.Partial = "(the agent gave no summary)", true
 		}
 		b.RefusedChange = ""
-		return r.publish(ctx, b, issue, pr, fb, wt, a.Name, runID, ans)
+		err = r.publish(ctx, b, issue, pr, fb, wt, a.Name, runID, ans)
+		if err != nil && ans.mergeOnly {
+			err = mergeNotPushed(err, pr)
+		}
+		return err
 	}
 	if len(errs) == 0 && capacityBlocked {
 		return fmt.Errorf("%w: every worker agent is at max_parallel", errLimit)
 	}
 	return limitedErr(errs, limited, "every worker agent is cooling down")
+}
+
+// mergeNotPushed says what a claim was made on when its base merge stays off the
+// PR. The text of err stays in front, as in afterBaseMoved.
+func mergeNotPushed(err error, pr *PRState) error {
+	return fmt.Errorf("%w (the worker claimed the feedback is satisfied by the PR's head plus `%s`, a local merge that was not pushed)", err, pr.Base.Ref)
 }
 
 func mergesBase(why string) bool {
@@ -628,8 +652,11 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	refs := strings.Trim(strings.ReplaceAll(fmt.Sprint(nums), " ", ", #"), "[]")
 	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%s\nHive-Lite-Agent: %s\n", keep(trunc(subject, 72), nums), keep(trunc(ans.Summary, 4000), nums), refs, agent)
 	parent, merging := wt.Base, wt.mergeParent != ""
-	if err := wt.Commit(ctx, msg); err != nil {
-		return err
+	// A merge-only round has its commit already.
+	if !ans.mergeOnly {
+		if err := wt.Commit(ctx, msg); err != nil {
+			return err
+		}
 	}
 	if fb != nil {
 		// Taken before followBase, whose merges are no part of the round's change.
@@ -697,7 +724,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 			return err
 		}
 		r.notePush(b.ID, wt.Head(ctx))
-		if fb.answersReview() {
+		if fb.answersReview() && !ans.mergeOnly {
 			b.UnpushedFix = "" // this push answers what it was made for
 		}
 		if holds {
@@ -727,7 +754,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		if f.Why == "ci" {
 			b.CIHandledSHA = b.HeadSHA
 		}
-		if f.Why == "human" && f.Human != nil {
+		if f.Why == "human" && f.Human != nil && !ans.mergeOnly {
 			b.HumanReviewID = f.Human.ID
 		}
 		b.HeadSHA, b.Stage, b.LastError = wt.Head(ctx), StPROpen, ""
@@ -916,6 +943,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		return s.String(), nil
 	}
 	fmt.Fprintf(&s, "\n## Objective\nThe branch already holds the earlier attempt (PR #%d). Address this feedback with new changes.\n", pr.Number)
+	if fb.Merged && len(fb.Conflicts) == 0 {
+		fmt.Fprintf(&s, "\n## Base merge in this checkout\nThis checkout is the PR's head plus a merge of `%s` that hive-lite made just now and that is not on the PR yet (`HEAD^1` is the PR's head). If the feedback is already satisfied here, say in the summary whether the PR's head satisfies it or only the merge does, and set \"already_done\": true: hive-lite then pushes the merge.\n", pr.Base.Ref)
+	}
 	s.WriteString(b.stepsNote())
 	handed, err := r.handedNotes(b)
 	if err != nil {

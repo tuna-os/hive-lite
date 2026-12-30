@@ -992,7 +992,7 @@ func TestConflictThatDropsAPRFromTheQueueIsFixedAtOnce(t *testing.T) {
 
 const keepBothSides = `sed -i '/^<<<<<<< /d;/^=======$/d;/^>>>>>>> /d' README.md`
 
-func staleFixRound(t *testing.T, why, file, script string) (r *rig, pr *fakePR, oldHead, mainTip string, out *syncBuf) {
+func staleFixRound(t *testing.T, why, file, script string, setup ...func(*rig)) (r *rig, pr *fakePR, oldHead, mainTip string, out *syncBuf) {
 	t.Helper()
 	r = newRig(t, "auto-merge")
 	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
@@ -1013,6 +1013,9 @@ func staleFixRound(t *testing.T, why, file, script string) (r *rig, pr *fakePR, 
 		t.Fatal(err)
 	}
 	conflictWorker(t, r, script, "Fixed.")
+	for _, f := range setup {
+		f(r)
+	}
 	mainTip = r.pushToMain(t, file, "a line someone else landed")
 	r.fk.conflict = true
 	out = &syncBuf{}
@@ -1087,6 +1090,70 @@ func TestFixRoundOnAConflictedPRKeepsTheGuards(t *testing.T) {
 				t.Fatalf("%d failed conflict rounds counted, want %d", b.ConflictRounds, want)
 			}
 		})
+	}
+}
+
+// The worker's answer ends the script, ahead of the one that conflictWorker adds.
+const claimsDone = `echo '{"summary":"The checkout already satisfies the ruling.","already_done":true}'; exit 0`
+
+func TestFixRoundPushesTheBaseMergeThatSatisfiesTheFeedback(t *testing.T) {
+	for _, why := range []string{"review", "decision", "human"} {
+		t.Run(why, func(t *testing.T) {
+			r, pr, oldHead, mainTip, out := staleFixRound(t, why, "OTHER.md", claimsDone, func(r *rig) { withDecider(r) })
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[0] != oldHead || ps[1] != mainTip {
+				t.Fatalf("want the base merge pushed, got parents %v:\n%s", ps, out)
+			}
+			head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+			b := r.bead(t, 7)
+			if b.Stage != StPROpen || b.HeadSHA != head || b.Retries != 1 || b.LastError != "" || b.Escalated || b.DecideWhy != "" {
+				t.Fatalf("want a fix round that waits for the new head: %+v", b)
+			}
+			if b.DirectionPending || b.DirectedNoChangeSHA != "" {
+				t.Fatalf("the direction still blocks: %+v", b)
+			}
+			// A claim resolves nothing that a person or the reviewer asked for.
+			if b.HumanReviewID != 0 || why == "review" && (b.Verdict != "REQUEST_CHANGES" || b.ReviewSHA != oldHead) {
+				t.Fatalf("the claim marked the review as answered: %+v", b)
+			}
+			if r.fk.merges != 0 || pr.Merged {
+				t.Fatalf("merged: %d", r.fk.merges)
+			}
+		})
+	}
+}
+
+func TestFixRoundDoesNotPushABaseMergeThatVerifyRefuses(t *testing.T) {
+	r, pr, oldHead, _, out := staleFixRound(t, "decision", "OTHER.md", claimsDone, func(r *rig) {
+		r.a.cfg.Verify = map[string][]string{"o/r": {"sh", "-c", "test ! -e OTHER.md"}}
+	})
+	if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != oldHead {
+		t.Fatalf("pushed %s:\n%s", now, out)
+	}
+	b := r.bead(t, 7)
+	if !strings.Contains(b.LastError, verifyExited) || !strings.Contains(b.LastError, "head plus `main`") || alreadyDone(b) {
+		t.Fatalf("want the refusal, with the claim as one about head + base: %+v", b)
+	}
+}
+
+func TestWorkerPromptNamesABaseMergeThatIsNotOnThePR(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	pr := &PRState{PR: PR{Number: 3}}
+	pr.Base.Ref = "main"
+	for _, c := range []struct {
+		fb   Feedback
+		want bool
+	}{
+		{Feedback{Why: "decision", Merged: true}, true},
+		{Feedback{Why: "decision"}, false},
+		{Feedback{Why: "decision", Merged: true, Conflicts: []string{"README.md"}}, false},
+	} {
+		got, err := r.a.roles.workerPrompt(t.Context(), &Bead{ID: "o/r#7", Repo: "o/r", Issue: 7}, &Issue{Number: 7}, pr, &c.fb, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(got, "not on the PR yet") != c.want {
+			t.Errorf("%+v: want the note %v:\n%s", c.fb, c.want, got)
+		}
 	}
 }
 

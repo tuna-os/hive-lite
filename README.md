@@ -151,6 +151,10 @@ running, a worker's or an author's, is ahead of every PR that still conflicts an
 The wait delays only the conflict round. A person's change request, a ruling or a review that asks for changes
 starts its fix round at once, and that round merges the base in. Failed checks start the conflict round at once.
 
+When that merge is clean, the worker is told that it is not on the PR yet. A worker that changes nothing but reports
+`already_done` gets the merge pushed, after `verify`, as a fix round. CI and the review then judge the new head; a
+person's change request is not marked as answered by it.
+
 ## Input files
 
 A ruling can give the worker files from CI runs and releases of managed repositories (`input_files`).
