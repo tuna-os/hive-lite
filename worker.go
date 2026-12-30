@@ -152,7 +152,7 @@ func refusedNote(reason string, max int) string {
 // maxBaseMoves bounds how often one round merges a base that keeps moving.
 const maxBaseMoves = 5
 
-// mergeNotPushed starts the failure of a round that changed nothing and could not
+// mergeNotPushed marks the failure of a round that changed nothing and could not
 // push the base merge made for it: the PR head then lacks what the worker saw.
 const mergeNotPushed = "the worker changed no file, and the PR head still lacks the clean base merge of its checkout"
 
@@ -296,9 +296,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 						r.freeNotDone(b, others, ans)
 					}
 					wt.Reset(ctx)
+					// Best effort: the edit is on the PR and answers the request, so
+					// a merge that cannot be pushed does not hold the round open.
 					if fb.lacksCleanMerge() {
 						if err := r.pushMerge(ctx, b, pr, fb, wt); err != nil {
-							return err
+							log.Printf("%s: PR #%d: %v", b.ID, pr.Number, err)
 						}
 					}
 					b.Retries++
@@ -346,10 +348,15 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		if errors.Is(res.Err, errNoChange) && fb != nil && fb.lacksCleanMerge() {
 			log.Printf("%s: worker %s: %v: pushing the base merge alone", b.ID, name, res.Err)
 			if err := r.pushMerge(ctx, b, pr, fb, wt); err != nil {
-				return err
+				if passes(ctx, err) {
+					return err
+				}
+				// The ruling on a round without a change takes the worker's reason too.
+				return fmt.Errorf("%w; %w", err, res.Err)
 			}
 			b.Retries++
-			b.Stage, b.LastError, b.RefusedChange = StPROpen, "", ""
+			// RefusedChange stays: the request it was refused for is still open.
+			b.Stage, b.LastError = StPROpen, ""
 			return nil
 		}
 		if res.Err == nil {
@@ -435,6 +442,13 @@ func (r *Roles) pushMerge(ctx context.Context, b *Bead, pr *PRState, fb *Feedbac
 		b.countConflict(true)
 	}
 	return nil
+}
+
+// passes says whether a failed push says nothing of the round, which then runs
+// again as it is: the governor knows these, and must not find errNoChange in them.
+func passes(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, errQueued) || errors.Is(err, errHeadMoved) ||
+		errors.Is(err, errInfra) || errors.Is(err, errQuota)
 }
 
 // followBase merges the base into the round's commit until the commit holds the

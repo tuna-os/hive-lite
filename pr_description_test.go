@@ -83,6 +83,24 @@ func TestDescriptionOnlyRoundPushesTheCleanBaseMerge(t *testing.T) {
 	}
 }
 
+// The description answers the request, so a base merge that cannot be pushed
+// does not hold the round open.
+func TestDescriptionOnlyRoundEndsThoughTheMergeFailsVerify(t *testing.T) {
+	var old string
+	r, pr, _ := describedRound(t, "decision", ":", `{"summary":"Corrected the text.","description":"Appends a line."}`,
+		func(r *rig) {
+			old = r.fk.onlyPR().Head.SHA
+			r.pushToMain(t, "OTHER.md", "a line someone else landed")
+			r.a.cfg.Verify = map[string][]string{"o/r": {"false"}}
+		})
+	if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != old {
+		t.Fatalf("pushed %s", now)
+	}
+	if b := r.bead(t, 7); !strings.Contains(pr.Body, "Appends a line.") || b.DirectionPending || b.Retries != 1 || b.LastError != "" {
+		t.Fatalf("the round is not done: %+v\n%s", b, pr.Body)
+	}
+}
+
 func TestFixRoundKeepsThePRDescription(t *testing.T) {
 	for name, tc := range map[string]struct{ why, script, answer string }{
 		"no description, commit":    {"decision", "echo more >> README.md", `{"summary":"Pushed a fix."}`},
