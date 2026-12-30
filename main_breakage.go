@@ -192,7 +192,7 @@ func (g *Governor) mainBreakageIssue(ctx context.Context, repo, base string, key
 	title := trunc(fmt.Sprintf("Main-wide breakage: %s failing on %s", key.check, repo), 200)
 	var body strings.Builder
 	fmt.Fprintf(&body, "Required check `%s` is failing on the default branch `%s` with the same failure signature as these actionable items. Resolve the main-branch failure here; hive-lite will resume the dependent items when this issue closes.\n\nFailure signature: `%s`\n\nAffected items:\n",
-		key.check, base, key.signature[:16])
+		strings.Join(strings.Fields(key.check), " "), base, key.signature[:16])
 	for _, n := range items {
 		fmt.Fprintf(&body, "- #%d\n", n)
 	}
@@ -200,6 +200,27 @@ func (g *Governor) mainBreakageIssue(ctx context.Context, repo, base string, key
 	content := body.String()
 
 	return g.trackingIssue(ctx, repo, fp, marker, title, content, true, items[0])
+}
+
+// isTracker tells whether hive-lite filed the issue as a tracker whose marker
+// begins with prefix. A marker is public, so anyone can write it into an issue,
+// and hive-lite's other issues may quote it: hive-lite must be the author, and
+// it must be the only hive-lite marker in the body.
+func (g *Governor) isTracker(ctx context.Context, repo string, is *Issue, prefix string) (bool, error) {
+	var markers []string
+	for _, l := range strings.Split(is.Body, "\n") {
+		if l = strings.TrimSpace(l); strings.HasPrefix(l, "<!-- hive-lite") {
+			markers = append(markers, l)
+		}
+	}
+	if len(markers) != 1 || !strings.HasPrefix(markers[0], prefix) {
+		return false, nil
+	}
+	h, err := g.forge.history(ctx, repo, is.Number)
+	if err != nil {
+		return false, fmt.Errorf("tracking issue: who wrote issue #%d: %w", is.Number, err)
+	}
+	return h.ViewerDidAuthor, nil
 }
 
 // trackingIssue gives the open issue with this marker, or files it, and makes it
@@ -213,7 +234,13 @@ func (g *Governor) trackingIssue(ctx context.Context, repo, fp, marker, title, c
 			return 0, fmt.Errorf("tracking issue: read issue #%d: %w", n, err)
 		}
 		if err == nil && is.State != "closed" {
-			existing = is
+			ok, err := g.isTracker(ctx, repo, is, marker)
+			if err != nil {
+				return 0, err
+			}
+			if ok {
+				existing = is
+			}
 		}
 	}
 	if existing == nil {
@@ -222,7 +249,11 @@ func (g *Governor) trackingIssue(ctx context.Context, repo, fp, marker, title, c
 			return 0, fmt.Errorf("tracking issue: find existing issue: %w", err)
 		}
 		for i := range open {
-			if strings.Contains(open[i].Body, marker) {
+			ok, err := g.isTracker(ctx, repo, &open[i], marker)
+			if err != nil {
+				return 0, err
+			}
+			if ok {
 				existing = &open[i]
 				break
 			}

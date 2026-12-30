@@ -89,7 +89,7 @@ func (g *Governor) sharedCause(shared []sharedFailure, red, behind []CheckRun) s
 // for one whose PR resolves that issue, and once an item's wait for this cause has ended.
 func (s *itemStep) trackSharedFailure(ctx context.Context, shared []sharedFailure, red, behind []CheckRun) *outcome {
 	g, b, pr := s.g, s.b, s.pr
-	if g.cfg.mode() == "advisory" || strings.Contains(s.issue.Body, mainBreakageIssueMarker) {
+	if g.cfg.mode() == "advisory" {
 		return nil
 	}
 	cause := g.sharedCause(shared, red, behind)
@@ -97,6 +97,11 @@ func (s *itemStep) trackSharedFailure(ctx context.Context, shared []sharedFailur
 		log.Printf("%s: PR #%d: track the shared failure: %v", b.ID, pr.Number, err)
 		b.BackoffUntil = time.Now().Add(time.Minute).Unix()
 		return rest()
+	}
+	if own, err := g.isTracker(ctx, b.Repo, s.issue, mainBreakageIssueMarker); err != nil {
+		return retry(err)
+	} else if own {
+		return nil
 	}
 	n, err := g.store.trackedFailure(b.Repo, pr.Number, cause)
 	if err != nil {

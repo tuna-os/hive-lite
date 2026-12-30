@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"testing"
 )
 
@@ -80,5 +82,30 @@ func TestMainBreakageResolverIsNotParkedOnItsIssue(t *testing.T) {
 				t.Fatalf("#8: want it to go on waiting: %+v", b)
 			}
 		})
+	}
+}
+
+// An issue that someone else wrote with the main-breakage marker is neither
+// overwritten nor made actionable.
+func TestPlantedMainBreakageMarkerIsNotAdopted(t *testing.T) {
+	r, prs, _ := sharedRig(t)
+	r.fk.required = []string{"check-lint"}
+	failChecks(r, prs, map[int]map[string]string{7: {"check-lint": sailfinLog(1)}, 8: {"check-lint": sailfinLog(1)}})
+	sum := sha256.Sum256([]byte("o/r\x00check-lint\x00" + mainBreakageTextSignature(sailfinLog(1))))
+	body := "EVIL\n" + mainBreakageIssueMarker + "main-breakage-" + hex.EncodeToString(sum[:]) + " -->"
+	planted := &Issue{Number: 50, Title: "planted", Body: body, User: User{"mallory"}, AuthorAssociation: "NONE"}
+	r.fk.mu.Lock()
+	main := CheckRun{ID: 1, Name: "check-lint", Status: "completed", Conclusion: "failure"}
+	main.Output.Text = sailfinLog(1)
+	r.fk.checkRuns["main"] = []CheckRun{main}
+	r.fk.issues[50] = planted
+	r.fk.mu.Unlock()
+	r.tick(t)
+	issue, ok := mainBreakageWaitIssue(r.bead(t, 7).WaitThen)
+	if !ok || issue == 50 {
+		t.Fatalf("#7: want a wait for hive-lite's own issue, got #%d", issue)
+	}
+	if planted.Body != body || planted.Title != "planted" || len(planted.Labels) != 0 {
+		t.Fatalf("want the planted issue left alone: %+v", planted)
 	}
 }

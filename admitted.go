@@ -98,6 +98,14 @@ func (f *Forge) EditedSinceAdmitted(ctx context.Context, repo string, is *Issue)
 	if writer(is.AuthorAssociation) {
 		return false, nil
 	}
+	h, err := f.history(ctx, repo, is.Number)
+	if err != nil {
+		return false, err
+	}
+	return h.driftedFrom(f.cfg.admissionLabels()), nil
+}
+
+func (f *Forge) history(ctx context.Context, repo string, n int) (*issueHistory, error) {
 	owner, name, _ := strings.Cut(repo, "/")
 	var out struct {
 		Data struct {
@@ -109,18 +117,18 @@ func (f *Forge) EditedSinceAdmitted(ctx context.Context, repo string, is *Issue)
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
-	in := map[string]any{"query": editedQuery, "variables": map[string]any{"owner": owner, "name": name, "number": is.Number}}
+	in := map[string]any{"query": editedQuery, "variables": map[string]any{"owner": owner, "name": name, "number": n}}
 	if err := f.gh.Do(ctx, "POST", "/graphql", in, &out); err != nil {
-		return false, err
+		return nil, err
 	}
 	if len(out.Errors) > 0 {
-		return false, errors.New(out.Errors[0].Message)
+		return nil, errors.New(out.Errors[0].Message)
 	}
 	h := out.Data.Repository.Issue
 	if h == nil {
-		return false, fmt.Errorf("no history for %s#%d", repo, is.Number)
+		return nil, fmt.Errorf("no history for %s#%d", repo, n)
 	}
-	return h.driftedFrom(f.cfg.admissionLabels()), nil
+	return h, nil
 }
 
 type editedSeen struct {
