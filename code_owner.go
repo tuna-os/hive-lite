@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -17,6 +18,15 @@ import (
 const codeOwnerWaits = "GitHub waits for a code owner's review"
 
 var codeOwnerRE = regexp.MustCompile(`(?i)waiting on code owner review from ([^\n\\"{}]+)`)
+
+// refusedMerge is a refusal for a code owner's review. seen is the newest
+// approval that was there before the attempt, and so did not satisfy GitHub.
+type refusedMerge struct {
+	error
+	seen int64
+}
+
+func (e refusedMerge) Unwrap() error { return e.error }
 
 // codeOwnerRefusal reports whether err refuses the merge only until a code owner
 // has reviewed, and who GitHub names. A failing check that the refusal lists too
@@ -32,32 +42,36 @@ func codeOwnerRefusal(err error) (owners string, ok bool) {
 	return strings.TrimRight(m[1], ". \r"), true
 }
 
+// waitsForCodeOwner reports whether b was parked for a code owner's review. Such
+// a park keeps a bundle's PR open: each of its parts would meet the same rule.
+func (b *Bead) waitsForCodeOwner() bool {
+	return strings.Contains(b.parkedWhy(), codeOwnerWaits)
+}
+
 // parkForCodeOwner hands the approved PR to the owner. The reason ends with
 // ownerMerges, so that the park is treated as every wait for his merge is.
-func (g *Governor) parkForCodeOwner(ctx context.Context, b *Bead, p *PRState, owners string) {
+func (g *Governor) parkForCodeOwner(ctx context.Context, b *Bead, p *PRState, owners string, err error) {
 	why := fmt.Sprintf("PR #%d is approved by hive-lite's review, but %s from `%s` before it merges. Once that review is given, hive-lite merges it; or %s",
 		p.Number, codeOwnerWaits, owners, ownerMerges)
-	// The approvals that are there now did not satisfy GitHub.
-	seen, err := g.forge.lastApproval(ctx, b.Repo, p.Number, p.Head.SHA)
-	if err != nil {
-		log.Printf("%s: approvals of PR #%d: %v", b.ID, p.Number, err)
-	}
+	var refused refusedMerge
+	errors.As(err, &refused)
 	b.BackoffUntil = 0
 	g.escalateWith(ctx, b, whoOwner, why, nil, false)
 	if b.Stage == StNeedsHuman && b.LastError == why {
-		b.setMergeWait(&mergeWait{Why: why, Head: p.Head.SHA, Since: time.Now().Unix(), Noted: p.Head.SHA, Approval: seen})
+		b.setMergeWait(&mergeWait{Why: why, Head: p.Head.SHA, Since: time.Now().Unix(), Noted: p.Head.SHA, Approval: refused.seen})
 	}
 }
 
-// lastApproval is the ID of the newest approval a person gave the PR at sha, or 0.
-func (f *Forge) lastApproval(ctx context.Context, repo string, pr int, sha string) (int64, error) {
+// lastApproval is the ID of the newest approval a person gave the PR, or 0. It
+// counts those of an earlier head: GitHub says whether they still hold.
+func (f *Forge) lastApproval(ctx context.Context, repo string, pr int) (int64, error) {
 	rs, err := allPages[Review](ctx, f.gh, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, pr))
 	if err != nil {
 		return 0, err
 	}
 	var last int64
 	for _, r := range rs {
-		if r.State == "APPROVED" && r.CommitID == sha && !strings.HasSuffix(r.User.Login, "[bot]") {
+		if r.State == "APPROVED" && !strings.HasSuffix(r.User.Login, "[bot]") {
 			last = max(last, r.ID)
 		}
 	}
@@ -65,16 +79,16 @@ func (f *Forge) lastApproval(ctx context.Context, repo string, pr int, sha strin
 }
 
 // releaseApproved puts a PR that waits for a code owner's review back before the
-// merge gate, once a person has approved the head that hive-lite's review
-// approved. GitHub says at the merge whether that approval is enough.
+// merge gate, once a person has newly approved it and hive-lite's review approves
+// its head. GitHub says at the merge whether that approval is enough.
 func (g *Governor) releaseApproved(ctx context.Context, b *Bead, is *Issue, pr *PRState) bool {
 	sha := pr.Head.SHA
-	if !strings.Contains(b.parkedWhy(), codeOwnerWaits) || b.Verdict != "APPROVE" || b.ReviewSHA != sha {
+	if !b.waitsForCodeOwner() || b.Verdict != "APPROVE" || b.ReviewSHA != sha {
 		return false
 	}
 	mw := &mergeWait{}
 	_ = json.Unmarshal([]byte(b.MergeWait), mw)
-	last, err := g.forge.lastApproval(ctx, b.Repo, pr.Number, sha)
+	last, err := g.forge.lastApproval(ctx, b.Repo, pr.Number)
 	if err != nil {
 		log.Printf("%s: approvals of PR #%d: %v", b.ID, pr.Number, err)
 		return false

@@ -440,7 +440,6 @@ type Review struct {
 	User              User      `json:"user"`
 	AuthorAssociation string    `json:"author_association"`
 	SubmittedAt       time.Time `json:"submitted_at"`
-	CommitID          string    `json:"commit_id"`
 }
 
 type CheckRun struct {

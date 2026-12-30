@@ -181,7 +181,16 @@ func (g *Governor) merge(ctx context.Context, b *Bead, pr int, sha string) error
 	if err := g.admitted(ctx, b); err != nil {
 		return err
 	}
-	return g.forge.Merge(ctx, b.Repo, pr, sha, g.cfg.Governor.MergeMethod)
+	// Read before the attempt, so that an approval given during it counts as new.
+	seen, serr := g.forge.lastApproval(ctx, b.Repo, pr)
+	if serr != nil {
+		log.Printf("%s: approvals of PR #%d: %v", b.ID, pr, serr)
+	}
+	err := g.forge.Merge(ctx, b.Repo, pr, sha, g.cfg.Governor.MergeMethod)
+	if _, ok := codeOwnerRefusal(err); ok {
+		return refusedMerge{err, seen}
+	}
+	return err
 }
 
 // admitted: every issue that the item works on still reads as admitted.

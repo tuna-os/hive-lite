@@ -252,7 +252,7 @@ func (g *Governor) mergeNow(ctx context.Context, b *Bead, p *PRState) bool {
 		}
 	} else if err != nil && g.handleMergeRefusal(ctx, b, p, err) {
 	} else if owners, ok := codeOwnerRefusal(err); ok {
-		g.parkForCodeOwner(ctx, b, p, owners)
+		g.parkForCodeOwner(ctx, b, p, owners, err)
 	} else if err != nil {
 		log.Printf("%s: merge: %v", b.ID, err)
 		b.LastError = mergeRefusedMark + err.Error()

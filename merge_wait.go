@@ -33,7 +33,7 @@ type mergeWait struct {
 	Note    string `json:"note,omitempty"`
 	Noted   string `json:"noted,omitempty"`
 	Refused string `json:"refused,omitempty"` // the head whose branch update GitHub refused over a conflict
-	// The newest approval that was there when GitHub last refused the merge for a code owner's review.
+	// The newest approval there before the last merge that GitHub refused for a code owner's review.
 	Approval int64 `json:"approval,omitempty"`
 }
 
