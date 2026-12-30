@@ -1066,9 +1066,55 @@ func TestFixRoundOnAConflictedPRMergesTheBaseIn(t *testing.T) {
 	}
 }
 
+// The clean base merge is hive-lite's own, so a worker that changes no file does
+// not lose it, and the feedback stays to be answered on the head that has it (#522).
+func TestFixRoundWithoutAChangePushesTheCleanBaseMerge(t *testing.T) {
+	for _, why := range []string{"review", "decision", "human"} {
+		t.Run(why, func(t *testing.T) {
+			r, pr, oldHead, mainTip, out := staleFixRound(t, why, "OTHER.md", "true")
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[0] != oldHead || ps[1] != mainTip {
+				t.Fatalf("want the base merged into %s, got parents %v:\n%s", oldHead, ps, out)
+			}
+			head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+			b := r.bead(t, 7)
+			if b.HeadSHA != head || b.Stage != StPROpen || b.LastError != "" || b.Retries != 1 || b.DirectedNoChangeSHA != "" {
+				t.Fatalf("want the merge recorded as the round's push: %+v", b)
+			}
+			if b.DirectionPending != (why == "decision") || b.HumanReviewID != 0 {
+				t.Fatalf("the feedback counts as answered: %+v", b)
+			}
+		})
+	}
+}
+
+// A merge that fails verify is not pushed, and whoever rules next is told that
+// the PR head lacks it.
+func TestFixRoundWithoutAChangeKeepsAMergeThatFailsVerify(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr := r.fk.onlyPR()
+	head := pr.Head.SHA
+	b := r.bead(t, 7)
+	b.Direction, b.DirectionPending = "Add a test.", true
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	conflictWorker(t, r, "true", "Nothing to do.")
+	r.a.cfg.Verify = map[string][]string{"o/r": {"false"}}
+	r.pushToMain(t, "OTHER.md", "a line someone else landed")
+	r.tick(t)
+	if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != head {
+		t.Fatalf("pushed %s", now)
+	}
+	if b := r.bead(t, 7); !strings.Contains(b.LastError, mergeNotPushed) || !strings.Contains(b.LastError, verifyExited) || !b.DirectionPending {
+		t.Fatalf("want the merge reported as not pushed: %+v", b)
+	}
+}
+
 func TestFixRoundOnAConflictedPRKeepsTheGuards(t *testing.T) {
 	for _, c := range []struct{ name, file, script, want string }{
-		{"no change after a clean merge", "OTHER.md", "true", errNoChange.Error()},
 		{"markers left", "README.md", "echo fixed > FIX.md", "conflict markers left in: README.md"},
 		{"denied path", "OTHER.md", "mkdir -p .github/workflows; echo x > .github/workflows/x.yml", "denied path"},
 		{"denied path from the base taken out, clean merge", ".github/workflows/ci.yml", "rm .github/workflows/ci.yml; echo fixed > FIX.md", "denied path"},

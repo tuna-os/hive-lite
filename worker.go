@@ -152,6 +152,10 @@ func refusedNote(reason string, max int) string {
 // maxBaseMoves bounds how often one round merges a base that keeps moving.
 const maxBaseMoves = 5
 
+// mergeNotPushed starts the failure of a round that changed nothing and could not
+// push the base merge made for it: the PR head then lacks what the worker saw.
+const mergeNotPushed = "the worker changed no file, and the PR head still lacks the clean base merge of its checkout"
+
 const errBaseMerged = "GitHub reports a conflict but the base is already merged in"
 
 func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback) error {
@@ -292,6 +296,11 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 						r.freeNotDone(b, others, ans)
 					}
 					wt.Reset(ctx)
+					if fb.lacksCleanMerge() {
+						if err := r.pushMerge(ctx, b, pr, fb, wt); err != nil {
+							return err
+						}
+					}
 					b.Retries++
 					if fb.Why == "decision" {
 						b.DirectionPending = false
@@ -331,6 +340,17 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		}
 		if errors.Is(res.Err, errNoChange) && fb != nil && fb.ciOnly() {
 			res.Err = fmt.Errorf("%w; %s", res.Err, ciOnlyMark)
+		}
+		// The feedback stays unanswered: it is judged again on the head that has
+		// the merge, which the worker's checkout had and the PR did not.
+		if errors.Is(res.Err, errNoChange) && fb != nil && fb.lacksCleanMerge() {
+			log.Printf("%s: worker %s: %v: pushing the base merge alone", b.ID, name, res.Err)
+			if err := r.pushMerge(ctx, b, pr, fb, wt); err != nil {
+				return err
+			}
+			b.Retries++
+			b.Stage, b.LastError, b.RefusedChange = StPROpen, "", ""
+			return nil
 		}
 		if res.Err == nil {
 			res.Err = r.verify(ctx, b.Repo, wt.Dir)
@@ -385,6 +405,36 @@ func (r *Roles) mergeBase(ctx context.Context, b *Bead, pr *PRState, fb *Feedbac
 		return nil
 	}
 	return wt.CommitMerge(ctx, mergeMessage(b, pr, "hive-lite"))
+}
+
+// lacksCleanMerge says that the checkout holds a base merge that git made alone
+// and the PR head does not have.
+func (fb *Feedback) lacksCleanMerge() bool { return fb.Merged && len(fb.Conflicts) == 0 }
+
+// pushMerge verifies and pushes the base merge of a round without a change of its
+// own, which would otherwise be lost with the checkout.
+func (r *Roles) pushMerge(ctx context.Context, b *Bead, pr *PRState, fb *Feedback, wt *Worktree) (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("%s: %w", mergeNotPushed, err)
+		}
+	}()
+	wt.Reset(ctx) // what the agent left behind is not part of the merge
+	if err := r.verify(ctx, b.Repo, wt.Dir); err != nil {
+		return err
+	}
+	if err := r.refuseMerged(ctx, b, pr.Number); err != nil {
+		return err
+	}
+	if err := wt.Push(ctx, b.Repo, pr.Head.Ref, false); err != nil {
+		return err
+	}
+	b.HeadSHA = wt.Head(ctx)
+	r.notePush(b.ID, b.HeadSHA)
+	if fb.Dirty {
+		b.countConflict(true)
+	}
+	return nil
 }
 
 // followBase merges the base into the round's commit until the commit holds the

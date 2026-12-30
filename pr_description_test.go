@@ -9,7 +9,7 @@ import (
 
 const proofLine = "E2E proof: https://github.com/o/r/actions/runs/1"
 
-func describedRound(t *testing.T, why, script, answer string) (*rig, *fakePR, string) {
+func describedRound(t *testing.T, why, script, answer string, before ...func(*rig)) (*rig, *fakePR, string) {
 	t.Helper()
 	r := newRig(t, "auto-merge")
 	pr := approvedPR(t, r)
@@ -25,6 +25,9 @@ func describedRound(t *testing.T, why, script, answer string) (*rig, *fakePR, st
 	}
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
+	}
+	for _, f := range before {
+		f(r)
 	}
 	r.tick(t)
 	return r, pr, old
@@ -65,6 +68,18 @@ func TestFixRoundReplacesThePRDescription(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDescriptionOnlyRoundPushesTheCleanBaseMerge(t *testing.T) {
+	var mainTip string
+	r, pr, _ := describedRound(t, "decision", ":", `{"summary":"Corrected the text.","description":"Appends a line."}`,
+		func(r *rig) { mainTip = r.pushToMain(t, "OTHER.md", "a line someone else landed") })
+	if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+		t.Fatalf("want the base merged in, got parents %v", ps)
+	}
+	if b := r.bead(t, 7); !strings.Contains(pr.Body, "Appends a line.") || b.DirectionPending || b.Retries != 1 || b.LastError != "" {
+		t.Fatalf("the round is not done: %+v\n%s", b, pr.Body)
 	}
 }
 

@@ -132,6 +132,8 @@ running, a worker's or an author's, is ahead of every PR that still conflicts an
 
 The wait delays only the conflict round. A person's change request, a ruling or a review that asks for changes
 starts its fix round at once, and that round merges the base in. Failed checks start the conflict round at once.
+When git merged the base cleanly and the worker then changes no file, hive-lite still pushes the merge, after
+`verify` passes; the request or ruling stays open and is judged again on the new head.
 
 ## Input files
 
