@@ -220,3 +220,107 @@ func TestSharedFailureFixDoesNotWaitOnItself(t *testing.T) {
 		t.Fatalf("#7: want a fix round: %+v", b)
 	}
 }
+
+// The item whose PR resolves the tracking issue does not wait for it, whether
+// its body closes the issue or its bundle takes the issue on.
+func TestSharedFailureResolverDoesNotWaitOnItsIssue(t *testing.T) {
+	for name, resolve := range resolvers {
+		for _, waiting := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, already waiting %v", name, waiting), func(t *testing.T) {
+				r, prs, _ := sharedRig(t)
+				failChecks(r, prs, map[int]map[string]string{7: {"check-lint": sailfinLog(7)}, 8: {"check-lint": sailfinLog(8)}})
+				issue := waitOnShared(t, r)
+				b := r.bead(t, 7)
+				if !waiting {
+					b.Stage, b.WaitThen, b.WaitUntil = StPROpen, "", 0
+					if err := r.a.store.Save(b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				resolve(t, r, b, prs[7], issue.Number)
+				r.clearBackoff(t)
+				r.tick(t)
+				if !waiting {
+					// Its wait is judged afresh, as when it first failed.
+					if b := r.bead(t, 7); b.Stage == StWaiting || b.Retries != 1 {
+						t.Fatalf("#7: want a fix round: %+v", b)
+					}
+					return
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+				if b := r.bead(t, 7); b.Stage == StWaiting || b.WaitThen != "" || b.Retries != 1 {
+					t.Fatalf("#7: want its wait ended and a fix round: %+v", b)
+				}
+				if b := r.bead(t, 8); b.Stage != StWaiting {
+					t.Fatalf("#8: want it to go on waiting: %+v", b)
+				}
+			})
+		}
+	}
+}
+
+var resolvers = map[string]func(*testing.T, *rig, *Bead, *fakePR, int){
+	"its PR body closes it": func(_ *testing.T, r *rig, _ *Bead, pr *fakePR, n int) {
+		r.fk.mu.Lock()
+		defer r.fk.mu.Unlock()
+		pr.Body += fmt.Sprintf("\n\nCloses #%d", n)
+	},
+	"its bundle takes it on": func(t *testing.T, r *rig, b *Bead, _ *fakePR, n int) {
+		c, err := r.a.store.Ensure("o/r", n, "x", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.a.store.OpenBundle(b.ID, []string{c.ID}); err != nil {
+			t.Fatal(err)
+		}
+	},
+}
+
+// A deleted tracking issue ends the wait like a closed one.
+func TestSharedFailureWaitEndsWhenItsIssueIsDeleted(t *testing.T) {
+	for _, status := range []int{404, 410} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			r, prs, _ := sharedRig(t)
+			failChecks(r, prs, map[int]map[string]string{7: {"check-lint": sailfinLog(7)}, 8: {"check-lint": sailfinLog(8)}})
+			issue := waitOnShared(t, r)
+			r.fk.mu.Lock()
+			delete(r.fk.issues, issue.Number)
+			r.fk.issueErr = map[int]HTTPError{issue.Number: {Status: status, Body: `{"message":"gone"}`}}
+			r.fk.mu.Unlock()
+			wake(t, r)
+			for _, n := range []int{7, 8} {
+				if b := r.bead(t, n); b.Stage == StWaiting {
+					t.Fatalf("#%d: want the wait ended: %+v", n, b)
+				}
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			for _, n := range []int{7, 8} {
+				if b := r.bead(t, n); b.Retries != 1 || b.Stage == StWaiting {
+					t.Fatalf("#%d: want a fix round: %+v", n, b)
+				}
+			}
+		})
+	}
+}
+
+// A new failure does not stick on a deleted issue that tracked the same one.
+func TestSharedFailureIsTrackedAnewAfterItsIssueIsDeleted(t *testing.T) {
+	for _, status := range []int{404, 410} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			r, prs, _ := sharedRig(t)
+			failChecks(r, prs, map[int]map[string]string{7: {"check-lint": sailfinLog(7)}, 8: {"check-lint": sailfinLog(8)}})
+			first := waitOnShared(t, r)
+			r.fk.mu.Lock()
+			delete(r.fk.issues, first.Number)
+			r.fk.issueErr = map[int]HTTPError{first.Number: {Status: status, Body: `{"message":"gone"}`}}
+			r.fk.mu.Unlock()
+			r.a.store.SetFollowUp("o/r", "gone", first.Number, "o/r", 7)
+			again, err := r.a.gov.trackingIssue(t.Context(), "o/r", "gone", "<!-- g -->", "title", "<!-- g -->", false, 7)
+			if err != nil || again == first.Number {
+				t.Fatalf("want a new issue, got #%d: %v", again, err)
+			}
+		})
+	}
+}

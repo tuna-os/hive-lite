@@ -49,3 +49,36 @@ func TestParkForMainBreakageRetriesLabelRemovalFailure(t *testing.T) {
 		t.Fatal("successful retry left the needs-human label")
 	}
 }
+
+// An item whose PR resolves the tracking issue is not parked on it.
+func TestMainBreakageResolverIsNotParkedOnItsIssue(t *testing.T) {
+	for name, resolve := range resolvers {
+		t.Run(name, func(t *testing.T) {
+			r, prs, _ := sharedRig(t)
+			r.fk.required = []string{"check-lint"}
+			failChecks(r, prs, map[int]map[string]string{7: {"check-lint": sailfinLog(1)}, 8: {"check-lint": sailfinLog(1)}})
+			r.fk.mu.Lock()
+			main := CheckRun{ID: 1, Name: "check-lint", Status: "completed", Conclusion: "failure"}
+			main.Output.Text = sailfinLog(1)
+			r.fk.checkRuns["main"] = []CheckRun{main}
+			r.fk.mu.Unlock()
+			r.tick(t)
+			b := r.bead(t, 7)
+			issue, ok := mainBreakageWaitIssue(b.WaitThen)
+			if !ok || b.Stage != StWaiting {
+				t.Fatalf("#7: want it parked: %+v", b)
+			}
+			resolve(t, r, b, prs[7], issue)
+			for range 2 {
+				r.clearBackoff(t)
+				r.tick(t)
+				if b := r.bead(t, 7); b.Stage == StWaiting || b.WaitThen != "" {
+					t.Fatalf("#7: want it not parked: %+v", b)
+				}
+			}
+			if b := r.bead(t, 8); b.Stage != StWaiting {
+				t.Fatalf("#8: want it to go on waiting: %+v", b)
+			}
+		})
+	}
+}

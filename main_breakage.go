@@ -149,7 +149,9 @@ func (g *Governor) groupMainBreakages(ctx context.Context, repo string, issues [
 			return nil, err
 		}
 		for _, n := range nums {
-			parked[n] = issue
+			if !g.resolvesIssue(beadID(repo, n), repo, prs[n], issue) {
+				parked[n] = issue
+			}
 		}
 	}
 	return parked, nil
@@ -207,7 +209,7 @@ func (g *Governor) trackingIssue(ctx context.Context, repo, fp, marker, title, c
 	var existing *Issue
 	if n > 0 {
 		is, err := g.forge.GetIssue(ctx, repo, n)
-		if err != nil && !isNotFound(err) {
+		if err != nil && !isGone(err) {
 			return 0, fmt.Errorf("tracking issue: read issue #%d: %w", n, err)
 		}
 		if err == nil && is.State != "closed" {
@@ -253,6 +255,19 @@ func (g *Governor) parkForMainBreakage(ctx context.Context, b *Bead, is *Issue, 
 	g.parkOnIssue(ctx, b, is, issue,
 		fmt.Sprintf("waiting for main-wide breakage issue #%d to close", issue),
 		fmt.Sprintf("This item shares a required-check failure with the default branch. The main-wide breakage is tracked in issue #%d; this item waits for it to close.", issue))
+}
+
+// resolvesIssue tells whether the item's own PR is what closes issue n: its
+// bundle takes n on, or the PR body closes it. Such an item must not wait for n.
+func (g *Governor) resolvesIssue(id, repo string, pr *PRState, n int) bool {
+	if pr != nil && closesIssue(pr.Body, repo, repo, n) {
+		return true
+	}
+	comps, err := g.store.companions(id)
+	if err != nil {
+		log.Printf("%s: does its bundle take on issue #%d: %v", id, n, err)
+	}
+	return slices.ContainsFunc(comps, func(c *Bead) bool { return c.Issue == n })
 }
 
 // parkOnIssue makes the item wait until the issue closes.

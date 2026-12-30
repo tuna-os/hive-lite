@@ -86,7 +86,7 @@ func (g *Governor) sharedCause(shared []sharedFailure, red, behind []CheckRun) s
 
 // trackSharedFailure makes the item wait for the issue that tracks the shared
 // cause. nil lets the fix round go ahead: for the item that fixes such a cause,
-// and once an item's wait for this cause has ended.
+// for one whose PR resolves that issue, and once an item's wait for this cause has ended.
 func (s *itemStep) trackSharedFailure(ctx context.Context, shared []sharedFailure, red, behind []CheckRun) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	if g.cfg.mode() == "advisory" || strings.Contains(s.issue.Body, mainBreakageIssueMarker) {
@@ -104,7 +104,7 @@ func (s *itemStep) trackSharedFailure(ctx context.Context, shared []sharedFailur
 	}
 	if n > 0 {
 		is, err := g.forge.GetIssue(ctx, b.Repo, n)
-		if isNotFound(err) || err == nil && is.State == "closed" {
+		if isGone(err) || err == nil && is.State == "closed" {
 			return nil
 		}
 		if err != nil {
@@ -112,6 +112,9 @@ func (s *itemStep) trackSharedFailure(ctx context.Context, shared []sharedFailur
 		}
 	} else if n, err = g.sharedFailureIssue(ctx, b, pr, cause); err != nil {
 		return retry(err)
+	}
+	if g.resolvesIssue(b.ID, b.Repo, pr, n) {
+		return nil
 	}
 	if err := g.store.trackFailure(b.Repo, pr.Number, cause, n); err != nil {
 		return retry(err)
