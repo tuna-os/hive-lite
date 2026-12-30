@@ -1248,8 +1248,65 @@ func TestFixRoundDoesNotPushABaseMergeThatVerifyRefuses(t *testing.T) {
 		t.Fatalf("pushed %s:\n%s", now, out)
 	}
 	b := r.bead(t, 7)
-	if !strings.Contains(b.LastError, verifyExited) || !strings.Contains(b.LastError, "head plus `main`") || alreadyDone(b) {
+	if !strings.Contains(b.LastError, mergeNotPushed) || !strings.Contains(b.LastError, verifyExited) || !strings.Contains(b.LastError, "head plus `main`") || alreadyDone(b) {
 		t.Fatalf("want the refusal, with the claim as one about head + base: %+v", b)
+	}
+}
+
+// A claim made over an unfinished merge says nothing of the PR's head, so the
+// ruling is not told that it does, and may DIRECT again there.
+func TestClaimOverAnUnfinishedBaseMergeIsNotOneAboutTheHead(t *testing.T) {
+	for name, c := range map[string]struct{ why, script string }{
+		"review":        {"review", claimsDone},
+		"decision":      {"decision", claimsDone},
+		"human":         {"human", claimsDone},
+		"conflict":      {"conflict", claimsDone},
+		"merge aborted": {"decision", "git merge --abort; " + claimsDone},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr, oldHead, _, out := staleFixRound(t, c.why, "README.md", c.script, func(r *rig) {
+				judge := *r.a.cfg.Agents["fake"]
+				judge.Name, judge.Cmd = "judge", []string{"false"} // the question stays on the bead
+				r.a.cfg.Agents["judge"] = &judge
+				r.a.cfg.Roles.Decider = []string{"judge"}
+			})
+			b := r.bead(t, 7)
+			// A conflict round comes a tick later than the others: the review is first.
+			for i := 0; i < 3 && b.DecideWhy == ""; i++ {
+				r.clearBackoff(t)
+				r.tick(t)
+				b = r.bead(t, 7)
+			}
+			if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != oldHead {
+				t.Fatalf("pushed %s:\n%s", now, out)
+			}
+			for _, want := range []string{"the fix round made no change", "head plus `main`"} {
+				if !strings.Contains(b.DecideWhy, want) {
+					t.Errorf("the ruling is not told %q: %q", want, b.DecideWhy)
+				}
+			}
+			if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) || alreadyDone(b) || b.DirectedNoChangeSHA != "" {
+				t.Errorf("taken as a claim about the head, DIRECT refused at %q: %q", b.DirectedNoChangeSHA, b.DecideWhy)
+			}
+		})
+	}
+}
+
+// The corrected PR text answers the request, also with a claim and a base merge.
+func TestDescriptionAnswerWithAClaimAndABaseMergeIsAnswered(t *testing.T) {
+	for name, answer := range map[string]string{
+		"description":  `{"summary":"Corrected.","description":"The corrected text of this PR.","already_done":true}`,
+		"closing line": `{"summary":"Only a part.","partial":true,"already_done":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, pr, _, mainTip, out := staleFixRound(t, "human", "OTHER.md", "echo '"+answer+"'; exit 0")
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[1] != mainTip {
+				t.Fatalf("want the base merge pushed, got parents %v:\n%s", ps, out)
+			}
+			if b := r.bead(t, 7); b.HumanReviewID != 5 || b.LastError != "" {
+				t.Fatalf("the request is not marked as answered: %+v\n%s", b, out)
+			}
+		})
 	}
 }
 

@@ -25,7 +25,7 @@ func (s *itemStep) fix(ctx context.Context, fb *Feedback) *outcome {
 	ran := b.Retries > 0 || conflictNoChange(b, pr.Head.SHA)
 	// The worker saw a base merge that this head lacks: what it reported does not
 	// show that the head satisfies the feedback, and a DIRECT on it stays open.
-	lacksMerge := strings.Contains(b.LastError, mergeNotPushed)
+	lacksMerge := strings.Contains(b.LastError, mergeNotPushed) || strings.Contains(b.LastError, mergeUnfinished)
 	if ran && b.DirectionPending && !malformedReport && !lacksMerge && strings.Contains(b.LastError, errNoChange.Error()) {
 		b.DirectedNoChangeSHA = pr.Head.SHA
 	}
