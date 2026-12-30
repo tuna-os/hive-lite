@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -687,8 +688,44 @@ func TestLeaseFileAfterForget(t *testing.T) {
 	}
 }
 
+// A note that cannot be written, as on a full disk, leaves the old one.
+func TestFailedLeaseWriteKeepsTheNote(t *testing.T) {
+	cfg := &Config{}
+	cfg.Sandbox.Engine, cfg.Sandbox.CacheDir = "local", t.TempDir()
+	cfg.Governor.RunTimeoutSec = 60
+	l, err := (&Sandbox{cfg: cfg}).cacheEnv(context.Background(), "o/r", map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.release()
+	if err := l.use("old"); err != nil {
+		t.Fatal(err)
+	}
+	var lim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &lim); err != nil {
+		t.Fatal(err)
+	}
+	none := lim
+	none.Cur = 0
+	// The limit is the whole process's: nothing but the write runs under it, and
+	// this test must not be parallel.
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &none); err != nil {
+		t.Fatal(err)
+	}
+	werr := l.use("new")
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &lim); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(werr, syscall.EFBIG) {
+		t.Errorf("err = %v, want the write refused", werr)
+	}
+	if b, err := os.ReadFile(l.lock.Name()); err != nil || string(b) != "old" {
+		t.Errorf("lease file %q (%v), want %q", b, err, "old")
+	}
+}
+
 // Finding a directory still taken is no use of it, and is said only once until
-// the directory was leased again.
+// the directory was leased again or the reason changes.
 func TestFailedLeaseAttemptKeepsMtimeAndLogsOnce(t *testing.T) {
 	p := newPodmanFake(t)
 	cache := t.TempDir()
@@ -739,6 +776,14 @@ func TestFailedLeaseAttemptKeepsMtimeAndLogsOnce(t *testing.T) {
 		if n := strings.Count(out.String(), "stays taken"); n != round {
 			t.Errorf("round %d: logged %d times, want %d:\n%s", round, n, round, out.String())
 		}
+	}
+	// A second launch keeps it too, which changes what is said.
+	if err := os.WriteFile(file, []byte("crux-step-old-1-1\ncrux-step-old-2-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	attempts()
+	if n := strings.Count(out.String(), "stays taken"); n != 3 {
+		t.Errorf("changed reason: logged %d times, want 3:\n%s", n, out.String())
 	}
 }
 
