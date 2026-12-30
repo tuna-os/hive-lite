@@ -25,7 +25,10 @@ func TestRenderPost(t *testing.T) {
 		{"long body", strings.Repeat("words ", 2000), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out := renderPost(testPost("https://github.com/up/stream", "Portal fails: a & b", tc.body))
+			out := renderPost(testPost("https://github.com/up/stream", "Portal fails: a & b", tc.body), true)
+			if strings.Contains(out, "comment here with the link") {
+				t.Fatal("a checked post asks for its link")
+			}
 			for _, want := range []string{"```\nPortal fails: a & b\n```", "```\n" + strings.TrimSpace(tc.body) + "\n```"} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("lacks %q:\n%s", want, out)
@@ -50,7 +53,7 @@ func TestRenderPost(t *testing.T) {
 }
 
 func TestRenderPostOtherTracker(t *testing.T) {
-	out := renderPost(testPost("https://gitlab.gnome.org/GNOME/gnome-initial-setup", "T", "B"))
+	out := renderPost(testPost("https://gitlab.gnome.org/GNOME/gnome-initial-setup", "T", "B"), false)
 	if strings.Contains(out, "/issues/new") || !strings.Contains(out, "comment here with the link") {
 		t.Fatal(out)
 	}
@@ -77,7 +80,7 @@ func outsideCode(s string) string {
 func TestRenderPostStaysInItsBlocks(t *testing.T) {
 	p := testPost("https://gitlab.gnome.org/GNOME/x", "A ``` title @bob", "```\n@carol up/stream#5\n````\n@dave")
 	p.Searched = append(p.Searched, "https://github.com/up/stream/issues/8 has ` a tick\n@erin #9")
-	out := outsideCode(renderPost(p))
+	out := outsideCode(renderPost(p, false))
 	for _, leak := range []string{"@", "#", "/issues/"} {
 		if strings.Contains(out, leak) {
 			t.Fatalf("%q is live in:\n%s", leak, out)
@@ -218,4 +221,89 @@ func TestMergedStepKeepsThePost(t *testing.T) {
 		}
 	}
 	t.Fatal("the step-left issue has no post block")
+}
+
+const githubRuling = `{"decision":"ESCALATE","who":"owner","rationale":"Only a person can do it.",` +
+	`"done_probe":{"kind":"upstream_issue","repo":"up/stream","phrase":"portal fails"},` +
+	`"post":{"tracker":"https://github.com/up/stream","title":"The portal fails","body":"the finished text"}}`
+
+const linkRequest = "comment here with the link to the post"
+
+func ruleOn(t *testing.T, r *rig, b *Bead, ruling, decideWhy string, pr *PRState) {
+	t.Helper()
+	var d Decision
+	if err := json.Unmarshal([]byte(ruling), &d); err != nil {
+		t.Fatal(err)
+	}
+	b.DecideWhy = decideWhy
+	if err := r.a.gov.applyDecision(context.Background(), b, r.fk.issues[7], pr, &d); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPostSurvivesMergeWaitNote(t *testing.T) {
+	r, _, _ := probeRig(t, whoOwner, "")
+	b := r.bead(t, 7)
+	ruleOn(t, r, b, githubRuling, unansweredWhy+guardedAsk, &PRState{})
+	if !mergeOnly(b.LastError) {
+		t.Fatalf("not a merge wait: %s", b.LastError)
+	}
+	r.a.gov.noteMergeWait(context.Background(), b, &mergeWait{Why: b.LastError, Head: "abc"}, "PR #41 is not ready.")
+	all := comments(r, 7)
+	for _, want := range []string{"PR #41 is not ready.", "```\nthe finished text\n```", "/up/stream/issues/new?", "hive-lite checks about hourly"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("lacks %q:\n%s", want, all)
+		}
+	}
+	if strings.Contains(all, linkRequest) || strings.Contains(b.LastError, "the finished text") {
+		t.Errorf("a link request, or the post in LastError:\n%s\n%s", all, b.LastError)
+	}
+	// With the check gone, the same comment asks for the link.
+	b.DoneProbe = ""
+	r.a.gov.noteMergeWait(context.Background(), b, &mergeWait{Why: b.LastError, Head: "abc"}, "PR #41 is ready.")
+	if all := comments(r, 7); !strings.Contains(all, linkRequest) {
+		t.Errorf("no link request:\n%s", all)
+	}
+}
+
+func TestGithubPostWithoutACheckAsksForTheLink(t *testing.T) {
+	for name, tc := range map[string]struct {
+		arrange func(*rig, *Bead)
+		checked bool
+	}{
+		"checked": {func(*rig, *Bead) {}, true},
+		"spent probe": {func(r *rig, b *Bead) {
+			key := DoneProbe{Kind: probeUpstreamIssue, Repo: "up/stream", Phrase: "portal fails"}.key()
+			r.a.store.SetCommentMark(b.Repo, b.Issue, spentProbesMark, CommentMark{At: 1, Key: key})
+		}, false},
+		"no maintainer": {func(r *rig, _ *Bead) { r.a.cfg.Governor.Maintainer = "" }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _, _ := probeRig(t, whoOwner, "")
+			b := r.bead(t, 7)
+			tc.arrange(r, b)
+			ruleOn(t, r, b, githubRuling, unansweredWhy, nil)
+			all := comments(r, 7)
+			if !strings.Contains(all, "the finished text") || strings.Contains(all, linkRequest) == tc.checked ||
+				strings.Contains(all, "hive-lite checks about hourly") != tc.checked {
+				t.Fatalf("checked = %v:\n%s", tc.checked, all)
+			}
+		})
+	}
+}
+
+func TestMergedStepAsksForTheLink(t *testing.T) {
+	r, _, _ := probeRig(t, whoOwner, "")
+	b := r.bead(t, 7)
+	b.PR = 41
+	ruleOn(t, r, b, githubRuling, mergedStepWhy, nil)
+	for _, is := range r.fk.issues {
+		if strings.HasPrefix(is.Title, "Step left after PR #41") {
+			if !strings.Contains(is.Body, linkRequest) {
+				t.Fatalf("no link request:\n%s", is.Body)
+			}
+			return
+		}
+	}
+	t.Fatal("no step-left issue")
 }

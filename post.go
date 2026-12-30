@@ -91,8 +91,18 @@ func checkPost(d *Decision) string {
 	return ""
 }
 
-// renderPost is the block of the escalation comment that hands p to the owner.
-func renderPost(p *UpstreamPost) string {
+// postChecked: b's park has a check that will see p once it is posted.
+func (g *Governor) postChecked(b *Bead, p *UpstreamPost) bool {
+	var probe pendingProbe
+	repo, _ := p.githubRepo()
+	return repo != "" && g.deciderOn() && json.Unmarshal([]byte(b.DoneProbe), &probe) == nil &&
+		probe.Kind == probeUpstreamIssue && strings.EqualFold(probe.Repo, repo) &&
+		strings.Contains(strings.ToLower(oneLine(p.Title)), strings.ToLower(probe.Phrase))
+}
+
+// renderPost is the block of the comment that hands p to the owner. checked says
+// that hive-lite looks for the post itself; else the owner is asked for its link.
+func renderPost(p *UpstreamPost, checked bool) string {
 	if p == nil {
 		return ""
 	}
@@ -111,18 +121,18 @@ func renderPost(p *UpstreamPost) string {
 			}
 		}
 	}
-	repo, github := p.githubRepo()
-	if !github || repo == "" {
+	if repo, _ := p.githubRepo(); repo != "" {
+		base := "https://github.com/" + repo + "/issues/new?"
+		link := base + url.Values{"title": {title}}.Encode()
+		note := "the title is filled in; paste the text"
+		if full := base + (url.Values{"title": {title}, "body": {body}}).Encode(); len(full) <= maxPostLink {
+			link, note = full, "the title and text are filled in"
+		}
+		fmt.Fprintf(&s, "\n\n[Open the new-issue form](%s) (%s).", link, note)
+	}
+	if !checked {
 		s.WriteString("\n\nAfter you post it, comment here with the link to the post.")
-		return s.String()
 	}
-	base := "https://github.com/" + repo + "/issues/new?"
-	link := base + url.Values{"title": {title}}.Encode()
-	note := "the title is filled in; paste the text"
-	if full := base + (url.Values{"title": {title}, "body": {body}}).Encode(); len(full) <= maxPostLink {
-		link, note = full, "the title and text are filled in"
-	}
-	fmt.Fprintf(&s, "\n\n[Open the new-issue form](%s) (%s).", link, note)
 	return s.String()
 }
 

@@ -120,7 +120,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why string, f
 		body += formatFollowUps(filed)
 	}
 	if post.Post != nil {
-		body += "\n\n" + renderPost(post.Post)
+		body += "\n\n" + renderPost(post.Post, g.postChecked(b, post.Post))
 	}
 	if probe != "" {
 		body += "\n\n" + probe

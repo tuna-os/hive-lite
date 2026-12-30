@@ -1074,7 +1074,7 @@ func (g *Governor) applyMergedStep(ctx context.Context, b *Bead, d *Decision, ba
 		}
 		post := ""
 		if d.Post != nil && d.who() == whoOwner {
-			post = "\n\n" + renderPost(d.Post)
+			post = "\n\n" + renderPost(d.Post, false) // nothing checks the new issue
 		}
 		followUps = append(followUps, FollowUp{Repo: b.Repo, Title: fmt.Sprintf("Step left after PR #%d: %s", b.PR, trunc(firstLine(quoted(d.Rationale)), 120)),
 			Body:        fmt.Sprintf("%sPR #%d merged, and this is still left of its step:\n\n%s%s\n\nClose this issue when it is done.", mention, b.PR, quoted(d.Rationale), post),
