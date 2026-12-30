@@ -40,6 +40,11 @@ var deciderSchema = json.RawMessage(`{
                                     "image":    {"type": "string"},
                                     "app":      {"type": "string"},
                                     "phrase":   {"type": "string"}}},
+    "post":         {"type": "object", "required": ["tracker", "title", "body"],
+                     "properties": {"tracker":  {"type": "string"},
+                                    "title":    {"type": "string"},
+                                    "body":     {"type": "string"},
+                                    "searched": {"type": "array", "items": {"type": "string"}}}},
     "follow_ups":   {"type": "array", "items": {"type": "object", "required": ["repo", "title", "body"],
                      "properties": {"repo":        {"type": "string"},
                                     "title":       {"type": "string"},
@@ -232,6 +237,15 @@ Rule exactly one way:
   When the step left is one of (a)-(g), ESCALATE it to him: a draft or "proposed" answer in the
   repo still chooses for him. When the open PR does not need that step, never hold the PR for it:
   rule on the PR now (a RUN, a MERGE), and the step gets its own issue later.
+  An ESCALATE to the owner for a public post (step (d)) must carry "post": {"tracker": "<https URL
+  of the other project's repo or tracker>", "title": "...", "body": "<the finished text, ready to
+  paste>", "searched": ["<URL of an existing upstream issue you looked at, and a few words>"]}.
+  Write the finished title and body yourself, and cut any draft in the repo to size: never ask him
+  to write or edit the report. Look for a duplicate first and list what you looked at. If you
+  could not search, say so in the rationale, leave "searched" empty and invent nothing. A security
+  report never goes into "post", which is public: send it through the private advisory route. For a
+  GitHub tracker also give the upstream_issue done_probe, with the same repo and a phrase taken
+  from the title. For another tracker, he is asked to comment with the link.
   When the finished step leaves a result that hive-lite can see, add "done_probe": hive-lite checks
   it about hourly, and once it holds the item leaves the queue and you rule again. Exactly one of:
   {"kind": "pr_merged" | "issue_closed", "repo": "owner/name", "number": 41},
@@ -292,6 +306,7 @@ Your final message must be only this JSON object:
    "waits_on": ["<owner/repo#123, for WAIT_UNTIL>"],
    "close_reason": "completed" | "not_planned", "keep_issue_open": true | false,
    "who": "<for ESCALATE: owner | operator>", "done_probe": {"kind": "..."},
+   "post": {"tracker": "https://...", "title": "...", "body": "...", "searched": []},
    "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": false}],
    "rationale": "<1-3 sentences, public; an owner ESCALATE adds his numbered steps>",
    "evidence": [{"kind": "...", "ref": "...", "claim": "..."}]}

@@ -1072,8 +1072,12 @@ func (g *Governor) applyMergedStep(ctx context.Context, b *Bead, d *Decision, ba
 		} else if m := g.cfg.Governor.Maintainer; m != "" {
 			mention = fmt.Sprintf("@%s 🙋 ", m)
 		}
+		post := ""
+		if d.Post != nil && d.who() == whoOwner {
+			post = "\n\n" + renderPost(d.Post)
+		}
 		followUps = append(followUps, FollowUp{Repo: b.Repo, Title: fmt.Sprintf("Step left after PR #%d: %s", b.PR, trunc(firstLine(quoted(d.Rationale)), 120)),
-			Body:        fmt.Sprintf("%sPR #%d merged, and this is still left of its step:\n\n%s\n\nClose this issue when it is done.", mention, b.PR, quoted(d.Rationale)),
+			Body:        fmt.Sprintf("%sPR #%d merged, and this is still left of its step:\n\n%s%s\n\nClose this issue when it is done.", mention, b.PR, quoted(d.Rationale), post),
 			Fingerprint: fmt.Sprintf("%s-%d-step-left-%d", b.Repo, b.Issue, b.PR), labels: []string{label}})
 	}
 	// A closed item's findings are filed by nothing later (fileMergedFindings).

@@ -62,9 +62,15 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why string, f
 	mWho, mWhy, _ := strings.Cut(m.Key, "\x00")
 	mWhy, mProbe, _ := strings.Cut(mWhy, "\x00")
 	parked := b.Escalated
+	post := g.postRecord(b)
+	// A park that stands keeps its post. Another request has its own, or none.
+	if post.Post != nil && post.Why != why && !(parked && !continuing) {
+		post = postRecord{}
+		g.savePost(b, post)
+	}
 	switch {
 	case parked && !continuing:
-		if mProbe == probe {
+		if mProbe == probe && !post.Dirty {
 			return mWho == who && mWhy == why
 		}
 		who = cmp.Or(mWho, who)
@@ -113,6 +119,9 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why string, f
 	if !parked || continuing {
 		body += formatFollowUps(filed)
 	}
+	if post.Post != nil {
+		body += "\n\n" + renderPost(post.Post)
+	}
 	if probe != "" {
 		body += "\n\n" + probe
 	}
@@ -134,10 +143,11 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why string, f
 	body = escalationMarker + "\n" + body
 	switch {
 	// A follow-up filed just now is not in the comment yet.
-	case same && mWho == who && mWhy == why && mProbe == probe && !(continuing && newlyFiled(filed)):
+	case same && mWho == who && mWhy == why && mProbe == probe && !post.Dirty && !(continuing && newlyFiled(filed)):
 	case same:
 		body += fmt.Sprintf("\n\n<sub>escalated again %s</sub>", time.Now().UTC().Format("2006-01-02 15:04 UTC"))
 		if id, err := g.forge.UpsertComment(ctx, "", b.Repo, b.Issue, escalationMarker, body); err == nil {
+			g.savePost(b, postRecord{Why: why, Post: post.Post})
 			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{ID: id, At: time.Now().Unix(), Key: key})
 		} else if m.ID != 0 {
 			log.Printf("%s: edit the escalation comment: %v", b.ID, err)
@@ -145,6 +155,7 @@ func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why string, f
 		}
 	default:
 		if id, err := g.forge.post(ctx, "", b.Repo, b.Issue, body); err == nil {
+			g.savePost(b, postRecord{Why: why, Post: post.Post})
 			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{ID: id, At: time.Now().Unix(), Key: key})
 		}
 	}

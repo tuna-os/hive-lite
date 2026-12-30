@@ -93,6 +93,9 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if why := checkFollowUps(g.cfg, d); why != "" {
 		return errors.New("follow_ups refused: " + why)
 	}
+	if why := checkPost(d); why != "" {
+		return errors.New("post refused: " + why)
+	}
 	base, err := g.forge.checkRulingBase(ctx, b, pr, d)
 	if err != nil {
 		return err
@@ -568,6 +571,13 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		mWhy, _, _ = strings.Cut(mWhy, "\x00")
 		if d.DoneProbe != nil || !ruledAgain(b.DecideWhy) || mWho != d.who() || mWhy != why {
 			g.setProbe(b, d.DoneProbe, d.who())
+		}
+		if d.Post != nil || !ruledAgain(b.DecideWhy) || mWho != d.who() || mWhy != why {
+			post := d.Post
+			if d.who() != whoOwner {
+				post = nil
+			}
+			g.setPost(b, why, post)
 		}
 		b.DecideWhy = ""
 		// A ruling on something else: the park that follows is not about the steps.
