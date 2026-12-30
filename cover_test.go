@@ -240,3 +240,204 @@ func TestStatusCountsCoveredIssues(t *testing.T) {
 		t.Fatalf("a count without intake's lists:\n%s", s)
 	}
 }
+
+func TestReleaseCoveredIssueTriageWillNot(t *testing.T) {
+	stored := func(r *rig) { r.a.store.SetTriageCat(beadID("o/r", 6), "o/r", 6, "t1", "SKIP", "cat", "why") }
+	bot := func(r *rig) {
+		r.a.cfg.Intake.TriageMaintainer, r.a.cfg.Governor.Maintainer = true, "ann"
+		r.fk.issues[6].User = User{"renovate[bot]"}
+	}
+	for name, c := range map[string]struct {
+		setup          func(r *rig)
+		released       bool
+		verdict, after string
+	}{
+		"stored SKIP, stale PR":       {func(r *rig) { stored(r); r.refer(20, "Closes #6", 10*day) }, true, "SKIP", "why"},
+		"stored SKIP, conflicting PR": {func(r *rig) { stored(r); r.refer(20, "Closes #6", time.Hour).MergeableState = "dirty" }, true, "SKIP", "why"},
+		"stored SKIP, live PR":        {func(r *rig) { stored(r); r.refer(20, "Closes #6", time.Hour) }, false, "SKIP", "why"},
+		"stored SKIP, error":          {func(r *rig) { stored(r); r.fk.failPath = "/timeline" }, false, "SKIP", "why"},
+		"stored SKIP, held": {func(r *rig) {
+			stored(r)
+			r.fk.issues[6].Labels = append(r.fk.issues[6].Labels, Label{r.a.cfg.Labels.Hold})
+		}, false, "SKIP", "why"},
+		"tracker title, no PR":  {func(r *rig) { r.fk.issues[6].Title = "[Epic] all" }, true, "SKIP", "tracker title"},
+		"bot's issue, no PR":    {bot, true, "", ""},
+		"bot's issue, live PR":  {func(r *rig) { bot(r); r.refer(20, "Closes #6", time.Hour) }, false, "", ""},
+		"bot's issue, an error": {func(r *rig) { bot(r); r.fk.failPath = "/timeline" }, false, "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := coverRig(t)
+			r.fk.touchOnUnlabel = true
+			c.setup(r)
+			for range 3 {
+				r.intake(t)
+			}
+			if got := !hasLabel(r.fk.issues[6].Labels, "stage/040-covered-by-pr"); got != c.released {
+				t.Fatalf("released %v, labels: %v", got, r.fk.issues[6].Labels)
+			}
+			id := beadID("o/r", 6)
+			verdict, why := r.a.store.TriageNote(id)
+			if verdict != c.verdict || why != c.after || len(r.fk.comments[6]) != 0 || hasLabel(r.fk.issues[6].Labels, "stage/010-actionable") {
+				t.Fatalf("triaged: %q %q, labels %v", verdict, why, r.fk.issues[6].Labels)
+			}
+			if _, updated, _ := r.a.store.Triage(id); verdict == "SKIP" && updated != r.fk.issues[6].UpdatedAt {
+				t.Fatalf("stored %q, the issue is at %q", updated, r.fk.issues[6].UpdatedAt)
+			}
+		})
+	}
+}
+
+// A label that keeps the covered label on a SKIP verdict keeps it on every later
+// intake pass too.
+func TestReleaseLeavesIssuesIntakeMayNotAdmit(t *testing.T) {
+	paths := map[string]func(r *rig){
+		"stored SKIP": func(r *rig) { r.a.store.SetTriage(beadID("o/r", 6), "o/r", 6, "t1", "SKIP", "why") },
+		"bot's issue": func(r *rig) {
+			r.a.cfg.Intake.TriageMaintainer, r.a.cfg.Governor.Maintainer = true, "ann"
+			r.fk.issues[6].User = User{"renovate[bot]"}
+		},
+		"tracker title": func(r *rig) { r.fk.issues[6].Title = "[Epic] all" },
+		"SKIP verdict": func(r *rig) {
+			is := *r.fk.issues[6]
+			if err := r.a.intake.apply(t.Context(), "", "o/r", &is, &triageVerdict{Verdict: "SKIP", Rationale: "r"}, "fake"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for _, label := range []string{"needs-human/agent-hopeless", "hive/needs-operator", "pinned", "tracker"} {
+		for path, setup := range paths {
+			t.Run(label+", "+path, func(t *testing.T) {
+				r := coverRig(t)
+				r.fk.touchOnUnlabel = true
+				r.fk.issues[6].Labels = append(r.fk.issues[6].Labels, Label{label})
+				r.refer(20, "Closes #6", 10*day)
+				setup(r)
+				r.intake(t)
+				r.intake(t)
+				if !hasLabel(r.fk.issues[6].Labels, "stage/040-covered-by-pr") {
+					t.Fatalf("released, labels: %v", r.fk.issues[6].Labels)
+				}
+			})
+		}
+	}
+}
+
+func TestLiveCoversDoNotStarveRelease(t *testing.T) {
+	r := coverRig(t)
+	r.a.cfg.Intake.CoveredStaleDays = -1
+	r.fk.events, r.fk.timeline = nil, map[int]string{}
+	for n := 6; n <= 12; n++ {
+		r.fk.issues[n] = &Issue{Number: n, Title: "x", Labels: []Label{{"stage/040-covered-by-pr"}}, UpdatedAt: "t1"}
+		r.a.store.SetTriage(beadID("o/r", n), "o/r", n, "t1", "SKIP", "why")
+		if n > 6 { // listed first
+			r.fk.timeline[n] = "open"
+		}
+	}
+	r.intake(t)
+	r.intake(t)
+	if hasLabel(r.fk.issues[6].Labels, "stage/040-covered-by-pr") {
+		t.Fatal("issues with a live PR used up every lookup")
+	}
+}
+
+func TestSkipVerdictReleasesOnlyWithoutLivePR(t *testing.T) {
+	for name, live := range map[string]bool{"no live PR": false, "live PR": true} {
+		t.Run(name, func(t *testing.T) {
+			r := coverRig(t)
+			if live {
+				r.refer(20, "Closes #6", time.Hour)
+			}
+			is := *r.fk.issues[6]
+			if err := r.a.intake.apply(t.Context(), "", "o/r", &is, &triageVerdict{Verdict: "SKIP", Rationale: "r"}, "fake"); err != nil {
+				t.Fatal(err)
+			}
+			if got := hasLabel(r.fk.issues[6].Labels, "stage/040-covered-by-pr"); got != live {
+				t.Fatalf("labels: %v", r.fk.issues[6].Labels)
+			}
+		})
+	}
+}
+
+func skipVerdict(r *rig) {
+	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = `{"verdict":"SKIP","rationale":"r"}`
+}
+
+func deletes(t *testing.T, r *rig) (n int) {
+	t.Helper()
+	rows, err := r.a.store.AuditTail(1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range rows {
+		if a.Method == "DELETE" {
+			n++
+		}
+	}
+	return n
+}
+
+// Advisory mode forbids removing a label: nothing tries, and a SKIP is stored.
+func TestAdvisoryModeKeepsCoveredLabelAndSkip(t *testing.T) {
+	for name, c := range map[string]struct {
+		setup        func(r *rig)
+		verdict, why string
+	}{
+		"SKIP verdict": {skipVerdict, "SKIP", "r"},
+		"stored SKIP":  {func(r *rig) { r.a.store.SetTriage(beadID("o/r", 6), "o/r", 6, "t1", "SKIP", "why") }, "SKIP", "why"},
+		"bot's issue": {func(r *rig) {
+			r.a.cfg.Intake.TriageMaintainer, r.a.cfg.Governor.Maintainer = true, "ann"
+			r.fk.issues[6].User = User{"renovate[bot]"}
+		}, "", ""},
+		"tracker title": {func(r *rig) { r.fk.issues[6].Title = "[Epic] all" }, "SKIP", "tracker title"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := coverRig(t)
+			r.a.cfg.Governor.AutonomyMode = "advisory"
+			c.setup(r)
+			r.intake(t)
+			r.intake(t)
+			if verdict, why := r.a.store.TriageNote(beadID("o/r", 6)); verdict != c.verdict || why != c.why {
+				t.Fatalf("stored %q %q", verdict, why)
+			}
+			if n := deletes(t, r); n != 0 || !hasLabel(r.fk.issues[6].Labels, "stage/040-covered-by-pr") {
+				t.Fatalf("%d removals tried, labels: %v", n, r.fk.issues[6].Labels)
+			}
+		})
+	}
+}
+
+func TestSkipIsStoredWhenTheReleaseFails(t *testing.T) {
+	r := coverRig(t)
+	r.fk.touchOnUnlabel = true
+	r.fk.removeLabelFailures = 1
+	skipVerdict(r)
+	r.intake(t)
+	id := beadID("o/r", 6)
+	if verdict, why := r.a.store.TriageNote(id); verdict != "SKIP" || why != "r" {
+		t.Fatalf("stored %q %q", verdict, why)
+	}
+	// Another triage would answer this.
+	r.a.cfg.Agents["fake"].Env["TRIAGE_JSON"] = `{"verdict":"ACTIONABLE","done_when":"x","rationale":"again"}`
+	r.intake(t)
+	if hasLabel(r.fk.issues[6].Labels, "stage/040-covered-by-pr") {
+		t.Fatalf("not released, labels: %v", r.fk.issues[6].Labels)
+	}
+	if verdict, why := r.a.store.TriageNote(id); verdict != "SKIP" || why != "r" {
+		t.Fatalf("triaged again: %q %q", verdict, why)
+	}
+}
+
+// A removal that fails changes nothing, so the cached list stays good.
+func TestFailedReleaseKeepsTheCachedList(t *testing.T) {
+	r := coverRig(t)
+	r.a.store.SetTriage(beadID("o/r", 6), "o/r", 6, "t1", "SKIP", "why")
+	r.fk.removeLabelFailures = 1
+	issues, err := r.a.intake.list(t.Context(), "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.a.intake.candidate(t.Context(), "o/r", issues)
+	if _, ok := r.a.intake.lists["o/r"]; !ok || deletes(t, r) != 1 {
+		t.Fatalf("list cached %v, %d removals tried", ok, deletes(t, r))
+	}
+}

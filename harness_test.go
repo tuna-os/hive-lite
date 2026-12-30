@@ -78,6 +78,7 @@ type fakeGH struct {
 	timeline                                   map[int]string
 	events                                     map[int][]map[string]any
 	commitAt                                   map[string]time.Time
+	touchOnUnlabel                             bool // removing a label changes updated_at
 	runs                                       []WorkflowRun
 	boards                                     []string
 	fullName                                   string
@@ -516,6 +517,9 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 			}
 		}
 		*ls = keep
+		if is := f.issues[num(1)]; is != nil && f.touchOnUnlabel {
+			is.UpdatedAt += "+"
+		}
 		out(ls)
 	case len(seg) == 2 && seg[0] == "issues" && r.Method == "GET":
 		if e, ok := f.issueErr[num(1)]; ok {

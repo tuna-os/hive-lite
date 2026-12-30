@@ -21,6 +21,7 @@ type Intake struct {
 	lists   map[string]issueList
 	prs     map[string]prList
 	drained map[string]time.Time
+	recheck map[string]time.Time // when to next ask whether a covered issue may be released
 	covered map[string][]coveredIssue
 	rr      int
 	self    string
@@ -53,7 +54,7 @@ var trackerTitleRE = regexp.MustCompile(`(?i)\[epic\]|\[owner\]|\bmeta:|\btracke
 
 func newIntake(cfg *Config, store *Store, forge *Forge, roles *Roles) *Intake {
 	return &Intake{cfg: cfg, store: store, forge: forge, roles: roles, running: map[string]bool{}, lists: map[string]issueList{},
-		prs: map[string]prList{}, drained: map[string]time.Time{}, covered: map[string][]coveredIssue{}}
+		prs: map[string]prList{}, drained: map[string]time.Time{}, recheck: map[string]time.Time{}, covered: map[string][]coveredIssue{}}
 }
 
 func (in *Intake) on() bool { return in.cfg.Intake.Triage || in.cfg.Intake.ScanHours > 0 }
@@ -229,7 +230,19 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 		in.mu.Lock()
 		busy := in.running[id]
 		in.mu.Unlock()
-		if busy || !in.untriaged(is) || !in.triageAuthor(is) || in.securityFinding(ctx, repo, is) {
+		if busy || !in.untriaged(is) {
+			continue
+		}
+		covered := hasLabel(is.Labels, in.cfg.Intake.Covered)
+		// What keeps the covered label on a SKIP verdict keeps it here too.
+		releasable := covered && in.cfg.mayUncover(is.Labels)
+		if !in.triageAuthor(is) {
+			if releasable {
+				in.release(ctx, repo, is, &timelines)
+			}
+			continue
+		}
+		if in.securityFinding(ctx, repo, is) {
 			continue
 		}
 		verdict, updated, at := in.store.Triage(id)
@@ -244,9 +257,12 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 				continue
 			}
 		case updated == is.UpdatedAt:
+			if releasable && verdict == "SKIP" {
+				in.release(ctx, repo, is, &timelines)
+			}
 			continue
 		}
-		if hasLabel(is.Labels, in.cfg.Intake.Covered) {
+		if covered {
 			if timelines >= 5 {
 				continue
 			}
@@ -262,11 +278,68 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 		}
 		if trackerTitleRE.MatchString(is.Title) {
 			in.store.SetTriage(id, repo, is.Number, is.UpdatedAt, "SKIP", "tracker title")
+			if releasable {
+				if err := in.uncover(ctx, repo, is); err != nil {
+					log.Printf("%s: intake: releasing it: %v", id, err)
+				}
+			}
 			continue
 		}
 		return is
 	}
 	return nil
+}
+
+// release takes the covered label off an issue that no triage will take it off,
+// when no live PR covers it.
+func (in *Intake) release(ctx context.Context, repo string, is *Issue, timelines *int) {
+	id := beadID(repo, is.Number)
+	in.mu.Lock()
+	next := in.recheck[id]
+	in.mu.Unlock()
+	if *timelines >= 5 || time.Now().Before(next) {
+		return
+	}
+	*timelines++
+	live, err := in.forge.OpenPRCovers(ctx, repo, is.Number)
+	wait := coverRecheck
+	if err == nil && !live {
+		err, wait = in.uncover(ctx, repo, is), 0
+	}
+	if err != nil {
+		// Not at once: errors that last must not use up every lookup.
+		log.Printf("%s: intake: releasing it: %v", id, err)
+		wait = listTTL
+	}
+	in.mu.Lock()
+	in.recheck[id] = time.Now().Add(wait)
+	in.mu.Unlock()
+}
+
+// uncover removes the covered label and keeps a stored SKIP valid for the
+// updated_at that the removal gives the issue.
+func (in *Intake) uncover(ctx context.Context, repo string, is *Issue) error {
+	id := beadID(repo, is.Number)
+	now, err := in.forge.GetIssue(ctx, repo, is.Number)
+	if err != nil {
+		return err
+	}
+	// The list may be old: what changed since is for the next one to judge.
+	if now.UpdatedAt != is.UpdatedAt {
+		in.forget(repo)
+		return nil
+	}
+	if err := in.forge.RemoveLabel(ctx, "", repo, is.Number, in.cfg.Intake.Covered); err != nil {
+		return err
+	}
+	defer in.forget(repo)
+	if verdict, updated, _ := in.store.Triage(id); verdict != "SKIP" || updated != is.UpdatedAt {
+		return nil
+	}
+	if now, err = in.forge.GetIssue(ctx, repo, is.Number); err != nil {
+		return err
+	}
+	return in.store.touchTriage(id, now.UpdatedAt)
 }
 
 // triageAuthor reports whether intake may triage the issue on its own. With
@@ -329,6 +402,12 @@ func (in *Intake) login(ctx context.Context) (string, error) {
 	in.self = self
 	in.mu.Unlock()
 	return self, nil
+}
+
+// mayUncover reports whether an issue with these labels may lose the covered
+// label without a verdict that admits or closes it. Advisory mode removes none.
+func (c *Config) mayUncover(ls []Label) bool {
+	return c.mode() != "advisory" && c.mayAdmit(ls)
 }
 
 func (c *Config) mayAdmit(ls []Label) bool {
