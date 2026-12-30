@@ -156,6 +156,9 @@ const maxBaseMoves = 5
 // push the base merge made for it: the PR head then lacks what the worker saw.
 const mergeNotPushed = "the worker changed no file, and the PR head still lacks the clean base merge of its checkout"
 
+// mergeUnfinished is mergeNotPushed for a merge that was left with conflicts.
+const mergeUnfinished = "the PR head still lacks the base merge of the worker's checkout, which had conflicts"
+
 const errBaseMerged = "GitHub reports a conflict but the base is already merged in"
 
 func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb *Feedback) error {
@@ -334,7 +337,10 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 			}
 			if errors.Is(res.Err, errNoChange) && ans.Summary != "" {
 				res.Err = fmt.Errorf("%w; the agent said: %s", res.Err, trunc(ans.Summary, 1500))
-				if ans.AlreadyDone {
+				if ans.AlreadyDone && fb != nil && (fb.Merged || len(fb.Conflicts) > 0) {
+					// Not alreadyDoneMark, which reads as a claim about the PR's head.
+					res.Err = fmt.Errorf("%w; the agent reports the feedback is satisfied by the PR's head plus `%s`, a merge that is not on the PR", res.Err, pr.Base.Ref)
+				} else if ans.AlreadyDone {
 					if fb == nil {
 						b.judgeFindings()
 					}
@@ -359,9 +365,17 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 				return fmt.Errorf("%w; %w", err, res.Err)
 			}
 			b.Retries++
+			// The direction was judged met with the base in, which the head now
+			// has: CI and the review judge it. No review is answered by a claim.
+			if ans.AlreadyDone && fb.Why == "decision" {
+				b.DirectionPending = false
+			}
 			// RefusedChange stays: the request it was refused for is still open.
 			b.Stage, b.LastError = StPROpen, ""
 			return nil
+		}
+		if errors.Is(res.Err, errNoChange) && fb != nil && len(fb.Conflicts) > 0 {
+			res.Err = fmt.Errorf("%s: %w", mergeUnfinished, res.Err)
 		}
 		if res.Err == nil {
 			res.Err = r.verify(ctx, b.Repo, wt.Dir)
@@ -984,6 +998,9 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		return s.String(), nil
 	}
 	fmt.Fprintf(&s, "\n## Objective\nThe branch already holds the earlier attempt (PR #%d). Address this feedback with new changes.\n", pr.Number)
+	if fb.lacksCleanMerge() {
+		fmt.Fprintf(&s, "\n## Base merge in this checkout\nThis checkout is the PR's head plus a merge of `%s` that hive-lite made just now and that is not on the PR yet (`HEAD^1` is the PR's head). If you change no file, hive-lite pushes that merge. If the feedback is already satisfied here, say in the summary whether the PR's head satisfies it or only the merge does, and set \"already_done\": true.\n", pr.Base.Ref)
+	}
 	s.WriteString(b.stepsNote())
 	handed, err := r.handedNotes(b)
 	if err != nil {
