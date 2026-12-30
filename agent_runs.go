@@ -17,7 +17,8 @@ import (
 const sandboxEnv = `Your environment: a container with git, Rust (cargo, clippy, rustfmt; a
 rust-toolchain.toml pin installs itself), gcc/clang, pkg-config with the GTK 4, libadwaita, GStreamer
 and WebKitGTK headers, Go, Node, Python, just, headless LibreOffice (soffice), xvfb-run, ImageMagick
-and poppler. Build caches are shared between runs, so cargo builds are incremental. There is no
+and poppler. Build caches are kept between runs, so cargo builds are usually incremental. No other
+run builds in your CARGO_TARGET_DIR while yours lasts, so leave it as set; it may start cold. There is no
 podman, KVM or GPU, and no CI artifacts but those an "Input files" section lists.
 A build in a root or CARGO_HOME of your own sees all of the host's cores and none of the limits here:
 set CARGO_BUILD_JOBS=4, CARGO_PROFILE_DEV_DEBUG=0 and CARGO_PROFILE_TEST_DEBUG=0 there, and build only

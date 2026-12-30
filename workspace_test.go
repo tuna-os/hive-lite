@@ -38,13 +38,14 @@ func TestCacheEnv(t *testing.T) {
 	dir := t.TempDir()
 	s := &Sandbox{cfg: &Config{}}
 	env := map[string]string{}
-	if m, err := s.cacheEnv("tuna-os/compass", env); err != nil || m != "" || len(env) != 0 {
-		t.Fatalf("no cache_dir: mount %q env %v err %v", m, env, err)
+	ctx := context.Background()
+	if l, err := s.cacheEnv(ctx, "tuna-os/compass", env); err != nil || l != nil || len(env) != 0 {
+		t.Fatalf("no cache_dir: lease %v env %v err %v", l, env, err)
 	}
 	s.cfg.Sandbox.CacheDir = dir
-	m, err := s.cacheEnv("tuna-os/compass", env)
-	if err != nil || m != dir {
-		t.Fatalf("mount %q err %v", m, err)
+	lease, err := s.cacheEnv(ctx, "tuna-os/compass", env)
+	if err != nil || lease.cache != dir {
+		t.Fatalf("lease %v err %v", lease, err)
 	}
 	want := map[string]string{
 		"RUSTUP_HOME":      dir + "/rustup",
@@ -61,6 +62,25 @@ func TestCacheEnv(t *testing.T) {
 		if fi, err := os.Stat(v); err != nil || !fi.IsDir() {
 			t.Errorf("%s: %v", v, err)
 		}
+	}
+	target := func(repo string) (string, func()) {
+		env := map[string]string{}
+		l, err := s.cacheEnv(ctx, repo, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(l.release)
+		return env["CARGO_TARGET_DIR"], l.release
+	}
+	if got, _ := target("tuna-os/compass"); got != dir+"/target/tuna-os_compass@1" {
+		t.Errorf("second lease: %s", got)
+	}
+	if got, _ := target("tuna-os/other"); got != dir+"/target/tuna-os_other" {
+		t.Errorf("another repo: %s", got)
+	}
+	lease.release()
+	if got, _ := target("tuna-os/compass"); got != dir+"/target/tuna-os_compass" {
+		t.Errorf("after release: %s", got)
 	}
 }
 

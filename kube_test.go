@@ -22,7 +22,7 @@ func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 	c.Sandbox.Kube.Claim, c.Sandbox.Kube.CacheClaim, c.Sandbox.Kube.Node = "reef-data", "hive-lite-cache", "karnataka"
 	c.Sandbox.Kube.Tolerate = []string{"example.org/slow-link"}
 	c.Sandbox.Kube.PriorityClass = "sessions"
-	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: filepath.Join(data, "homes", "r1"), cache: filepath.Join(cache, "o-r")}
+	l := &watchLauncher{s: &Sandbox{cfg: &c}, home: filepath.Join(data, "homes", "r1"), lease: &targetLease{cache: cache, target: filepath.Join(cache, "target", "o-r")}}
 	lr, err := l.kubeLauncher(sandbox.LaunchSpec{Workspace: filepath.Join(data, "work", "o-r-7")})
 	if err != nil {
 		t.Fatal(err)
@@ -42,9 +42,10 @@ func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 		t.Fatalf("PriorityClassName = %q, want the configured sessions", o.PriorityClassName)
 	}
 	want := map[string]kubejob.VolumeMount{
-		sandboxHome:                 {Claim: "reef-data", MountPath: sandboxHome, SubPath: "homes/r1"},
-		"/tmp":                      {Claim: "reef-data", MountPath: "/tmp", SubPath: "homes/r1/.tmp"},
-		filepath.Join(cache, "o-r"): {Claim: "hive-lite-cache", MountPath: filepath.Join(cache, "o-r"), SubPath: "o-r"},
+		sandboxHome:                           {Claim: "reef-data", MountPath: sandboxHome, SubPath: "homes/r1"},
+		"/tmp":                                {Claim: "reef-data", MountPath: "/tmp", SubPath: "homes/r1/.tmp"},
+		filepath.Join(cache, "cargo"):         {Claim: "hive-lite-cache", MountPath: filepath.Join(cache, "cargo"), SubPath: "cargo"},
+		filepath.Join(cache, "target", "o-r"): {Claim: "hive-lite-cache", MountPath: filepath.Join(cache, "target", "o-r"), SubPath: "target/o-r"},
 	}
 	for _, v := range o.ExtraVolumes {
 		if w, ok := want[v.MountPath]; ok {
@@ -60,7 +61,7 @@ func TestKubeLauncherMapsMountsToClaims(t *testing.T) {
 	if err := o.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	l.cache = "/elsewhere/cache"
+	l.lease = &targetLease{cache: "/elsewhere/cache", target: "/elsewhere/cache/target/o-r"}
 	if _, err := l.kubeLauncher(sandbox.LaunchSpec{Workspace: filepath.Join(data, "work", "x")}); err == nil {
 		t.Fatal("a mount outside both claims was accepted")
 	}
