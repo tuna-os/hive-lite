@@ -23,6 +23,7 @@ type Forge struct {
 	reqMu   sync.Mutex
 	req     map[string]reqEntry
 	renamed map[string]bool
+	edited  map[string]editedSeen // keyed repo#issue, under reqMu
 
 	queue queueState
 
@@ -109,7 +110,7 @@ func (f *Forge) ActionableIssues(ctx context.Context, repo string) ([]Issue, err
 			}
 		}
 	}
-	return out, nil
+	return f.asAdmitted(ctx, repo, out), nil
 }
 
 func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map[int]*PRState, error) {

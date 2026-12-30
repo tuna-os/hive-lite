@@ -167,6 +167,7 @@ func (s *itemStep) resumeAfterWait(ctx context.Context) *outcome {
 				return rest()
 			}
 			b.WaitUntil, b.WaitThen, b.BackoffUntil = 0, "", 0
+			b.forgetIssueDirect()
 			log.Printf("%s: wait ended: back to the decider", b.ID)
 			if b.Decisions >= g.cfg.Governor.MaxDecisions || !g.deciderOn() {
 				g.escalate(ctx, b, why)
@@ -239,11 +240,13 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			b.ConflictRounds, b.ConflictUnproven = 0, 0
 			g.store.ForgetConflicts(b.ID)
 			b.DecideWhy, b.LastError = why, why
+			b.forgetIssueDirect()
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
 			return s.send("decider", nil)
 		} else if why := g.parkWatch(ctx, b, is); why != "" {
 			log.Printf("%s: %s: the decider rules again", b.ID, why)
+			b.forgetIssueDirect()
 			return s.ruleAgain(ctx, why+"; rule again on the state of today. ESCALATE again only if a person must still act.")
 		} else if g.operatorRetryDue(b, is) {
 			return s.ruleAgain(ctx, unansweredWhy+"; rule again on the state of today. If the old obstacle is still there, prefer a step that agents can take (DIRECT, RUN, WAIT_UNTIL or CLOSE_ISSUE). ESCALATE again only if a person must act.")
@@ -480,8 +483,9 @@ func (s *itemStep) workWithoutPR(ctx context.Context) *outcome {
 		}
 		if b.Retries > 0 && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
 			if b.Direction != "" {
-				g.escalate(ctx, b, "the worker made no change after the decider's ruling: "+b.LastError)
-				return rest()
+				// The decider rules on the report, but may not DIRECT again (refuseDirect).
+				b.DirectedNoChangeSHA = directedOnIssue
+				return decided(g.park(ctx, b, is, pr, directedNoChangeWhy(directedOnIssue)+b.LastError))
 			}
 			if b.Decisions < g.cfg.Governor.MaxDecisions {
 				return decided(g.park(ctx, b, is, pr, "the worker made no change: "+b.LastError))
@@ -506,6 +510,7 @@ func (s *itemStep) followHead(ctx context.Context) *outcome {
 		return rest()
 	}
 	b.PR = pr.Number
+	b.forgetIssueDirect()
 	b.StepHeld = false // back in the pipeline: the merge gate holds it again if need be
 	if g.roles.headLags(b.ID, pr.Head.SHA) {
 		return rest()

@@ -224,7 +224,7 @@ func (g *Governor) mergeGate(ctx context.Context) {
 			if g.store.Paused("merge") {
 				continue
 			}
-			if err := g.forge.Merge(ctx, repo, b.PR, p.Head.SHA, g.cfg.Governor.MergeMethod); errors.Is(err, errQueued) {
+			if err := g.merge(ctx, b, b.PR, p.Head.SHA); errors.Is(err, errQueued) {
 				log.Printf("%s: PR #%d enqueued in the merge queue", b.ID, b.PR)
 				b.LastError = queuedMark(p.Head.SHA)
 			} else if errors.Is(err, errConflict) {

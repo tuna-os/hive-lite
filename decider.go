@@ -80,8 +80,12 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	in := deciderInput{Repo: b.Repo, Issue: issue, Facts: facts(r.cfg, wt.Dir), Why: b.DecideWhy, Retries: b.Retries,
 		Decisions: b.Decisions, RunsUsed: b.RunsUsed, RunsTotal: b.RunsTotal, Direction: b.Direction, DirectionInputs: b.DirectionInputs, LastError: b.LastError, RefusedChange: b.RefusedChange,
 		Steps: b.stepsToRule(), Base: base, ItemBase: itemBase, BaseGone: baseGone, PR: pr, VerdictBody: b.VerdictBody, ReviewSHA: b.ReviewSHA, MergedFindings: b.MergedFindings, Now: time.Now()}
-	if refuseDirect(b, pr) && !strings.Contains(in.Why, directedNoChangeWhy(pr.Head.SHA)) {
-		in.Why = directedNoChangeWhy(pr.Head.SHA) + "another DIRECT at this head is refused.\n\nSince then: " + in.Why
+	if refuseDirect(b, pr) && !strings.Contains(in.Why, directedNoChangeWhy(directedAt(pr))) {
+		where := "at this head"
+		if pr == nil {
+			where = "on this issue"
+		}
+		in.Why = directedNoChangeWhy(directedAt(pr)) + "another DIRECT " + where + " is refused.\n\nSince then: " + in.Why
 	}
 	if cs, err := r.forge.IssueComments(ctx, b.Repo, issue.Number); err == nil {
 		in.Comments = cs
@@ -128,9 +132,13 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			infra = false
 		}
 		if res.Err == nil && d.Decision == "DIRECT" && refuseDirect(b, pr) {
-			res.Err = errors.New(directRefused)
+			refused := directRefused
+			if pr == nil {
+				refused = directRefusedOnIssue
+			}
+			res.Err = errors.New(refused)
 			infra = false
-			prompt += rejectedNote(directRefused)
+			prompt += rejectedNote(refused)
 		}
 		if res.Err == nil {
 			if err := r.forge.checkInputs(ctx, &d); err != nil {
