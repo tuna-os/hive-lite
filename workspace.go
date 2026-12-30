@@ -28,7 +28,13 @@ var errNoChange = errors.New("the agent made no change")
 func (g *Git) command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	pre := []string{"-c", "safe.directory=*", "-c", "user.name=" + g.cfg.Commit.Name, "-c", "user.email=" + g.cfg.Commit.Email}
 	if args[0] == "fetch" || args[0] == "push" || args[0] == "clone" || args[0] == "ls-remote" {
-		tok, err := g.gh.Token(ctx)
+		var owner string
+		for _, a := range args {
+			if repo, ok := strings.CutPrefix(a, g.cfg.Forge.GitURL+"/"); ok {
+				owner, _, _ = strings.Cut(repo, "/")
+			}
+		}
+		tok, err := g.gh.TokenFor(ctx, owner)
 		if err != nil {
 			return nil, err
 		}

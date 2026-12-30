@@ -685,6 +685,7 @@ type = "github"
 repos = ["org/target-repo"]
 poll_interval_sec = 60
 token_env = "GITHUB_TOKEN"        # or app_id / installation_id / key_file
+# installations = { other-account = 123 }  # App installations of other accounts
 
 [labels]
 actionable  = "hive/actionable"
