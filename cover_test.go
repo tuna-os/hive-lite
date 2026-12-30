@@ -287,6 +287,41 @@ func TestReleaseCoveredIssueTriageWillNot(t *testing.T) {
 	}
 }
 
+// A label that keeps the covered label on a SKIP verdict keeps it on every later
+// intake pass too.
+func TestReleaseLeavesIssuesIntakeMayNotAdmit(t *testing.T) {
+	paths := map[string]func(r *rig){
+		"stored SKIP": func(r *rig) { r.a.store.SetTriage(beadID("o/r", 6), "o/r", 6, "t1", "SKIP", "why") },
+		"bot's issue": func(r *rig) {
+			r.a.cfg.Intake.TriageMaintainer, r.a.cfg.Governor.Maintainer = true, "ann"
+			r.fk.issues[6].User = User{"renovate[bot]"}
+		},
+		"tracker title": func(r *rig) { r.fk.issues[6].Title = "[Epic] all" },
+		"SKIP verdict": func(r *rig) {
+			is := *r.fk.issues[6]
+			if err := r.a.intake.apply(t.Context(), "", "o/r", &is, &triageVerdict{Verdict: "SKIP", Rationale: "r"}, "fake"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for _, label := range []string{"needs-human/agent-hopeless", "hive/needs-operator", "pinned", "tracker"} {
+		for path, setup := range paths {
+			t.Run(label+", "+path, func(t *testing.T) {
+				r := coverRig(t)
+				r.fk.touchOnUnlabel = true
+				r.fk.issues[6].Labels = append(r.fk.issues[6].Labels, Label{label})
+				r.refer(20, "Closes #6", 10*day)
+				setup(r)
+				r.intake(t)
+				r.intake(t)
+				if !hasLabel(r.fk.issues[6].Labels, "stage/040-covered-by-pr") {
+					t.Fatalf("released, labels: %v", r.fk.issues[6].Labels)
+				}
+			})
+		}
+	}
+}
+
 func TestLiveCoversDoNotStarveRelease(t *testing.T) {
 	r := coverRig(t)
 	r.a.cfg.Intake.CoveredStaleDays = -1

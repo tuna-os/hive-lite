@@ -234,8 +234,10 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 			continue
 		}
 		covered := hasLabel(is.Labels, in.cfg.Intake.Covered)
+		// The labels that keep the covered label on a SKIP verdict keep it here too.
+		releasable := covered && in.cfg.mayAdmit(is.Labels)
 		if !in.triageAuthor(is) {
-			if covered {
+			if releasable {
 				in.release(ctx, repo, is, &timelines)
 			}
 			continue
@@ -255,7 +257,7 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 				continue
 			}
 		case updated == is.UpdatedAt:
-			if covered && verdict == "SKIP" {
+			if releasable && verdict == "SKIP" {
 				in.release(ctx, repo, is, &timelines)
 			}
 			continue
@@ -276,7 +278,7 @@ func (in *Intake) candidate(ctx context.Context, repo string, issues []Issue) *I
 		}
 		if trackerTitleRE.MatchString(is.Title) {
 			in.store.SetTriage(id, repo, is.Number, is.UpdatedAt, "SKIP", "tracker title")
-			if covered {
+			if releasable {
 				if err := in.uncover(ctx, repo, is); err != nil {
 					log.Printf("%s: intake: releasing it: %v", id, err)
 				}
