@@ -15,40 +15,63 @@ import (
 // own, such as a new advisory. It is tracked in one issue for the repository,
 // and the PRs that fail it wait for that issue instead of each getting a worker.
 
-// collectsOnly tells whether c only reports that another job failed: its log has
-// no line but wrappers, and it ran in the same workflow run as a shared job
-// behind it.
-func (g *Governor) collectsOnly(ctx context.Context, repo string, c CheckRun, behind []CheckRun, shared []sharedFailure) bool {
-	prefix := g.cfg.PaC().Prefix
-	run, _, _ := rerunTargets([]CheckRun{c}, prefix)
-	if len(run) != 1 || !isEvidence(c) || !slices.ContainsFunc(behind, func(j CheckRun) bool {
-		ids, _, _ := rerunTargets([]CheckRun{j}, prefix)
-		return slices.Equal(ids, run) && isShared(shared, j.Name)
-	}) {
-		return false
-	}
-	wrapped := false
-	for _, l := range strings.Split(g.forge.CheckLogTail(ctx, repo, c, signedLog), "\n") {
-		l = plainLine(l)
-		switch {
-		case strings.Contains(l, "Process completed with exit code") || wrapperLineRE.MatchString(l):
-			wrapped = true
-		case marksFailure(l) || strings.HasPrefix(l, "##[error]") || strings.HasPrefix(l, "[failure]"):
-			return false
+// collectsOnly tells whether c only reports that another job failed. Its log
+// alone cannot say so: a job that failed on its own may print nothing but the
+// wrappers. So c must also have started once a shared job of its workflow run
+// had completed, as a parallel job does not, and be as quiet on a PR that
+// shares that job, as a failure of this PR's own is not. Any doubt leaves c
+// unshared.
+func (g *Governor) collectsOnly(ctx context.Context, repo string, pr *PRState, c CheckRun, red []CheckRun, shared []sharedFailure) bool {
+	var peers []int
+	for _, j := range red {
+		if s, ok := sharedEntry(shared, j); ok && g.ranAfter(c, j) {
+			peers = append(peers, s.PRs...)
 		}
 	}
-	return wrapped
+	// The log is read last: most failures stop before it.
+	if !isEvidence(c) || len(peers) == 0 {
+		return false
+	}
+	if _, quiet := g.signLog(ctx, repo, c); !quiet {
+		return false
+	}
+	quiet := g.store.failedAlike(repo, pr.Base.Ref, c.Name, quietFailure, pr.Number, pr.Head.SHA)
+	return slices.ContainsFunc(peers, func(n int) bool { return slices.Contains(quiet, n) })
 }
 
-func isShared(shared []sharedFailure, check string) bool {
-	return slices.ContainsFunc(shared, func(s sharedFailure) bool { return s.Check == check })
+// ranAfter tells whether c started once job, of the same workflow run, had
+// completed. It is false when either time is not known.
+func (g *Governor) ranAfter(c, job CheckRun) bool {
+	prefix := g.cfg.PaC().Prefix
+	run, _, _ := rerunTargets([]CheckRun{c}, prefix)
+	of, _, _ := rerunTargets([]CheckRun{job}, prefix)
+	start, err := time.Parse(time.RFC3339, c.StartedAt)
+	end, endErr := time.Parse(time.RFC3339, job.CompletedAt)
+	return len(run) == 1 && slices.Equal(run, of) && err == nil && endErr == nil && !start.Before(end)
 }
 
-// sharedCause picks the failure to track: a job behind a gate before the gate,
-// and the same one for every PR.
-func sharedCause(shared []sharedFailure, behind []CheckRun) sharedFailure {
+// sharedEntry is the shared failure that c is. A name is not enough: two checks
+// may have the same one.
+func sharedEntry(shared []sharedFailure, c CheckRun) (sharedFailure, bool) {
+	i := slices.IndexFunc(shared, func(s sharedFailure) bool { return s.ID == c.ID && s.Check == c.Name })
+	if i < 0 {
+		return sharedFailure{}, false
+	}
+	return shared[i], true
+}
+
+// sharedCause picks the failure to track: a job before a gate that ran after it
+// or that it is behind, and else by name, so that PRs agree on it.
+func (g *Governor) sharedCause(shared []sharedFailure, red, behind []CheckRun) sharedFailure {
 	rank := func(s sharedFailure) int {
-		if slices.ContainsFunc(behind, func(c CheckRun) bool { return c.Name == s.Check }) {
+		is := func(c CheckRun) bool { _, ok := sharedEntry([]sharedFailure{s}, c); return ok }
+		if i := slices.IndexFunc(red, is); i >= 0 && slices.ContainsFunc(red, func(j CheckRun) bool {
+			_, ok := sharedEntry(shared, j)
+			return ok && g.ranAfter(red[i], j)
+		}) {
+			return 2
+		}
+		if slices.ContainsFunc(behind, is) {
 			return 0
 		}
 		return 1
@@ -64,12 +87,12 @@ func sharedCause(shared []sharedFailure, behind []CheckRun) sharedFailure {
 // trackSharedFailure makes the item wait for the issue that tracks the shared
 // cause. nil lets the fix round go ahead: for the item that fixes such a cause,
 // and once an item's wait for this cause has ended.
-func (s *itemStep) trackSharedFailure(ctx context.Context, shared []sharedFailure, behind []CheckRun) *outcome {
+func (s *itemStep) trackSharedFailure(ctx context.Context, shared []sharedFailure, red, behind []CheckRun) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	if g.cfg.mode() == "advisory" || strings.Contains(s.issue.Body, mainBreakageIssueMarker) {
 		return nil
 	}
-	cause := sharedCause(shared, behind)
+	cause := g.sharedCause(shared, red, behind)
 	retry := func(err error) *outcome {
 		log.Printf("%s: PR #%d: track the shared failure: %v", b.ID, pr.Number, err)
 		b.BackoffUntil = time.Now().Add(time.Minute).Unix()

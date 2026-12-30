@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,11 +21,9 @@ func trackedIssues(r *rig) []*Issue {
 	return out
 }
 
-// waitOnShared fails the checks of both PRs, lets them be re-run, and fails
-// them again.
-func waitOnShared(t *testing.T, r *rig, prs map[int]*fakePR, logs map[int]map[string]string) *Issue {
+// waitOnShared lets the failed checks of both PRs be re-run and fail again.
+func waitOnShared(t *testing.T, r *rig) *Issue {
 	t.Helper()
-	failChecks(r, prs, logs)
 	r.tick(t)
 	r.clearBackoff(t)
 	r.tick(t)
@@ -54,22 +53,115 @@ func wake(t *testing.T, r *rig) {
 	r.tick(t)
 }
 
+const quietLog = "##[group]Run exit 1\n##[error]Process completed with exit code 1."
+
+// timeChecks gives each check the times of a run in which those named after
+// started once the others had completed.
+func timeChecks(r *rig, after ...string) {
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	for _, runs := range r.fk.checkRuns {
+		for i := range runs {
+			c := &runs[i]
+			c.StartedAt, c.CompletedAt = "2026-12-30T10:00:00Z", "2026-12-30T10:05:00Z"
+			if slices.Contains(after, c.Name) {
+				c.StartedAt, c.CompletedAt = "2026-12-30T10:05:02Z", "2026-12-30T10:05:10Z"
+			}
+		}
+	}
+}
+
+// The tracked cause is the job, whichever checks the branch requires.
 func TestSharedFailureRedAfterItsRerunIsTrackedOnce(t *testing.T) {
-	for name, checks := range map[string]map[string]string{
-		"one check": {"check-lint": sailfinLog(7)},
-		"behind a gate that only collects": {"check-lint": sailfinLog(7),
-			"ci-gate": "##[group]Run exit 1\n##[error]Process completed with exit code 1."},
+	for name, tc := range map[string]struct {
+		required []string
+		gate     string // the gate's name, "" without one
+		log      string // and its log
+	}{
+		"one check":                           {},
+		"required gate":                       {[]string{"ci-gate"}, "ci-gate", quietLog},
+		"required gate and job":               {[]string{"ci-gate", "check-lint"}, "ci-gate", quietLog},
+		"gate, no required checks":            {nil, "ci-gate", quietLog},
+		"required job, gate is not":           {[]string{"check-lint"}, "ci-gate", quietLog},
+		"loud gate, no required checks":       {nil, "all-checks", "##[error]a needed job failed"},
+		"loud required gate and required job": {[]string{"all-checks", "check-lint"}, "all-checks", "##[error]a needed job failed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, prs, _ := sharedRig(t)
-			if len(checks) > 1 {
-				r.fk.required = []string{"ci-gate"}
+			r.fk.required = tc.required
+			logs := map[int]map[string]string{}
+			for _, n := range []int{7, 8} {
+				logs[n] = map[string]string{"check-lint": sailfinLog(n)}
+				if tc.gate != "" {
+					logs[n][tc.gate] = tc.log
+				}
 			}
-			issue := waitOnShared(t, r, prs, map[int]map[string]string{7: checks, 8: checks})
-			if !strings.Contains(issue.Body, "`check-lint`") || !hasLabel(issue.Labels, r.a.cfg.Labels.Actionable) {
-				t.Fatalf("want an actionable issue that names the check: %+v", issue)
+			failChecks(r, prs, logs)
+			timeChecks(r, tc.gate)
+			issue := waitOnShared(t, r)
+			if !strings.Contains(issue.Title, "check-lint") || !hasLabel(issue.Labels, r.a.cfg.Labels.Actionable) {
+				t.Fatalf("want an actionable issue for the job: %+v", issue)
 			}
 		})
+	}
+}
+
+// A quiet check is taken for a gate only if it started once a shared job had
+// completed, and is as quiet on a PR that shares that job. Else it may be the
+// PR's own failure.
+func TestQuietCheckThatMayBeThePRsOwnIsFixedAtOnce(t *testing.T) {
+	for name, tc := range map[string]struct {
+		required []string
+		onPeer   bool     // the other PR fails it too
+		after    []string // the checks that started once the others had completed
+		untimed  bool
+	}{
+		"required, beside the job":               {required: []string{"unit"}},
+		"required, queued behind the job":        {required: []string{"unit"}, after: []string{"unit"}},
+		"not required, behind a gate":            {required: []string{"ci-gate"}, after: []string{"ci-gate"}},
+		"no required checks, queued":             {after: []string{"unit"}},
+		"on both PRs, but beside the job":        {required: []string{"unit"}, onPeer: true},
+		"on both PRs, with no times to judge by": {required: []string{"unit"}, onPeer: true, untimed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, prs, _ := sharedRig(t)
+			r.fk.required = tc.required
+			logs := map[int]map[string]string{}
+			for _, n := range []int{7, 8} {
+				logs[n] = map[string]string{"check-lint": sailfinLog(n)}
+				if slices.Contains(tc.required, "ci-gate") {
+					logs[n]["ci-gate"] = quietLog
+				}
+				if n == 7 || tc.onPeer {
+					logs[n]["unit"] = quietLog
+				}
+			}
+			failChecks(r, prs, logs)
+			if !tc.untimed {
+				timeChecks(r, tc.after...)
+			}
+			r.tick(t)
+			if b := r.bead(t, 7); b.Retries != 1 || rerunTried(b, prs[7].Head.SHA) {
+				t.Fatalf("#7: want a fix round at once: %+v", b)
+			}
+		})
+	}
+}
+
+// Two checks may have one name: that one of them is shared says nothing about
+// the other.
+func TestSharedFailureDoesNotCoverItsNamesake(t *testing.T) {
+	r, prs, _ := sharedRig(t)
+	failChecks(r, prs, map[int]map[string]string{7: {"check-lint": sailfinLog(7)}, 8: {"check-lint": sailfinLog(8)}})
+	own := actionsRun(799, "check-lint", "failure")
+	own.DetailsURL, own.Output.Text = "https://github.com/o/r/actions/runs/700/job/799", "##[error]undefined: frobnicate"
+	r.fk.mu.Lock()
+	r.fk.jobLogs = map[int64]string{799: own.Output.Text}
+	r.fk.checkRuns[prs[7].Head.SHA] = append(r.fk.checkRuns[prs[7].Head.SHA], own)
+	r.fk.mu.Unlock()
+	r.tick(t)
+	if b := r.bead(t, 7); b.Retries != 1 || rerunTried(b, prs[7].Head.SHA) {
+		t.Fatalf("#7: want a fix round at once: %+v", b)
 	}
 }
 
@@ -80,7 +172,8 @@ func TestSharedFailureWaitEndsWithItsIssue(t *testing.T) {
 		t.Run(fmt.Sprintf("behind %d", behind), func(t *testing.T) {
 			r, prs, _ := sharedRig(t)
 			logs := map[int]map[string]string{7: {"check-lint": sailfinLog(7)}, 8: {"check-lint": sailfinLog(8)}}
-			issue := waitOnShared(t, r, prs, logs)
+			failChecks(r, prs, logs)
+			issue := waitOnShared(t, r)
 			reruns := rerunCount(r)
 			r.fk.mu.Lock()
 			r.fk.closed[issue.Number], r.fk.behind = "completed", behind
@@ -125,21 +218,5 @@ func TestSharedFailureFixDoesNotWaitOnItself(t *testing.T) {
 	r.tick(t)
 	if b := r.bead(t, 7); b.Stage == StWaiting || b.Retries != 1 {
 		t.Fatalf("#7: want a fix round: %+v", b)
-	}
-}
-
-// Only a gating check can be a collector: a job behind the gate with no marked
-// line may be the PR's own failure.
-func TestQuietJobBehindTheGateIsFixedAtOnce(t *testing.T) {
-	r, prs, _ := sharedRig(t)
-	r.fk.required = []string{"ci-gate"}
-	quiet := "##[error]Process completed with exit code 1."
-	failChecks(r, prs, map[int]map[string]string{
-		7: {"check-lint": sailfinLog(7), "ci-gate": quiet, "unit": quiet},
-		8: {"check-lint": sailfinLog(8), "ci-gate": quiet},
-	})
-	r.tick(t)
-	if b := r.bead(t, 7); b.Retries != 1 || rerunTried(b, prs[7].Head.SHA) {
-		t.Fatalf("#7: want a fix round at once: %+v", b)
 	}
 }
