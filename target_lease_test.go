@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -649,6 +652,196 @@ func TestNewLocalTargetIsOwnedByTheRunsUser(t *testing.T) {
 	want := []string{a.target + " 1234:5678", b.target + " 1234:5678"}
 	if !slices.Equal(owned, want) {
 		t.Errorf("owned %v, want %v", owned, want)
+	}
+}
+
+// What is left of the note after a launch is dropped is exactly the others.
+func TestLeaseFileAfterForget(t *testing.T) {
+	cfg := &Config{}
+	cfg.Sandbox.Engine, cfg.Sandbox.CacheDir = "local", t.TempDir()
+	cfg.Governor.RunTimeoutSec = 60
+	l, err := (&Sandbox{cfg: cfg}).cacheEnv(context.Background(), "o/r", map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.release()
+	check := func(want string) {
+		t.Helper()
+		b, err := os.ReadFile(l.lock.Name())
+		if err != nil || string(b) != want {
+			t.Errorf("lease file %q (%v), want %q", b, err, want)
+		}
+	}
+	for _, step := range []struct {
+		do         func(string) error
+		name, want string
+	}{
+		{l.use, "a-long-launch-name", "a-long-launch-name\n"},
+		{l.use, "b", "a-long-launch-name\nb\n"},
+		{l.forget, "a-long-launch-name", "b\n"},
+		{l.forget, "b", ""},
+	} {
+		if err := step.do(step.name); err != nil {
+			t.Fatal(err)
+		}
+		check(step.want)
+	}
+}
+
+// A note that cannot be written, as on a full disk, leaves the old one.
+func TestFailedLeaseWriteKeepsTheNote(t *testing.T) {
+	cfg := &Config{}
+	cfg.Sandbox.Engine, cfg.Sandbox.CacheDir = "local", t.TempDir()
+	cfg.Governor.RunTimeoutSec = 60
+	l, err := (&Sandbox{cfg: cfg}).cacheEnv(context.Background(), "o/r", map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.release()
+	if err := l.use("old"); err != nil {
+		t.Fatal(err)
+	}
+	var lim syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &lim); err != nil {
+		t.Fatal(err)
+	}
+	none := lim
+	none.Cur = 0
+	// The limit is the whole process's: nothing but the write runs under it, and
+	// this test must not be parallel.
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &none); err != nil {
+		t.Fatal(err)
+	}
+	werr := l.use("new")
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &lim); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(werr, syscall.EFBIG) {
+		t.Errorf("err = %v, want the write refused", werr)
+	}
+	if b, err := os.ReadFile(l.lock.Name()); err != nil || string(b) != "old\n" {
+		t.Errorf("lease file %q (%v), want %q", b, err, "old\n")
+	}
+}
+
+// Finding a directory still taken is no use of it, and is said only once until
+// the directory was leased again or the reason changes.
+func TestFailedLeaseAttemptKeepsMtimeAndLogsOnce(t *testing.T) {
+	p := newPodmanFake(t)
+	cache := t.TempDir()
+	s := podmanSandbox(t, cache)
+	ctx := context.Background()
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	file := filepath.Join(cache, "leases", "o_r")
+	leave := func() {
+		t.Helper()
+		l, err := s.cacheEnv(ctx, "o/r", map[string]string{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.release()
+		if err := l.use("crux-step-old-1-1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attempts := func() {
+		t.Helper()
+		old := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
+		if err := os.Chtimes(file, old, old); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if l, err := s.trySlot(ctx, cache, "o_r"); l != nil || err != nil {
+				t.Fatalf("lease %v err %v, want the directory taken", l, err)
+			}
+		}
+		fi, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fi.ModTime().Equal(old) {
+			t.Errorf("mtime %s after failed attempts, want %s", fi.ModTime(), old)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for round := 1; round <= 2; round++ {
+		p.set("stuck", false)
+		leave() // leases the directory, and leaves a launch noted
+		p.set("stuck", true)
+		attempts()
+		if n := strings.Count(out.String(), "stays taken"); n != round {
+			t.Errorf("round %d: logged %d times, want %d:\n%s", round, n, round, out.String())
+		}
+	}
+	// A second launch keeps it too, which changes what is said.
+	if err := os.WriteFile(file, []byte("crux-step-old-1-1\ncrux-step-old-2-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	attempts()
+	if n := strings.Count(out.String(), "stays taken"); n != 3 {
+		t.Errorf("changed reason: logged %d times, want 3:\n%s", n, out.String())
+	}
+}
+
+// The pass that deletes an orphaned Job leaves the directory as idle as it was,
+// so the next one removes it once the pod has ended.
+func TestPruneAfterOrphanedJob(t *testing.T) {
+	var mu sync.Mutex
+	job, phase := true, "Running"
+	deletes := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/jobs") && job:
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"j1"},"status":{"active":1}}]}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
+			_, _ = w.Write([]byte(`{"items":[{"status":{"phase":"` + phase + `"}}]}`))
+		case r.Method == http.MethodDelete:
+			deletes++
+			job = false
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		}
+	}))
+	defer srv.Close()
+	cache := t.TempDir()
+	s := podmanSandbox(t, cache)
+	s.cfg.Sandbox.Engine = "kube"
+	s.tuneKube = func(l *kubejob.Launcher) { l.APIServer, l.Namespace, l.HTTPClient = srv.URL, "ns", srv.Client() }
+	var leases []*targetLease
+	for range 2 {
+		l, err := s.cacheEnv(context.Background(), "o/r", map[string]string{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.release()
+		leases = append(leases, l)
+	}
+	extra := leases[1]
+	if err := extra.use("crux-step-old-1-1"); err != nil {
+		t.Fatal(err)
+	}
+	extra.release()
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(filepath.Join(cache, "leases", filepath.Base(extra.target)), old, old); err != nil {
+		t.Fatal(err)
+	}
+	s.Reap(context.Background())
+	if _, err := os.Stat(extra.target); err != nil || deletes != 1 {
+		t.Fatalf("first pass: directory %v, %d deletes; want it kept and the Job deleted", err, deletes)
+	}
+	mu.Lock()
+	phase = "Succeeded"
+	mu.Unlock()
+	s.Reap(context.Background())
+	if _, err := os.Stat(extra.target); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("second pass: directory still there (%v)", err)
 	}
 }
 

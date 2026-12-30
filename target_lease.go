@@ -48,18 +48,19 @@ func (t *targetLease) dirs() []string {
 	return append(dirs, t.target)
 }
 
-// write replaces the note. Every name ends with a newline, so that bytes left
-// over from a longer note are read as entries of their own.
+// write replaces the note in place. It truncates only once the new one is
+// written, so that a full disk does not lose the old one. Every name ends with a
+// newline, so that bytes left over from a longer note are read as entries of
+// their own.
 func (t *targetLease) write() error {
-	if err := t.lock.Truncate(0); err != nil {
-		return err
-	}
 	var b strings.Builder
 	for _, name := range t.live {
 		b.WriteString(name + "\n")
 	}
-	_, err := t.lock.WriteAt([]byte(b.String()), 0)
-	return err
+	if _, err := t.lock.WriteAt([]byte(b.String()), 0); err != nil {
+		return err
+	}
+	return t.lock.Truncate(int64(b.Len()))
 }
 
 // use notes a launch before it starts.
@@ -164,17 +165,27 @@ func (s *Sandbox) trySlot(ctx context.Context, cache, slot string) (*targetLease
 	}
 	t := &targetLease{cache: cache, target: filepath.Join(cache, "target", slot), lock: f, used: fi.ModTime()}
 	// Whoever noted these no longer holds the lock, so they are leftovers.
+	var failed []string
 	for _, name := range strings.Fields(string(b)) {
 		if err := s.stopLaunch(ctx, name); err != nil {
-			log.Printf("sandbox: %s stays taken: %v", t.target, err)
+			failed = append(failed, err.Error())
 			t.live = append(t.live, name)
 		}
 	}
+	// Said again only when it changes: a waiting run looks every few seconds.
+	if msg := strings.Join(failed, "; "); msg != "" {
+		if last, _ := s.stuck.Swap(t.target, msg); last != msg {
+			log.Printf("sandbox: %s stays taken: %s", t.target, msg)
+		}
+	}
 	if err := t.write(); err != nil || len(t.live) > 0 {
-		// Closed, not released: a failed attempt is no use of the directory.
+		// A failed attempt is no use of the directory: its age is put back, and
+		// it is closed, not released.
+		_ = os.Chtimes(f.Name(), fi.ModTime(), fi.ModTime())
 		_ = f.Close()
 		return nil, err
 	}
+	s.stuck.Delete(t.target)
 	return t, nil
 }
 
