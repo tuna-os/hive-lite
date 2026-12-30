@@ -22,6 +22,7 @@ const (
 	probeManifestPresent = "manifest_present"
 	probeManifestRefused = "manifest_refused"
 	probeFlatparkPR      = "flatpark_pr"
+	probeUpstreamIssue   = "upstream_issue"
 
 	probeEvery   = time.Hour
 	probeTimeout = 20 * time.Second
@@ -36,6 +37,9 @@ const flatparkRepo = "flatpark/flatpark"
 
 var flatparkAppRE = regexp.MustCompile(`^org\.tunaos(?:\.[A-Za-z0-9_-]+)+$`)
 
+// githubRepoRE is any owner/name: an upstream repo is in no roster.
+var githubRepoRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$`)
+
 type DoneProbe struct {
 	Kind     string `json:"kind"`
 	Repo     string `json:"repo,omitempty"`
@@ -43,6 +47,7 @@ type DoneProbe struct {
 	Workflow string `json:"workflow,omitempty"`
 	Image    string `json:"image,omitempty"`
 	App      string `json:"app,omitempty"`
+	Phrase   string `json:"phrase,omitempty"`
 }
 
 type pendingProbe struct {
@@ -68,6 +73,8 @@ func (p DoneProbe) String() string {
 		return fmt.Sprintf("an anonymous pull of `%s` is refused", p.Image)
 	case probeFlatparkPR:
 		return fmt.Sprintf("a PR for `%s` in `%s` is open or merged", p.App, flatparkRepo)
+	case probeUpstreamIssue:
+		return fmt.Sprintf("the maintainer has opened an issue in `%s`, after this escalation, with \"%s\" in its title", p.Repo, inertText(p.Phrase))
 	}
 	return "unknown probe"
 }
@@ -109,6 +116,15 @@ func checkDoneProbe(cfg *Config, p *DoneProbe) string {
 			return fmt.Sprintf("app %q is not org.tunaos.<Name>", p.App)
 		}
 		clean.App = p.App
+	case probeUpstreamIssue:
+		_, name, _ := strings.Cut(p.Repo, "/")
+		if !githubRepoRE.MatchString(p.Repo) || name == "." || name == ".." {
+			return fmt.Sprintf("repo %q is not a GitHub owner/name", p.Repo)
+		}
+		clean.Repo, clean.Phrase = p.Repo, strings.Join(strings.Fields(p.Phrase), " ")
+		if clean.Phrase == "" {
+			return p.Kind + ` needs a "phrase"`
+		}
 	default:
 		return fmt.Sprintf("unknown kind %q", p.Kind)
 	}
@@ -150,6 +166,8 @@ func (f *Forge) runProbe(ctx context.Context, p pendingProbe) (done bool, detail
 			strings.TrimSpace(fmt.Sprintf("%s %s %s", run.Status, run.Conclusion, run.HTMLURL)), nil
 	case probeFlatparkPR:
 		return f.flatparkPR(ctx, p.App)
+	case probeUpstreamIssue:
+		return f.upstreamIssue(ctx, p)
 	default:
 		code, err := f.anonymousManifest(ctx, p.Image)
 		if err != nil {
@@ -226,6 +244,44 @@ func (f *Forge) flatparkPR(ctx context.Context, app string) (bool, string, error
 	}
 }
 
+// upstreamIssue looks for the post in another project's tracker. It reads
+// public repos only, though the token may see more.
+func (f *Forge) upstreamIssue(ctx context.Context, p pendingProbe) (bool, string, error) {
+	author := f.cfg.Governor.Maintainer
+	if author == "" {
+		return false, "", fmt.Errorf("governor.maintainer is not set, so nobody's post counts")
+	}
+	var repo struct {
+		Private *bool `json:"private"`
+	}
+	if err := f.gh.Do(ctx, "GET", "/repos/"+p.Repo, nil, &repo); err != nil {
+		return false, "", err
+	}
+	if repo.Private == nil || *repo.Private {
+		return false, "", fmt.Errorf("%s is not public", p.Repo)
+	}
+	since := time.Unix(p.Since, 0)
+	q := url.Values{"state": {"all"}, "creator": {author}, "since": {since.UTC().Format(time.RFC3339)}, "per_page": {"100"}}
+	for page := 1; page <= 10; page++ {
+		q.Set("page", fmt.Sprint(page))
+		var issues []Issue
+		if err := f.gh.Do(ctx, "GET", "/repos/"+p.Repo+"/issues?"+q.Encode(), nil, &issues); err != nil {
+			return false, "", err
+		}
+		for _, is := range issues {
+			at, err := time.Parse(time.RFC3339, is.CreatedAt)
+			if err == nil && at.After(since) && is.PullRequest == nil && strings.EqualFold(is.User.Login, author) &&
+				strings.Contains(strings.ToLower(is.Title), strings.ToLower(p.Phrase)) {
+				return true, "posted: " + is.HTMLURL, nil
+			}
+		}
+		if len(issues) < 100 {
+			break
+		}
+	}
+	return false, "no such issue", nil
+}
+
 func (f *Forge) anonymousManifest(ctx context.Context, image string) (int, error) {
 	m := ghcrImageRE.FindStringSubmatch(image)
 	if m == nil {
@@ -277,7 +333,11 @@ func (g *Governor) spentProbes(b *Bead) []string {
 }
 
 func (p DoneProbe) key() string {
-	return fmt.Sprintf("%s:%s#%d:%s:%s:%s", p.Kind, strings.ToLower(p.Repo), p.Number, p.Workflow, p.Image, p.App)
+	k := fmt.Sprintf("%s:%s#%d:%s:%s:%s", p.Kind, strings.ToLower(p.Repo), p.Number, p.Workflow, p.Image, p.App)
+	if p.Phrase != "" {
+		k += ":" + url.QueryEscape(strings.ToLower(p.Phrase)) // spent keys are split at spaces
+	}
+	return k
 }
 
 func (g *Governor) setProbe(b *Bead, p *DoneProbe, who string) {

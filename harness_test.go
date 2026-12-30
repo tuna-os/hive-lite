@@ -32,6 +32,7 @@ type fakePR struct {
 }
 
 type fakeGH struct {
+	private, noPrivate                         bool
 	mu                                         sync.Mutex
 	issues                                     map[int]*Issue
 	prs                                        map[int]*fakePR
@@ -233,7 +234,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 	case f.noRuns && strings.HasPrefix(p, "/actions/workflows/") && seg[len(seg)-1] == "runs":
 		http.Error(w, `{"message":"Not Found"}`, 404)
 	case p == "" && r.Method == "GET":
-		out(map[string]any{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo), "private": false})
+		meta := map[string]any{"default_branch": "main", "full_name": cmp.Or(f.fullName, repo), "private": f.private}
+		if f.noPrivate {
+			delete(meta, "private")
+		}
+		out(meta)
 	case f.dispatchCode != 0 && len(seg) == 4 && seg[0] == "actions" && seg[1] == "workflows" && seg[3] == "dispatches":
 		w.Header().Set("X-RateLimit-Remaining", "4000")
 		http.Error(w, `{"message":"no"}`, f.dispatchCode)
