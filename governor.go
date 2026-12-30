@@ -43,6 +43,8 @@ type Governor struct {
 	seeing, capSeen map[string]*capSeen
 	capAt           time.Time
 	roomCovers      map[string]roomCover
+
+	batch batchState // batch.go
 }
 
 const movedHeadWait = 30 * time.Second
@@ -56,7 +58,8 @@ type Job struct {
 
 func newGovernor(cfg *Config, store *Store, forge *Forge, roles *Roles) *Governor {
 	g := &Governor{cfg: cfg, store: store, forge: forge, roles: roles, kick: make(chan struct{}, 1),
-		jobs: map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{}, waitRead: map[string]time.Time{},
+		batch: batchState{skip: map[string]bool{}, bisect: map[string]*bisect{}},
+		jobs:  map[string]*Job{}, load: map[string]string{}, triedLeft: map[string]bool{}, covered: map[string]bool{}, waitRead: map[string]time.Time{},
 		roomCovers: map[string]roomCover{},
 		tune:       newTuner(cfg, store), tuneCI: newCITuner(cfg, store)}
 	if g.tune != nil {
