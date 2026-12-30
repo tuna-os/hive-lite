@@ -1066,9 +1066,127 @@ func TestFixRoundOnAConflictedPRMergesTheBaseIn(t *testing.T) {
 	}
 }
 
+// The clean base merge is hive-lite's own, so a worker that changes no file does
+// not lose it, and the feedback stays to be answered on the head that has it (#522).
+func TestFixRoundWithoutAChangePushesTheCleanBaseMerge(t *testing.T) {
+	for _, why := range []string{"review", "decision", "human"} {
+		t.Run(why, func(t *testing.T) {
+			r, pr, oldHead, mainTip, out := staleFixRound(t, why, "OTHER.md", "true")
+			if ps := parents(t, r.remote, pr.Head.Ref); len(ps) != 2 || ps[0] != oldHead || ps[1] != mainTip {
+				t.Fatalf("want the base merged into %s, got parents %v:\n%s", oldHead, ps, out)
+			}
+			head := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref))
+			b := r.bead(t, 7)
+			if b.HeadSHA != head || b.Stage != StPROpen || b.LastError != "" || b.Retries != 1 || b.DirectedNoChangeSHA != "" {
+				t.Fatalf("want the merge recorded as the round's push: %+v", b)
+			}
+			if b.DirectionPending != (why == "decision") || b.HumanReviewID != 0 {
+				t.Fatalf("the feedback counts as answered: %+v", b)
+			}
+		})
+	}
+}
+
+// The open request keeps what hive-lite refused before: a base merge does not
+// make that reason out of date.
+func TestPushingTheCleanBaseMergeKeepsTheRefusedChange(t *testing.T) {
+	const refused = "the agent changed a denied path: .github/workflows/x.yml"
+	r, b, _, _ := noChangeDecision(t, "Nothing to do.")
+	b.RefusedChange = refused
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(t)
+	if b := r.bead(t, 7); b.RefusedChange != refused || !b.DirectionPending || b.Retries != 1 {
+		t.Fatalf("want the refusal kept while the request is open: %+v", b)
+	}
+}
+
+// noChangeDecision has a pending direction on a PR whose base has moved cleanly,
+// and a worker that answers it with summary and changes no file.
+func noChangeDecision(t *testing.T, summary string) (r *rig, b *Bead, pr *fakePR, head string) {
+	t.Helper()
+	r = newRig(t, "auto-merge")
+	r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+	r.tick(t)
+	r.fk.syncHeads(t, r.remote, "success")
+	pr = r.fk.onlyPR()
+	head = pr.Head.SHA
+	b = r.bead(t, 7)
+	b.Direction, b.DirectionPending = "Add a test.", true
+	if err := r.a.store.Save(b); err != nil {
+		t.Fatal(err)
+	}
+	conflictWorker(t, r, "true", summary)
+	r.pushToMain(t, "OTHER.md", "a line someone else landed")
+	return r, b, pr, head
+}
+
+// A merge that fails verify is not pushed, and the ruling is told that the PR
+// head lacks it, with the worker's reason. A DIRECT stays open on that head.
+func TestFixRoundWithoutAChangeKeepsAMergeThatFailsVerify(t *testing.T) {
+	const reason = "I made no change: blocked by a missing secret."
+	for name, summary := range map[string]string{
+		"blocked":      reason,
+		"already done": reason + `", "already_done": true, "title": "x`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _, pr, head := noChangeDecision(t, summary)
+			judge := *r.a.cfg.Agents["fake"]
+			judge.Name, judge.Cmd = "judge", []string{"false"} // the question stays on the bead
+			r.a.cfg.Agents["judge"] = &judge
+			r.a.cfg.Roles.Decider = []string{"judge"}
+			r.a.cfg.Verify = map[string][]string{"o/r": {"false"}}
+			r.tick(t)
+			if now := strings.TrimSpace(sh(t, r.remote, "git", "rev-parse", pr.Head.Ref)); now != head {
+				t.Fatalf("pushed %s", now)
+			}
+			r.clearBackoff(t)
+			r.tick(t)
+			b := r.bead(t, 7)
+			for _, want := range []string{"the fix round made no change", mergeNotPushed, verifyExited, reason} {
+				if !strings.Contains(b.DecideWhy, want) {
+					t.Errorf("the ruling is not told %q: %q", want, b.DecideWhy)
+				}
+			}
+			if strings.HasPrefix(b.DecideWhy, alreadyDoneWhy) {
+				t.Errorf("the head lacks the merge, so it satisfies nothing: %q", b.DecideWhy)
+			}
+			if b.DirectedNoChangeSHA != "" || roleRuns(t, r, "worker") != 2 {
+				t.Errorf("want one fix run and DIRECT open at this head: %+v", b)
+			}
+		})
+	}
+}
+
+// Without a decider the fix rounds run out, and the park still says why.
+func TestSpentFixRoundsSayThatTheHeadLacksTheMerge(t *testing.T) {
+	r, _, _, _ := noChangeDecision(t, "Nothing to do.")
+	r.a.cfg.Verify = map[string][]string{"o/r": {"false"}}
+	for i := 0; i <= r.a.cfg.Governor.MaxRetries; i++ {
+		r.clearBackoff(t)
+		r.tick(t)
+	}
+	if b := r.bead(t, 7); b.Stage != StNeedsHuman || !strings.Contains(b.LastError, "did not converge") || !strings.Contains(b.LastError, mergeNotPushed) {
+		t.Fatalf("want the missing merge in the park: %+v", b)
+	}
+}
+
+// A push that lost a race says nothing of the worker: the round runs again on
+// the new head, and is not taken to a ruling as one that made no change.
+func TestCleanBaseMergeOnAMovedHeadRunsAgain(t *testing.T) {
+	r, _, pr, _ := noChangeDecision(t, "Nothing to do.")
+	moveDuringRun(t, r, pr.Head.Ref, "true", "")
+	w := r.a.cfg.Agents["conflict"]
+	w.Cmd[2] = strings.Replace(w.Cmd[2], "echo resolved > README.md\n", "", 1)
+	r.tick(t)
+	if b := r.bead(t, 7); !strings.Contains(b.LastError, errHeadMoved.Error()) || strings.Contains(b.LastError, errNoChange.Error()) || !b.DirectionPending {
+		t.Fatalf("want the moved head alone: %+v", b)
+	}
+}
+
 func TestFixRoundOnAConflictedPRKeepsTheGuards(t *testing.T) {
 	for _, c := range []struct{ name, file, script, want string }{
-		{"no change after a clean merge", "OTHER.md", "true", errNoChange.Error()},
 		{"markers left", "README.md", "echo fixed > FIX.md", "conflict markers left in: README.md"},
 		{"denied path", "OTHER.md", "mkdir -p .github/workflows; echo x > .github/workflows/x.yml", "denied path"},
 		{"denied path from the base taken out, clean merge", ".github/workflows/ci.yml", "rm .github/workflows/ci.yml; echo fixed > FIX.md", "denied path"},

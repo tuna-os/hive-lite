@@ -23,10 +23,13 @@ func (s *itemStep) fix(ctx context.Context, fb *Feedback) *outcome {
 		directed = directedNoChangeWhy(pr.Head.SHA)
 	}
 	ran := b.Retries > 0 || conflictNoChange(b, pr.Head.SHA)
-	if ran && b.DirectionPending && !malformedReport && strings.Contains(b.LastError, errNoChange.Error()) {
+	// The worker saw a base merge that this head lacks: what it reported does not
+	// show that the head satisfies the feedback, and a DIRECT on it stays open.
+	lacksMerge := strings.Contains(b.LastError, mergeNotPushed)
+	if ran && b.DirectionPending && !malformedReport && !lacksMerge && strings.Contains(b.LastError, errNoChange.Error()) {
 		b.DirectedNoChangeSHA = pr.Head.SHA
 	}
-	if ran && alreadyDone(b) && g.deciderOn() {
+	if ran && alreadyDone(b) && !lacksMerge && g.deciderOn() {
 		return decided(g.park(ctx, b, is, pr, alreadyDoneWhy+directed+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError))
 	}
 	if ran && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
@@ -49,6 +52,9 @@ func (s *itemStep) fix(ctx context.Context, fb *Feedback) *outcome {
 		why := fmt.Sprintf("%d fix rounds did not converge (last feedback: %s)", b.Retries, fb.Why)
 		if fb.Why == "review" && fb.Verdict != "" {
 			why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)
+		}
+		if lacksMerge {
+			why += "\n\nLast error: " + trunc(b.LastError, 1500)
 		}
 		return decided(g.park(ctx, b, is, pr, why))
 	}
