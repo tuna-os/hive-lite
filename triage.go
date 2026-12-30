@@ -487,7 +487,15 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 		}
 	case "SKIP":
 	}
-	if err == nil && covered && verdict != "SKIP" {
+	release := covered && verdict != "SKIP"
+	if err == nil && covered && verdict == "SKIP" && in.cfg.mayAdmit(is.Labels) {
+		live, lerr := in.forge.OpenPRCovers(ctx, repo, is.Number)
+		if lerr != nil {
+			log.Printf("%s: triage: it keeps the covered label: %v", id, lerr)
+		}
+		release = lerr == nil && !live
+	}
+	if err == nil && release {
 		err = in.forge.RemoveLabel(ctx, runID, repo, is.Number, in.cfg.Intake.Covered)
 	}
 	if err == nil && verdict == "ACTIONABLE" && hasLabel(is.Labels, in.cfg.Intake.Decision) {
@@ -550,6 +558,12 @@ func (s *Store) SetTriageCat(id, repo string, issue int, updated, verdict, categ
 	if err != nil {
 		log.Printf("%s: saving triage: %v", id, err)
 	}
+}
+
+// touchTriage moves a verdict to the issue's new updated_at, keeping the rest.
+func (s *Store) touchTriage(id, updated string) error {
+	_, err := s.db.Exec(`UPDATE triage SET updated = ? WHERE id = ?`, updated, id)
+	return err
 }
 
 func (s *Store) TriageNote(id string) (verdict, why string) {
