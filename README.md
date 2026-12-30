@@ -155,6 +155,11 @@ When git merged the base cleanly and the worker then changes no file, hive-lite 
 If the merge cannot be pushed, a ruling gets the reason together with the worker's answer, and may `DIRECT` again.
 A round that only corrects the PR description has answered its request, so it ends even then.
 
+The worker is told when its checkout holds such a merge. When it changes nothing and reports `already_done`, a
+ruling's direction counts as carried out once the merge is pushed, and CI and the review judge the new head. A review
+or a person's change request stays open. A claim made over a merge that is not on the PR is reported as one about the
+head plus the base, never about the head alone.
+
 ## Input files
 
 A ruling can give the worker files from CI runs and releases of managed repositories (`input_files`).
