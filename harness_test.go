@@ -123,6 +123,7 @@ type fakeGH struct {
 	releases                                   map[string][]map[string]any
 	blobs                                      map[string][]byte
 	onEdit                                     func()
+	onRefusal                                  func() // as ruleset refuses a merge, mu held
 	bodyEdits                                  map[int][]time.Time
 	editsErr, editsLost                        bool
 	branches                                   []string            // besides main
@@ -747,7 +748,11 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		http.Error(w, `{"message":"Pull Request has merge conflicts"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.ruleset != "":
 		f.merges++
-		http.Error(w, `{"message":"Repository rule violations found\n\n`+f.ruleset+`\n\n"}`, 405)
+		refusal := f.ruleset
+		if f.onRefusal != nil {
+			f.onRefusal()
+		}
+		http.Error(w, `{"message":"Repository rule violations found\n\n`+refusal+`\n\n"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.mq:
 		http.Error(w, `{"message":"Repository rule violations found\n\nChanges must be made through the merge queue\n\n"}`, 405)
 	case len(seg) == 3 && seg[0] == "pulls" && seg[2] == "merge" && f.mergeRefuse != "":

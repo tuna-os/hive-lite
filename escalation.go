@@ -43,12 +43,13 @@ func (g *Governor) escalate(ctx context.Context, b *Bead, why string) {
 }
 
 // escalateWith parks b for who. It reports whether who has why before them: not
-// when the bundle was split instead, or when an earlier escalation stands.
+// when the bundle was split instead, or when an earlier escalation stands. A
+// wait for a code owner's review does not split a bundle.
 // continuing marks a new ruling on a park that stands: its comment is edited to
 // say what that ruling asks for. filed are the ruling's follow-ups, which the
 // comment of such a park lists, so that they notify nobody.
 func (g *Governor) escalateWith(ctx context.Context, b *Bead, who, why string, filed []filedFollowUp, continuing bool) bool {
-	if g.splitBundle(ctx, b, why) {
+	if !strings.Contains(why, codeOwnerWaits) && g.splitBundle(ctx, b, why) {
 		return false
 	}
 	b.Stage, b.LastError, b.DecideWhy, b.MergeWait = StNeedsHuman, why, "", ""
