@@ -49,13 +49,18 @@ func (t *targetLease) dirs() []string {
 }
 
 // write replaces the note in place. It truncates only once the new one is
-// written, so that a full disk does not lose the old one.
+// written, so that a full disk does not lose the old one. Every name ends with a
+// newline, so that bytes left over from a longer note are read as entries of
+// their own.
 func (t *targetLease) write() error {
-	b := []byte(strings.Join(t.live, "\n"))
-	if _, err := t.lock.WriteAt(b, 0); err != nil {
+	var b strings.Builder
+	for _, name := range t.live {
+		b.WriteString(name + "\n")
+	}
+	if _, err := t.lock.WriteAt([]byte(b.String()), 0); err != nil {
 		return err
 	}
-	return t.lock.Truncate(int64(len(b)))
+	return t.lock.Truncate(int64(b.Len()))
 }
 
 // use notes a launch before it starts.
