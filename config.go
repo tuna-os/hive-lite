@@ -61,10 +61,13 @@ type Config struct {
 		GuardedPathsOwnerOnly []string       `toml:"guarded_paths_owner_only"`
 		BudgetUSDDaily        float64        `toml:"budget_usd_daily"`
 		MergeMethod           string         `toml:"merge_method"`
-		PostReviews           string         `toml:"post_reviews"`
-		EarlyReview           bool           `toml:"early_review"`
-		ProbeAfter            string         `toml:"probe_after"`
-		CarryOnAfter          string         `toml:"carry_on_after"`
+		// BatchSize above 1 tests approved PRs that share files together, at
+		// most this many, and lands them with one merge commit (batch.go).
+		BatchSize    int    `toml:"batch_size"`
+		PostReviews  string `toml:"post_reviews"`
+		EarlyReview  bool   `toml:"early_review"`
+		ProbeAfter   string `toml:"probe_after"`
+		CarryOnAfter string `toml:"carry_on_after"`
 	} `toml:"governor"`
 
 	Tune TuneConfig `toml:"tune"`

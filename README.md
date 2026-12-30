@@ -97,6 +97,24 @@ them as one actionable follow-up issue. So does a later ruling that closes the i
 ruling or an escalation on the item shows them. A later merge without an approval that closes the issue files them
 too. A worker that reports that none applies (`already_done`) has them dropped once a ruling closes the issue.
 
+## Batch merging
+
+`governor.batch_size = 5` (off when unset or below 2) tests approved PRs that change the same files together.
+hive-lite merges them onto the base on a branch `hive-lite-batch/<base>`, opens one PR from it, and when its checks
+pass lands that PR with a merge commit, which marks every member merged.
+
+- A PR joins only when the merge gate would merge it now, and the gate is asked again on the tick that lands the batch.
+- While a batch is open, no other PR that could be in one merges, so the base stays put. A batch is rebuilt when
+  the base moves, a member changes, or anything else is on its branch.
+- A red batch is split in half until one PR fails alone on the base; that PR gets a normal fix round. A PR that
+  conflicts with the base gets a conflict round; one that conflicts only with another member waits.
+- A batch that has not finished in 2 hours, or whose merge is refused, is closed and its PRs merge one at a time.
+  A PR with the hold label freezes the batch and its members.
+- Not batched: forks, guarded paths, flagged workflow changes, E2E-proof PRs and repos, and any repo or branch
+  that disallows merge commits, requires linear history, a merge queue or an approving review. These merge as before.
+  The repo's CI has to run on a PR from a `hive-lite-batch/` branch. Classic branch protection that requires
+  reviews is only found when the merge is refused.
+
 ## Conflict rounds
 
 A conflict round waits while another PR of the repository, on the same base, changes one of the same files and
@@ -300,7 +318,7 @@ The JSON is in each run's summary and its `ci-cost` artifact, kept for 90 days.
 | Agents | `triage.go`, `worker.go`, `reviewer.go`, `decider.go` |
 | Rulings and escalation | `rulings.go`, `escalation.go` |
 | Base branch of an item | `base_branch.go` |
-| Merge gate | `merge_gate.go`, `quorum.go` |
+| Merge gate | `merge_gate.go`, `quorum.go`, `batch.go` |
 | Input files | `inputs.go` |
 | Owner steps | `owner_step.go` |
 | GitHub | `forge.go`, `checks.go`, `github.go` |

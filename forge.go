@@ -121,6 +121,9 @@ func (f *Forge) OpenPRs(ctx context.Context, repo string) (map[int]*PRState, map
 	out, all := map[int]*PRState{}, map[int]*PRState{}
 	for i := range prs {
 		p := &prs[i]
+		if isBatchPR(repo, p) {
+			continue // hive-lite's own test branch: no agent and no sweep touches it
+		}
 		all[p.Number] = p
 		if p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, repo) {
 			continue
