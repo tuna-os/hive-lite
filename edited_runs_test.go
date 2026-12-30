@@ -226,29 +226,42 @@ func TestEditAfterAnEventBetweenCommitAndPush(t *testing.T) {
 	}
 }
 
+// The first edit goes out with a push: of the worker's commit, or of the base
+// merge alone. A later edit on the new head must not count it again.
 func TestEditAfterAPushedEdit(t *testing.T) {
-	r, pr := editedRig(t, gateWF, "echo more >> README.md", described)
-	r.tick(t)
-	r.fk.syncHeads(t, r.remote, "")
-	r.setGateRun(pr, 9, "completed", "success")
-	r.a.cfg.Agents["conflict"].Cmd = []string{"sh", "-c", "cat >/dev/null; echo '" + strings.Replace(described, "Appends", "Adds", 1) + "'"}
-	for _, id := range []int64{12, 15} {
-		b := r.bead(t, 7)
-		b.Stage, b.Direction, b.DirectionPending = StPROpen, "Correct it again.", true
-		if err := r.a.store.Save(b); err != nil {
-			t.Fatal(err)
-		}
-		r.clearBackoff(t)
-		r.tick(t)
-		r.idles(t, "no run of this edit")
-		r.setGateRun(pr, id, "completed", "success")
-		r.clearBackoff(t)
-		r.tick(t)
-		r.tick(t)
-		if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA {
-			t.Fatalf("an edit before the push, or one that has its run, counts as owed: %+v", b)
-		}
-		r.a.cfg.Agents["conflict"].Cmd[2] = strings.Replace(r.a.cfg.Agents["conflict"].Cmd[2], "Adds", "Writes", 1)
+	for name, script := range map[string]string{"with a commit": "echo more >> README.md", "with the base merge alone": ":"} {
+		t.Run(name, func(t *testing.T) {
+			r, pr := editedRig(t, gateWF, script, described)
+			if script == ":" {
+				r.pushToMain(t, "OTHER.md", "a line someone else landed")
+			}
+			old := pr.Head.SHA
+			r.tick(t)
+			r.fk.syncHeads(t, r.remote, "")
+			if pr.Head.SHA == old {
+				t.Fatal("the round pushed nothing")
+			}
+			r.setGateRun(pr, 9, "completed", "success")
+			r.a.cfg.Agents["conflict"].Cmd = []string{"sh", "-c", "cat >/dev/null; echo '" + strings.Replace(described, "Appends", "Adds", 1) + "'"}
+			for _, id := range []int64{12, 15} {
+				b := r.bead(t, 7)
+				b.Stage, b.Direction, b.DirectionPending = StPROpen, "Correct it again.", true
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+				r.clearBackoff(t)
+				r.tick(t)
+				r.idles(t, "no run of this edit")
+				r.setGateRun(pr, id, "completed", "success")
+				r.clearBackoff(t)
+				r.tick(t)
+				r.tick(t)
+				if b := r.bead(t, 7); b.Verdict != "APPROVE" || b.ReviewSHA != pr.Head.SHA {
+					t.Fatalf("an edit before the push, or one that has its run, counts as owed: %+v", b)
+				}
+				r.a.cfg.Agents["conflict"].Cmd[2] = strings.Replace(r.a.cfg.Agents["conflict"].Cmd[2], "Adds", "Writes", 1)
+			}
+		})
 	}
 }
 
