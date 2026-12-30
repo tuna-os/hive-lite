@@ -13,9 +13,14 @@ import (
 
 // sharedFailure is a failed check that other open PRs fail in the same way.
 type sharedFailure struct {
-	Check string
-	PRs   []int
+	ID               int64 // of the check on this PR's head
+	Check, Signature string
+	PRs              []int
 }
+
+// quietFailure stands for the signature of a log that has nothing but wrapper
+// lines. It is recorded, to tell a gate apart, and never shared by itself.
+const quietFailure = "wrappers-only"
 
 // maxSharedPeers bounds how many other PRs are named for one check, and
 // maxSharedChecks how many failed checks have their logs compared.
@@ -65,6 +70,14 @@ CREATE TABLE IF NOT EXISTS failure_waits (
     head TEXT NOT NULL,
     at INTEGER NOT NULL,             -- when the item began to wait
     PRIMARY KEY (repo, pr, head)
+);
+CREATE TABLE IF NOT EXISTS failure_tracked (
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    check_name TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    issue INTEGER NOT NULL,          -- the issue the PR waited on for this failure
+    PRIMARY KEY (repo, pr, check_name, signature)
 );`
 
 func (s *Store) sawFailure(repo, base, check, sig string, pr int, head string) {
@@ -136,12 +149,24 @@ var wrapperLineRE = regexp.MustCompile(`^\s*(?:(?:##\[error\]|\[failure\]|error:
 // "" without such a line. A description is no log, and reads alike for unrelated
 // failures.
 func (g *Governor) failureSignature(ctx context.Context, repo string, c CheckRun) string {
+	sig, _ := g.signLog(ctx, repo, c)
+	return sig
+}
+
+// signLog is failureSignature, and also tells whether the log has nothing but
+// wrapper lines.
+func (g *Governor) signLog(ctx context.Context, repo string, c CheckRun) (sig string, quiet bool) {
 	var lines []string
+	wrapped := false
 	for _, l := range strings.Split(g.forge.CheckLogTail(ctx, repo, c, signedLog), "\n") {
 		l = plainLine(l)
 		marked := marksFailure(l) || strings.HasPrefix(l, "##[error]") || strings.HasPrefix(l, "[failure]")
 		// Every failed step of GitHub Actions ends with "Process completed".
-		if !marked || strings.Contains(l, "Process completed with exit code") || wrapperLineRE.MatchString(l) {
+		if strings.Contains(l, "Process completed with exit code") || wrapperLineRE.MatchString(l) {
+			wrapped = true
+			continue
+		}
+		if !marked {
 			continue
 		}
 		l = mainBreakageDateTime.ReplaceAllString(strings.ToLower(l), "<time>")
@@ -150,7 +175,7 @@ func (g *Governor) failureSignature(ctx context.Context, repo string, c CheckRun
 			lines = append(lines, l)
 		}
 	}
-	return textSignature(strings.Join(lines, "\n"), 0)
+	return textSignature(strings.Join(lines, "\n"), 0), wrapped && len(lines) == 0
 }
 
 // isEvidence tells whether a check can be compared across PRs. A commit status
@@ -168,7 +193,11 @@ func (g *Governor) recordFailures(ctx context.Context, repo, base string, pr int
 			continue
 		}
 		read++
-		if sigs[i] = g.failureSignature(ctx, repo, c); sigs[i] != "" {
+		var quiet bool
+		if sigs[i], quiet = g.signLog(ctx, repo, c); quiet {
+			sigs[i] = quietFailure
+		}
+		if sigs[i] != "" {
 			g.store.sawFailure(repo, base, c.Name, sigs[i], pr, head)
 		}
 	}
@@ -203,10 +232,10 @@ func (g *Governor) sharedFailures(ctx context.Context, b *Bead, pr *PRState, fai
 	unrelated := map[int]bool{}
 	var found []sharedFailure
 	for i, c := range failed {
-		if sigs[i] == "" {
+		if sigs[i] == "" || sigs[i] == quietFailure {
 			continue
 		}
-		s := sharedFailure{Check: c.Name}
+		s := sharedFailure{ID: c.ID, Check: c.Name, Signature: sigs[i]}
 		for _, n := range g.store.failedAlike(b.Repo, pr.Base.Ref, c.Name, sigs[i], pr.Number, pr.Head.SHA) {
 			ok, read := unrelated[n]
 			if !read {
@@ -267,23 +296,31 @@ func alikeNote(shared []sharedFailure) string {
 }
 
 // retrySharedFailure holds back the fix round when other PRs share every red
-// check that is not cancelled: the PR may not have caused any. It re-runs the red
-// checks once per head, and asks the decider when they cannot be re-run. nil lets
-// the fix round go ahead. LastError keeps what fix() reads, such as a worker's
-// "made no change".
-func (s *itemStep) retrySharedFailure(ctx context.Context, red []CheckRun, shared []sharedFailure) *outcome {
+// check that is not cancelled, gates that only collect their results aside: the
+// PR may not have caused any. It re-runs the red checks once per head, tracks in
+// an issue what is still red then, and asks the decider when they cannot be
+// re-run. nil lets the fix round go ahead. LastError keeps what fix() reads,
+// such as a worker's "made no change".
+func (s *itemStep) retrySharedFailure(ctx context.Context, gating, behind []CheckRun, shared []sharedFailure) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	sha := pr.Head.SHA
+	red := slices.Concat(gating, behind)
 	if strings.HasPrefix(b.LastError, sharedWaitMark) {
 		b.LastError = ""
 	}
 	failures := notCancelled(red)
-	if len(shared) == 0 || len(shared) < len(failures) || rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
+	if len(shared) == 0 || slices.ContainsFunc(failures, func(c CheckRun) bool {
+		_, ok := sharedEntry(shared, c)
+		return !ok && !g.collectsOnly(ctx, b.Repo, pr, c, red, shared)
+	}) {
 		return nil
 	}
 	// One by one: prsOwnFailure reads only so many logs together.
 	if slices.ContainsFunc(failures, func(c CheckRun) bool { return g.prsOwnFailure(ctx, b, pr, []CheckRun{c}) }) {
 		return nil
+	}
+	if rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
+		return s.trackSharedFailure(ctx, shared, red, behind)
 	}
 	note := peersNote(shared)
 	ids, pipelines, cannot := rerunTargets(red, g.cfg.PaC().Prefix)

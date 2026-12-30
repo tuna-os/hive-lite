@@ -86,20 +86,15 @@ func TestSharedFailureIsRerunBeforeAFixRound(t *testing.T) {
 			}
 			p, _ := os.ReadFile(plog)
 			for _, n := range []int{7, 8} {
-				want := 1
-				if passes {
-					want = 0
+				b := r.bead(t, n)
+				if b.Retries != 0 || b.Decisions != 0 {
+					t.Fatalf("#%d: want no fix round: %+v", n, b)
 				}
-				if b := r.bead(t, n); b.Retries != want || b.Decisions != 0 {
-					t.Fatalf("#%d: want %d fix rounds: %+v", n, want, b)
+				if _, waits := mainBreakageWaitIssue(b.WaitThen); waits == passes {
+					t.Fatalf("#%d: waits for a tracking issue: %v: %+v", n, waits, b)
 				}
-				note := fmt.Sprintf("also failed on PR #%d", prs[n].Number)
-				named := strings.Contains(string(p), note)
-				if before, _, _ := strings.Cut(string(p), note); named && strings.LastIndex(before, "<untrusted>") < strings.LastIndex(before, "</untrusted>") {
-					t.Fatalf("PR #%d is named outside the untrusted block", prs[n].Number)
-				}
-				if named == passes {
-					t.Fatalf("prompt names PR #%d: %v", prs[n].Number, named)
+				if note := fmt.Sprintf("also failed on PR #%d", prs[n].Number); strings.Contains(string(p), note) {
+					t.Fatalf("a worker was told that %s", note)
 				}
 			}
 		})
@@ -588,8 +583,8 @@ func TestSharedFailureKeepsTheNoChangeResult(t *testing.T) {
 				}
 				r.clearBackoff(t)
 				r.tick(t)
-				if b := r.bead(t, 7); b.Retries != 1 || b.Decisions == 0 && b.DecideWhy == "" {
-					t.Fatalf("#7: want the decider and no second worker: %+v", b)
+				if b := r.bead(t, 7); b.Retries != 1 || b.Stage != StWaiting {
+					t.Fatalf("#7: want a wait for the tracking issue and no second worker: %+v", b)
 				}
 			})
 		}
