@@ -301,6 +301,10 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 					if fb.lacksCleanMerge() {
 						if err := r.pushMerge(ctx, b, pr, fb, wt); err != nil {
 							log.Printf("%s: PR #%d: %v", b.ID, pr.Number, err)
+						} else if edit != nil {
+							// As publish does: the edit's runs were for the old head, and
+							// a later edit on the new one must not count this edit again.
+							b.setEditWait(editWait{Head: b.HeadSHA, Edits: edit.edits, Renames: edit.renames})
 						}
 					}
 					b.Retries++
