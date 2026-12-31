@@ -294,7 +294,7 @@ func (r *Roles) filteredFiles(ctx context.Context, mirror string, pr *PRState) [
 	if commits, err := strconv.Atoi(strings.TrimSpace(n)); err != nil || commits > filterMaxCommits {
 		return nil
 	}
-	diff, err := r.git.run(ctx, mirror, "diff", "--name-only", "--no-renames", "-z", base, pr.Head.SHA)
+	diff, err := r.git.run(ctx, mirror, "diff", allSubmodules, "--name-only", "--no-renames", "-z", base, pr.Head.SHA)
 	if err != nil {
 		return nil
 	}

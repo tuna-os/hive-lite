@@ -31,7 +31,10 @@ func pinGitDir(dir string) error {
 	return nil
 }
 
-func unpinGitDir(dir string) { pinnedGitDirs.Delete(filepath.Clean(dir)) }
+func unpinGitDir(dir string) {
+	pinnedGitDirs.Delete(filepath.Clean(dir))
+	submoduleHeads.Delete(filepath.Clean(dir))
+}
 
 func pinnedGitDir(dir string) (string, bool) {
 	v, ok := pinnedGitDirs.Load(filepath.Clean(dir))
@@ -76,6 +79,7 @@ func scrubWorktree(dir string) error {
 		if !strings.EqualFold(d.Name(), ".git") || p == top {
 			return nil
 		}
+		noteSubmoduleHead(filepath.Clean(dir), gd, p)
 		if err := removeTree(p); err != nil {
 			return err
 		}

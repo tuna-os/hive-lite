@@ -20,11 +20,14 @@ func (r *Roles) keepUnfinished(ctx context.Context, b *Bead, wt *Worktree, head 
 	if wt.mergeParent != "" {
 		return
 	}
-	err := wt.stage(ctx)
+	err := wt.recordSubmodules(ctx)
+	if err == nil {
+		err = wt.stage(ctx)
+	}
 	if err == nil {
 		var patch string
 		var cut bool
-		patch, cut, err = wt.g.runHead(ctx, wt.Dir, maxUnfinished, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", wt.Base)
+		patch, cut, err = wt.g.runHead(ctx, wt.Dir, maxUnfinished, "diff", allSubmodules, "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", wt.Base)
 		if err == nil && !cut && patch != "" {
 			err = r.store.saveUnfinished(b.ID, head, []byte(patch))
 		}
