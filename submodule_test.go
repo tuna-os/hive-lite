@@ -167,7 +167,7 @@ func TestSubmoduleCheckoutThatCannotBeRecordedIsRefused(t *testing.T) {
 			_, err := wt.Accept(context.Background(), nil)
 			var refused refusedChange
 			if !errors.As(err, &refused) || errors.Is(err, errNoChange) ||
-				!strings.Contains(err.Error(), "submodule sub") || !strings.Contains(err.Error(), "git update-index --cacheinfo") {
+				!strings.Contains(err.Error(), "submodule sub") || !namesBothWays(err.Error()) {
 				t.Fatalf("Accept = %v; want a refusal that names the submodule", err)
 			}
 		})
@@ -262,7 +262,7 @@ func TestConflictedSubmodule(t *testing.T) {
 				_, err := wt.Accept(context.Background(), nil)
 				var refused refusedChange
 				if !errors.As(err, &refused) || errors.Is(err, errNoChange) ||
-					!strings.Contains(err.Error(), "submodule sub") || !strings.Contains(err.Error(), "git update-index --cacheinfo") {
+					!strings.Contains(err.Error(), "submodule sub") || !namesBothWays(err.Error()) {
 					t.Fatalf("Accept = %v; want a refusal that names the submodule", err)
 				}
 			})
@@ -342,5 +342,151 @@ func TestSecurityScanShowsASubmoduleBump(t *testing.T) {
 	text, ok, err := (&SecurityScan{}).change(ctx, wt, since)
 	if err != nil || !ok || !showsBump(text) || !strings.Contains(text, "M\tsub") {
 		t.Fatalf("change = %q, %v, %v; want the submodule bump", text, ok, err)
+	}
+}
+
+// namesBothWays says whether a refusal gives the way that works where the index
+// is read-only, beside the one that writes it.
+func namesBothWays(text string) bool {
+	return strings.Contains(text, "git init -q 'sub' && echo <commit> > 'sub'/.git/HEAD") &&
+		strings.Contains(text, "git update-index --cacheinfo")
+}
+
+// The podman and kube sandboxes mount the git directory, and so the index,
+// read-only: the advice of a refusal must work there.
+func TestSubmoduleAdviceWorksWithAReadOnlyIndex(t *testing.T) {
+	_, wt := submoduleTree(t)
+	ctx := context.Background()
+	checkoutSub(t, wt, map[string]string{".git": "gitdir: " + t.TempDir() + "\n"})
+	_, err := wt.Accept(ctx, nil)
+	if err == nil {
+		t.Fatal("Accept of an unreadable checkout succeeded")
+	}
+	_, advice, _ := strings.Cut(err.Error(), "`")
+	advice, _, ok := strings.Cut(advice, "`")
+	if !ok {
+		t.Fatalf("no command in %q", err)
+	}
+	wt.Reset(ctx)
+	gd, _ := pinnedGitDir(wt.Dir)
+	if err := os.Chmod(gd, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(gd, 0o700)
+	sh(t, wt.Dir, "sh", "-c", strings.ReplaceAll(advice, "<commit>", newSub))
+	if err := scrubWorktree(wt.Dir); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(gd, 0o700)
+	if _, err := wt.Accept(ctx, nil); err != nil {
+		t.Fatalf("Accept after %q = %v", advice, err)
+	}
+	if got := committedSub(t, wt); got != newSub {
+		t.Fatalf("committed %s, want %s", got, newSub)
+	}
+}
+
+// mergedSubmodule merges a branch that moved sub to thrSub, which git does
+// alone, and that conflicts only in the file f.
+func mergedSubmodule(t *testing.T) *Worktree {
+	t.Helper()
+	_, wt := submoduleTree(t)
+	ctx := context.Background()
+	git := func(args ...string) {
+		t.Helper()
+		if _, err := wt.g.run(ctx, wt.Dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(content string) {
+		os.WriteFile(filepath.Join(wt.Dir, "f"), []byte(content), 0o644)
+		git("add", "f")
+		git("commit", "-qm", content)
+	}
+	start := wt.Head(ctx)
+	stageSub(t, wt, thrSub)
+	commit("theirs\n")
+	git("update-ref", "refs/heads/moved", "HEAD")
+	git("reset", "-q", "--hard", start)
+	commit("ours\n")
+	wt.Base = wt.Head(ctx)
+	os.MkdirAll(filepath.Join(wt.Dir, "sub"), 0o755)
+	conflicts, err := wt.MergeIn(ctx, "moved")
+	if err != nil || strings.Join(conflicts, " ") != "f" {
+		t.Fatalf("MergeIn = %v, %v; want a conflict in f", conflicts, err)
+	}
+	return wt
+}
+
+func TestSubmoduleThatGitMerged(t *testing.T) {
+	ctx := context.Background()
+	for name, c := range map[string]struct{ staged, head, want string }{
+		"checkout of the PR's side":    {head: oldSub, want: oldSub},
+		"checkout of another commit":   {head: newSub, want: newSub},
+		"checkout of the merged":       {head: thrSub, want: thrSub},
+		"staged, stale checkout stays": {staged: newSub, head: thrSub, want: newSub},
+	} {
+		// A retry works on the merge that Reset makes again.
+		for _, reset := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, reset=%v", name, reset), func(t *testing.T) {
+				wt := mergedSubmodule(t)
+				if reset {
+					wt.Reset(ctx)
+				}
+				os.WriteFile(filepath.Join(wt.Dir, "f"), []byte("both\n"), 0o644)
+				if c.staged != "" {
+					stageSub(t, wt, c.staged)
+				}
+				checkoutSub(t, wt, map[string]string{".git/HEAD": c.head + "\n"})
+				if _, err := wt.Accept(ctx, nil); err != nil {
+					t.Fatal(err)
+				}
+				if got := committedSub(t, wt); got != c.want {
+					t.Fatalf("committed %s, want %s", got, c.want)
+				}
+			})
+		}
+	}
+	// Taking the base branch's move out is a change under a denied path.
+	t.Run("denied", func(t *testing.T) {
+		wt := mergedSubmodule(t)
+		os.WriteFile(filepath.Join(wt.Dir, "f"), []byte("both\n"), 0o644)
+		checkoutSub(t, wt, map[string]string{".git/HEAD": oldSub + "\n"})
+		if _, err := wt.Accept(ctx, []string{"sub"}); err == nil || !strings.Contains(err.Error(), "denied path: sub") {
+			t.Fatalf("Accept = %v; want a denied path", err)
+		}
+	})
+}
+
+// The base branch removed sub: a checkout there puts it back.
+func TestSubmoduleThatTheMergeRemoved(t *testing.T) {
+	for name, head := range map[string]string{"the PR's side": oldSub, "another commit": newSub} {
+		t.Run(name, func(t *testing.T) {
+			_, wt := submoduleTree(t)
+			ctx := context.Background()
+			git := func(args ...string) {
+				t.Helper()
+				if _, err := wt.g.run(ctx, wt.Dir, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			start := wt.Head(ctx)
+			git("rm", "-q", "--cached", "sub")
+			git("commit", "-qm", "theirs")
+			git("update-ref", "refs/heads/moved", "HEAD")
+			git("reset", "-q", "--hard", start)
+			git("commit", "-q", "--allow-empty", "-m", "ours")
+			wt.Base = wt.Head(ctx)
+			if _, err := wt.MergeIn(ctx, "moved"); err != nil {
+				t.Fatal(err)
+			}
+			checkoutSub(t, wt, map[string]string{".git/HEAD": head + "\n"})
+			if _, err := wt.Accept(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := committedSub(t, wt); got != head {
+				t.Fatalf("committed %s, want %s", got, head)
+			}
+		})
 	}
 }

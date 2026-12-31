@@ -109,6 +109,34 @@ func readWithin(path string, roots []string) string {
 	return ""
 }
 
+// noteMerged keeps the submodule commits that the index holds after git merged
+// alone: a run starts from these, not from those of w.Base. A submodule in
+// conflict has none. Where the index cannot be listed, none is kept, and a
+// checkout that differs from the index is then refused.
+func (w *Worktree) noteMerged(ctx context.Context) {
+	w.merged = map[string]string{}
+	out, err := w.g.run(ctx, w.Dir, "ls-files", "-s", "-z")
+	if err != nil {
+		return
+	}
+	for _, entry := range strings.Split(out, "\x00") {
+		meta, path, _ := strings.Cut(entry, "\t")
+		if f := strings.Fields(meta); len(f) == 3 && f[0] == "160000" && f[2] == "0" {
+			w.merged[path] = f[1]
+		}
+	}
+}
+
+// startCommit returns the commit that the index held for the submodule at path
+// before the run, or "" when it held none.
+func (w *Worktree) startCommit(ctx context.Context, path string) (string, error) {
+	if w.mergeParent != "" {
+		return w.merged[path], nil
+	}
+	commit, _, err := w.gitlink(ctx, path, "ls-tree", "-z", w.Base, "--")
+	return commit, err
+}
+
 // recordSubmodules stages the submodule moves that a run made by a checkout
 // alone. A move that the run staged is not overruled. A submodule in conflict is
 // resolved by the checkout inside it, and refused without one. It must run
@@ -138,30 +166,45 @@ func (w *Worktree) recordSubmodules(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		start, err := w.startCommit(ctx, path)
+		if err != nil {
+			return err
+		}
+		// A merge may have removed what w.Base holds: a checkout then adds it.
 		base, _, err := w.gitlink(ctx, path, "ls-tree", "-z", w.Base, "--")
 		if err != nil {
 			return err
 		}
 		// Not a submodule, or a checkout that moved nothing.
-		if !conflicted && (index == "" && base == "" || head != "" && (head == index || head == base)) {
+		if !conflicted && (index == "" && start == "" && base == "" || head != "" && (head == index || head == start)) {
 			continue
 		}
-		how := fmt.Sprintf("record the move with `git update-index --cacheinfo 160000,<commit>,%s`", path)
+		how := recordAdvice(path)
 		switch {
 		case conflicted && head == "":
 			return refusedChange{fmt.Errorf("submodule %s is in a merge conflict, and no checkout inside it gives its commit; %s", path, how)}
-		case head == "" && index != base:
+		case head == "" && index != start:
 		case head == "":
 			return refusedChange{fmt.Errorf("submodule %s: the commit of the checkout inside it cannot be read; %s", path, how)}
-		case !conflicted && index != base:
+		case !conflicted && index != start:
 			return refusedChange{fmt.Errorf("submodule %s is checked out at %s, but another commit (%q) is staged; %s", path, head, index, how)}
 		default:
-			if _, err := w.g.run(ctx, w.Dir, "update-index", "--cacheinfo", "160000,"+head+","+path); err != nil {
+			if _, err := w.g.run(ctx, w.Dir, "update-index", "--add", "--cacheinfo", "160000,"+head+","+path); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// recordAdvice says how a run records a move of the submodule at path. The
+// podman and kube sandboxes mount the index read-only, so the first way writes
+// only the worktree.
+func recordAdvice(path string) string {
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	dir := quote(path)
+	return fmt.Sprintf("record the move by leaving a repository at the submodule's path whose HEAD is the commit, with `rm -rf %s/.git && git init -q %s && echo <commit> > %s/.git/HEAD` (a clone there with that commit checked out works too). Where the index is writable, `git update-index --cacheinfo %s` also records it. A staged commit and a checkout must agree",
+		dir, dir, dir, quote("160000,<commit>,"+path))
 }
 
 // gitlink returns the commit that the listing by args records for the submodule

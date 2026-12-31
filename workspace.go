@@ -175,7 +175,8 @@ type Worktree struct {
 	Dir, Base   string
 	mirror      string
 	mergeParent string
-	Target      string // the branch that a new PR from here merges into
+	merged      map[string]string // the submodules of the index as git merged it
+	Target      string            // the branch that a new PR from here merges into
 	Conflicts   []string
 	conflictSum string
 	mergedTip   string // the base's tip that MergeIn found already merged in
@@ -283,6 +284,7 @@ func (w *Worktree) Reset(ctx context.Context) {
 	if w.mergeParent != "" {
 		_, _ = w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
 		w.mergeWords(ctx)
+		w.noteMerged(ctx)
 	}
 }
 
@@ -301,6 +303,7 @@ func (w *Worktree) MergeIn(ctx context.Context, branch string) ([]string, error)
 	w.mergeParent = tip
 	_, mergeErr := w.g.run(ctx, w.Dir, "merge", "--no-ff", "--no-commit", w.mergeParent)
 	resolved := w.mergeWords(ctx)
+	w.noteMerged(ctx)
 	out, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--diff-filter=U")
 	if err != nil {
 		return nil, err
