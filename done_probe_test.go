@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
@@ -180,6 +181,8 @@ func TestCheckDoneProbe(t *testing.T) {
 		{"flatpark, no app", DoneProbe{Kind: probeFlatparkPR}, false},
 		{"flatpark opens no other kind", DoneProbe{Kind: probePRMerged, Repo: flatparkRepo, Number: 5}, false},
 		{"upstream", DoneProbe{Kind: probeUpstreamIssue, Repo: "flatpak/flatpak", Phrase: "portal fails"}, true},
+		{"upstream PR", DoneProbe{Kind: probeUpstreamPR, Repo: "flatpak/flatpak", Phrase: "portal fails"}, true},
+		{"upstream PR, no phrase", DoneProbe{Kind: probeUpstreamPR, Repo: "o/r"}, false},
 		{"upstream, dotted name", DoneProbe{Kind: probeUpstreamIssue, Repo: "o/.github", Phrase: "x y"}, true},
 		{"upstream, no repo", DoneProbe{Kind: probeUpstreamIssue, Phrase: "portal fails"}, false},
 		{"upstream, no owner", DoneProbe{Kind: probeUpstreamIssue, Repo: "flatpak", Phrase: "portal fails"}, false},
@@ -276,6 +279,7 @@ func TestUpstreamIssueProbe(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		is         *Issue
+		kind       string
 		maintainer string
 		private    bool
 		noPrivate  bool
@@ -286,6 +290,8 @@ func TestUpstreamIssueProbe(t *testing.T) {
 		{name: "older than the escalation", is: issue("boss", "Portal fails on boot", -time.Minute), maintainer: "boss"},
 		{name: "without the phrase", is: issue("boss", "Portal works", time.Minute), maintainer: "boss"},
 		{name: "a pull request", is: asPR, maintainer: "boss"},
+		{name: "a pull request for upstream_pr", is: asPR, kind: probeUpstreamPR, maintainer: "boss", done: true},
+		{name: "an issue for upstream_pr", is: issue("boss", "Portal fails on boot", time.Minute), kind: probeUpstreamPR, maintainer: "boss"},
 		{name: "nothing yet", maintainer: "boss"},
 		{name: "no maintainer set", is: issue("boss", "Portal fails on boot", time.Minute), fail: true},
 		{name: "a private repo", is: issue("boss", "Portal fails on boot", time.Minute), maintainer: "boss", private: true, fail: true},
@@ -299,7 +305,7 @@ func TestUpstreamIssueProbe(t *testing.T) {
 			if tc.is != nil {
 				up.issues[tc.is.Number] = tc.is
 			}
-			p := DoneProbe{Kind: probeUpstreamIssue, Repo: "up/stream", Phrase: "portal fails"}
+			p := DoneProbe{Kind: cmp.Or(tc.kind, probeUpstreamIssue), Repo: "up/stream", Phrase: "portal fails"}
 			done, detail, err := r.a.forge.runProbe(context.Background(), pendingProbe{DoneProbe: p, Since: since.Unix()})
 			if done != tc.done || (err != nil) != tc.fail {
 				t.Fatalf("done=%v (%s) err=%v, want done=%v fail=%v", done, detail, err, tc.done, tc.fail)
@@ -647,7 +653,7 @@ func TestDeciderPromptLetsAnUpstreamProbeLeaveTheRoster(t *testing.T) {
 	cfg := &Config{}
 	cfg.Forge.Repos = []string{"o/r"}
 	p := deciderPrompt(cfg, deciderInput{Repo: "o/r", Issue: &Issue{Number: 1}, Now: time.Now()})
-	const want = "## Managed repositories (follow_ups and done_probe may target only these, except an upstream_issue probe)\no/r\n"
+	const want = "## Managed repositories (follow_ups and done_probe may target only these, except an upstream_issue or upstream_pr probe)\no/r\n"
 	if !strings.Contains(p, want) {
 		t.Fatalf("the roster heading forbids an upstream_issue probe:\n%s", p)
 	}

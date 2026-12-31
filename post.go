@@ -10,9 +10,10 @@ import (
 	"unicode/utf8"
 )
 
-// UpstreamPost is a finished report that the owner posts on another project's
-// tracker. hive-lite never posts it itself.
+// UpstreamPost is a finished report or request that the owner posts on another
+// project. hive-lite never posts it itself.
 type UpstreamPost struct {
+	Kind     string   `json:"kind,omitempty"` // postIssue when empty
 	Tracker  string   `json:"tracker"`
 	Title    string   `json:"title"`
 	Body     string   `json:"body"`
@@ -26,7 +27,18 @@ const (
 	maxPostLink     = 6000
 
 	postMark = "escalation-post"
+
+	postIssue       = "issue"
+	postPullRequest = "pull_request" // also a GitLab merge request
 )
+
+// probeKind is the done_probe that sees p on GitHub.
+func (p *UpstreamPost) probeKind() string {
+	if p.Kind == postPullRequest {
+		return probeUpstreamPR
+	}
+	return probeUpstreamIssue
+}
 
 // githubRepo is the owner/name of a tracker on github.com. github is true for
 // any tracker on that host, also one that names no repo.
@@ -61,6 +73,8 @@ func checkPost(d *Decision) string {
 	}
 	title := oneLine(p.Title)
 	switch {
+	case p.Kind != "" && p.Kind != postIssue && p.Kind != postPullRequest:
+		return fmt.Sprintf("post.kind is not %s or %s", postIssue, postPullRequest)
 	case title == "":
 		return "post.title is empty"
 	case utf8.RuneCountInString(title) > maxPostTitle:
@@ -82,8 +96,8 @@ func checkPost(d *Decision) string {
 		return "post.tracker names no GitHub owner/name"
 	}
 	probe := d.DoneProbe
-	if probe == nil || probe.Kind != probeUpstreamIssue || !strings.EqualFold(probe.Repo, repo) {
-		return fmt.Sprintf(`a post to GitHub needs "done_probe" of kind %s with repo %q`, probeUpstreamIssue, repo)
+	if probe == nil || probe.Kind != p.probeKind() || !strings.EqualFold(probe.Repo, repo) {
+		return fmt.Sprintf(`a post to GitHub needs "done_probe" of kind %s with repo %q`, p.probeKind(), repo)
 	}
 	if phrase := oneLine(probe.Phrase); phrase == "" || !strings.Contains(strings.ToLower(title), strings.ToLower(phrase)) {
 		return "the done_probe phrase is not in post.title"
@@ -96,7 +110,7 @@ func (g *Governor) postChecked(b *Bead, p *UpstreamPost) bool {
 	var probe pendingProbe
 	repo, _ := p.githubRepo()
 	return repo != "" && g.deciderOn() && json.Unmarshal([]byte(b.DoneProbe), &probe) == nil &&
-		probe.Kind == probeUpstreamIssue && strings.EqualFold(probe.Repo, repo) &&
+		probe.Kind == p.probeKind() && strings.EqualFold(probe.Repo, repo) &&
 		strings.Contains(strings.ToLower(oneLine(p.Title)), strings.ToLower(probe.Phrase))
 }
 
@@ -107,10 +121,18 @@ func renderPost(p *UpstreamPost, checked bool) string {
 		return ""
 	}
 	title, body := oneLine(p.Title), strings.TrimSpace(p.Body)
+	repo, github := p.githubRepo()
+	noun, looked := "an issue", "issues"
+	if p.Kind == postPullRequest {
+		noun, looked = "a merge request", "issues and requests"
+		if github {
+			noun = "a pull request"
+		}
+	}
 	var s strings.Builder
-	fmt.Fprintf(&s, "**Ready to post** on %s. hive-lite does not post it.\n\nTitle:\n\n%s\n\nText:\n\n%s",
-		codeSpan(p.Tracker), codeBlock(title, 2*maxPostTitle), codeBlock(body, 2*maxPostBody))
-	s.WriteString("\n\nExisting upstream issues looked at:")
+	fmt.Fprintf(&s, "**Ready to post** as %s on %s. hive-lite does not post it.\n\nTitle:\n\n%s\n\nText:\n\n%s",
+		noun, codeSpan(p.Tracker), codeBlock(title, 2*maxPostTitle), codeBlock(body, 2*maxPostBody))
+	fmt.Fprintf(&s, "\n\nExisting upstream %s looked at:", looked)
 	if len(p.Searched) == 0 {
 		s.WriteString(" none listed.")
 	} else {
@@ -121,7 +143,7 @@ func renderPost(p *UpstreamPost, checked bool) string {
 			}
 		}
 	}
-	if repo, _ := p.githubRepo(); repo != "" {
+	if repo != "" && p.Kind != postPullRequest {
 		base := "https://github.com/" + repo + "/issues/new?"
 		link := base + url.Values{"title": {title}}.Encode()
 		note := "the title is filled in; paste the text"

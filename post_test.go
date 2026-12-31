@@ -59,6 +59,52 @@ func TestRenderPostOtherTracker(t *testing.T) {
 	}
 }
 
+func TestRenderPostPullRequest(t *testing.T) {
+	for tracker, noun := range map[string]string{
+		"https://github.com/up/stream":     "pull request",
+		"https://gitlab.gnome.org/GNOME/x": "merge request",
+	} {
+		p := testPost(tracker, "T", "B")
+		p.Kind = postPullRequest
+		out := renderPost(p, false)
+		if !strings.Contains(out, noun) || strings.Contains(out, "/issues/new") {
+			t.Errorf("%s:\n%s", tracker, out)
+		}
+	}
+	if out := renderPost(testPost("https://github.com/up/stream", "T", "B"), true); !strings.Contains(out, "as an issue") {
+		t.Errorf("a post without a kind is not an issue:\n%s", out)
+	}
+}
+
+func TestCheckPostKind(t *testing.T) {
+	for _, tc := range []struct {
+		kind, probe string
+		ok          bool
+	}{
+		{"", probeUpstreamIssue, true},
+		{postIssue, probeUpstreamIssue, true},
+		{postPullRequest, probeUpstreamPR, true},
+		{"", probeUpstreamPR, false},
+		{postIssue, probeUpstreamPR, false},
+		{postPullRequest, probeUpstreamIssue, false},
+		{"patch", probeUpstreamIssue, false},
+	} {
+		d := &Decision{Decision: "ESCALATE", Post: testPost("https://github.com/up/stream", "Portal fails", "B"),
+			DoneProbe: &DoneProbe{Kind: tc.probe, Repo: "up/stream", Phrase: "portal fails"}}
+		d.Post.Kind = tc.kind
+		if why := checkPost(d); (why == "") != tc.ok {
+			t.Errorf("kind %q with %s: %q", tc.kind, tc.probe, why)
+		}
+		r, _, _ := probeRig(t, whoOwner, "")
+		b := r.bead(t, 7)
+		j, _ := json.Marshal(pendingProbe{DoneProbe: *d.DoneProbe})
+		b.DoneProbe = string(j)
+		if got := r.a.gov.postChecked(b, d.Post); tc.kind != "patch" && got != tc.ok {
+			t.Errorf("kind %q with %s: checked = %v", tc.kind, tc.probe, got)
+		}
+	}
+}
+
 // outsideCode is s without its fenced blocks and code spans.
 func outsideCode(s string) string {
 	var out []string
@@ -135,7 +181,9 @@ func TestCheckPost(t *testing.T) {
 
 func postRuling(t *testing.T, body string) string {
 	t.Helper()
-	p, err := json.Marshal(testPost("https://gitlab.gnome.org/GNOME/x", "A title", body))
+	post := testPost("https://gitlab.gnome.org/GNOME/x", "A title", body)
+	post.Kind = postIssue // the decider schema requires it
+	p, err := json.Marshal(post)
 	if err != nil {
 		t.Fatal(err)
 	}
