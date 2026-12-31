@@ -17,6 +17,9 @@ import (
 	"time"
 )
 
+// removeTrash deletes what is in the trash. Tests replace it.
+var removeTrash = removeTree
+
 // capCache keeps cache_dir at or under cache_max_gb, as far as runs allow:
 //
 //  1. Old build cache entries go, the oldest first, also while runs work.
@@ -27,7 +30,15 @@ import (
 //     removing it would only make the next build cold.
 func (s *Sandbox) capCache(ctx context.Context) {
 	cache, limit := s.cfg.Sandbox.CacheDir, int64(s.cfg.Sandbox.CacheMaxGB*(1<<30))
-	if cache == "" || limit <= 0 {
+	if cache == "" {
+		return
+	}
+	// What an interrupted removal left goes first, with or without a limit. A
+	// link in the trash's place is removed, not followed.
+	if err := removeTrash(filepath.Join(cache, "trash")); err != nil {
+		log.Printf("sandbox: capping %s: %v", cache, err)
+	}
+	if limit <= 0 {
 		return
 	}
 	// cache_dir may be a link, which diskUsage would not follow.
@@ -214,13 +225,15 @@ func emptyShared(cache string, size, target int64) int64 {
 		if !realDir(root, part) {
 			continue
 		}
-		n := diskUsage(dir)
+		// What could not be deleted is still in the trash: it is not freed.
+		trash := filepath.Join(cache, "trash")
+		n := diskUsage(dir) + diskUsage(trash)
 		if part == "rustup" {
 			emptyRustup(root, cache)
 		} else {
 			emptyCacheDir(root, cache, part)
 		}
-		if freed := n - diskUsage(dir); freed > 0 {
+		if freed := n - diskUsage(dir) - diskUsage(trash); freed > 0 {
 			size -= freed
 			log.Printf("sandbox: removed %d MiB from %s to keep %s under its limit", freed>>20, dir, cache)
 		}
@@ -250,10 +263,13 @@ func emptyRustup(root *os.Root, cache string) {
 		if !e.IsDir() || name == def || strings.HasPrefix(name, def+"-") {
 			continue
 		}
-		if err := removeTree(filepath.Join(cache, "rustup", "toolchains", name)); err != nil {
-			log.Printf("sandbox: capping %s: %v", cache, err)
-		} else if realDir(root, "rustup/update-hashes") {
+		// The hash goes first: an interruption then leaves a toolchain without
+		// one, never a hash without its toolchain.
+		if realDir(root, "rustup/update-hashes") {
 			_ = os.Remove(filepath.Join(cache, "rustup", "update-hashes", name))
+		}
+		if err := discard(cache, filepath.Join(cache, "rustup", "toolchains", name)); err != nil {
+			log.Printf("sandbox: capping %s: %v", cache, err)
 		}
 	}
 }
@@ -316,10 +332,42 @@ func emptyCacheDir(root *os.Root, cache, rel string) {
 	dir := filepath.Join(cache, rel)
 	es, _ := os.ReadDir(dir)
 	for _, e := range es {
-		if err := removeTree(filepath.Join(dir, e.Name())); err != nil {
+		if err := discard(cache, filepath.Join(dir, e.Name())); err != nil {
 			log.Printf("sandbox: capping %s: %v", cache, err)
 		}
 	}
+}
+
+// discard removes path, an entry of the cache that the tools trust by its name.
+// It is renamed into the trash, which no run mounts, and deleted there, so that
+// an interrupted removal leaves no half of it under that name. When the rename
+// fails, the entry stays as it is.
+func discard(cache, path string) error {
+	trash := filepath.Join(cache, "trash")
+	if err := os.Mkdir(trash, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if fi, err := os.Lstat(trash); err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", trash)
+	}
+	to, err := os.MkdirTemp(trash, "")
+	if err != nil {
+		return err
+	}
+	// Only root moves a read-only directory, as Go's module directories are, to
+	// another parent. Lstat keeps the chmod off links.
+	if fi, err := os.Lstat(path); err == nil && fi.IsDir() && fi.Mode()&0o200 == 0 {
+		if err := os.Chmod(path, fi.Mode()|0o200); err != nil {
+			log.Printf("sandbox: capping %s: %v", cache, err)
+		}
+	}
+	if err := os.Rename(path, filepath.Join(to, filepath.Base(path))); err != nil {
+		_ = os.Remove(to)
+		return err
+	}
+	return removeTrash(to)
 }
 
 // lockGate takes cache_dir's gate without waiting: shared to take a lease,

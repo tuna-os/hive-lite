@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -373,5 +375,92 @@ func TestLeaseSaysWhenTheCacheIsBeingCapped(t *testing.T) {
 	_, err = c.s.cacheEnv(ctx, "o/r", map[string]string{})
 	if err == nil || !strings.Contains(err.Error(), "being capped") {
 		t.Errorf("err = %v, want it to say that the cache is being capped", err)
+	}
+}
+
+// An interrupted removal is finished by the next reap, also when the cache is
+// under its limit or has none.
+func TestReapRemovesLeftoverTrash(t *testing.T) {
+	for name, mib := range map[string]float64{"under the limit": 1000, "limit off": 0} {
+		t.Run(name, func(t *testing.T) {
+			c := newCapTest(t)
+			left := c.put("trash/123/m/a", 0)
+
+			c.reap(mib)
+			c.check(false, left, "trash")
+		})
+	}
+}
+
+// A removal that stops partway must leave no half of a cache entry or toolchain
+// where the tools would take it for a whole one.
+func TestCapLeavesNoPartialTreeWhenRemovalFails(t *testing.T) {
+	c := newCapTest(t)
+	c.write("rustup/settings.toml", "default_toolchain = \"stable\"\n")
+	c.put("gomod/m@v1/a", 0)
+	c.put("gomod/m@v1/b", 0)
+	c.put("rustup/toolchains/1.90.0/bin/rustc", 0)
+	c.put("rustup/toolchains/1.90.0/lib/std", 0)
+	c.put("rustup/update-hashes/1.90.0", 0)
+	real := removeTrash
+	t.Cleanup(func() { removeTrash = real })
+	removeTrash = func(dir string) error {
+		// One file goes, then the removal stops.
+		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				return errors.Join(os.Remove(p), fs.SkipAll)
+			}
+			return err
+		})
+		return errors.Join(errors.New("stopped"), err)
+	}
+
+	c.reap(0.000001)
+	c.check(false, "gomod/m@v1", "rustup/toolchains/1.90.0", "rustup/update-hashes/1.90.0")
+	if size := diskUsage(filepath.Join(c.cache, "trash")); size < 1<<20 {
+		t.Errorf("trash holds %d bytes, want what was not removed", size)
+	}
+
+	removeTrash = real
+	c.reap(1000)
+	c.check(false, "trash")
+}
+
+// Go makes module directories read-only, which a user other than root cannot
+// move to another directory.
+func TestCapRemovesReadOnlyModuleDir(t *testing.T) {
+	c := newCapTest(t)
+	c.put("gomod/m@v1/a", 0)
+	dir := filepath.Join(c.cache, "gomod", "m@v1")
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+	c.reap(0.000001)
+	c.check(false, dir, "trash/m@v1")
+	if size := diskUsage(c.cache); size >= 1<<20 {
+		t.Errorf("cache still holds %d bytes", size)
+	}
+}
+
+func TestCapDoesNotFollowTrashLink(t *testing.T) {
+	for name, mib := range map[string]float64{"over the limit": 0.000001, "limit off": 0} {
+		t.Run(name, func(t *testing.T) {
+			c := newCapTest(t)
+			outside := t.TempDir()
+			kept := c.put(filepath.Join(outside, "123", "a"), 0)
+			if err := os.Symlink(outside, filepath.Join(c.cache, "trash")); err != nil {
+				t.Fatal(err)
+			}
+			mod := c.put("gomod/m/a", 0)
+
+			c.reap(mib)
+			c.check(true, kept)
+			c.check(mib == 0, mod)
+			if fi, err := os.Lstat(filepath.Join(c.cache, "trash")); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+				t.Error("trash is still a link")
+			}
+		})
 	}
 }
