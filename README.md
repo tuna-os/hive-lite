@@ -304,6 +304,20 @@ no_training = true
 - If the log says `NEEDS A PERSON NOW`, a result may be on a published or closed advisory: remove it.
 - Before you publish, reload the advisory page, so that you see a result written while it was open.
 
+## Cache size
+
+`sandbox.cache_max_gb` caps `cache_dir` (off by default). Every 10 minutes, a cache over it loses:
+
+1. Go build cache entries unused for `run_timeout_sec` plus 2 hours, oldest first, also while runs work.
+2. Free target directories, least recently used first. If they are not enough and no run holds one, the Go module
+   and build caches, Cargo's `registry` and `git`, and the non-default Rust toolchains go before them.
+
+What goes from the shared caches is first moved to `cache_dir/trash`; the next reap finishes an interrupted removal.
+`cargo/bin`, `gopath/bin` and the default toolchain stay; while rustup names no default, or its `settings.toml`
+is over 64 KiB or cannot be read, every toolchain stays. If the
+cap cannot be reached, target directories used in the last 24 hours stay too. The cap is not a hard quota: what running
+builds use can keep the cache over it.
+
 ## CI cost
 
 The [CI cost workflow](.github/workflows/ci-cost.yml) publishes heads and runner-minutes per merged PR, and stale-base
