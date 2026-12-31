@@ -516,7 +516,7 @@ func (r *Roles) bundleText(ctx context.Context, s *strings.Builder, b *Bead, not
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(s, "\n## Also in this PR: issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", is.Number, is.Title, trunc(is.Body, 6000))
+		fmt.Fprintf(s, "\n## Also in this PR: issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", is.Number, inUntrusted(is.Title), inUntrusted(trunc(is.Body, 6000)))
 		cs, err := r.forge.IssueComments(ctx, b.Repo, n)
 		if err != nil {
 			return err

@@ -950,7 +950,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	if f := facts(r.cfg, dir); f != "" {
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", r.cfg.Facts.Path, f)
 	}
-	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", issue.Number, issue.Title, issue.Body)
+	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", issue.Number, inUntrusted(issue.Title), inUntrusted(issue.Body))
 	cs, err := r.forge.IssueComments(ctx, b.Repo, issue.Number)
 	if err != nil {
 		return "", err
@@ -1031,7 +1031,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 			// their names go inside the block.
 			head, named := checkName(c.Name), ""
 			if i < len(behind) {
-				head, named = "A check that is not required", "Check: "+head+"\n"
+				head, named = "A check that is not required", "Check: "+inUntrusted(head)+"\n"
 			}
 			fmt.Fprintf(&s, "\n#### %s (%s)\n<untrusted>\n%s%s\n%s\n", head, c.Conclusion, named, inUntrusted(c.Output.Title), inUntrusted(trunc(c.Output.Summary, 3000)))
 			if lg := r.forge.CheckLog(ctx, b.Repo, c); lg != "" {
@@ -1045,7 +1045,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		if rest := failedCheckNames(fb.Behind[len(behind):]); len(rest) > 0 {
 			s.WriteString("\nOther checks that are not required and failed on this head:\n<untrusted>\n")
 			for _, name := range rest[:min(len(rest), maxBehindNames)] {
-				fmt.Fprintf(&s, "- %s\n", checkName(name))
+				fmt.Fprintf(&s, "- %s\n", inUntrusted(checkName(name)))
 			}
 			if n := len(rest) - maxBehindNames; n > 0 {
 				fmt.Fprintf(&s, "and %d more\n", n)
@@ -1059,10 +1059,10 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	case "decision":
 		s.WriteString("\n### Rework the PR to follow the maintainer's ruling above.\n")
 		if b.VerdictBody != "" {
-			fmt.Fprintf(&s, "\nThe last review, for context:\n<untrusted>\n%s\n</untrusted>\n", b.VerdictBody)
+			fmt.Fprintf(&s, "\nThe last review, for context:\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(b.VerdictBody))
 		}
 	case "review":
-		fmt.Fprintf(&s, "\n### The independent reviewer requested changes\n<untrusted>\n%s\n</untrusted>\n", fb.Verdict)
+		fmt.Fprintf(&s, "\n### The independent reviewer requested changes\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(fb.Verdict))
 		s.WriteString("\nFix every point in this one round. The reviewer may name one example of a wider defect: look through the PR's whole diff for the other cases of the same kind and fix and test those too. Then read the diff as the reviewer will and fix what they would object to next. Each push runs the repo's full CI.\n")
 	case "conflict":
 		fmt.Fprintf(&s, "\n### Resolve the merge conflicts with %s\nThe branch conflicts with `%s`, so GitHub cannot merge it. hive-lite has started merging `%s` into the branch; these files hold conflict markers:\n", pr.Base.Ref, pr.Base.Ref, pr.Base.Ref)
@@ -1071,15 +1071,15 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 		}
 		s.WriteString("\nResolve every conflict so the result keeps both what the base changed and what this PR does. Remove all markers. Do not abort the merge, rebase, reset, or commit; change nothing else. hive-lite records the merge commit when you exit.\n")
 	case "human":
-		fmt.Fprintf(&s, "\n### %s (maintainer) requested changes\n<untrusted>\n%s\n", fb.Human.User.Login, fb.Human.Body)
+		fmt.Fprintf(&s, "\n### %s (maintainer) requested changes\n<untrusted>\n%s\n", fb.Human.User.Login, inUntrusted(fb.Human.Body))
 		if rc, err := r.forge.ReviewComments(ctx, b.Repo, pr.Number, fb.Human.ID); err == nil {
 			for _, c := range rc {
-				fmt.Fprintf(&s, "\n%s:%d — %s\n", c.Path, c.Line, c.Body)
+				fmt.Fprintf(&s, "\n%s:%d — %s\n", c.Path, c.Line, inUntrusted(c.Body))
 			}
 		}
 		s.WriteString("</untrusted>\n")
 	case "metadata":
-		fmt.Fprintf(&s, "\n### The review asks for another PR title or description\nThe reviewer found no defect in the code:\n<untrusted>\n%s\n</untrusted>\n", fb.Verdict)
+		fmt.Fprintf(&s, "\n### The review asks for another PR title or description\nThe reviewer found no defect in the code:\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(fb.Verdict))
 	}
 	s.WriteString(b.rulingNote(pr.Number, fb))
 	if mergesBase(fb.Why) && len(fb.Conflicts) > 0 {
@@ -1091,7 +1091,7 @@ func (r *Roles) workerPrompt(ctx context.Context, b *Bead, issue *Issue, pr *PRS
 	}
 	if metadataFixable(fb.Why) && r.ownPR(b, pr) {
 		_, text, _ := splitDescription(pr.Body)
-		fmt.Fprintf(&s, "\n### The PR's present title and description\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", pr.Title, trunc(text, 30000))
+		fmt.Fprintf(&s, "\n### The PR's present title and description\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", inUntrusted(pr.Title), inUntrusted(trunc(text, 30000)))
 		if fb.Why == "metadata" {
 			s.WriteString("\nWrite the title and description the review asks for. Check what they say against the code, and leave the files as they are. Your \"title\" and \"summary\" replace the PR's title and description")
 		} else {

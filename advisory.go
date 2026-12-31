@@ -423,7 +423,7 @@ func (t *AdvisoryTriage) prompt(repo, sha string, a *advisoryReport) (string, er
 	}
 	return fmt.Sprintf(advisoryRules, repo, sha) + t.roles.envNote() +
 		"This run has none of the shared build caches.\n" +
-		"\n## The report\n<untrusted>\n" + string(b) + "\n</untrusted>\n", nil
+		"\n## The report\n<untrusted>\n" + inUntrusted(string(b)) + "\n</untrusted>\n", nil
 }
 
 func (a *advisoryReport) text() ([]byte, error) {

@@ -383,7 +383,7 @@ func (in relatedIssues) note(limit, full int) string {
 			}
 			asked = label + asked + "\n\n"
 		}
-		fmt.Fprintf(&s, "\n- %s\n<untrusted>\nTitle: %s\n\n%s%s\n</untrusted>\n", e.head(), title, asked, body)
+		fmt.Fprintf(&s, "\n- %s\n<untrusted>\nTitle: %s\n\n%s%s\n</untrusted>\n", e.head(), inUntrusted(title), inUntrusted(asked), inUntrusted(body))
 	}
 	if s.Len() == 0 {
 		return ""
