@@ -252,7 +252,7 @@ func (g *Git) PRChange(ctx context.Context, repo string, pr *PRState) (files []s
 		return nil, nil, fmt.Errorf("%w: mirror: %w", errForgeDown, err)
 	}
 	base, head := "refs/heads/"+pr.Base.Ref, pr.Head.SHA
-	out, err := g.run(ctx, mirror, "diff", "--name-only", "-z", "--no-renames", base+"..."+head)
+	out, err := g.run(ctx, mirror, "diff", allSubmodules, "--name-only", "-z", "--no-renames", base+"..."+head)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -277,6 +277,7 @@ func (w *Worktree) Remove() {
 }
 
 func (w *Worktree) Reset(ctx context.Context) {
+	submoduleHeads.Delete(filepath.Clean(w.Dir))
 	_, _ = w.g.run(ctx, w.Dir, "reset", "-q", "--hard", w.Base)
 	_, _ = w.g.run(ctx, w.Dir, "clean", "-qfdx")
 	if w.mergeParent != "" {
@@ -426,7 +427,10 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 	if err := w.stage(ctx); err != nil {
 		return nil, err
 	}
-	names, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", w.Base)
+	if err := w.recordSubmodules(ctx); err != nil {
+		return nil, err
+	}
+	names, err := w.g.run(ctx, w.Dir, "diff", allSubmodules, "--cached", "--name-only", "--no-renames", w.Base)
 	if err != nil {
 		return nil, err
 	}
@@ -448,12 +452,12 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 	}
 	check := files
 	if w.mergeParent != "" {
-		fromBase, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", w.mergeParent)
+		fromBase, err := w.g.run(ctx, w.Dir, "diff", allSubmodules, "--cached", "--name-only", "--no-renames", w.mergeParent)
 		if err != nil {
 			return nil, err
 		}
 		// A base change that the agent took out equals the PR's head, so files lacks it.
-		theirs, err := w.g.run(ctx, w.Dir, "diff", "--name-only", "--no-renames", w.Base+"..."+w.mergeParent)
+		theirs, err := w.g.run(ctx, w.Dir, "diff", allSubmodules, "--name-only", "--no-renames", w.Base+"..."+w.mergeParent)
 		if err != nil {
 			return nil, err
 		}
@@ -477,7 +481,8 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 	}
 	for _, f := range check {
 		for _, d := range deny {
-			if strings.HasPrefix(f, d) {
+			// f+"/" is for a submodule, which is listed as a file.
+			if strings.HasPrefix(f+"/", d) {
 				return files, refusedChange{fmt.Errorf("the agent changed a denied path: %s", f)}
 			}
 		}
@@ -486,13 +491,13 @@ func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, e
 }
 
 func (w *Worktree) Diff(ctx context.Context) string {
-	d, _ := w.g.run(ctx, w.Dir, "diff", "--cached", w.Base)
+	d, _ := w.g.run(ctx, w.Dir, "diff", allSubmodules, "--cached", w.Base)
 	return d
 }
 
 func (w *Worktree) RangeDiff(ctx context.Context, base string) (diff, log string) {
 	base = "refs/heads/" + base // a tag may have the same name
-	diff, _ = w.g.run(ctx, w.Dir, "diff", base+"...HEAD")
+	diff, _ = w.g.run(ctx, w.Dir, "diff", allSubmodules, base+"...HEAD")
 	log, _ = w.g.run(ctx, w.Dir, "log", "--format=%h %s", base+"..HEAD")
 	return diff, log
 }
@@ -588,7 +593,7 @@ func (w *Worktree) stage(ctx context.Context) error {
 	if _, err := w.g.run(ctx, w.Dir, "add", "-A"); err != nil {
 		return err
 	}
-	added, err := w.g.run(ctx, w.Dir, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", w.Base, "--", ".local", ".cache", ".config/go", "go/pkg")
+	added, err := w.g.run(ctx, w.Dir, "diff", allSubmodules, "--cached", "--name-only", "--no-renames", "--diff-filter=A", w.Base, "--", ".local", ".cache", ".config/go", "go/pkg")
 	if err != nil {
 		return err
 	}
