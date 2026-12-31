@@ -10,19 +10,39 @@ import (
 	"unicode/utf8"
 )
 
-// UpstreamPost is a finished report that the owner posts on another project's
-// tracker. hive-lite never posts it itself.
+// UpstreamPost is a report that the owner posts on another project's tracker:
+// finished text, or facts to write it from where the project wants people to
+// write for themselves. hive-lite never posts it itself.
 type UpstreamPost struct {
 	Tracker  string   `json:"tracker"`
-	Title    string   `json:"title"`
-	Body     string   `json:"body"`
+	Title    string   `json:"title,omitempty"`
+	Body     string   `json:"body,omitempty"`
+	Facts    []string `json:"facts,omitempty"`
+	AI       *PostAI  `json:"ai,omitempty"`
 	Searched []string `json:"searched,omitempty"`
 }
+
+// PostAI is what the other project's own files say about AI.
+type PostAI struct {
+	Outcome  string   `json:"outcome"`
+	Links    []string `json:"links,omitempty"`
+	OwnWords bool     `json:"own_words,omitempty"`
+	Asks     []string `json:"asks,omitempty"`
+}
+
+const (
+	aiFound  = "found"
+	aiNone   = "none"
+	aiUnread = "unread"
+
+	aiDisclosure = "This report was written with the help of an AI."
+)
 
 const (
 	maxPostTitle    = 256
 	maxPostBody     = 30000
 	maxPostSearched = 20
+	maxPostList     = 40
 	maxPostLink     = 6000
 
 	postMark = "escalation-post"
@@ -59,19 +79,32 @@ func checkPost(d *Decision) string {
 		strings.ContainsFunc(p.Tracker, func(r rune) bool { return r == '`' || unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return "post.tracker is not an https URL"
 	}
-	title := oneLine(p.Title)
+	title, ownWords := oneLine(p.Title), p.ownWords()
+	all := title + p.Body + strings.Join(p.Facts, " ") + strings.Join(p.Searched, " ")
+	if why := checkPostAI(p.AI); why != "" {
+		return why
+	}
+	all += strings.Join(p.AI.Asks, " ")
 	switch {
-	case title == "":
+	case ownWords && (title != "" || strings.TrimSpace(p.Body) != ""):
+		return "post.title and post.body must be empty with post.ai.own_words: give post.facts, not text to paste"
+	case ownWords && strings.TrimSpace(strings.Join(p.Facts, "")) == "":
+		return "post.facts is empty"
+	case len(p.Facts) > maxPostList:
+		return fmt.Sprintf("post.facts has over %d entries", maxPostList)
+	case utf8.RuneCountInString(strings.Join(p.Facts, "")) > maxPostBody:
+		return fmt.Sprintf("post.facts is over %d characters", maxPostBody)
+	case !ownWords && title == "":
 		return "post.title is empty"
 	case utf8.RuneCountInString(title) > maxPostTitle:
 		return fmt.Sprintf("post.title is over %d characters", maxPostTitle)
-	case strings.TrimSpace(p.Body) == "":
+	case !ownWords && strings.TrimSpace(p.Body) == "":
 		return "post.body is empty"
 	case utf8.RuneCountInString(p.Body) > maxPostBody:
 		return fmt.Sprintf("post.body is over %d characters", maxPostBody)
 	case len(p.Searched) > maxPostSearched:
 		return fmt.Sprintf("post.searched has over %d entries", maxPostSearched)
-	case strings.Contains(title+p.Body+strings.Join(p.Searched, " "), "<!-- hive-lite"):
+	case strings.Contains(all, "<!-- hive-lite"):
 		return "post holds a hive-lite marker"
 	}
 	repo, github := p.githubRepo()
@@ -82,6 +115,13 @@ func checkPost(d *Decision) string {
 		return "post.tracker names no GitHub owner/name"
 	}
 	probe := d.DoneProbe
+	if ownWords {
+		// The owner chooses the title, so no phrase can be known to be in it.
+		if probe != nil && probe.Kind == probeUpstreamIssue {
+			return "a post with post.ai.own_words takes no upstream_issue done_probe"
+		}
+		return ""
+	}
 	if probe == nil || probe.Kind != probeUpstreamIssue || !strings.EqualFold(probe.Repo, repo) {
 		return fmt.Sprintf(`a post to GitHub needs "done_probe" of kind %s with repo %q`, probeUpstreamIssue, repo)
 	}
@@ -89,6 +129,41 @@ func checkPost(d *Decision) string {
 		return "the done_probe phrase is not in post.title"
 	}
 	return ""
+}
+
+func (p *UpstreamPost) ownWords() bool { return p.AI != nil && p.AI.OwnWords }
+
+// checkPostAI says why ai does not tell what the other project says on AI, or "".
+func checkPostAI(ai *PostAI) string {
+	switch {
+	case ai == nil || ai.Outcome != aiFound && ai.Outcome != aiNone && ai.Outcome != aiUnread:
+		return fmt.Sprintf(`post.ai.outcome must be %q, %q or %q`, aiFound, aiNone, aiUnread)
+	case ai.Outcome == aiFound && len(ai.Links) == 0:
+		return "post.ai.links is empty: link the rule you found"
+	case ai.OwnWords && ai.Outcome != aiFound:
+		return fmt.Sprintf("post.ai.own_words needs post.ai.outcome %q", aiFound)
+	case len(ai.Links) > maxPostList || len(ai.Asks) > maxPostList:
+		return fmt.Sprintf("post.ai has over %d links or asks", maxPostList)
+	}
+	for _, link := range ai.Links {
+		if !ruleLink(link) {
+			return "post.ai.links needs https URLs of files or pages, not of issues, pull requests or discussions"
+		}
+	}
+	return ""
+}
+
+// ruleLink: link can be shown live. A link to a thread would show up on it.
+func ruleLink(link string) bool {
+	u, err := url.Parse(link)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || len(link) > 500 ||
+		strings.ContainsFunc(link, func(r rune) bool {
+			return strings.ContainsRune("`<>", r) || unicode.IsSpace(r) || unicode.IsControl(r)
+		}) {
+		return false
+	}
+	path := u.Path + "/"
+	return !strings.Contains(path, "/issues/") && !strings.Contains(path, "/pull/") && !strings.Contains(path, "/discussions/")
 }
 
 // postChecked: b's park has a check that will see p once it is posted.
@@ -108,8 +183,24 @@ func renderPost(p *UpstreamPost, checked bool) string {
 	}
 	title, body := oneLine(p.Title), strings.TrimSpace(p.Body)
 	var s strings.Builder
-	fmt.Fprintf(&s, "**Ready to post** on %s. hive-lite does not post it.\n\nTitle:\n\n%s\n\nText:\n\n%s",
-		codeSpan(p.Tracker), codeBlock(title, 2*maxPostTitle), codeBlock(body, 2*maxPostBody))
+	if p.ownWords() {
+		fmt.Fprintf(&s, "**Write this report yourself** on %s, in your own words: the project's rules on AI ask for that, "+
+			"so there is no text to paste. hive-lite does not post it.\n\nFacts to write from:", codeSpan(p.Tracker))
+		for _, fact := range p.Facts {
+			switch fact = strings.TrimSpace(fact); {
+			case fact == "":
+			case strings.Contains(fact, "\n") || utf8.RuneCountInString(fact) > 200:
+				s.WriteString("\n\n" + codeBlock(fact, 2*maxPostBody))
+			default:
+				s.WriteString("\n\n" + codeSpan(fact))
+			}
+		}
+	} else {
+		body += "\n\n" + aiDisclosure
+		fmt.Fprintf(&s, "**Ready to post** on %s. hive-lite does not post it.\n\nTitle:\n\n%s\n\nText:\n\n%s",
+			codeSpan(p.Tracker), codeBlock(title, 2*maxPostTitle), codeBlock(body, 2*maxPostBody))
+	}
+	renderPostAI(&s, p.AI)
 	s.WriteString("\n\nExisting upstream issues looked at:")
 	if len(p.Searched) == 0 {
 		s.WriteString(" none listed.")
@@ -122,11 +213,13 @@ func renderPost(p *UpstreamPost, checked bool) string {
 		}
 	}
 	if repo, _ := p.githubRepo(); repo != "" {
-		base := "https://github.com/" + repo + "/issues/new?"
-		link := base + url.Values{"title": {title}}.Encode()
-		note := "the title is filled in; paste the text"
-		if full := base + (url.Values{"title": {title}, "body": {body}}).Encode(); len(full) <= maxPostLink {
-			link, note = full, "the title and text are filled in"
+		link, note := "https://github.com/"+repo+"/issues/new", "empty: you write the title and text"
+		if !p.ownWords() {
+			base := link + "?"
+			link, note = base+url.Values{"title": {title}}.Encode(), "the title is filled in; paste the text"
+			if full := base + (url.Values{"title": {title}, "body": {body}}).Encode(); len(full) <= maxPostLink {
+				link, note = full, "the title and text are filled in"
+			}
 		}
 		fmt.Fprintf(&s, "\n\n[Open the new-issue form](%s) (%s).", link, note)
 	}
@@ -134,6 +227,33 @@ func renderPost(p *UpstreamPost, checked bool) string {
 		s.WriteString("\n\nAfter you post it, comment here with the link to the post.")
 	}
 	return s.String()
+}
+
+// renderPostAI writes what the other project's files say on AI.
+func renderPostAI(s *strings.Builder, ai *PostAI) {
+	if ai == nil || checkPostAI(ai) != "" {
+		s.WriteString("\n\nThe project's rules on AI were not checked: read them before you post.")
+		return
+	}
+	switch ai.Outcome {
+	case aiFound:
+		s.WriteString("\n\nThe project's rules on AI:")
+	case aiNone:
+		s.WriteString("\n\nIn the project's files, no rule on AI was found.")
+	case aiUnread:
+		s.WriteString("\n\nThe project's rules on AI could not be read: read them before you post.")
+	}
+	for _, link := range ai.Links {
+		s.WriteString("\n- <" + link + ">")
+	}
+	if len(ai.Asks) > 0 {
+		s.WriteString("\n\nThe project also asks for:")
+		for _, ask := range ai.Asks {
+			if ask = oneLine(ask); ask != "" {
+				s.WriteString("\n- " + codeSpan(ask))
+			}
+		}
+	}
 }
 
 // postRecord is the post of b's park, and the request it came with. It is kept
