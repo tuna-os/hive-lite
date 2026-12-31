@@ -445,7 +445,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 		fmt.Fprintf(&s, "\n## Project facts (%s, maintained by humans)\n%s\n", cfg.Facts.Path, trunc(in.Facts, lim.facts))
 	}
 	section("facts")
-	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", in.Issue.Number, trunc(in.Issue.Title, 500), trunc(in.Issue.Body, lim.issue))
+	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", in.Issue.Number, inUntrusted(trunc(in.Issue.Title, 500)), inUntrusted(trunc(in.Issue.Body, lim.issue)))
 	s.WriteString(maintainerFiled(in.Issue))
 	section("issue")
 	writeCommentsN(&s, in.Comments, lim.comments, lim.comment)
@@ -462,7 +462,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	}
 	section("why")
 	if in.Steps != "" {
-		fmt.Fprintf(&s, stepsToRuleRules, in.Steps)
+		fmt.Fprintf(&s, stepsToRuleRules, inUntrusted(in.Steps))
 	}
 	section("steps")
 	s.WriteString(in.Related.note(lim.related, lim.issue))
@@ -492,12 +492,12 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 			s.WriteString(ciNote(*in.CI))
 		}
 		if in.FailLogs != "" {
-			fmt.Fprintf(&s, "\nThe failed checks' logs (the error lines hive-lite found; read them before saying no one can see the failure):\n<untrusted>\n%s</untrusted>\n", in.FailLogs)
+			fmt.Fprintf(&s, "\nThe failed checks' logs (the error lines hive-lite found; read them before saying no one can see the failure):\n<untrusted>\n%s</untrusted>\n", inUntrusted(in.FailLogs))
 		}
 		s.WriteString(notPassedNote(in.Checks))
 		section("checks")
 		if in.VerdictBody != "" {
-			fmt.Fprintf(&s, "\n%s:\n<untrusted>\n%s\n</untrusted>\n", reviewHeading(in.ReviewSHA, pr.Head.SHA), trunc(in.VerdictBody, lim.review))
+			fmt.Fprintf(&s, "\n%s:\n<untrusted>\n%s\n</untrusted>\n", reviewHeading(in.ReviewSHA, pr.Head.SHA), inUntrusted(trunc(in.VerdictBody, lim.review)))
 		}
 		section("review")
 		commits := ""

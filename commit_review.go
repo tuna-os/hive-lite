@@ -385,14 +385,14 @@ func (r *Roles) commitReviewPrompt(repo, sha, path, list string, items []Checkli
 	var s strings.Builder
 	fmt.Fprintf(&s, commitReviewRules, repo, sha)
 	s.WriteString(r.envNote())
-	fmt.Fprintf(&s, "\n## Checklist (%s)\n<untrusted>\n%s\n</untrusted>\n", path, list)
+	fmt.Fprintf(&s, "\n## Checklist (%s)\n<untrusted>\n%s\n</untrusted>\n", path, inUntrusted(list))
 	if len(items) == 0 {
 		s.WriteString("\nNumber the checklist's items yourself, in order: C1, C2, ...\n")
 		return s.String()
 	}
 	s.WriteString("\n## Items\nGive each of these exactly one result, under its id. A box already ticked in the file proves nothing.\n<untrusted>\n")
 	for _, it := range items {
-		fmt.Fprintf(&s, "- %s: %s\n", it.ID, it.Item)
+		fmt.Fprintf(&s, "- %s: %s\n", it.ID, inUntrusted(it.Item))
 	}
 	s.WriteString("</untrusted>\n")
 	return s.String()

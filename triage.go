@@ -183,7 +183,7 @@ func triagePrompt(cfg *Config, in triageInput) string {
 			"They are not a verdict to keep: judge it afresh, good or bad, as if it were new.\n", labelNames(is.Labels))
 	}
 	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\nFiled by: %s\nLabels: %s\n\n%s\n</untrusted>\n",
-		is.Number, is.Title, is.User.Login, labelNames(is.Labels), trunc(is.Body, 12000))
+		is.Number, inUntrusted(is.Title), is.User.Login, inUntrusted(labelNames(is.Labels)), inUntrusted(trunc(is.Body, 12000)))
 	s.WriteString(maintainerFiled(is))
 	writeComments(&s, in.Comments)
 	if in.OwnerStep != nil {
@@ -202,7 +202,7 @@ func triagePrompt(cfg *Config, in triageInput) string {
 			if n++; n > 300 {
 				break
 			}
-			fmt.Fprintf(&s, "- #%d %s\n", o.Number, trunc(o.Title, 120))
+			fmt.Fprintf(&s, "- #%d %s\n", o.Number, inUntrusted(trunc(o.Title, 120)))
 		}
 		s.WriteString("</untrusted>\n")
 	}

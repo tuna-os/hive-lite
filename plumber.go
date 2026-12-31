@@ -211,7 +211,7 @@ func (p *Plumber) prompt(digest, open, declined string) string {
 	if declined != "" {
 		fmt.Fprintf(&s, "\n## Declined as good enough: never file these causes again\n%s", declined)
 	}
-	fmt.Fprintf(&s, "\n## Signals (the last 6 hours)\n<untrusted>\n%s\n</untrusted>\n", digest)
+	fmt.Fprintf(&s, "\n## Signals (the last 6 hours)\n<untrusted>\n%s\n</untrusted>\n", inUntrusted(digest))
 	return s.String()
 }
 

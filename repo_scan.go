@@ -113,7 +113,7 @@ func (in *Intake) scan(ctx context.Context, repo string, issues []Issue) {
 		if i >= 300 {
 			break
 		}
-		fmt.Fprintf(&s, "- #%d %s\n", is.Number, trunc(is.Title, 120))
+		fmt.Fprintf(&s, "- #%d %s\n", is.Number, inUntrusted(trunc(is.Title, 120)))
 	}
 	s.WriteString("</untrusted>\n")
 	for _, name := range in.roles.order("scanner", in.cfg.Roles.Scanner) {

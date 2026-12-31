@@ -584,7 +584,7 @@ func (s *securityDependencySearch) prompt() string {
 		}
 	} else {
 		b.WriteString("<untrusted>\n")
-		b.WriteString(list.String())
+		b.WriteString(inUntrusted(list.String()))
 		b.WriteString("</untrusted>\n")
 	}
 	if leftOut > 0 {

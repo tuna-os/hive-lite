@@ -139,7 +139,7 @@ func (s *secretSearch) prompt() string {
 		b.WriteString("Code searched the files in scope for secrets of a few exact shapes and found the places below. Open each one and judge it. " +
 			"Report a real secret as a finding with the CWE that fits (CWE-798 for a hard-coded credential), and drop placeholders and test fixtures. " +
 			"Never quote the value, or a part of it: give its location. The list is not complete, so look for other secrets yourself.\n" +
-			"<untrusted>\n" + list.String() + "</untrusted>\n")
+			"<untrusted>\n" + inUntrusted(list.String()) + "</untrusted>\n")
 	}
 	if more > 0 {
 		fmt.Fprintf(&b, "%d more are left out of the list.\n", more)

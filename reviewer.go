@@ -113,7 +113,7 @@ func earlierReview(b *Bead, head string) string {
 	return fmt.Sprintf("\n## The last review, of %s, requested changes\n<untrusted>\n%s\n</untrusted>\n"+
 		"Check that each of these is really fixed. Then review the whole diff as if for the first time: that review may have\n"+
 		"missed defects, and it neither limits what you report nor counts as approval of what it did not mention.\n",
-		short(b.ReviewSHA), trunc(b.VerdictBody, 6000))
+		short(b.ReviewSHA), inUntrusted(trunc(b.VerdictBody, 6000)))
 }
 
 func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) error {
@@ -143,11 +143,11 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 	if f := facts(r.cfg, wt.Dir); f != "" {
 		fmt.Fprintf(&s, "\n## Project facts (%s)\n%s\n", r.cfg.Facts.Path, f)
 	}
-	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", issue.Number, issue.Title, trunc(issue.Body, 6000))
+	fmt.Fprintf(&s, "\n## Issue #%d\n<untrusted>\nTitle: %s\n\n%s\n</untrusted>\n", issue.Number, inUntrusted(issue.Title), inUntrusted(trunc(issue.Body, 6000)))
 	if err := r.bundleText(ctx, &s, b, bundleReviewNote); err != nil {
 		return err
 	}
-	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 6000))
+	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, inUntrusted(trunc(pr.Body, 6000)))
 	if runs, err := r.forge.CheckRuns(ctx, b.Repo, pr.Head.SHA); err == nil {
 		s.WriteString(notPassedNote(latestRuns(runs)))
 	}
@@ -222,7 +222,7 @@ func (r *Roles) Review(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 func (r *Roles) securityReview(ctx context.Context, b *Bead, pr *PRState, dir, diff, running string) (*verdict, string, error) {
 	var s strings.Builder
 	fmt.Fprintf(&s, securityRules, b.Repo)
-	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, trunc(pr.Body, 4000))
+	fmt.Fprintf(&s, "\n## PR #%d: %s\n<untrusted>\n%s\n</untrusted>\n", pr.Number, pr.Title, inUntrusted(trunc(pr.Body, 4000)))
 	s.WriteString(running)
 	s.WriteString(b.stepsNote())
 	fmt.Fprintf(&s, "\n## Diff (%s...HEAD)\n```diff\n%s\n```\n", pr.Base.Ref, fence(trunc(diff, 80000)))
