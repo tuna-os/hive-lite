@@ -66,7 +66,9 @@ Items labelled `needs_human` wait for you:
 - Merge the PR, if the item waits only for that. The decider then rules on what is left.
 - Agents posting from your account add `<!-- hive-lite:agent-note -->`.
 - The decider also rules once more when one of the item's follow-ups closes as completed (checked hourly), or
-  the issue's title or body changes. Neither counts as your answer. A new request, with its follow-ups or a
+  the issue's title or body changes. Neither counts as your answer. The first edit is ruled on at once; while
+  the item stays parked, the next waits an hour after that ruling, and each one after that twice as long, up to
+  7 days. A held edit is not dropped: the latest text is ruled on when the wait ends. A new request, with its follow-ups or a
   close proposed while closes are paused, edits the escalation comment without a new mention, and one that is
   now for an operator leaves your queue. An item that waits
   for your merge or a step on record, or stopped at the conflict limit, is not ruled on this way.

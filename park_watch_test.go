@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,13 +54,123 @@ func (r *rig) lastPrompt() string {
 func (r *rig) later(t *testing.T, ticks int) {
 	t.Helper()
 	for range ticks {
-		if _, err := r.a.store.db.Exec(`UPDATE comment_marks SET at = at - 7200 WHERE marker = ? AND at > 0`, parkWatchMark); err != nil {
+		if _, err := r.a.store.db.Exec(`UPDATE comment_marks SET at = at - 7200 WHERE marker LIKE 'park-%' AND at > 0`); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := r.a.store.db.Exec(`UPDATE beads SET backoff_until = 0 WHERE issue = 7`); err != nil {
 			t.Fatal(err)
 		}
 		r.tick(t)
+	}
+}
+
+// pass moves every park-watch clock forward by d and ticks twice.
+func (r *rig) pass(t *testing.T, d time.Duration) {
+	t.Helper()
+	if _, err := r.a.store.db.Exec(`UPDATE comment_marks SET at = at - ? WHERE marker LIKE 'park-%' AND at > 0`, int64(d/time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := r.a.store.db.Exec(`UPDATE beads SET backoff_until = 0 WHERE issue = 7`); err != nil {
+			t.Fatal(err)
+		}
+		r.tick(t)
+	}
+}
+
+// editHourly rewrites issue 7's body n times, an hour apart, the last one being
+// "Free: <n> GiB".
+func (r *rig) editHourly(t *testing.T, n int) {
+	t.Helper()
+	for i := range n {
+		r.edit(7, r.fk.issues[7].Title, fmt.Sprintf("Free: %d GiB", i+1))
+		r.pass(t, time.Hour)
+	}
+}
+
+// An issue whose body is a recurring report cost one ruling per edit (#552).
+func TestRegularEditsOfAParkedIssueAreRuledOnWithBackoff(t *testing.T) {
+	r := parkedRig(t)
+	before, said := r.rulings(t), r.commentCount(7)
+	r.edit(7, r.fk.issues[7].Title, "Free: 0 GiB")
+	r.tick(t)
+	if n := r.rulings(t); n != before+1 {
+		t.Fatalf("the first edit is not ruled on at once: %d rulings, want %d", n, before+1)
+	}
+	r.editHourly(t, 12)
+	if n := r.rulings(t) - before; n > 4 {
+		t.Fatalf("%d rulings for 13 edits", n)
+	}
+	r.stillParked(t)
+	if n := r.commentCount(7); n != said {
+		t.Fatalf("a second notification:\n%s", comments(r, 7))
+	}
+}
+
+func TestHeldBackEditIsRuledOnLater(t *testing.T) {
+	r := parkedRig(t)
+	r.editHourly(t, 6)
+	before := r.rulings(t)
+	if strings.Contains(r.lastPrompt(), "Free: 6 GiB") {
+		t.Fatal("the last edit is not held back")
+	}
+	r.pass(t, operatorRetryMax)
+	if n := r.rulings(t); n != before+1 || !strings.Contains(r.lastPrompt(), "Free: 6 GiB") {
+		t.Fatalf("%d rulings, want %d on the latest text:\n%s", n, before+1, r.lastPrompt())
+	}
+	r.pass(t, operatorRetryMax)
+	if n := r.rulings(t); n != before+1 {
+		t.Fatalf("fired again: %d rulings, want %d", n, before+1)
+	}
+	r.stillParked(t)
+}
+
+func TestClosedFollowUpIsNotHeldBackByEdits(t *testing.T) {
+	r := parkedRig(t)
+	r.editHourly(t, 6)
+	before := r.rulings(t)
+	r.closeIssue(20, "completed")
+	r.pass(t, time.Hour)
+	p := r.lastPrompt()
+	if n := r.rulings(t); n != before+1 || !strings.Contains(p, followUpClosedWhy) || !strings.Contains(p, "Free: 6 GiB") {
+		t.Fatalf("%d rulings, want %d:\n%s", n, before+1, p)
+	}
+}
+
+func TestReleaseStartsTheEditLimitAfresh(t *testing.T) {
+	for name, release := range map[string]func(*rig){
+		"answer": func(r *rig) {
+			r.fk.mu.Lock()
+			defer r.fk.mu.Unlock()
+			r.fk.comments[7] = append(r.fk.comments[7], Comment{ID: 901, Body: "Ask again.", User: User{"boss"}, AuthorAssociation: "OWNER", CreatedAt: time.Now().Add(time.Minute)})
+			r.fk.issues[7].UpdatedAt = time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+		},
+		"label": func(r *rig) {
+			r.fk.mu.Lock()
+			defer r.fk.mu.Unlock()
+			r.fk.issues[7].Labels = slices.DeleteFunc(r.fk.issues[7].Labels, func(l Label) bool { return l.Name == r.a.cfg.Labels.NeedsHuman })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := parkedRig(t)
+			r.editHourly(t, 6)
+			release(r)
+			for range 4 {
+				r.tick(t)
+			}
+			if b := r.bead(t, 7); !b.Escalated {
+				r.stuck(t, 7)
+				r.tick(t)
+				r.tick(t)
+			}
+			r.stillParked(t)
+			before := r.rulings(t)
+			r.edit(7, r.fk.issues[7].Title, "A new report.")
+			r.tick(t)
+			if n := r.rulings(t); n != before+1 {
+				t.Fatalf("%d rulings, want %d", n, before+1)
+			}
+		})
 	}
 }
 

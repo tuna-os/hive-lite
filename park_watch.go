@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,6 +24,10 @@ const (
 	// its follow-ups, Key the hash of the issue's text and, on the next line,
 	// the closed follow-ups seen. "?ref" is one that was never read.
 	parkWatchMark = "park-watch"
+
+	// parkEditsMark counts the rulings that edits alone caused on a park: At is
+	// the last one, Key how many.
+	parkEditsMark = "park-edits"
 )
 
 // ruledAgain reports whether why asks for another ruling on a park that stands:
@@ -36,12 +41,26 @@ func textHash(is *Issue) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// editHeld reports that a ruling on an edit of b has to wait, and since how many
+// such rulings. The first is at once; the next waits probeEvery after it, and
+// each one after that twice as long, up to operatorRetryMax.
+func (g *Governor) editHeld(b *Bead) (bool, int) {
+	m := g.store.CommentMark(b.Repo, b.Issue, parkEditsMark)
+	n, _ := strconv.Atoi(m.Key)
+	if n == 0 {
+		return false, 0
+	}
+	wait := min(probeEvery<<min(n-1, 8), operatorRetryMax)
+	return time.Since(time.Unix(m.At, 0)) < wait, n
+}
+
 // startParkWatch records the item as it is at a fresh escalation. After a
 // decider's ESCALATE, what that run read replaces it (Decision.watch).
 func (g *Governor) startParkWatch(ctx context.Context, b *Bead) {
 	if !g.deciderOn() {
 		return
 	}
+	g.store.SetCommentMark(b.Repo, b.Issue, parkEditsMark, CommentMark{})
 	var m CommentMark
 	if is, err := g.forge.GetIssue(ctx, b.Repo, b.Issue); err == nil {
 		m = parkState(ctx, g.forge, g.store, b, is)
@@ -63,7 +82,8 @@ func parkState(ctx context.Context, forge *Forge, store *Store, b *Bead, is *Iss
 }
 
 // parkWatch says why the parked item b is to be ruled on again, or "". Each
-// change is reported once.
+// change is reported once. An edit that is held back (editHeld) stays unrecorded,
+// so it is reported later.
 func (g *Governor) parkWatch(ctx context.Context, b *Bead, is *Issue) string {
 	// A PR that waits for the owner's merge or for a step on record moves by
 	// that alone, and a park at the conflict limit stays.
@@ -74,12 +94,6 @@ func (g *Governor) parkWatch(ctx context.Context, b *Bead, is *Issue) string {
 	m := old
 	hash, seen, _ := strings.Cut(m.Key, "\n")
 	var whys []string
-	if now := textHash(is); now != hash {
-		if hash != "" {
-			whys = append(whys, textChangedWhy+" (an edit is not the maintainer's answer)")
-		}
-		hash = now
-	}
 	if time.Since(time.Unix(m.At, 0)) >= probeEvery {
 		was := strings.Fields(seen)
 		now, closed, err := closedFollowUps(ctx, g.forge, g.store, b, was, m.At == 0)
@@ -88,8 +102,22 @@ func (g *Governor) parkWatch(ctx context.Context, b *Bead, is *Issue) string {
 		} else {
 			m.At, seen = time.Now().Unix(), strings.Join(now, " ")
 			if len(closed) > 0 {
-				whys = append([]string{followUpClosedWhy + ": " + strings.Join(closed, ", ")}, whys...)
+				whys = append(whys, followUpClosedWhy+": "+strings.Join(closed, ", "))
 			}
+		}
+	}
+	if now := textHash(is); now != hash {
+		held, n := g.editHeld(b)
+		// A closed follow-up brings a ruling now, which reads this text too.
+		switch {
+		case hash == "":
+			hash = now
+		case len(whys) > 0 || !held:
+			if len(whys) == 0 {
+				g.store.SetCommentMark(b.Repo, b.Issue, parkEditsMark, CommentMark{At: time.Now().Unix(), Key: strconv.Itoa(n + 1)})
+			}
+			whys = append(whys, textChangedWhy+" (an edit is not the maintainer's answer)")
+			hash = now
 		}
 	}
 	m.Key = hash + "\n" + seen
