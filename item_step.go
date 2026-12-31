@@ -120,6 +120,7 @@ func (s *itemStep) readHumanLabels(ctx context.Context) *outcome {
 	}
 	if b.Stage != StNeedsHuman && g.store.CommentMark(b.Repo, b.Issue, parkWatchMark) != (CommentMark{}) {
 		g.store.SetCommentMark(b.Repo, b.Issue, parkWatchMark, CommentMark{})
+		g.store.SetCommentMark(b.Repo, b.Issue, parkEditsMark, CommentMark{})
 	}
 	if s.pr != nil && g.stepWithdrawn(b) {
 		if !g.releaseWithdrawn(ctx, b, is) {
