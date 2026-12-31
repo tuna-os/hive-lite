@@ -424,10 +424,10 @@ func (w *Worktree) conflictMarkers(ctx context.Context, files []string) []string
 }
 
 func (w *Worktree) Accept(ctx context.Context, deny []string) (files []string, err error) {
-	if err := w.stage(ctx); err != nil {
+	if err := w.recordSubmodules(ctx); err != nil {
 		return nil, err
 	}
-	if err := w.recordSubmodules(ctx); err != nil {
+	if err := w.stage(ctx); err != nil {
 		return nil, err
 	}
 	names, err := w.g.run(ctx, w.Dir, "diff", allSubmodules, "--cached", "--name-only", "--no-renames", w.Base)

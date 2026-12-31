@@ -187,14 +187,14 @@ func (sc *SecurityScan) change(ctx context.Context, wt *Worktree, since string) 
 	if _, err := wt.g.run(ctx, wt.Dir, "merge-base", "--is-ancestor", since, "HEAD"); err != nil {
 		return "", false, ctx.Err()
 	}
-	files, cut, err := wt.g.runHead(ctx, wt.Dir, securityDiffBytes, "diff", "--name-status", "--no-renames", since, "HEAD")
+	files, cut, err := wt.g.runHead(ctx, wt.Dir, securityDiffBytes, "diff", allSubmodules, "--name-status", "--no-renames", since, "HEAD")
 	if err != nil {
 		return "", false, err
 	}
 	if cut || strings.Count(files, "\n") > securityDiffFiles {
 		return "", false, nil
 	}
-	diff, cut, err := wt.g.runHead(ctx, wt.Dir, securityDiffBytes, "diff", "--no-ext-diff", since, "HEAD")
+	diff, cut, err := wt.g.runHead(ctx, wt.Dir, securityDiffBytes, "diff", allSubmodules, "--no-ext-diff", since, "HEAD")
 	if err != nil {
 		return "", false, err
 	}

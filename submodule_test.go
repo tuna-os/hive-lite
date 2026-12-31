@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -199,5 +200,147 @@ func TestResetForgetsASubmoduleCheckout(t *testing.T) {
 	wt.Reset(ctx)
 	if _, err := wt.Accept(ctx, nil); !errors.Is(err, errNoChange) {
 		t.Fatalf("Accept = %v; want no change", err)
+	}
+}
+
+// conflictedSubmodule merges a branch that moved sub elsewhere than the
+// worktree's base did, which git leaves to the agent.
+func conflictedSubmodule(t *testing.T, ignore bool) *Worktree {
+	t.Helper()
+	_, wt := submoduleTree(t)
+	ctx := context.Background()
+	git := func(args ...string) {
+		t.Helper()
+		if _, err := wt.g.run(ctx, wt.Dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !ignore {
+		os.WriteFile(filepath.Join(wt.Dir, ".gitmodules"), []byte("[submodule \"sub\"]\n\tpath = sub\n\turl = ../sub\n"), 0o644)
+		git("commit", "-qam", "show sub")
+	}
+	start := wt.Head(ctx)
+	stageSub(t, wt, thrSub)
+	git("commit", "-qm", "theirs")
+	git("update-ref", "refs/heads/moved", "HEAD")
+	git("reset", "-q", "--hard", start)
+	stageSub(t, wt, newSub)
+	git("commit", "-qm", "ours")
+	wt.Base = wt.Head(ctx)
+	os.MkdirAll(filepath.Join(wt.Dir, "sub"), 0o755)
+	conflicts, err := wt.MergeIn(ctx, "moved")
+	if err != nil || strings.Join(conflicts, " ") != "sub" {
+		t.Fatalf("MergeIn = %v, %v; want a conflict in sub", conflicts, err)
+	}
+	return wt
+}
+
+func TestConflictedSubmodule(t *testing.T) {
+	resolved := strings.Repeat("4", 40)
+	for _, ignore := range []bool{true, false} {
+		for name, head := range map[string]string{"another commit": resolved, "ours": newSub, "theirs": thrSub} {
+			t.Run(fmt.Sprintf("checkout of %s, ignore=%v", name, ignore), func(t *testing.T) {
+				wt := conflictedSubmodule(t, ignore)
+				checkoutSub(t, wt, map[string]string{".git/HEAD": head + "\n"})
+				if _, err := wt.Accept(context.Background(), nil); err != nil {
+					t.Fatal(err)
+				}
+				if got := committedSub(t, wt); got != head {
+					t.Fatalf("committed %s, want %s", got, head)
+				}
+			})
+		}
+		for name, files := range map[string]map[string]string{
+			"left alone":          nil,
+			"unreadable checkout": {".git/HEAD": "x\n"},
+		} {
+			t.Run(fmt.Sprintf("%s, ignore=%v", name, ignore), func(t *testing.T) {
+				wt := conflictedSubmodule(t, ignore)
+				if files != nil {
+					checkoutSub(t, wt, files)
+				}
+				_, err := wt.Accept(context.Background(), nil)
+				var refused refusedChange
+				if !errors.As(err, &refused) || errors.Is(err, errNoChange) ||
+					!strings.Contains(err.Error(), "submodule sub") || !strings.Contains(err.Error(), "git update-index --cacheinfo") {
+					t.Fatalf("Accept = %v; want a refusal that names the submodule", err)
+				}
+			})
+		}
+	}
+	t.Run("removed", func(t *testing.T) {
+		wt := conflictedSubmodule(t, true)
+		os.RemoveAll(filepath.Join(wt.Dir, "sub"))
+		if files, err := wt.Accept(context.Background(), nil); err != nil || strings.Join(files, " ") != "sub" {
+			t.Fatalf("Accept = %v, %v; want sub", files, err)
+		}
+	})
+}
+
+func showsBump(text string) bool {
+	return strings.Contains(text, "-Subproject commit "+oldSub) && strings.Contains(text, "+Subproject commit "+newSub)
+}
+
+func TestSubmoduleBumpIsInTheUnpushedFix(t *testing.T) {
+	for _, merging := range []bool{false, true} {
+		t.Run(fmt.Sprintf("merging=%v", merging), func(t *testing.T) {
+			_, wt := submoduleTree(t)
+			ctx := context.Background()
+			parent := wt.Head(ctx)
+			if merging {
+				// A base that moved on, merged with the bump on top.
+				if _, err := wt.g.run(ctx, wt.Dir, "commit", "-q", "--allow-empty", "-m", "theirs"); err != nil {
+					t.Fatal(err)
+				}
+				wt.g.run(ctx, wt.Dir, "update-ref", "refs/heads/moved", "HEAD")
+				wt.g.run(ctx, wt.Dir, "reset", "-q", "--hard", parent)
+				wt.g.run(ctx, wt.Dir, "commit", "-q", "--allow-empty", "-m", "ours")
+				wt.Base = wt.Head(ctx)
+				if _, err := wt.MergeIn(ctx, "moved"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stageSub(t, wt, newSub)
+			if err := wt.Commit(ctx, "bump"); err != nil {
+				t.Fatal(err)
+			}
+			if fix := wt.roundFix(ctx, "bead", parent, merging); !showsBump(fix) {
+				t.Fatalf("roundFix does not show the submodule bump:\n%s", fix)
+			}
+		})
+	}
+}
+
+func TestSubmoduleBumpIsKeptOfAStoppedRun(t *testing.T) {
+	for name, leave := range map[string]func(*testing.T, *Worktree){
+		"staged": func(t *testing.T, wt *Worktree) { stageSub(t, wt, newSub) },
+		"checkout": func(t *testing.T, wt *Worktree) {
+			checkoutSub(t, wt, map[string]string{".git/HEAD": newSub + "\n"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, wt := submoduleTree(t)
+			ctx := context.Background()
+			leave(t, wt)
+			b := &Bead{ID: "o/r#1"}
+			r.a.roles.keepUnfinished(ctx, b, wt, "")
+			wt.Reset(ctx)
+			note, err := r.a.roles.unfinishedNote(ctx, b, wt, "")
+			if err != nil || !showsBump(note) {
+				t.Fatalf("unfinishedNote = %q, %v; want the submodule bump", note, err)
+			}
+		})
+	}
+}
+
+func TestSecurityScanShowsASubmoduleBump(t *testing.T) {
+	_, wt := submoduleTree(t)
+	ctx := context.Background()
+	since := wt.Head(ctx)
+	stageSub(t, wt, newSub)
+	committedSub(t, wt)
+	text, ok, err := (&SecurityScan{}).change(ctx, wt, since)
+	if err != nil || !ok || !showsBump(text) || !strings.Contains(text, "M\tsub") {
+		t.Fatalf("change = %q, %v, %v; want the submodule bump", text, ok, err)
 	}
 }

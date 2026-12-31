@@ -110,33 +110,50 @@ func readWithin(path string, roots []string) string {
 }
 
 // recordSubmodules stages the submodule moves that a run made by a checkout
-// alone. A move that the run staged is not overruled.
+// alone. A move that the run staged is not overruled. A submodule in conflict is
+// resolved by the checkout inside it, and refused without one. It must run
+// before stage: git add fails on such a submodule, or leaves it unmerged.
 func (w *Worktree) recordSubmodules(ctx context.Context) error {
-	v, ok := submoduleHeads.LoadAndDelete(filepath.Clean(w.Dir))
-	if !ok {
-		return nil
+	heads := map[string]string{}
+	if v, ok := submoduleHeads.LoadAndDelete(filepath.Clean(w.Dir)); ok {
+		heads = maps.Clone(v.(map[string]string))
 	}
-	heads := v.(map[string]string)
+	unmerged, err := w.g.run(ctx, w.Dir, "ls-files", "-u", "-z")
+	if err != nil {
+		return errors.Join(errors.New("list submodules"), err)
+	}
+	for _, entry := range strings.Split(unmerged, "\x00") {
+		meta, path, _ := strings.Cut(entry, "\t")
+		if _, noted := heads[path]; noted || !strings.HasPrefix(meta, "160000 ") {
+			continue
+		}
+		// Without its directory, git add records the removal.
+		if fi, err := os.Lstat(filepath.Join(w.Dir, path)); err == nil && fi.IsDir() {
+			heads[path] = ""
+		}
+	}
 	for _, path := range slices.Sorted(maps.Keys(heads)) {
 		head := heads[path]
-		index, err := w.gitlink(ctx, path, "ls-files", "-s", "-z", "--")
+		index, conflicted, err := w.gitlink(ctx, path, "ls-files", "-s", "-z", "--")
 		if err != nil {
 			return err
 		}
-		base, err := w.gitlink(ctx, path, "ls-tree", "-z", w.Base, "--")
+		base, _, err := w.gitlink(ctx, path, "ls-tree", "-z", w.Base, "--")
 		if err != nil {
 			return err
 		}
 		// Not a submodule, or a checkout that moved nothing.
-		if index == "" && base == "" || head != "" && (head == index || head == base) {
+		if !conflicted && (index == "" && base == "" || head != "" && (head == index || head == base)) {
 			continue
 		}
 		how := fmt.Sprintf("record the move with `git update-index --cacheinfo 160000,<commit>,%s`", path)
 		switch {
+		case conflicted && head == "":
+			return refusedChange{fmt.Errorf("submodule %s is in a merge conflict, and no checkout inside it gives its commit; %s", path, how)}
 		case head == "" && index != base:
 		case head == "":
 			return refusedChange{fmt.Errorf("submodule %s: the commit of the checkout inside it cannot be read; %s", path, how)}
-		case index != base:
+		case !conflicted && index != base:
 			return refusedChange{fmt.Errorf("submodule %s is checked out at %s, but another commit (%q) is staged; %s", path, head, index, how)}
 		default:
 			if _, err := w.g.run(ctx, w.Dir, "update-index", "--cacheinfo", "160000,"+head+","+path); err != nil {
@@ -148,11 +165,12 @@ func (w *Worktree) recordSubmodules(ctx context.Context) error {
 }
 
 // gitlink returns the commit that the listing by args records for the submodule
-// at path, or "" when path is none there.
-func (w *Worktree) gitlink(ctx context.Context, path string, args ...string) (string, error) {
+// at path, or "" when path is none there. conflicted says that the listing is of
+// an index that holds the submodule unmerged: then there is no one commit.
+func (w *Worktree) gitlink(ctx context.Context, path string, args ...string) (commit string, conflicted bool, err error) {
 	out, err := w.g.run(ctx, w.Dir, append(append([]string{"--literal-pathspecs"}, args...), path)...)
 	if err != nil {
-		return "", errors.Join(errors.New("list submodules"), err)
+		return "", false, errors.Join(errors.New("list submodules"), err)
 	}
 	for _, entry := range strings.Split(out, "\x00") {
 		meta, name, _ := strings.Cut(entry, "\t")
@@ -160,10 +178,13 @@ func (w *Worktree) gitlink(ctx context.Context, path string, args ...string) (st
 		if name != path || len(f) != 3 || f[0] != "160000" {
 			continue
 		}
-		if f[1] == "commit" { // ls-tree
-			return f[2], nil
+		if f[1] == "commit" { // ls-tree: mode, type, commit
+			return f[2], false, nil
 		}
-		return f[1], nil
+		if f[2] != "0" { // ls-files: mode, commit, stage
+			return "", true, nil
+		}
+		return f[1], false, nil
 	}
-	return "", nil
+	return "", false, nil
 }

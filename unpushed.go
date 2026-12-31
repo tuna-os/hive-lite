@@ -24,7 +24,7 @@ var errMergedPR = fmt.Errorf("%w: the PR has merged", errQueued)
 // against what git merged alone. It returns "" for a diff that is not kept.
 // The patch is untrusted: it goes into no log.
 func (w *Worktree) roundFix(ctx context.Context, bead, parent string, merging bool) string {
-	flags := []string{"--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"}
+	flags := []string{"--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", allSubmodules}
 	args := append(append([]string{"diff"}, flags...), parent, "HEAD")
 	if merging {
 		args = append(append([]string{"log", "-1", "--remerge-diff", "--format="}, flags...), "HEAD")
