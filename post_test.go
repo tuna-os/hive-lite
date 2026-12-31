@@ -10,9 +10,11 @@ import (
 )
 
 func testPost(tracker, title, body string) *UpstreamPost {
-	return &UpstreamPost{Tracker: tracker, Title: title, Body: body,
+	return &UpstreamPost{Tracker: tracker, Title: title, Body: body, AI: &PostAI{Outcome: aiNone},
 		Searched: []string{"https://github.com/up/stream/issues/3 same symptom on @alice's box, fixed by up/stream#4"}}
 }
+
+func disclosed(body string) string { return strings.TrimSpace(body) + "\n\n" + aiDisclosure }
 
 var newIssueRE = regexp.MustCompile(`\]\((https://github\.com/[^)]*/issues/new\?[^)]*)\)`)
 
@@ -29,7 +31,7 @@ func TestRenderPost(t *testing.T) {
 			if strings.Contains(out, "comment here with the link") {
 				t.Fatal("a checked post asks for its link")
 			}
-			for _, want := range []string{"```\nPortal fails: a & b\n```", "```\n" + strings.TrimSpace(tc.body) + "\n```"} {
+			for _, want := range []string{"```\nPortal fails: a & b\n```", "```\n" + disclosed(tc.body) + "\n```"} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("lacks %q:\n%s", want, out)
 				}
@@ -45,7 +47,7 @@ func TestRenderPost(t *testing.T) {
 			if u.Query().Has("body") != tc.inLink || len(m[1]) > maxPostLink {
 				t.Fatalf("body in link = %v (%d chars)", u.Query().Has("body"), len(m[1]))
 			}
-			if tc.inLink && u.Query().Get("body") != tc.body {
+			if tc.inLink && u.Query().Get("body") != disclosed(tc.body) {
 				t.Fatalf("body %q", u.Query().Get("body"))
 			}
 		})
@@ -194,7 +196,7 @@ func TestDeciderPostReachesTheOwner(t *testing.T) {
 	r.tick(t)
 	r.clearBackoff(t)
 	r.tick(t)
-	if all := comments(r, 7); !strings.Contains(all, "```\nthe finished text\n```") {
+	if all := comments(r, 7); !strings.Contains(all, "```\n"+disclosed("the finished text")+"\n```") {
 		t.Fatalf("no post block:\n%s", all)
 	}
 	for _, want := range []string{`"post"`} {
@@ -216,7 +218,7 @@ func TestMergedStepKeepsThePost(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, is := range r.fk.issues {
-		if strings.HasPrefix(is.Title, "Step left after PR #41") && strings.Contains(is.Body, "```\ntext after the merge\n```") {
+		if strings.HasPrefix(is.Title, "Step left after PR #41") && strings.Contains(is.Body, "```\n"+disclosed("text after the merge")+"\n```") {
 			return
 		}
 	}
@@ -225,7 +227,7 @@ func TestMergedStepKeepsThePost(t *testing.T) {
 
 const githubRuling = `{"decision":"ESCALATE","who":"owner","rationale":"Only a person can do it.",` +
 	`"done_probe":{"kind":"upstream_issue","repo":"up/stream","phrase":"portal fails"},` +
-	`"post":{"tracker":"https://github.com/up/stream","title":"The portal fails","body":"the finished text"}}`
+	`"post":{"ai":{"outcome":"none"},"tracker":"https://github.com/up/stream","title":"The portal fails","body":"the finished text"}}`
 
 const linkRequest = "comment here with the link to the post"
 
@@ -250,7 +252,7 @@ func TestPostSurvivesMergeWaitNote(t *testing.T) {
 	}
 	r.a.gov.noteMergeWait(context.Background(), b, &mergeWait{Why: b.LastError, Head: "abc"}, "PR #41 is not ready.")
 	all := comments(r, 7)
-	for _, want := range []string{"PR #41 is not ready.", "```\nthe finished text\n```", "/up/stream/issues/new?", "hive-lite checks about hourly"} {
+	for _, want := range []string{"PR #41 is not ready.", "```\n" + disclosed("the finished text") + "\n```", "/up/stream/issues/new?", "hive-lite checks about hourly"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("lacks %q:\n%s", want, all)
 		}
@@ -306,4 +308,95 @@ func TestMergedStepAsksForTheLink(t *testing.T) {
 		}
 	}
 	t.Fatal("no step-left issue")
+}
+
+const rulesURL = "https://github.com/up/stream/blob/main/docs/CONTRIBUTING.md"
+
+func ownWordsDecision() *Decision {
+	return &Decision{Decision: "ESCALATE", Post: &UpstreamPost{Tracker: "https://github.com/up/stream",
+		AI:    &PostAI{Outcome: aiFound, OwnWords: true, Links: []string{rulesURL}},
+		Facts: []string{"Version: 258.1", "Output:\n```\n@bob up/stream#5\n```", "src/x.c:12 by @carol"}}}
+}
+
+func TestOwnWordsPost(t *testing.T) {
+	d := ownWordsDecision()
+	if why := checkPost(d); why != "" {
+		t.Fatal(why)
+	}
+	out := renderPost(d.Post, false)
+	for _, want := range []string{"in your own words", "Version: 258.1", "<" + rulesURL + ">",
+		"(https://github.com/up/stream/issues/new)", "comment here with the link"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("lacks %q:\n%s", want, out)
+		}
+	}
+	for _, not := range []string{"Ready to post", "Title:", "Text:", "issues/new?", aiDisclosure} {
+		if strings.Contains(out, not) {
+			t.Errorf("has %q:\n%s", not, out)
+		}
+	}
+	for _, leak := range []string{"@", "#"} {
+		if strings.Contains(outsideCode(out), leak) {
+			t.Errorf("%q is live in:\n%s", leak, out)
+		}
+	}
+}
+
+func TestPostShowsTheAIRules(t *testing.T) {
+	for outcome, want := range map[string]string{
+		aiFound: "<" + rulesURL + ">", aiNone: "no rule on AI was found", aiUnread: "could not be read",
+	} {
+		p := testPost("https://gitlab.gnome.org/GNOME/x", "T", "B")
+		p.AI = &PostAI{Outcome: outcome, Asks: []string{"a `bugreport` id from @dave"}}
+		if outcome == aiFound {
+			p.AI.Links = []string{rulesURL}
+		}
+		out := renderPost(p, false)
+		for _, w := range []string{want, "also asks for", "bugreport", disclosed("B")} {
+			if !strings.Contains(out, w) {
+				t.Errorf("%s: lacks %q:\n%s", outcome, w, out)
+			}
+		}
+		if strings.Contains(outsideCode(out), "@") {
+			t.Errorf("%s: a live mention:\n%s", outcome, out)
+		}
+	}
+}
+
+func TestCheckPostAIRules(t *testing.T) {
+	for name, spoil := range map[string]func(*Decision){
+		"no outcome":      func(d *Decision) { d.Post.AI = nil },
+		"unknown outcome": func(d *Decision) { d.Post.AI.Outcome = "fine" },
+		"found, no link":  func(d *Decision) { d.Post.AI.Links = nil },
+		"http link":       func(d *Decision) { d.Post.AI.Links = []string{"http://example.org/x"} },
+		"link breaks out": func(d *Decision) { d.Post.AI.Links = []string{"https://example.org/x>@bob"} },
+		"issue link":      func(d *Decision) { d.Post.AI.Links = []string{"https://github.com/up/stream/issues/1"} },
+		"own words, none": func(d *Decision) { d.Post.AI.Outcome = aiNone },
+		"title to paste":  func(d *Decision) { d.Post.Title = "T" },
+		"body to paste":   func(d *Decision) { d.Post.Body = "B" },
+		"no facts":        func(d *Decision) { d.Post.Facts = []string{" "} },
+		"long facts":      func(d *Decision) { d.Post.Facts = []string{strings.Repeat("x", maxPostBody+1)} },
+		"marker":          func(d *Decision) { d.Post.Facts = []string{statusMarker} },
+		"too many asks":   func(d *Decision) { d.Post.AI.Asks = make([]string, maxPostList+1) },
+		"upstream probe": func(d *Decision) {
+			d.DoneProbe = &DoneProbe{Kind: probeUpstreamIssue, Repo: "up/stream", Phrase: "portal"}
+		},
+	} {
+		d := ownWordsDecision()
+		spoil(d)
+		if checkPost(d) == "" {
+			t.Errorf("%s: not refused", name)
+		}
+	}
+}
+
+func TestDeciderReadsAIRules(t *testing.T) {
+	for _, want := range []string{"contribution guide", "agent file", "issue form", `"own_words"`, `"unread"`} {
+		if !strings.Contains(deciderRules, want) {
+			t.Errorf("the prompt lacks %s", want)
+		}
+	}
+	if !strings.Contains(string(deciderSchema), `"own_words"`) {
+		t.Error("the schema lacks own_words")
+	}
 }
