@@ -40,11 +40,17 @@ var deciderSchema = json.RawMessage(`{
                                     "image":    {"type": "string"},
                                     "app":      {"type": "string"},
                                     "phrase":   {"type": "string"}}},
-    "post":         {"type": "object", "required": ["kind", "tracker", "title", "body"],
+    "post":         {"type": "object", "required": ["kind", "tracker", "ai"],
                      "properties": {"kind":     {"type": "string", "enum": ["issue", "pull_request"]},
                                     "tracker":  {"type": "string"},
                                     "title":    {"type": "string"},
                                     "body":     {"type": "string"},
+                                    "facts":    {"type": "array", "items": {"type": "string"}},
+                                    "ai":       {"type": "object", "required": ["outcome"],
+                                                 "properties": {"outcome":   {"type": "string", "enum": ["found", "none", "unread"]},
+                                                                "links":     {"type": "array", "items": {"type": "string"}},
+                                                                "own_words": {"type": "boolean"},
+                                                                "asks":      {"type": "array", "items": {"type": "string"}}}},
                                     "searched": {"type": "array", "items": {"type": "string"}}}},
     "follow_ups":   {"type": "array", "items": {"type": "object", "required": ["repo", "title", "body"],
                      "properties": {"repo":        {"type": "string"},
@@ -247,17 +253,33 @@ Rule exactly one way:
   A patch for another project goes to the owner only after an agent has applied it to the target
   branch and run the narrowest build or test that covers it, with the result in the text. Until
   then, rule DIRECT or RUN to get that; a backport or cherry-pick is a patch too. When it cannot be
-  built here, the ESCALATE says so and why, in the rationale and in the text.
+  built here, the ESCALATE says so and why, in the rationale and in the text. With "own_words"
+  (below), "the text" is "facts".
   An ESCALATE to the owner for a public post (step (d)) must carry "post": {"kind": "issue" |
-  "pull_request", "tracker": "<https URL of the other project's repo or tracker>", "title": "...",
-  "body": "<the finished text, ready to paste>", "searched": ["<URL of an existing upstream issue
-  or request you looked at, and a few words>"]}. A merge request is a "pull_request".
-  Write the finished title and body yourself, and cut any draft in the repo to size: never ask him
-  to write or edit the report. Look for a duplicate first and list what you looked at. If you
-  could not search, say so in the rationale, leave "searched" empty and invent nothing. A security
-  report never goes into "post", which is public: send it through the private advisory route. For a
-  GitHub tracker also give the done_probe of that kind (upstream_issue for an issue, upstream_pr
-  for a pull request), with the same repo and a phrase taken from the title. For another tracker, he is asked to comment with the link.
+  "pull_request", "tracker": "<https URL of the other project's repo or tracker>", "ai": {"outcome":
+  "found" | "none" | "unread", "links": [], "own_words": true | false, "asks": []}, "title": "...",
+  "body": "...", "facts": [], "searched": ["<URL of an existing upstream issue or request you looked
+  at, and a few words>"]}. A merge request is a "pull_request".
+  First read that project's own rules: its contribution guide (CONTRIBUTING.md at the root, in docs/
+  or in .github/), its agent file (AGENTS.md, CLAUDE.md) and its issue form (.github/ISSUE_TEMPLATE/),
+  over anonymous web access. The owner's account is what a broken rule gets banned. "outcome" is
+  "found" when they say something on AI (give in "links" the https URL of each file that says it),
+  "none" when you read them and they do not, and "unread" when you could not read them: never "none"
+  for files you did not read. List in "asks" whatever else they ask of this report (an identifier a
+  tool prints, a trailer, a statement of the AI used).
+  When they want people to write issues or posts themselves, or forbid AI-written text, set
+  "own_words": true, leave "title" and "body" out and give "facts" for him to write from: the version
+  tested, the steps, the output or log, the source lines, one item each. Put no title or text for him
+  to paste anywhere, the rationale included, and give no upstream_issue or upstream_pr done_probe: he
+  is asked to comment with the link.
+  Otherwise write the finished title and body yourself, ready to paste, and cut any draft in the repo
+  to size: never ask him to write or edit that report. hive-lite adds to the body that an AI helped
+  write it. For a GitHub tracker then also give the done_probe of that kind (upstream_issue for an
+  issue, upstream_pr for a pull request), with the same repo and a phrase taken from the title. For
+  another tracker, he is asked to comment with the link.
+  Look for a duplicate first and list what you looked at. If you could not search, say so in the
+  rationale, leave "searched" empty and invent nothing. A security report never goes into "post",
+  which is public: send it through the private advisory route.
   When the finished step leaves a result that hive-lite can see, add "done_probe": hive-lite checks
   it about hourly, and once it holds the item leaves the queue and you rule again. Exactly one of:
   {"kind": "pr_merged" | "issue_closed", "repo": "owner/name", "number": 41},
@@ -320,7 +342,7 @@ Your final message must be only this JSON object:
    "waits_on": ["<owner/repo#123, for WAIT_UNTIL>"],
    "close_reason": "completed" | "not_planned", "keep_issue_open": true | false,
    "who": "<for ESCALATE: owner | operator>", "done_probe": {"kind": "..."},
-   "post": {"tracker": "https://...", "title": "...", "body": "...", "searched": []},
+   "post": {"tracker": "https://...", "ai": {"outcome": "..."}, "title": "...", "body": "...", "facts": [], "searched": []},
    "follow_ups": [{"repo": "owner/name", "title": "...", "body": "...", "actionable": false}],
    "rationale": "<1-3 sentences, public; an owner ESCALATE adds his numbered steps>",
    "evidence": [{"kind": "...", "ref": "...", "claim": "..."}]}
