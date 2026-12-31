@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -305,6 +306,36 @@ func TestCapKeepsToolchainsWithoutKnownDefault(t *testing.T) {
 			c.check(false, mod)
 		})
 	}
+}
+
+// Agents write settings.toml, so the daemon reads no more of it than rustup
+// ever writes. A file that only starts well must not be taken for the whole.
+func TestCapKeepsToolchainsWithOversizedSettings(t *testing.T) {
+	c := newCapTest(t)
+	c.write("rustup/settings.toml", "default_toolchain = \"stable\"\n#"+strings.Repeat("x", rustupSettingsMax))
+	kept := c.put("rustup/toolchains/1.80-x86_64/bin/rustc", 0)
+	mod := c.put("gomod/m/a", 0)
+
+	c.reap(0.000001)
+	c.check(true, kept)
+	c.check(false, mod)
+}
+
+// A TOML decoder takes memory with the square of a dotted key's length: a small
+// settings.toml would be enough to exhaust the daemon's.
+func TestCapReadsHostileSettingsInLittleMemory(t *testing.T) {
+	c := newCapTest(t)
+	c.write("rustup/settings.toml", "default_toolchain = \"stable\"\n"+strings.Repeat("a.", 8<<10)+"a = 1\n")
+	old := c.put("rustup/toolchains/1.80-x86_64/bin/rustc", 0)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	c.reap(0.000001)
+	runtime.ReadMemStats(&after)
+	if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > 32 {
+		t.Errorf("capping allocated %d MiB", got)
+	}
+	c.check(false, old)
 }
 
 // When the leases cannot be listed, a run may hold one.

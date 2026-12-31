@@ -312,7 +312,8 @@ no_training = true
 2. Free target directories, least recently used first. If they are not enough and no run holds one, the Go module
    and build caches, Cargo's `registry` and `git`, and the non-default Rust toolchains go before them.
 
-`cargo/bin`, `gopath/bin` and the default toolchain stay; while rustup names no default, every toolchain stays. If the
+`cargo/bin`, `gopath/bin` and the default toolchain stay; while rustup names no default, or its `settings.toml`
+is over 64 KiB or cannot be read, every toolchain stays. If the
 cap cannot be reached, target directories used in the last 24 hours stay too. The cap is not a hard quota: what running
 builds use can keep the cache over it.
 

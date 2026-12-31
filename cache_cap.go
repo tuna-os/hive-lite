@@ -4,16 +4,17 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/BurntSushi/toml"
 )
 
 // capCache keeps cache_dir at or under cache_max_gb, as far as runs allow:
@@ -232,24 +233,13 @@ func emptyShared(cache string, size, target int64) int64 {
 // repo's pinned toolchain is installed again when a run needs it. While no
 // default is known, every toolchain stays.
 func emptyRustup(root *os.Root, cache string) {
-	var settings struct {
-		Default string `toml:"default_toolchain"`
-	}
-	path := filepath.Join(cache, "rustup", "settings.toml")
-	if fi, err := os.Lstat(path); err == nil {
-		if !fi.Mode().IsRegular() {
-			return
-		}
-		if _, err := toml.DecodeFile(path, &settings); err != nil {
-			log.Printf("sandbox: keeping %s: %v", filepath.Dir(path), err)
-			return
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	def, err := rustupDefault(filepath.Join(cache, "rustup", "settings.toml"))
+	if err != nil {
+		log.Printf("sandbox: keeping %s: %v", filepath.Join(cache, "rustup"), err)
 		return
 	}
 	emptyCacheDir(root, cache, "rustup/downloads")
 	emptyCacheDir(root, cache, "rustup/tmp")
-	def := settings.Default
 	if def == "" || !realDir(root, "rustup/toolchains") {
 		return
 	}
@@ -266,6 +256,54 @@ func emptyRustup(root *os.Root, cache string) {
 			_ = os.Remove(filepath.Join(cache, "rustup", "update-hashes", name))
 		}
 	}
+}
+
+// rustupSettingsMax is more than rustup ever writes to its settings.toml.
+const rustupSettingsMax = 64 << 10
+
+// rustupDefault is the default toolchain that the settings.toml at path names,
+// and "" when there is no file or it names none. Agents write the file: it is
+// neither followed nor waited for, and no more than rustupSettingsMax is read.
+// It is not given to a TOML decoder, whose memory grows with the square of a
+// dotted key's length. rustup writes the name as a quoted string above the first
+// table; anything else is an error.
+func rustupDefault(path string) (string, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	if fi, err := f.Stat(); err != nil {
+		return "", err
+	} else if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, rustupSettingsMax+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > rustupSettingsMax {
+		return "", fmt.Errorf("%s is over %d bytes", path, rustupSettingsMax)
+	}
+	for line := range strings.Lines(string(b)) {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			break
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(key) != "default_toolchain" {
+			continue
+		}
+		name, err := strconv.Unquote(strings.TrimSpace(value))
+		if err != nil {
+			return "", fmt.Errorf("%s: default_toolchain: %w", path, err)
+		}
+		return name, nil
+	}
+	return "", nil
 }
 
 // emptyCacheDir removes what is in the directory rel of the cache. The directory
@@ -319,7 +357,10 @@ func diskUsage(dir string) int64 {
 		if !ok || seen[st.Ino] {
 			return nil
 		}
-		seen[st.Ino] = !d.IsDir() && st.Nlink > 1
+		// Only these are met again. Agents decide how many other files there are.
+		if !d.IsDir() && st.Nlink > 1 {
+			seen[st.Ino] = true
+		}
 		total += st.Blocks * 512
 		return nil
 	})
