@@ -114,6 +114,20 @@ func TestDeciderPromptRequiresProvenUpstreamBug(t *testing.T) {
 	}
 }
 
+func TestDeciderPromptRequiresBuiltUpstreamPatch(t *testing.T) {
+	p := strings.Join(strings.Fields(deciderPrompt(&Config{}, deciderInput{Repo: "o/r", Issue: &Issue{}, Now: time.Now()})), " ")
+	for _, want := range []string{
+		"A patch for another project goes to the owner only after an agent has applied it to the target branch and run the narrowest build or test that covers it, with the result in the text",
+		"When it cannot be built here, the ESCALATE says so and why",
+		`"kind": "issue" | "pull_request"`,
+		`{"kind": "upstream_pr", "repo": "owner/name"`,
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the decider prompt lacks %q", want)
+		}
+	}
+}
+
 func TestWaitUntilParksAndWakesWithNote(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "prompts")
 	until := time.Now().UTC().Add(maxWait + 10*time.Minute).Truncate(time.Second).Format(time.RFC3339)

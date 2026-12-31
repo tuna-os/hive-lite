@@ -33,15 +33,16 @@ var deciderSchema = json.RawMessage(`{
     "keep_issue_open": {"type": "boolean"},
     "who":          {"type": "string", "enum": ["owner", "operator"]},
     "done_probe":   {"type": "object", "required": ["kind"],
-                     "properties": {"kind":     {"type": "string", "enum": ["pr_merged", "issue_closed", "workflow_succeeded", "manifest_present", "manifest_refused", "flatpark_pr", "upstream_issue"]},
+                     "properties": {"kind":     {"type": "string", "enum": ["pr_merged", "issue_closed", "workflow_succeeded", "manifest_present", "manifest_refused", "flatpark_pr", "upstream_issue", "upstream_pr"]},
                                     "repo":     {"type": "string"},
                                     "number":   {"type": "integer"},
                                     "workflow": {"type": "string"},
                                     "image":    {"type": "string"},
                                     "app":      {"type": "string"},
                                     "phrase":   {"type": "string"}}},
-    "post":         {"type": "object", "required": ["tracker", "ai"],
-                     "properties": {"tracker":  {"type": "string"},
+    "post":         {"type": "object", "required": ["kind", "tracker", "ai"],
+                     "properties": {"kind":     {"type": "string", "enum": ["issue", "pull_request"]},
+                                    "tracker":  {"type": "string"},
                                     "title":    {"type": "string"},
                                     "body":     {"type": "string"},
                                     "facts":    {"type": "array", "items": {"type": "string"}},
@@ -249,10 +250,16 @@ Rule exactly one way:
   When the step left is one of (a)-(g), ESCALATE it to him: a draft or "proposed" answer in the
   repo still chooses for him. When the open PR does not need that step, never hold the PR for it:
   rule on the PR now (a RUN, a MERGE), and the step gets its own issue later.
-  An ESCALATE to the owner for a public post (step (d)) must carry "post": {"tracker": "<https URL
-  of the other project's repo or tracker>", "ai": {"outcome": "found" | "none" | "unread", "links":
-  [], "own_words": true | false, "asks": []}, "title": "...", "body": "...", "facts": [],
-  "searched": ["<URL of an existing upstream issue you looked at, and a few words>"]}.
+  A patch for another project goes to the owner only after an agent has applied it to the target
+  branch and run the narrowest build or test that covers it, with the result in the text. Until
+  then, rule DIRECT or RUN to get that; a backport or cherry-pick is a patch too. When it cannot be
+  built here, the ESCALATE says so and why, in the rationale and in the text. With "own_words"
+  (below), "the text" is "facts".
+  An ESCALATE to the owner for a public post (step (d)) must carry "post": {"kind": "issue" |
+  "pull_request", "tracker": "<https URL of the other project's repo or tracker>", "ai": {"outcome":
+  "found" | "none" | "unread", "links": [], "own_words": true | false, "asks": []}, "title": "...",
+  "body": "...", "facts": [], "searched": ["<URL of an existing upstream issue or request you looked
+  at, and a few words>"]}. A merge request is a "pull_request".
   First read that project's own rules: its contribution guide (CONTRIBUTING.md at the root, in docs/
   or in .github/), its agent file (AGENTS.md, CLAUDE.md) and its issue form (.github/ISSUE_TEMPLATE/),
   over anonymous web access. The owner's account is what a broken rule gets banned. "outcome" is
@@ -263,12 +270,13 @@ Rule exactly one way:
   When they want people to write issues or posts themselves, or forbid AI-written text, set
   "own_words": true, leave "title" and "body" out and give "facts" for him to write from: the version
   tested, the steps, the output or log, the source lines, one item each. Put no title or text for him
-  to paste anywhere, the rationale included, and give no upstream_issue done_probe: he is asked to
-  comment with the link.
+  to paste anywhere, the rationale included, and give no upstream_issue or upstream_pr done_probe: he
+  is asked to comment with the link.
   Otherwise write the finished title and body yourself, ready to paste, and cut any draft in the repo
   to size: never ask him to write or edit that report. hive-lite adds to the body that an AI helped
-  write it. For a GitHub tracker then also give the upstream_issue done_probe, with the same repo and
-  a phrase taken from the title. For another tracker, he is asked to comment with the link.
+  write it. For a GitHub tracker then also give the done_probe of that kind (upstream_issue for an
+  issue, upstream_pr for a pull request), with the same repo and a phrase taken from the title. For
+  another tracker, he is asked to comment with the link.
   Look for a duplicate first and list what you looked at. If you could not search, say so in the
   rationale, leave "searched" empty and invent nothing. A security report never goes into "post",
   which is public: send it through the private advisory route.
@@ -283,8 +291,10 @@ Rule exactly one way:
   {"kind": "upstream_issue", "repo": "owner/name", "phrase": "<a few words>"} (the maintainer opened an issue,
   after your ruling, in that public GitHub repo, any project's, with the phrase in its title; when you ask him
   to post there, give him the title and take the phrase from it. Once it passes, DIRECT an agent to record
-  the issue's URL, or close the item when nothing else is left).
-  Apart from upstream_issue, only managed repositories and their owners' ghcr.io packages. Leave it out when none of these
+  the issue's URL, or close the item when nothing else is left), or
+  {"kind": "upstream_pr", "repo": "owner/name", "phrase": "<a few words>"} (the same for a pull request
+  the maintainer opened there).
+  Apart from upstream_issue and upstream_pr, only managed repositories and their owners' ghcr.io packages. Leave it out when none of these
   shows that this step is done, or when it already holds now.
 
 Evidence (required for every ruling except ESCALATE): list what your ruling rests on, as items
@@ -428,7 +438,7 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	}
 	section("rules")
 	if repos := cfg.allManagedRepos(); len(repos) > 0 {
-		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups and done_probe may target only these, except an upstream_issue probe)\n%s\n", strings.Join(repos, ", "))
+		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups and done_probe may target only these, except an upstream_issue or upstream_pr probe)\n%s\n", strings.Join(repos, ", "))
 	}
 	section("repos")
 	if in.Facts != "" {

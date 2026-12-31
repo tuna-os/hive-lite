@@ -10,10 +10,11 @@ import (
 	"unicode/utf8"
 )
 
-// UpstreamPost is a report that the owner posts on another project's tracker:
+// UpstreamPost is a report or request that the owner posts on another project:
 // finished text, or facts to write it from where the project wants people to
 // write for themselves. hive-lite never posts it itself.
 type UpstreamPost struct {
+	Kind     string   `json:"kind,omitempty"` // postIssue when empty
 	Tracker  string   `json:"tracker"`
 	Title    string   `json:"title,omitempty"`
 	Body     string   `json:"body,omitempty"`
@@ -46,7 +47,18 @@ const (
 	maxPostLink     = 6000
 
 	postMark = "escalation-post"
+
+	postIssue       = "issue"
+	postPullRequest = "pull_request" // also a GitLab merge request
 )
+
+// probeKind is the done_probe that sees p on GitHub.
+func (p *UpstreamPost) probeKind() string {
+	if p.Kind == postPullRequest {
+		return probeUpstreamPR
+	}
+	return probeUpstreamIssue
+}
 
 // githubRepo is the owner/name of a tracker on github.com. github is true for
 // any tracker on that host, also one that names no repo.
@@ -86,6 +98,8 @@ func checkPost(d *Decision) string {
 	}
 	all += strings.Join(p.AI.Asks, " ")
 	switch {
+	case p.Kind != "" && p.Kind != postIssue && p.Kind != postPullRequest:
+		return fmt.Sprintf("post.kind is not %s or %s", postIssue, postPullRequest)
 	case ownWords && (title != "" || strings.TrimSpace(p.Body) != ""):
 		return "post.title and post.body must be empty with post.ai.own_words: give post.facts, not text to paste"
 	case ownWords && strings.TrimSpace(strings.Join(p.Facts, "")) == "":
@@ -117,13 +131,13 @@ func checkPost(d *Decision) string {
 	probe := d.DoneProbe
 	if ownWords {
 		// The owner chooses the title, so no phrase can be known to be in it.
-		if probe != nil && probe.Kind == probeUpstreamIssue {
-			return "a post with post.ai.own_words takes no upstream_issue done_probe"
+		if probe != nil && (probe.Kind == probeUpstreamIssue || probe.Kind == probeUpstreamPR) {
+			return fmt.Sprintf("a post with post.ai.own_words takes no %s done_probe", probe.Kind)
 		}
 		return ""
 	}
-	if probe == nil || probe.Kind != probeUpstreamIssue || !strings.EqualFold(probe.Repo, repo) {
-		return fmt.Sprintf(`a post to GitHub needs "done_probe" of kind %s with repo %q`, probeUpstreamIssue, repo)
+	if probe == nil || probe.Kind != p.probeKind() || !strings.EqualFold(probe.Repo, repo) {
+		return fmt.Sprintf(`a post to GitHub needs "done_probe" of kind %s with repo %q`, p.probeKind(), repo)
 	}
 	if phrase := oneLine(probe.Phrase); phrase == "" || !strings.Contains(strings.ToLower(title), strings.ToLower(phrase)) {
 		return "the done_probe phrase is not in post.title"
@@ -171,7 +185,7 @@ func (g *Governor) postChecked(b *Bead, p *UpstreamPost) bool {
 	var probe pendingProbe
 	repo, _ := p.githubRepo()
 	return repo != "" && g.deciderOn() && json.Unmarshal([]byte(b.DoneProbe), &probe) == nil &&
-		probe.Kind == probeUpstreamIssue && strings.EqualFold(probe.Repo, repo) &&
+		probe.Kind == p.probeKind() && strings.EqualFold(probe.Repo, repo) &&
 		strings.Contains(strings.ToLower(oneLine(p.Title)), strings.ToLower(probe.Phrase))
 }
 
@@ -182,10 +196,22 @@ func renderPost(p *UpstreamPost, checked bool) string {
 		return ""
 	}
 	title, body := oneLine(p.Title), strings.TrimSpace(p.Body)
+	repo, github := p.githubRepo()
+	noun, looked := "an issue", "issues"
+	if p.Kind == postPullRequest {
+		noun, looked = "a merge request", "issues and requests"
+		if github {
+			noun = "a pull request"
+		}
+	}
 	var s strings.Builder
 	if p.ownWords() {
-		fmt.Fprintf(&s, "**Write this report yourself** on %s, in your own words: the project's rules on AI ask for that, "+
-			"so there is no text to paste. hive-lite does not post it.\n\nFacts to write from:", codeSpan(p.Tracker))
+		what := "report"
+		if p.Kind == postPullRequest {
+			what = strings.TrimPrefix(noun, "a ")
+		}
+		fmt.Fprintf(&s, "**Write this %s yourself** on %s, in your own words: the project's rules on AI ask for that, "+
+			"so there is no text to paste. hive-lite does not post it.\n\nFacts to write from:", what, codeSpan(p.Tracker))
 		for _, fact := range p.Facts {
 			switch fact = strings.TrimSpace(fact); {
 			case fact == "":
@@ -197,11 +223,11 @@ func renderPost(p *UpstreamPost, checked bool) string {
 		}
 	} else {
 		body += "\n\n" + aiDisclosure
-		fmt.Fprintf(&s, "**Ready to post** on %s. hive-lite does not post it.\n\nTitle:\n\n%s\n\nText:\n\n%s",
-			codeSpan(p.Tracker), codeBlock(title, 2*maxPostTitle), codeBlock(body, 2*maxPostBody))
+		fmt.Fprintf(&s, "**Ready to post** as %s on %s. hive-lite does not post it.\n\nTitle:\n\n%s\n\nText:\n\n%s",
+			noun, codeSpan(p.Tracker), codeBlock(title, 2*maxPostTitle), codeBlock(body, 2*maxPostBody))
 	}
 	renderPostAI(&s, p.AI)
-	s.WriteString("\n\nExisting upstream issues looked at:")
+	fmt.Fprintf(&s, "\n\nExisting upstream %s looked at:", looked)
 	if len(p.Searched) == 0 {
 		s.WriteString(" none listed.")
 	} else {
@@ -212,7 +238,7 @@ func renderPost(p *UpstreamPost, checked bool) string {
 			}
 		}
 	}
-	if repo, _ := p.githubRepo(); repo != "" {
+	if repo != "" && p.Kind != postPullRequest {
 		link, note := "https://github.com/"+repo+"/issues/new", "empty: you write the title and text"
 		if !p.ownWords() {
 			base := link + "?"
