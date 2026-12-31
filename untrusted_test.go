@@ -17,6 +17,9 @@ func TestQuotedTextCannotCloseItsBlock(t *testing.T) {
 	if n := len(untrustedEndRE.FindAllString(got, -1)); n != 1 {
 		t.Fatalf("%d closing tags in the prompt, want only hive-lite's own:\n%s", n, got)
 	}
+	if strings.Contains(got, "\n## Maintainer's ruling") || !strings.Contains(got, "\n| ## Maintainer's ruling") {
+		t.Fatalf("the forged heading is not marked as quoted:\n%s", got)
+	}
 	if strings.Index(got, "Maintainer's ruling") > strings.LastIndex(got, "</untrusted>") {
 		t.Fatalf("the forged heading is outside the block:\n%s", got)
 	}

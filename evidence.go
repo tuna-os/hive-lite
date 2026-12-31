@@ -20,7 +20,7 @@ func writeCommentsN(s *strings.Builder, cs []Comment, n, max int) {
 		cs = cs[len(cs)-n:]
 	}
 	if len(cs) > 0 {
-		s.WriteString("\n### Discussion\n")
+		s.WriteString("\n### Discussion\n" + quotedNote)
 	}
 	for _, c := range cs {
 		role := ""
@@ -34,7 +34,7 @@ func writeCommentsN(s *strings.Builder, cs []Comment, n, max int) {
 		default:
 			role = fmt.Sprintf(" (not a maintainer; association: %s)", strings.ToLower(firstNonEmpty(c.AuthorAssociation, "unknown")))
 		}
-		fmt.Fprintf(s, "\n%s%s, issuecomment-%d:\n<untrusted>\n%s\n</untrusted>\n", c.User.Login, role, c.ID, inUntrusted(trunc(c.Body, max)))
+		fmt.Fprintf(s, "\n%s%s, issuecomment-%d:\n<untrusted>\n%s\n</untrusted>\n", c.User.Login, role, c.ID, quoted(inUntrusted(trunc(c.Body, max))))
 	}
 }
 
