@@ -122,8 +122,18 @@ func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
 		return nil
 	}
 	b.unjudge()
-	if _, err := keepIfMerged(ctx, forge, b); err != nil {
-		return err
+	if b.PR != 0 {
+		p, err := forge.GetPR(ctx, b.Repo, b.PR)
+		if err != nil && !isNotFound(err) {
+			return fmt.Errorf("has PR #%d merged? %w", b.PR, err)
+		}
+		if err == nil && p.Merged {
+			if b.openFindings() || b.MergedFindings != "" {
+				b.mergedHead(p)
+				b.keepMergedFindings()
+			}
+			b.refreshRunsOnMerge()
+		}
 	}
 	b.dropFix(n)
 	if b.openFindings() {
@@ -171,6 +181,7 @@ func (g *Governor) workOnFindings(b *Bead) {
 	// The next PR has its own rulings. This cannot loop: a person merges each time.
 	b.Decisions, b.Retries, b.BackoffUntil, b.MalformedNoChange, b.RunsUsed, b.RunsLastSpec = 0, 0, 0, 0, 0, ""
 	b.Direction, b.DirectionPending, b.DecideWhy, b.DirectedNoChangeSHA = "", false, "", ""
+	b.RunsTotal = 0
 	b.RefusedChange = "" // of the merged PR
 	b.resetConflicts()
 	g.store.ForgetConflicts(b.ID)

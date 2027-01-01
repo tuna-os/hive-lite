@@ -199,8 +199,10 @@ Rule exactly one way:
   must be "false"; hive-lite refuses a run that publishes, since that needs a person. When the
   run finishes you get its conclusion, jobs, failed-job log tails and artifact names, and rule
   again. At most 2 RUNs that fail for the change's own reasons or repeat an identical spec
-  count in a row; a distinct green or infrastructure-ended RUN refreshes that budget. An item
-  may have at most 6 RUNs total as a loop guard. A dispatch without inputs may be answered
+  count in a row; a distinct green or infrastructure-ended RUN refreshes that budget. As a loop
+  guard, an item also has at most 6 RUNs total. A merge of one of its PRs (only a limited number
+  of merges count), a maintainer's answer or a person removing its park label refreshes that
+  total; an automatic retry or a reopened issue does not. A dispatch without inputs may be answered
   by a run of the last 3 hours, and the result then says which commit it is of; the same RUN
   once more starts a new one. Prefer RUN to ESCALATE
   whenever a run is all that is missing and RUNs remain. A dispatched run never
@@ -646,12 +648,12 @@ func rejectedNote(lastErr string) string {
 
 func runsNote(used, total int) string {
 	if total >= maxRunAttempts {
-		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain: the per-item loop guard is spent. Rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE on what the runs already showed.\n", used, maxRuns, total, maxRunAttempts)
+		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain: the per-item loop guard is spent. A merge of one of this item's PRs (only a limited number count), a maintainer's answer or a person removing its park label refreshes it. Rule DIRECT, MERGE, CLOSE_ISSUE, WAIT_UNTIL or ESCALATE on what the runs already showed.\n", used, maxRuns, total, maxRunAttempts)
 	}
 	if used >= maxRuns {
 		return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d. No RUNs remain in this failure streak. A distinct green or infrastructure-ended RUN refreshes this budget.\n", used, maxRuns, total, maxRunAttempts)
 	}
-	return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d per item. A distinct green or infrastructure-ended RUN refreshes the failure-streak budget; repeated identical specs count.\n", used, maxRuns, total, maxRunAttempts)
+	return fmt.Sprintf("RUNs used: %d of %d in this failure streak; total RUNs: %d of %d since the total was last refreshed. A distinct green or infrastructure-ended RUN refreshes the failure-streak budget; repeated identical specs count.\n", used, maxRuns, total, maxRunAttempts)
 }
 
 const commitLogBytes = 20000

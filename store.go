@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS beads (
     stage_since INTEGER NOT NULL DEFAULT 0,         -- when the bead entered its stage
     plumb TEXT NOT NULL DEFAULT '',                 -- a CI run the decider asked for (RUN), as JSON
     runs_used INTEGER NOT NULL DEFAULT 0,           -- RUNs in the current failure streak
-    runs_total INTEGER NOT NULL DEFAULT 0,          -- hard per-item RUN loop guard
+    runs_total INTEGER NOT NULL DEFAULT 0,          -- RUN loop guard; reset by a person or a counted merge
     runs_last_spec TEXT NOT NULL DEFAULT '',        -- last RUN's normalized spec, for repeat detection
     wait_until INTEGER NOT NULL DEFAULT 0,          -- unix time a WAIT_UNTIL ruling wakes
     wait_then TEXT NOT NULL DEFAULT '',             -- what to check when wait_until arrives
