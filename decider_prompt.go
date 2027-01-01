@@ -436,6 +436,9 @@ func buildDeciderPrompt(cfg *Config, in deciderInput, lim deciderLimits, sizes *
 	if dcoWaived[in.Repo] {
 		s.WriteString(dcoWaiver)
 	}
+	if p := cfg.e2eProof(in.Repo); p != nil {
+		fmt.Fprintf(&s, proofLineRule, strings.TrimSpace(p.Prefix), p.Workflow)
+	}
 	section("rules")
 	if repos := cfg.allManagedRepos(); len(repos) > 0 {
 		fmt.Fprintf(&s, "\n## Managed repositories (follow_ups and done_probe may target only these, except an upstream_issue or upstream_pr probe)\n%s\n", strings.Join(repos, ", "))
@@ -577,6 +580,10 @@ func ciNote(ci CI) string {
 func rejectedNote(lastErr string) string {
 	if i := strings.Index(lastErr, "follow_ups refused: "); i >= 0 {
 		return "\nYour last ruling's follow_ups were refused: " + lastErr[i+len("follow_ups refused: "):] + ".\n"
+	}
+	if mark := errProofLine.Error() + ": "; strings.Contains(lastErr, mark) {
+		_, why, _ := strings.Cut(lastErr, mark)
+		return "\nYour last ruling was a DIRECT that hive-lite refused: " + why + ".\n"
 	}
 	if i := strings.Index(lastErr, errBase.Error()+": "); i >= 0 {
 		return "\nYour last ruling's base was refused: " + lastErr[i+len(errBase.Error()+": "):] + ".\n"

@@ -65,7 +65,7 @@ func describePR(old, text, footer string, nums, open []int) string {
 	return strings.Join(links, "\n") + "\n\n" + text + "\n\n" + footer
 }
 
-func (r *Roles) correctedBody(repo, agent, old, text string, nums, open []int) string {
+func (r *Roles) correctedBody(b *Bead, pr int, agent, old, text string, nums, open []int) string {
 	body := old
 	for _, n := range open {
 		body = closingRE(n).ReplaceAllString(body, "Refs #"+strconv.Itoa(n))
@@ -76,7 +76,7 @@ func (r *Roles) correctedBody(repo, agent, old, text string, nums, open []int) s
 	}
 	now := strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n"))
 	credit := continuedCredit(now)
-	described := r.carryProof(repo, now, credit+describePR(strings.TrimPrefix(now, credit), text, r.cfg.prFooter(agent), nums, open))
+	described := r.carryProof(b, pr, now, credit+describePR(strings.TrimPrefix(now, credit), text, r.cfg.prFooter(agent), nums, open))
 	if described == now {
 		return body
 	}

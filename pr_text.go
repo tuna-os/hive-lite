@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strings"
@@ -41,7 +42,7 @@ func (r *Roles) newPRText(b *Bead, pr *PRState, others []int, fb *Feedback, agen
 			text = ""
 		}
 		return func(title, old string) (string, string) {
-			return title, r.correctedBody(b.Repo, agent, old, text, nums, open)
+			return title, r.correctedBody(b, prNumber(pr), agent, old, text, nums, open)
 		}
 	}
 	if b.AuthorAgent != "" && !strings.Contains(b.AuthorAgent, ":") {
@@ -58,12 +59,15 @@ func (r *Roles) newPRText(b *Bead, pr *PRState, others []int, fb *Feedback, agen
 			title = trunc(t, 100)
 		}
 		body := continuedCredit(old) + r.prBody(b, others, open, ans.NotDone, agentPRText(trunc(ans.prText(), 50000)), agent)
-		return title, r.carryProof(b.Repo, old, body)
+		return title, r.carryProof(b, pr.Number, old, body)
 	}
 }
 
-func (r *Roles) carryProof(repo, old, body string) string {
-	if p := r.cfg.e2eProof(repo); p != nil {
+func (r *Roles) carryProof(b *Bead, pr int, old, body string) string {
+	if p := r.cfg.e2eProof(b.Repo); p != nil {
+		for _, l := range p.dropped(old, body) {
+			log.Printf("%s: PR #%d: dropped a proof line from an agent's text: %q", b.ID, pr, trunc(l, 200))
+		}
 		return p.carry(old, body)
 	}
 	return body

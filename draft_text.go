@@ -78,7 +78,7 @@ func (g *Governor) refreshDraftPRText(ctx context.Context, runID string, b *Bead
 		}
 		body := continuedCredit(old) + strings.Join(draftLinks(old, nums, keepOpen), "\n") + "\n\n" +
 			agentPRText(trunc(branchSummary(files, commits, nums...), 50000)) + "\n\n" + footer
-		return title, g.roles.carryProof(b.Repo, old, body)
+		return title, g.roles.carryProof(b, pr.Number, old, body)
 	})
 	return errors.Join(failed, err)
 }
