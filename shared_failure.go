@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"maps"
@@ -29,6 +30,7 @@ const maxSharedPeers, maxSharedChecks = 5, 10
 // sharedWait bounds the wait for a failed check's workflow run to end, and
 // sightingsKept how long a failure counts as evidence.
 const sharedWait, sightingsKept = 30 * time.Minute, 24 * time.Hour
+const maxStoredFailureLines = 64 << 10
 
 // sharedWaitMark says why an item waits. ciOnlyMark ends the "made no change" of
 // a round that had nothing but failed checks to answer. sharedRerunMark leads
@@ -84,6 +86,7 @@ CREATE TABLE IF NOT EXISTS failure_sightings (
     base TEXT NOT NULL,
     check_name TEXT NOT NULL,
     signature TEXT NOT NULL,
+    marked_lines TEXT NOT NULL DEFAULT '',
     pr INTEGER NOT NULL,
     head TEXT NOT NULL,
     at INTEGER NOT NULL,             -- first seen
@@ -105,15 +108,55 @@ CREATE TABLE IF NOT EXISTS failure_tracked (
     PRIMARY KEY (repo, pr, check_name, signature)
 );`
 
-func (s *Store) sawFailure(repo, base, check, sig string, pr int, head string) {
+func (s *Store) sawFailure(repo, base, check, sig string, lines []string, pr int, head string) {
 	_, err := s.db.Exec(`DELETE FROM failure_sightings WHERE at < ?`, time.Now().Add(-sightingsKept).Unix())
 	if err == nil {
-		_, err = s.db.Exec(`INSERT OR IGNORE INTO failure_sightings (repo, base, check_name, signature, pr, head, at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			repo, base, check, sig, pr, head, time.Now().Unix())
+		var marked string
+		if len(lines) > 0 {
+			encoded, encodeErr := json.Marshal(lines)
+			if encodeErr != nil {
+				err = encodeErr
+			} else if len(encoded) <= maxStoredFailureLines {
+				marked = string(encoded)
+			}
+		}
+		if err == nil {
+			_, err = s.db.Exec(`INSERT OR IGNORE INTO failure_sightings (repo, base, check_name, signature, marked_lines, pr, head, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				repo, base, check, sig, marked, pr, head, time.Now().Unix())
+		}
 	}
 	if err != nil {
 		log.Printf("store: failure of %q on PR #%d: %v", check, pr, err)
 	}
+}
+
+type failureSighting struct {
+	PR    int
+	Lines []string
+}
+
+// nearlyAlike returns recorded, bounded marked lines from failures of this
+// check on another head. Old sightings without lines cannot match loosely.
+func (s *Store) nearlyAlike(repo, base, check string, pr int, head string) []failureSighting {
+	rows, err := s.db.Query(`SELECT DISTINCT pr, marked_lines FROM failure_sightings WHERE repo = ? AND base = ? AND check_name = ? AND pr != ? AND head != ? AND at >= ? AND marked_lines != '' ORDER BY pr`,
+		repo, base, check, pr, head, time.Now().Add(-sightingsKept).Unix())
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []failureSighting
+	for rows.Next() {
+		var n int
+		var marked string
+		if rows.Scan(&n, &marked) != nil || len(marked) > maxStoredFailureLines {
+			continue
+		}
+		var lines []string
+		if json.Unmarshal([]byte(marked), &lines) == nil && len(lines) > 0 {
+			out = append(out, failureSighting{PR: n, Lines: lines})
+		}
+	}
+	return out
 }
 
 // failedAlike gives the other PRs, into the same base and at another head, that
@@ -181,7 +224,11 @@ func (g *Governor) failureSignature(ctx context.Context, repo string, c CheckRun
 // signLog is failureSignature, and also tells whether the log has nothing but
 // wrapper lines.
 func (g *Governor) signLog(ctx context.Context, repo string, c CheckRun) (sig string, quiet bool) {
-	var lines []string
+	sig, quiet, _ = g.signLogDetails(ctx, repo, c)
+	return sig, quiet
+}
+
+func (g *Governor) signLogDetails(ctx context.Context, repo string, c CheckRun) (sig string, quiet bool, lines []string) {
 	wrapped := false
 	for _, l := range strings.Split(g.forge.CheckLogTail(ctx, repo, c, signedLog), "\n") {
 		l = plainLine(l)
@@ -200,7 +247,7 @@ func (g *Governor) signLog(ctx context.Context, repo string, c CheckRun) (sig st
 			lines = append(lines, l)
 		}
 	}
-	return textSignature(strings.Join(lines, "\n"), 0), wrapped && len(lines) == 0
+	return textSignature(strings.Join(lines, "\n"), 0), wrapped && len(lines) == 0, lines
 }
 
 // isEvidence tells whether a check can be compared across PRs. A commit status
@@ -211,22 +258,23 @@ func isEvidence(c CheckRun) bool {
 
 // recordFailures records the evidence among the checks of a PR's head, and gives
 // the signature of each check, "" for one that is not compared.
-func (g *Governor) recordFailures(ctx context.Context, repo, base string, pr int, head string, checks []CheckRun) []string {
-	sigs, read := make([]string, len(checks)), 0
+func (g *Governor) recordFailures(ctx context.Context, repo, base string, pr int, head string, checks []CheckRun) ([]string, [][]string) {
+	sigs, linesByCheck, read := make([]string, len(checks)), make([][]string, len(checks)), 0
 	for i, c := range checks {
 		if !isEvidence(c) || read == maxSharedChecks {
 			continue
 		}
 		read++
 		var quiet bool
-		if sigs[i], quiet = g.signLog(ctx, repo, c); quiet {
+		if sigs[i], quiet, linesByCheck[i] = g.signLogDetails(ctx, repo, c); quiet {
 			sigs[i] = quietFailure
+			linesByCheck[i] = nil
 		}
 		if sigs[i] != "" {
-			g.store.sawFailure(repo, base, c.Name, sigs[i], pr, head)
+			g.store.sawFailure(repo, base, c.Name, sigs[i], linesByCheck[i], pr, head)
 		}
 	}
-	return sigs
+	return sigs, linesByCheck
 }
 
 // notCancelled is the failed checks that can say something about the PR.
@@ -239,10 +287,10 @@ func notCancelled(checks []CheckRun) []CheckRun {
 // signature. It records what it reads. There is one entry for each shared check
 // of failed, and what cannot be read is not shared. Cancelled checks are not
 // compared.
-func (g *Governor) sharedFailures(ctx context.Context, b *Bead, pr *PRState, failed []CheckRun) []sharedFailure {
-	sigs := g.recordFailures(ctx, b.Repo, pr.Base.Ref, pr.Number, pr.Head.SHA, failed)
+func (g *Governor) sharedFailures(ctx context.Context, b *Bead, pr *PRState, failed []CheckRun) ([]sharedFailure, []sharedFailure) {
+	sigs, markedLines := g.recordFailures(ctx, b.Repo, pr.Base.Ref, pr.Number, pr.Head.SHA, failed)
 	if len(notCancelled(failed)) > maxSharedChecks {
-		return nil
+		return nil, nil
 	}
 	g.seePeerFailures(ctx, b, pr, failed)
 	// paths is false when the list cannot be read or may be cut off.
@@ -252,10 +300,10 @@ func (g *Governor) sharedFailures(ctx context.Context, b *Bead, pr *PRState, fai
 	}
 	own, ok := paths(pr.Number)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	unrelated := map[int]bool{}
-	var found []sharedFailure
+	var found, nearly []sharedFailure
 	for i, c := range failed {
 		if sigs[i] == "" || sigs[i] == quietFailure {
 			continue
@@ -275,9 +323,54 @@ func (g *Governor) sharedFailures(ctx context.Context, b *Bead, pr *PRState, fai
 		}
 		if len(s.PRs) > 0 {
 			found = append(found, s)
+			continue
+		}
+		if len(markedLines[i]) == 0 {
+			continue
+		}
+		for _, sighting := range g.store.nearlyAlike(b.Repo, pr.Base.Ref, c.Name, pr.Number, pr.Head.SHA) {
+			if !nearlyAlikeLines(markedLines[i], sighting.Lines) {
+				continue
+			}
+			peerOK, read := unrelated[sighting.PR]
+			if !read {
+				var files []string
+				files, peerOK = paths(sighting.PR)
+				peerOK = peerOK && !slices.ContainsFunc(files, func(f string) bool { return slices.Contains(own, f) })
+				unrelated[sighting.PR] = peerOK
+			}
+			if peerOK {
+				nearly = append(nearly, sharedFailure{ID: c.ID, Check: c.Name})
+				break
+			}
 		}
 	}
-	return found
+	return found, nearly
+}
+
+func nearlyAlikeLines(a, b []string) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] == b[i] {
+			continue
+		}
+		aw, bw := strings.Fields(a[i]), strings.Fields(b[i])
+		if len(aw) < 10 || len(aw) != len(bw) {
+			return false
+		}
+		different := 0
+		for j := range aw {
+			if aw[j] != bw[j] {
+				different++
+			}
+		}
+		if different > 1 {
+			return false
+		}
+	}
+	return true
 }
 
 // seePeerFailures records the checks of failed that other open PRs fail now.
@@ -326,7 +419,7 @@ func alikeNote(shared []sharedFailure) string {
 // an issue what is still red then, and asks the decider when they cannot be
 // re-run. nil lets the fix round go ahead. LastError keeps what fix() reads,
 // such as a worker's "made no change".
-func (s *itemStep) retrySharedFailure(ctx context.Context, gating, behind []CheckRun, shared []sharedFailure) *outcome {
+func (s *itemStep) retrySharedFailure(ctx context.Context, gating, behind []CheckRun, shared, nearly []sharedFailure) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	sha := pr.Head.SHA
 	red := slices.Concat(gating, behind)
@@ -334,15 +427,37 @@ func (s *itemStep) retrySharedFailure(ctx context.Context, gating, behind []Chec
 		b.LastError = ""
 	}
 	failures := notCancelled(red)
-	if len(shared) == 0 || slices.ContainsFunc(failures, func(c CheckRun) bool {
+	if (len(shared) == 0 && len(nearly) == 0) || slices.ContainsFunc(failures, func(c CheckRun) bool {
 		_, ok := sharedEntry(shared, c)
-		return !ok && !g.collectsOnly(ctx, b.Repo, pr, c, red, shared)
+		_, near := sharedEntry(nearly, c)
+		return !ok && !near && !g.collectsOnly(ctx, b.Repo, pr, c, red, shared)
 	}) {
 		return nil
 	}
 	// One by one: prsOwnFailure reads only so many logs together.
 	if slices.ContainsFunc(failures, func(c CheckRun) bool { return g.prsOwnFailure(ctx, b, pr, []CheckRun{c}) }) {
 		return nil
+	}
+	if len(nearly) > 0 {
+		if rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
+			return nil
+		}
+		wait, cannot := g.rerunRed(ctx, b, pr, red, "another PR has a nearly matching failure")
+		switch {
+		case wait:
+			return rest()
+		case cannot == "":
+			if refusedChecks(b, sha) != nil {
+				b.LastError = ""
+			} else if unchangedOnCI(b) {
+				b.LastError = soloRerunMark + b.LastError
+			}
+			log.Printf("%s: PR #%d: no fix round before the re-run of a nearly matching failure", b.ID, pr.Number)
+			return rest()
+		default:
+			log.Printf("%s: PR #%d: no re-run of a nearly matching failure: %s", b.ID, pr.Number, cannot)
+			return nil
+		}
 	}
 	if rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
 		return s.trackSharedFailure(ctx, shared, red, behind)

@@ -58,6 +58,82 @@ func sailfinLog(n int) string {
 	return fmt.Sprintf("checkout refs/pull/%d/merge\n##[error]mirror refused the layer after %d seconds\n##[error]Process completed with exit code 1.", n, n*3)
 }
 
+func variableFailureLog(pr, seconds, pid, attempt int, step string) string {
+	return fmt.Sprintf("checkout refs/pull/%d/merge\n##[error]The test process timed out after %ds; foreground pid %d 'explorer', test attempt %d, last step %s, waiting for browser shutdown.\n##[error]Process completed with exit code 1.",
+		pr, seconds, pid, attempt, step)
+}
+
+func TestNearlySharedFailureIsRerunBeforeAFixRound(t *testing.T) {
+	r, prs, plog := sharedRig(t)
+	failSailfin(r, prs, map[int]string{
+		7: variableFailureLog(7, 903, 1016, 2693, "close-blocker"),
+		8: variableFailureLog(8, 900, 5232, 2919, "restore-app"),
+	})
+	r.tick(t)
+	for _, n := range []int{7, 8} {
+		if b := r.bead(t, n); b.Retries != 0 || b.Decisions != 0 || !rerunTried(b, prs[n].Head.SHA) {
+			t.Fatalf("#%d: want a re-run and no worker or decider: %+v", n, b)
+		}
+	}
+	if got := rerunCount(r); got != 2 {
+		t.Fatalf("want one re-run per head, got %d", got)
+	}
+
+	r.clearBackoff(t)
+	r.tick(t)
+	p, _ := os.ReadFile(plog)
+	for _, n := range []int{7, 8} {
+		if b := r.bead(t, n); b.Retries != 1 || b.Decisions != 0 || b.Stage == StWaiting {
+			t.Fatalf("#%d: want a fix round after the failed re-run, not a tracking wait or ruling: %+v", n, b)
+		}
+	}
+	if strings.Contains(string(p), "also failed on PR #") {
+		t.Fatalf("a worker was told of a nearly shared failure: %q", p)
+	}
+	r.fk.mu.Lock()
+	for _, issue := range r.fk.issues {
+		if strings.HasPrefix(issue.Title, "Shared CI failure on ") {
+			r.fk.mu.Unlock()
+			t.Fatalf("opened a tracking issue for a nearly shared failure: %+v", issue)
+		}
+	}
+	r.fk.mu.Unlock()
+	if got := rerunCount(r); got != 2 {
+		t.Fatalf("re-ran a head twice: %d re-runs", got)
+	}
+}
+
+func TestUnlikeNearlySharedFailuresAreNotRerun(t *testing.T) {
+	for name, modify := range map[string]func(map[int]*fakePR, map[int]string){
+		"two differing words": func(_ map[int]*fakePR, logs map[int]string) {
+			logs[8] = strings.ReplaceAll(variableFailureLog(8, 900, 5232, 2919, "restore-app"),
+				"foreground pid", "background pid")
+		},
+		"short differing line": func(_ map[int]*fakePR, logs map[int]string) {
+			logs[7], logs[8] = "##[error]disk full", "##[error]disk failed"
+		},
+		"shared file": func(prs map[int]*fakePR, _ map[int]string) {
+			prs[8].files = prs[7].files
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, prs, _ := sharedRig(t)
+			logs := map[int]string{
+				7: variableFailureLog(7, 903, 1016, 2693, "close-blocker"),
+				8: variableFailureLog(8, 900, 5232, 2919, "restore-app"),
+			}
+			modify(prs, logs)
+			failSailfin(r, prs, logs)
+			r.tick(t)
+			for _, n := range []int{7, 8} {
+				if b := r.bead(t, n); b.Retries != 1 || rerunCount(r) != 0 {
+					t.Fatalf("#%d: want a fix round and no re-run: %d re-runs, %+v", n, rerunCount(r), b)
+				}
+			}
+		})
+	}
+}
+
 func TestSharedFailureIsRerunBeforeAFixRound(t *testing.T) {
 	for _, passes := range []bool{true, false} {
 		t.Run(fmt.Sprintf("passes %v", passes), func(t *testing.T) {
@@ -663,7 +739,7 @@ func TestPassedRerunKeepsAnUnsharedNoChangeResult(t *testing.T) {
 func TestSharedFailureWaitStartsWhenTheItemWaits(t *testing.T) {
 	r, prs, _ := sharedRig(t)
 	b := r.bead(t, 7)
-	r.a.store.sawFailure(b.Repo, "main", "sailfin:tuna", "seen by a peer", prs[7].Number, prs[7].Head.SHA)
+	r.a.store.sawFailure(b.Repo, "main", "sailfin:tuna", "seen by a peer", nil, prs[7].Number, prs[7].Head.SHA)
 	if _, err := r.a.store.db.Exec(`UPDATE failure_sightings SET at = at - ?`, int(2*sharedWait.Seconds())); err != nil {
 		t.Fatal(err)
 	}

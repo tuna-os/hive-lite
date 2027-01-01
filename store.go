@@ -410,6 +410,7 @@ func openStore(path string) (*Store, error) {
 		{"beads", "unpushed_fix", `TEXT NOT NULL DEFAULT ''`},
 		{"beads", "merge_ruling", `TEXT NOT NULL DEFAULT ''`},
 		{"runs", "private", `INTEGER NOT NULL DEFAULT 0`},
+		{"failure_sightings", "marked_lines", `TEXT NOT NULL DEFAULT ''`},
 	} {
 		var n int
 		_ = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, c[0], c[1]).Scan(&n)
