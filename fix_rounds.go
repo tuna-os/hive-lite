@@ -29,10 +29,18 @@ func (s *itemStep) fix(ctx context.Context, fb *Feedback) *outcome {
 	if ran && b.DirectionPending && !malformedReport && !lacksMerge && strings.Contains(b.LastError, errNoChange.Error()) {
 		b.DirectedNoChangeSHA = pr.Head.SHA
 	}
+	if ran && fb.ciOnly() && g.rerunUnchanged(ctx, b, pr, slices.Concat(fb.Checks, fb.Behind)) {
+		return rest()
+	}
+	// The re-run did not help: no second worker is sent for this head.
+	reran := fb.ciOnly() && carriesNoChange(b) && rerunTried(b, pr.Head.SHA)
+	if reran {
+		directed += failedAfterRerun + " "
+	}
 	if ran && alreadyDone(b) && !lacksMerge && g.deciderOn() {
 		return decided(g.park(ctx, b, is, pr, alreadyDoneWhy+directed+"the worker reports this PR's head already satisfies the feedback ("+fb.Why+") and made no change: "+b.LastError))
 	}
-	if ran && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && g.deciderOn() {
+	if ran && strings.Contains(b.LastError, errNoChange.Error()) && !malformedReport && (g.deciderOn() || reran) {
 		why := directed + fmt.Sprintf("the fix round made no change (last feedback: %s): %s", fb.Why, b.LastError)
 		if fb.Why == "review" && fb.Verdict != "" {
 			why += "\n\nLast review:\n" + trunc(fb.Verdict, 3000)

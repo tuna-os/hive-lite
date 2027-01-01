@@ -342,6 +342,17 @@ func (g *Governor) handleRefusedCheckNames(ctx context.Context, b *Bead, p *PRSt
 	if len(failed) == 0 {
 		return false
 	}
+	// The re-run did not help: no second worker is sent for this head.
+	if others, _ := g.cfg.proofGate(b.Repo, failed).split(failed); len(others) > 0 &&
+		b.Retries > 0 && carriesNoChange(b) && rerunTried(b, p.Head.SHA) {
+		why := failedAfterRerun + " the fix round made no change (last feedback: ci): " + b.LastError
+		if alreadyDone(b) {
+			why = alreadyDoneWhy + failedAfterRerun + " the worker reports this PR's head already fixes the failing CI and made no change: " + b.LastError
+		}
+		b.BackoffUntil = 0
+		g.park(ctx, b, nil, p, why)
+		return true
+	}
 	if ids := g.forge.CancelledOnly(ctx, b.Repo, failed); len(ids) > 0 {
 		if b.CIHandledSHA != p.Head.SHA && !rerunTried(b, p.Head.SHA) {
 			if g.rerunRuns(ctx, b, p, ids, "merge refused over cancelled check") {
@@ -363,6 +374,9 @@ func (g *Governor) handleRefusedCheckNames(ctx context.Context, b *Bead, p *PRSt
 			}
 		}
 		return false
+	}
+	if b.Retries > 0 && g.rerunUnchanged(ctx, b, p, failed) {
+		return true
 	}
 	if b.Retries > 0 && alreadyDone(b) && g.deciderOn() && b.Decisions < g.cfg.Governor.MaxDecisions {
 		b.BackoffUntil = 0

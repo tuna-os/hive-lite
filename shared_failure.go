@@ -42,9 +42,34 @@ const (
 // ciOnly tells whether a round has nothing but failed checks to answer.
 func (f *Feedback) ciOnly() bool { return f.Why == "ci" && f.Verdict == "" }
 
+// soloRerunMark is sharedRerunMark for a re-run that no other PR's failure asked
+// for, and failedAfterRerun tells a ruling that such a re-run did not help.
+const (
+	soloRerunMark    = "re-ran the failed checks after: "
+	failedAfterRerun = "The checks also failed after a re-run on this head."
+)
+
 // carriesNoChange tells whether LastError is the result of such a round, kept
-// over a shared re-run. It counts against no other round.
-func carriesNoChange(b *Bead) bool { return strings.HasPrefix(b.LastError, sharedRerunMark) }
+// over a re-run. It counts against no other round.
+func carriesNoChange(b *Bead) bool {
+	return strings.HasPrefix(b.LastError, sharedRerunMark) || strings.HasPrefix(b.LastError, soloRerunMark)
+}
+
+// redOnHead tells whether a check that is not required still stops the merge
+// gate, though CI counts as passed. The E2E proof gate has its own handling.
+func (g *Governor) redOnHead(ctx context.Context, repo, base string, ci CI) bool {
+	if g.cfg.requiredChecksOnly(repo) {
+		return false
+	}
+	red, _ := g.cfg.proofGate(repo, ci.HeadFailures).split(ci.HeadFailures)
+	return len(failedCheckNames(g.forge.notOnBase(ctx, repo, base, red))) > 0
+}
+
+// unchangedOnCI tells whether the last round had nothing but failed checks to
+// answer and made no change.
+func unchangedOnCI(b *Bead) bool {
+	return strings.Contains(b.LastError, errNoChange.Error()) && strings.HasSuffix(b.LastError, ciOnlyMark)
+}
 
 // signedLog is how much of a check's log is signed: all of it, as far as it is
 // fetched. Two logs that differ only past an excerpt are not alike.
@@ -323,48 +348,22 @@ func (s *itemStep) retrySharedFailure(ctx context.Context, gating, behind []Chec
 		return s.trackSharedFailure(ctx, shared, red, behind)
 	}
 	note := peersNote(shared)
-	ids, pipelines, cannot := rerunTargets(red, g.cfg.PaC().Prefix)
-	if cannot == "" {
-		unfinished, dispatched, err := g.forge.runStates(ctx, b.Repo, ids)
-		switch {
-		case dispatched:
-			cannot = "it failed in a dispatched run (workflow_dispatch), which may publish and gates no PR"
-		// GitHub refuses to re-run the jobs of a run that still goes.
-		case err != nil || unfinished:
-			if time.Since(g.store.waitingSince(b.Repo, pr.Number, sha)) < sharedWait {
-				// The status, unless it would replace what another step reads.
-				if b.LastError == "" {
-					b.LastError = sharedWaitMark + "its workflow run has not ended"
-				}
-				b.BackoffUntil = time.Now().Add(time.Minute).Unix()
-				log.Printf("%s: PR #%d: %sits workflow run has not ended: %s", b.ID, pr.Number, sharedWaitMark, note)
-				return rest()
-			}
-			cannot = fmt.Sprintf("its workflow run did not end, or could not be read, within %s", sharedWait)
+	wait, cannot := g.rerunRed(ctx, b, pr, red, "other PRs fail the same way")
+	switch {
+	case wait:
+		log.Printf("%s: PR #%d: %sits workflow run has not ended: %s", b.ID, pr.Number, sharedWaitMark, note)
+		return rest()
+	case cannot == "":
+		// A refused check is no longer acted on, and the old result is not read
+		// again at once. A review or a ruling that got no change stays unanswered
+		// after a pass, so only a round about CI alone is marked.
+		if refusedChecks(b, sha) != nil {
+			b.LastError = ""
+		} else if unchangedOnCI(b) {
+			b.LastError = sharedRerunMark + b.LastError
 		}
-	}
-	if cannot == "" {
-		rerun := false
-		for _, id := range ids {
-			rerun = g.rerunRuns(ctx, b, pr, []int64{id}, "other PRs fail the same way") || rerun
-		}
-		if len(pipelines) > 0 {
-			rerun = g.retestPaC(ctx, b, pr, pipelines, "other PRs fail the same way") || rerun
-		}
-		if rerun {
-			// A refused check is no longer acted on, and the old result is not read
-			// again at once. A review or a ruling that got no change stays unanswered
-			// after a pass, so only a round about CI alone is marked.
-			if refusedChecks(b, sha) != nil {
-				b.LastError = ""
-			} else if strings.Contains(b.LastError, errNoChange.Error()) && strings.HasSuffix(b.LastError, ciOnlyMark) {
-				b.LastError = sharedRerunMark + b.LastError
-			}
-			b.BackoffUntil = time.Now().Add(time.Minute).Unix()
-			log.Printf("%s: PR #%d: no fix round before the re-run: %s", b.ID, pr.Number, note)
-			return rest()
-		}
-		cannot = "GitHub refused to start the re-run"
+		log.Printf("%s: PR #%d: no fix round before the re-run: %s", b.ID, pr.Number, note)
+		return rest()
 	}
 	log.Printf("%s: PR #%d: no re-run of a shared failure: %s: %s", b.ID, pr.Number, cannot, note)
 	if !g.deciderOn() || b.Decisions >= g.cfg.Governor.MaxDecisions {
@@ -372,4 +371,64 @@ func (s *itemStep) retrySharedFailure(ctx context.Context, gating, behind []Chec
 	}
 	b.CIHandledSHA = sha
 	return decided(g.park(ctx, b, s.issue, pr, fmt.Sprintf("CI failed on %s, which the PR may not have caused: with the same failure signature and no changed file in common, %s. hive-lite did not re-run it: %s", short(sha), note, cannot)))
+}
+
+// rerunRed starts one re-run of the red checks of the PR's head. wait says that
+// one of their runs has not ended yet, and cannot why none can be started.
+func (g *Governor) rerunRed(ctx context.Context, b *Bead, pr *PRState, red []CheckRun, why string) (wait bool, cannot string) {
+	sha := pr.Head.SHA
+	ids, pipelines, cannot := rerunTargets(red, g.cfg.PaC().Prefix)
+	if cannot != "" {
+		return false, cannot
+	}
+	unfinished, dispatched, err := g.forge.runStates(ctx, b.Repo, ids)
+	switch {
+	case dispatched:
+		return false, "it failed in a dispatched run (workflow_dispatch), which may publish and gates no PR"
+	// GitHub refuses to re-run the jobs of a run that still goes.
+	case err != nil || unfinished:
+		if time.Since(g.store.waitingSince(b.Repo, pr.Number, sha)) >= sharedWait {
+			return false, fmt.Sprintf("its workflow run did not end, or could not be read, within %s", sharedWait)
+		}
+		// The status, unless it would replace what another step reads.
+		if b.LastError == "" {
+			b.LastError = sharedWaitMark + "its workflow run has not ended"
+		}
+		b.BackoffUntil = time.Now().Add(time.Minute).Unix()
+		return true, ""
+	}
+	rerun := false
+	for _, id := range ids {
+		rerun = g.rerunRuns(ctx, b, pr, []int64{id}, why) || rerun
+	}
+	if len(pipelines) > 0 {
+		rerun = g.retestPaC(ctx, b, pr, pipelines, why) || rerun
+	}
+	if !rerun {
+		return false, "GitHub refused to start the re-run"
+	}
+	b.BackoffUntil = time.Now().Add(time.Minute).Unix()
+	return false, ""
+}
+
+// rerunUnchanged gives a CI-only round that made no change the one re-run of its
+// head, before a decider or a person hears of it: a flaky check needs no peer to
+// be one. The E2E proof gate is no flake and is left out. It tells whether the
+// item waits for the re-run.
+func (g *Governor) rerunUnchanged(ctx context.Context, b *Bead, pr *PRState, red []CheckRun) bool {
+	sha := pr.Head.SHA
+	red, _ = g.cfg.proofGate(b.Repo, red).split(red)
+	if len(red) == 0 || !unchangedOnCI(b) || b.MalformedNoChange == 1 || rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
+		return false
+	}
+	wait, cannot := g.rerunRed(ctx, b, pr, red, "the fix round made no change")
+	if cannot != "" {
+		log.Printf("%s: PR #%d: no re-run after a round without a change: %s", b.ID, pr.Number, cannot)
+		return false
+	}
+	if !wait {
+		b.LastError = soloRerunMark + b.LastError
+	}
+	b.Stage = StPROpen
+	return true
 }
