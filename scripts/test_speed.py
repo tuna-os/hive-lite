@@ -461,6 +461,35 @@ class CITests(unittest.TestCase):
     def test_merge_of_another_branch_is_not_a_stale_base_rerun(self):
         self.assertEqual(self.base_merge(diff("-a", "+b"), on_base="diverged")["stale_base_reruns"], 0)
 
+    def update(self, previous, later=(), merges=("m",)):
+        """h1 concluded `previous`, then base merges, then the `later` heads."""
+        heads = ["h1", *merges, *later]
+        runs = [run_(10 + i, sha, f"0{2 + i}:00") for i, sha in enumerate(heads)]
+        runs[0]["conclusion"] = previous
+        rest = {"repos/tuna-os/a/compare/main...b": {"status": "behind"},
+                "repos/tuna-os/a/compare/b...h1": diff("+b")}
+        for parent, sha in zip(heads, merges):
+            rest[f"repos/tuna-os/a/commits/{sha}"] = {"parents": [{"sha": parent}, {"sha": "b"}]}
+            rest[f"repos/tuna-os/a/compare/b...{sha}"] = diff("+b")
+        row = self.row([node(1)], branch_runs=runs, rest=rest)
+        return row["stale_base_reruns"], row["stale_after_failure"], row["stale_after_failure_then_fix"]
+
+    def test_update_after_a_failure_that_passed_has_no_fix(self):
+        self.assertEqual(self.update("failure"), (1, 1, 0))
+
+    def test_update_after_a_failure_followed_by_a_fix(self):
+        self.assertEqual(self.update("failure", later=("fix",)), (1, 1, 1))
+
+    def test_update_of_a_head_that_did_not_fail_is_not_counted(self):
+        self.assertEqual(self.update("success", later=("fix",)), (1, 0, 0))
+
+    def test_another_base_merge_is_not_a_fix(self):
+        self.assertEqual(self.update("failure", merges=("m", "m2")), (2, 1, 0))
+
+    def test_update_counts_are_in_the_table(self):
+        header = self.speed_ci([node(1)], args=()).splitlines()[1].split()
+        self.assertEqual(header[-2:], ["stale_after_failure", "stale_after_failure_then_fix"])
+
     def test_merge_queue_runs_are_counted_apart(self):
         queue = "gh-readonly-queue/main/pr-1-0a1b"
         row = self.row(
@@ -564,7 +593,8 @@ class CITests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 speed.main()
         for word in ("--repo", "heads_per_pr", "runner_min_per_pr", "queue_min_per_pr",
-                     "stale_base_reruns", "Tekton", "--sample"):
+                     "stale_base_reruns", "stale_after_failure", "stale_after_failure_then_fix",
+                     "conflict round", "Tekton", "--sample"):
             self.assertIn(word, output.getvalue())
 
 
@@ -872,7 +902,7 @@ class CICostWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             Path(d, "scripts").mkdir()
             Path(d, "scripts/speed.py").write_text(stub)
-            env = dict(os.environ, SINCE="", UNTIL="", SAMPLE="",
+            env = dict(os.environ, SINCE="", UNTIL="", SAMPLE="", REPO="",
                        GITHUB_STEP_SUMMARY=str(Path(d, "summary")))
             env.update(inputs)
             r = subprocess.run(["bash", "-e", "-c", script], cwd=d, env=env, capture_output=True, text=True)
@@ -907,6 +937,26 @@ class CICostWorkflowTests(unittest.TestCase):
                          ["2026-12-19", "2026-12-24T21:00:00Z", "20"])
         args = self.args(UNTIL="2026-12-24T21:00:00Z")
         self.assertEqual(self.value(args, "--since"), "2026-12-17T21:00:00Z")
+
+    def test_repo_input_limits_the_run_to_that_repository(self):
+        for name in self.REPOS:
+            with self.subTest(name):
+                args = self.args(REPO=f"tuna-os/{name}", SAMPLE="100")
+                self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "--repo"], [f"tuna-os/{name}"])
+                self.assertEqual(self.value(args, "--sample"), "100")
+
+    def test_repo_input_rejects_any_other_value(self):
+        for value in ("tuna-os/other", "tuna-desktop", "tuna-os/tuna-desktop --repo tuna-os/x",
+                      "tuna-os/*", "$(echo tuna-os/hive-lite)"):
+            with self.subTest(value):
+                r, _, report = self.run_step(self.STUB, REPO=value)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(report, "")  # speed.py never ran
+
+    def test_repo_input_reaches_the_script_through_env(self):
+        workflow = (Path(__file__).parent.parent / ".github/workflows/ci-cost.yml").read_text()
+        self.assertRegex(workflow, r"\n      repo:\n")
+        self.assertIn("REPO: ${{ inputs.repo }}", workflow)
 
     def test_a_failed_measurement_fails_the_step(self):
         r, _, _ = self.run_step("raise SystemExit('gh api graphql failed')\n")
