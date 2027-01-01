@@ -599,6 +599,9 @@ func rejectedNote(lastErr string) string {
 	if i := strings.Index(lastErr, "run refused: "); i >= 0 {
 		return "\nYour last ruling was a RUN that hive-lite refused: " + lastErr[i+len("run refused: "):] + ".\n"
 	}
+	if i := strings.Index(lastErr, "CLOSE_ISSUE refused: "); i >= 0 {
+		return "\nYour last ruling was a CLOSE_ISSUE that hive-lite refused: " + lastErr[i+len("CLOSE_ISSUE refused: "):] + ".\n"
+	}
 	if i := strings.Index(lastErr, "wait refused: "); i >= 0 {
 		return "\nYour last ruling was a WAIT_UNTIL that hive-lite refused: " + lastErr[i+len("wait refused: "):] + ".\n"
 	}

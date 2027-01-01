@@ -41,6 +41,21 @@ func evidenceRejected(err error) bool {
 	return strings.Contains(m, directRefused) || strings.Contains(m, directRefusedOnIssue) || strings.Contains(m, errProofLine.Error()+": ") || strings.Contains(m, errInputs.Error()+": ") || strings.Contains(m, errBase.Error()+": ") || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
 }
 
+var errTrackerClose = errors.New("CLOSE_ISSUE refused: this issue tracks a failing check, and closing it releases the items that wait for it")
+
+// refuseTrackerClose is triage's rule for a CLOSE_ISSUE ruling: closing a
+// tracker says its cause is gone. instead is what the decider can rule.
+func (g *Governor) refuseTrackerClose(ctx context.Context, repo string, is *Issue, d *Decision, instead string) error {
+	if d.CloseReason == "completed" {
+		return nil
+	}
+	own, err := g.forge.isTracker(ctx, repo, is, mainBreakageIssueMarker)
+	if err != nil || !own {
+		return err
+	}
+	return fmt.Errorf(`%w. Rule close_reason "completed" only when the check passes again; %s`, errTrackerClose, instead)
+}
+
 func waitRejected(err error) bool {
 	return !errors.Is(err, errInfra) && strings.Contains(err.Error(), "wait refused: ")
 }
@@ -110,6 +125,12 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	}
 	if strings.HasPrefix(b.DecideWhy, mergedStepWhy) {
 		return g.applyMergedStep(ctx, b, d, base)
+	}
+	if d.Decision == "CLOSE_ISSUE" && is != nil {
+		if err := g.refuseTrackerClose(ctx, b.Repo, is, d,
+			`when another open issue covers the cause, rule WAIT_UNTIL with it in "waits_on"`); err != nil {
+			return err
+		}
 	}
 	var (
 		ci       CI

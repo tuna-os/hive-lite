@@ -430,6 +430,17 @@ func (in *Intake) apply(ctx context.Context, runID, repo string, is *Issue, v *t
 		if verdict == "CLOSE" && in.store.Paused("close") {
 			verdict, why = "SKIP", fmt.Sprintf("bad (%s) but closes are paused: left open for a person", v.Category)
 		}
+		// Items wait for hive-lite's own tracker to close, and read that as the
+		// cause being gone: only "done" says so.
+		if verdict == "CLOSE" && v.Category != "done" {
+			own, err := in.forge.isTracker(ctx, repo, is, mainBreakageIssueMarker)
+			if err != nil {
+				return err
+			}
+			if own {
+				verdict, why = "SKIP", fmt.Sprintf("bad (%s) but hive-lite's tracker of a failing check: closing it would release the waiting items", v.Category)
+			}
+		}
 		if verdict == "CLOSE" && v.Category == "low_value" && !in.insider(is) {
 			verdict = "NEEDS_DECISION"
 			v.Question = fmt.Sprintf("Triage reads this as low value or out of scope for this repository: %s Keep it (and say what done looks like), or close it as not planned?", strings.TrimSpace(v.Rationale))

@@ -206,7 +206,7 @@ func (g *Governor) mainBreakageIssue(ctx context.Context, repo, base string, key
 // begins with prefix. A marker is public, so anyone can write it into an issue,
 // and hive-lite's other issues may quote it: hive-lite must be the author, and
 // it must be the only hive-lite marker in the body.
-func (g *Governor) isTracker(ctx context.Context, repo string, is *Issue, prefix string) (bool, error) {
+func (f *Forge) isTracker(ctx context.Context, repo string, is *Issue, prefix string) (bool, error) {
 	var markers []string
 	for _, l := range strings.Split(is.Body, "\n") {
 		if l = strings.TrimSpace(l); strings.HasPrefix(l, "<!-- hive-lite") {
@@ -216,7 +216,7 @@ func (g *Governor) isTracker(ctx context.Context, repo string, is *Issue, prefix
 	if len(markers) != 1 || !strings.HasPrefix(markers[0], prefix) {
 		return false, nil
 	}
-	h, err := g.forge.history(ctx, repo, is.Number)
+	h, err := f.history(ctx, repo, is.Number)
 	if err != nil {
 		return false, fmt.Errorf("tracking issue: who wrote issue #%d: %w", is.Number, err)
 	}
@@ -234,7 +234,7 @@ func (g *Governor) trackingIssue(ctx context.Context, repo, fp, marker, title, c
 			return 0, fmt.Errorf("tracking issue: read issue #%d: %w", n, err)
 		}
 		if err == nil && is.State != "closed" {
-			ok, err := g.isTracker(ctx, repo, is, marker)
+			ok, err := g.forge.isTracker(ctx, repo, is, marker)
 			if err != nil {
 				return 0, err
 			}
@@ -249,7 +249,7 @@ func (g *Governor) trackingIssue(ctx context.Context, repo, fp, marker, title, c
 			return 0, fmt.Errorf("tracking issue: find existing issue: %w", err)
 		}
 		for i := range open {
-			ok, err := g.isTracker(ctx, repo, &open[i], marker)
+			ok, err := g.forge.isTracker(ctx, repo, &open[i], marker)
 			if err != nil {
 				return 0, err
 			}

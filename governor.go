@@ -604,6 +604,9 @@ func (g *Governor) dispatch(ctx context.Context, c candidate, peers ...candidate
 			if !errors.Is(err, errInfra) && !errors.Is(err, errQuota) && !errors.Is(err, errLimit) {
 				b.Retries++
 			}
+			if errors.Is(err, errTrackerClose) {
+				b.LastError = "decider: " + err.Error() // for rejectedNote
+			}
 			log.Printf("%s: decider failed on the answer to a merged step: %v", b.ID, err)
 		} else if err != nil && c.role == "decider" && evidenceRejected(err) {
 			n := deciderRejections(b.LastError) + 1
