@@ -318,6 +318,46 @@ func TestCommitMessageNeverClosesTheIssue(t *testing.T) {
 	}
 }
 
+func TestWorkerTrailerCreatesCommitWithoutFileChanges(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.a.cfg.Agents["fake"].Cmd = []string{"sh", "-c", `cat >/dev/null; echo '{"summary":"No file changes needed.","trailers":["Soak-After: 7d"]}'`}
+	r.fk.issues[7] = &Issue{Number: 7, Title: "x", Labels: []Label{{"hive/actionable"}}}
+
+	r.tick(t)
+
+	pr := r.fk.onlyPR()
+	if pr == nil {
+		t.Fatalf("no PR was created: %+v", r.bead(t, 7))
+	}
+	msg := sh(t, r.remote, "git", "log", "-1", "--format=%B", "hive-lite/7")
+	if !strings.Contains(msg, "Soak-After: 7d") {
+		t.Fatalf("commit message lacks worker trailer:\n%s", msg)
+	}
+	if changed := sh(t, r.remote, "git", "show", "--format=", "--name-only", "hive-lite/7"); strings.TrimSpace(changed) != "" {
+		t.Fatalf("trailer-only commit changed files: %s", changed)
+	}
+}
+
+func TestValidateWorkerTrailers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		trailer string
+		valid   bool
+	}{
+		{"well-formed", "Soak-After: 7d", true},
+		{"multiple lines", "Soak-After: 7d\nCloses: #7", false},
+		{"issue closing", "Closes: #7", false},
+		{"empty value", "Soak-After:   ", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateWorkerTrailers([]string{tc.trailer}, []int{7})
+			if (err == nil) != tc.valid {
+				t.Fatalf("validateWorkerTrailers(%q) error = %v, valid = %v", tc.trailer, err, tc.valid)
+			}
+		})
+	}
+}
+
 func TestOpenPRAdoptsExisting(t *testing.T) {
 	r := newRig(t, "auto-merge")
 	ctx := context.Background()
