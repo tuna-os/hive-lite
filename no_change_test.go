@@ -764,8 +764,8 @@ func TestNoChangeAfterDirectIsNotDirectedAgain(t *testing.T) {
 			if b.LastError != "waiting for the re-run of .tekton/lint.yaml" || b.Escalated || b.Decisions != 1 || b.RunsUsed != 1 || b.RunsTotal != 1 {
 				t.Fatalf("not waiting for the re-run: %+v", b)
 			}
-			if got := comments(r, b.PR); strings.Count(got, "/retest tunaos-lint") != 1 {
-				t.Fatalf("want one /retest on the PR, got %q", got)
+			if got := comments(r, b.PR); strings.Count(got, "/retest tunaos-lint") != 2 {
+				t.Fatalf("want the automatic /retest and the ruled one, got %q", got)
 			}
 			if n := roleRuns(t, r, "worker"); n != workers {
 				t.Fatalf("%d more worker runs at the same head", n-workers)

@@ -1477,6 +1477,9 @@ func noChangeAfterDirect(t *testing.T, workerEnv ...string) *rig {
 		r.a.cfg.Agents["fake"].Env[k] = "1"
 	}
 	r.tick(t)
+	// The failed check is re-run once before the decider hears of that round.
+	r.clearBackoff(t)
+	r.tick(t)
 	r.clearBackoff(t)
 	r.tick(t)
 	if b := r.bead(t, 8); b.Decisions != 1 || !b.DirectionPending {
