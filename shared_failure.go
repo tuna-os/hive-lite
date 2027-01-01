@@ -55,6 +55,16 @@ func carriesNoChange(b *Bead) bool {
 	return strings.HasPrefix(b.LastError, sharedRerunMark) || strings.HasPrefix(b.LastError, soloRerunMark)
 }
 
+// redOnHead tells whether a check that is not required still stops the merge
+// gate, though CI counts as passed. The E2E proof gate has its own handling.
+func (g *Governor) redOnHead(ctx context.Context, repo, base string, ci CI) bool {
+	if g.cfg.requiredChecksOnly(repo) {
+		return false
+	}
+	red, _ := g.cfg.proofGate(repo, ci.HeadFailures).split(ci.HeadFailures)
+	return len(failedCheckNames(g.forge.notOnBase(ctx, repo, base, red))) > 0
+}
+
 // unchangedOnCI tells whether the last round had nothing but failed checks to
 // answer and made no change.
 func unchangedOnCI(b *Bead) bool {
@@ -403,13 +413,15 @@ func (g *Governor) rerunRed(ctx context.Context, b *Bead, pr *PRState, red []Che
 
 // rerunUnchanged gives a CI-only round that made no change the one re-run of its
 // head, before a decider or a person hears of it: a flaky check needs no peer to
-// be one. It tells whether the item waits for that.
+// be one. The E2E proof gate is no flake and is left out. It tells whether the
+// item waits for the re-run.
 func (g *Governor) rerunUnchanged(ctx context.Context, b *Bead, pr *PRState, red []CheckRun) bool {
 	sha := pr.Head.SHA
-	if !unchangedOnCI(b) || b.MalformedNoChange == 1 || rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
+	red, _ = g.cfg.proofGate(b.Repo, red).split(red)
+	if len(red) == 0 || !unchangedOnCI(b) || b.MalformedNoChange == 1 || rerunTried(b, sha) || b.StuckMark == rerunMark(sha) {
 		return false
 	}
-	wait, cannot := g.rerunRed(ctx, b, pr, notCancelled(red), "the fix round made no change")
+	wait, cannot := g.rerunRed(ctx, b, pr, red, "the fix round made no change")
 	if cannot != "" {
 		log.Printf("%s: PR #%d: no re-run after a round without a change: %s", b.ID, pr.Number, cannot)
 		return false
