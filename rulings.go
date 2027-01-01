@@ -38,7 +38,7 @@ func evidenceRejected(err error) bool {
 		return true
 	}
 	m := err.Error()
-	return strings.Contains(m, directRefused) || strings.Contains(m, directRefusedOnIssue) || strings.Contains(m, errInputs.Error()+": ") || strings.Contains(m, errBase.Error()+": ") || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
+	return strings.Contains(m, directRefused) || strings.Contains(m, directRefusedOnIssue) || strings.Contains(m, errProofLine.Error()+": ") || strings.Contains(m, errInputs.Error()+": ") || strings.Contains(m, errBase.Error()+": ") || strings.Contains(m, noRunToWait) || strings.Contains(m, "evidence does not check out: ") || strings.Contains(m, "the ruling cites no evidence")
 }
 
 var errTrackerClose = errors.New("CLOSE_ISSUE refused: this issue tracks a failing check, and closing it releases the items that wait for it")

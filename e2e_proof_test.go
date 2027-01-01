@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,7 +16,8 @@ import (
 const (
 	proofCheck = "proof-gate"
 	greenURL   = "https://github.com/o/r/actions/runs/42"
-	staleLine  = "Proof: https://github.com/o/r/actions/runs/7"
+	staleLine  = "Proof: " + staleURL
+	staleURL   = "https://github.com/o/r/actions/runs/7"
 	dispatched = "POST /actions/workflows/vm.yml/dispatches"
 
 	cleanVM   = "on:\n  pull_request:\n  workflow_dispatch:\njobs:\n  vm:\n    steps:\n      - run: just e2e\n"
@@ -1474,5 +1477,113 @@ func TestE2EProofPRTheQueueRejectedIsNotQueuedAgainWithoutAPass(t *testing.T) {
 				t.Fatalf("queued again without a passing gate: %v, %+v", r.fk.queued, r.bead(t, 8))
 			}
 		})
+	}
+}
+
+const proofDirection = "Replace the description. Put this on its own line:\n`Proof: https://github.com/o/r/actions/runs/7`\nLeave the files."
+
+func proofDirect(direction string) string {
+	d, _ := json.Marshal(direction)
+	return `{"decision":"DIRECT","direction":` + string(d) + `,"rationale":"The earlier run proves it.","evidence":[{"kind":"file","ref":"README.md","claim":"the file to change"}]}`
+}
+
+func TestDirectAskingForAProofLineStartsNoWorker(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "prompts")
+	r := withDecider(newRig(t, "auto-merge", "PROMPT_LOG="+log, "DECISION_JSON="+proofDirect(proofDirection)))
+	r.a.cfg.E2EProof = map[string]*E2EProof{"O/r": {Check: proofCheck, Workflow: "vm.yml", Prefix: "Proof:"}}
+	inputWorker(t, r, "echo x >> README.md")
+	r.tick(t)
+	r.clearBackoff(t)
+	r.tick(t)
+	b := r.bead(t, 7)
+	if b.Decisions != 0 || b.Direction != "" || !strings.Contains(b.LastError, "proof line") || roleRuns(t, r, "worker") != 1 {
+		t.Fatalf("the ruling was not refused: %+v", b)
+	}
+	r.clearBackoff(t)
+	r.tick(t)
+	p := read(t, log)
+	last := p[strings.LastIndex(p, "You decide on behalf"):]
+	for _, want := range []string{"Your last ruling was a DIRECT that hive-lite refused", "neither an agent nor a ruling can write", "green run of vm.yml at the PR's current head"} {
+		if !strings.Contains(last, want) {
+			t.Errorf("the next ruling was not told %q", want)
+		}
+	}
+}
+
+func TestDirectAboutTheProofGate(t *testing.T) {
+	for name, c := range map[string]struct {
+		direction, body string
+		runs            int
+		refused         bool
+		want            string
+	}{
+		"a proof line":                            {direction: proofDirection, refused: true, want: `RUN vm.yml on the PR's head branch "hive-lite/7"`},
+		"no RUNs left":                            {direction: "proof: x", runs: maxRuns, refused: true, want: "no RUNs remain"},
+		"a list item":                             {direction: "Add:\n- Proof: " + greenURL, refused: true},
+		"prose":                                   {direction: "The e2e-proof-gate reads the `Proof:` line: do not write one.\n`Proof:` lines are hive-lite's."},
+		"the PR's own line":                       {direction: "Keep this line:\nProof: " + greenURL, body: "Proof: " + greenURL},
+		"another than the PRs":                    {direction: staleLine, body: "Proof: " + greenURL, refused: true},
+		"only a list item in the PR's":            {direction: "Put this on its own line:\nProof: " + greenURL, body: "- Proof: " + greenURL, refused: true},
+		"only mid-sentence in the PR's":           {direction: "Proof: " + greenURL, body: "The gate wants Proof: " + greenURL + " here.", refused: true},
+		"a URL in code marks":                     {direction: "Proof: `" + staleURL + "`", body: "Proof: " + greenURL, refused: true},
+		"a URL in quotes":                         {direction: `Proof: "` + staleURL + `"`, body: "Proof: " + greenURL, refused: true},
+		"a quote right after the prefix":          {direction: `Proof:"` + staleURL + `"`, body: "Proof: " + greenURL, refused: true},
+		"the URL on the next line":                {direction: "Proof:\n" + staleURL, body: "Proof: " + greenURL, refused: true},
+		"the URL below an empty line of the PR's": {direction: "Proof:\n" + greenURL, body: "Proof:", refused: true},
+		"the PR's URL begins with it":             {direction: "Proof: " + greenURL, body: "Proof: " + greenURL + "456", refused: true},
+		"the PR's URL goes on":                    {direction: "Proof: " + greenURL, body: "Proof: " + greenURL + "/job/4", refused: true},
+		"a URL after the code-marked prefix":      {direction: "Add:\n`Proof:` " + greenURL, refused: true},
+		"the PR's own line in code marks":         {direction: "Keep:\n- `Proof: " + greenURL + "`", body: "Proof: " + greenURL},
+		"the PR's own line, indented and CRLF":    {direction: "Keep:\r\n  Proof: " + greenURL + "\r\n", body: "Text.\r\n  Proof: " + greenURL + "\r\n"},
+		"the PR's own line with a closing word":   {direction: "Keep:\nProof: a, closes #8", body: "Proof: a, Refs #8"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+proofDirect(c.direction)))
+			r.fk.issues[7] = &Issue{Number: 7, Title: "Add a line", Body: "please", Labels: []Label{{"hive/actionable"}}}
+			r.tick(t)
+			r.a.cfg.E2EProof = map[string]*E2EProof{"O/r": {Check: proofCheck, Workflow: "vm.yml", Prefix: "Proof:"}}
+			pr, b := r.fk.onlyPR(), r.bead(t, 7)
+			pr.Body += "\n\n" + c.body
+			b.RunsUsed = c.runs
+			_, err := r.a.roles.Decide(context.Background(), b, r.fk.issues[7], &pr.PRState)
+			if !c.refused {
+				if err != nil {
+					t.Fatalf("refused: %v", err)
+				}
+				return
+			}
+			if err == nil || !evidenceRejected(err) || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want a refusal with %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestDeciderPromptSaysWhoWritesTheProofLine(t *testing.T) {
+	cfg := &Config{E2EProof: map[string]*E2EProof{"O/r": {Check: proofCheck, Workflow: "vm.yml", Prefix: "Proof:"}}}
+	in := deciderInput{Repo: "o/r", Issue: &Issue{Number: 1}, Now: time.Now()}
+	const want = `never put a line that starts with "Proof:" in "direction"`
+	if p := deciderPrompt(cfg, in); !strings.Contains(p, want) || !strings.Contains(p, "green run of vm.yml at the PR's current head") {
+		t.Errorf("the prompt lacks the rule:\n%s", p)
+	}
+	if p := deciderPrompt(&Config{}, in); strings.Contains(p, want) {
+		t.Error("the rule is given without an e2e_proof entry")
+	}
+}
+
+func TestDroppedProofLineIsLogged(t *testing.T) {
+	var out strings.Builder
+	old := log.Writer()
+	log.SetOutput(&out)
+	defer log.SetOutput(old)
+	r := &Roles{cfg: &Config{E2EProof: map[string]*E2EProof{"o/r": {Prefix: "Proof:"}}}}
+	b := &Bead{ID: "o/r#7", Repo: "o/r"}
+	r.carryProof(b, 12, "Proof: a, closes #8", "New.\nProof: a, Refs #8")
+	if out.Len() != 0 {
+		t.Errorf("a line the PR keeps is logged as dropped: %s", out.String())
+	}
+	r.carryProof(b, 12, "Intro.", "New.\nProof: b")
+	if got := out.String(); !strings.Contains(got, "o/r#7: PR #12: dropped") || !strings.Contains(got, "Proof: b") {
+		t.Errorf("log = %q", got)
 	}
 }

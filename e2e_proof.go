@@ -299,6 +299,71 @@ func (p *E2EProof) carry(old, body string) string {
 	return body
 }
 
+// dropped are the proof lines of body that carry does not keep: old has none like them.
+func (p *E2EProof) dropped(old, body string) (lines []string) {
+	re := p.lineRE()
+	kept := map[string]bool{}
+	for _, l := range re.FindAllString(old, -1) {
+		kept[anyClosingRE.ReplaceAllString(strings.TrimSpace(l), "Refs $1")] = true
+	}
+	for _, l := range re.FindAllString(body, -1) {
+		if l = strings.TrimSpace(l); !kept[anyClosingRE.ReplaceAllString(l, "Refs $1")] {
+			lines = append(lines, l)
+		}
+	}
+	return lines
+}
+
+// asksForLine says whether a direction has a proof line that a rewrite of the PR's description would drop. A list
+// or quote mark, or a code mark, may stand before it. A prefix that the code mark closes again, with no URL after
+// it, is prose about the line. Only a whole line of the description with something after the prefix is kept.
+func (p *E2EProof) asksForLine(direction, description string) bool {
+	prefix := strings.TrimSpace(p.Prefix)
+	re := regexp.MustCompile("(?im)^[ \t]*(?:(?:[-*+>]|[0-9]+[.)])[ \t]+)*([`\"']*)(" + regexp.QuoteMeta(prefix) + "([^\r\n]*))")
+	return slices.ContainsFunc(re.FindAllStringSubmatch(direction, -1), func(m []string) bool {
+		closing := []byte(m[1])
+		slices.Reverse(closing)
+		rest := strings.TrimSpace(m[3])
+		if len(closing) > 0 && rest != "" && rest[0] == closing[0] && !strings.HasPrefix(strings.TrimLeft(rest, " \t`\"'<["), "http") {
+			return false
+		}
+		line := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[2]), string(closing)))
+		return strings.EqualFold(line, prefix) || len(p.dropped(description, line)) > 0
+	})
+}
+
+var errProofLine = errors.New("DIRECT refused over a proof line")
+
+// proofLineRefusal tells the decider why its direction cannot be carried out, and what can.
+func (p *E2EProof) proofLineRefusal(b *Bead, pr *PRState) string {
+	prefix := strings.TrimSpace(p.Prefix)
+	run := "no PR is open, so there is no head to prove yet"
+	rulings := "DIRECT the other work, with the gate only in prose, WAIT_UNTIL or ESCALATE"
+	switch {
+	case pr == nil:
+	case b.RunsUsed >= maxRuns || b.RunsTotal >= maxRunAttempts:
+		run = "no RUNs remain"
+	case pr.Head.Repo != nil && strings.EqualFold(pr.Head.Repo.FullName, b.Repo):
+		run = ""
+		rulings = fmt.Sprintf("RUN %s on the PR's head branch %q (\"dispatch\": true) while RUNs remain, %s", p.Workflow, pr.Head.Ref, rulings)
+	default:
+		run = "the PR's head branch is in a fork, so no RUN can be dispatched on it"
+	}
+	if run != "" {
+		run = " Here " + run + "."
+	}
+	return fmt.Sprintf("the direction has a line that starts with %q, and neither an agent nor a ruling can write the proof line: hive-lite removes it from their text. hive-lite adds it itself, from a green run of %s at the PR's current head; an older run does not count.%s Rule again without that line: %s",
+		prefix, p.Workflow, run, rulings)
+}
+
+const proofLineRule = `
+## The proof line
+Neither an agent nor a ruling can write the proof line: never put a line that starts with %q in "direction".
+hive-lite removes such a line from an agent's text. It adds the line itself,
+from a green run of %s at the PR's current head; an older run does not count. When that run is what is missing, RUN %[2]s on the PR's head branch
+while RUNs remain. Mentioning the gate or the line in prose is fine.
+`
+
 func (p *E2EProof) body(old string, green []string) string {
 	prefix := strings.TrimSpace(p.Prefix)
 	want := prefix + " " + green[0]

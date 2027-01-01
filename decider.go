@@ -142,6 +142,17 @@ func (r *Roles) Decide(ctx context.Context, b *Bead, issue *Issue, pr *PRState) 
 			infra = false
 			prompt += rejectedNote(refused)
 		}
+		if p := r.cfg.e2eProof(b.Repo); res.Err == nil && d.Decision == "DIRECT" && p != nil {
+			var description string
+			if pr != nil {
+				description = pr.Body
+			}
+			if p.asksForLine(d.Direction, description) {
+				res.Err = fmt.Errorf("%w: %s", errProofLine, p.proofLineRefusal(b, pr))
+				infra = false
+				prompt += rejectedNote(res.Err.Error())
+			}
+		}
 		if res.Err == nil {
 			if err := r.forge.checkInputs(ctx, &d); err != nil {
 				res.Err = err
