@@ -323,7 +323,8 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 		body += fmt.Sprintf("\n\n<sub>decider `%s` · ruling %d of %d</sub>", d.Agent, b.Decisions, g.cfg.Governor.MaxDecisions)
 	}
 	// These leave the item parked until the ruling, unlike an answer or a probe.
-	watched := strings.HasPrefix(b.DecideWhy, followUpClosedWhy) || strings.HasPrefix(b.DecideWhy, textChangedWhy)
+	watched := strings.HasPrefix(b.DecideWhy, followUpClosedWhy) || strings.HasPrefix(b.DecideWhy, textChangedWhy) ||
+		strings.HasPrefix(b.DecideWhy, oldPostWhy)
 	statusBody := ""
 	defer func() {
 		g.store.SetRunPosted(d.RunID, body)
@@ -573,12 +574,14 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 			why += "\n\nThe PR is approved and changes a guarded path: " + ownerMerges
 		}
 		// An old done_probe is for the old request: keep it for that one only.
+		// A post from before the AI-rules check goes, and so does its probe.
+		oldPost := strings.HasPrefix(b.DecideWhy, oldPostWhy)
 		mWho, mWhy, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
 		mWhy, _, _ = strings.Cut(mWhy, "\x00")
-		if d.DoneProbe != nil || !ruledAgain(b.DecideWhy) || mWho != d.who() || mWhy != why {
+		if d.DoneProbe != nil || oldPost && upstreamProbe(b.DoneProbe) || !ruledAgain(b.DecideWhy) || mWho != d.who() || mWhy != why {
 			g.setProbe(b, d.DoneProbe, d.who())
 		}
-		if d.Post != nil || !ruledAgain(b.DecideWhy) || mWho != d.who() || mWhy != why {
+		if d.Post != nil || oldPost || !ruledAgain(b.DecideWhy) || mWho != d.who() || mWhy != why {
 			post := d.Post
 			if d.who() != whoOwner {
 				post = nil

@@ -262,6 +262,11 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
 			return s.send("decider", nil)
+		} else if g.oldPostDue(b) {
+			// Once per item, also when no ruling comes of it.
+			g.store.SetCommentMark(b.Repo, b.Issue, oldPostMark, CommentMark{At: time.Now().Unix()})
+			log.Printf("%s: %s: the decider rules again", b.ID, oldPostWhy)
+			return s.ruleAgain(ctx, oldPostWhy+". Its text must not be posted as it stands. If the post is still needed, ESCALATE again with a new post.")
 		} else if why := g.parkWatch(ctx, b, is); why != "" {
 			log.Printf("%s: %s: the decider rules again", b.ID, why)
 			b.forgetIssueDirect()

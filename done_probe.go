@@ -374,6 +374,12 @@ func (g *Governor) setProbe(b *Bead, p *DoneProbe, who string) {
 	b.DoneProbe = string(j)
 }
 
+// upstreamProbe: the stored probe waits for a post on another project.
+func upstreamProbe(stored string) bool {
+	var p pendingProbe
+	return json.Unmarshal([]byte(stored), &p) == nil && (p.Kind == probeUpstreamIssue || p.Kind == probeUpstreamPR)
+}
+
 func probeNote(b *Bead) string {
 	var p pendingProbe
 	if b.DoneProbe == "" || json.Unmarshal([]byte(b.DoneProbe), &p) != nil {

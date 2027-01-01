@@ -47,6 +47,10 @@ const (
 	maxPostLink     = 6000
 
 	postMark = "escalation-post"
+	// oldPostMark: the item's post from before the AI-rules check was ruled on.
+	oldPostMark = "old-post-ruled"
+
+	oldPostWhy = "the post on this park was written before the other project's rules on AI were checked"
 
 	postIssue       = "issue"
 	postPullRequest = "pull_request" // also a GitLab merge request
@@ -302,6 +306,13 @@ func (g *Governor) savePost(b *Bead, r postRecord) {
 		m.Key = string(j)
 	}
 	g.store.SetCommentMark(b.Repo, b.Issue, postMark, m)
+}
+
+// oldPostDue: b's post was stored without the AI-rules result, which no new
+// ruling can be (checkPost), and it has not been ruled on for that.
+func (g *Governor) oldPostDue(b *Bead) bool {
+	p := g.postRecord(b).Post
+	return g.deciderOn() && p != nil && p.AI == nil && g.store.CommentMark(b.Repo, b.Issue, oldPostMark).At == 0
 }
 
 func (g *Governor) setPost(b *Bead, why string, p *UpstreamPost) {

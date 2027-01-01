@@ -72,6 +72,8 @@ Items labelled `needs_human` wait for you:
   close proposed while closes are paused, edits the escalation comment without a new mention, and one that is
   now for an operator leaves your queue. An item that waits
   for your merge or a step on record, or stopped at the conflict limit, is not ruled on this way.
+- A post for another project that was stored before hive-lite checked that project's rules on AI is ruled on
+  again, once. A new escalation replaces the post and drops its check for the upstream issue or pull request.
 
 When you close an issue or take its actionable label off while its PR is open, the item is parked: no agent
 pushes to the PR, and hive-lite does not merge it. Reopen or label the issue again to go on.

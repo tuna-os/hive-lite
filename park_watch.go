@@ -33,7 +33,8 @@ const (
 // ruledAgain reports whether why asks for another ruling on a park that stands:
 // its comment and done_probe are kept.
 func ruledAgain(why string) bool {
-	return strings.HasPrefix(why, unansweredWhy) || strings.HasPrefix(why, followUpClosedWhy) || strings.HasPrefix(why, textChangedWhy)
+	return strings.HasPrefix(why, unansweredWhy) || strings.HasPrefix(why, followUpClosedWhy) || strings.HasPrefix(why, textChangedWhy) ||
+		strings.HasPrefix(why, oldPostWhy)
 }
 
 func textHash(is *Issue) string {
