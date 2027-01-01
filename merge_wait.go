@@ -374,7 +374,7 @@ func (g *Governor) writeMergeWait(ctx context.Context, b *Bead, why, note string
 	body := fmt.Sprintf("%s\n🙋 **hive-lite needs the owner here.** %s\n\n%s\n\n%s", escalationMarker, why, note, mergeWaitHelp(g.cfg.Labels.NeedsHuman))
 	post := g.postRecord(b)
 	if post.Post != nil {
-		body += "\n\n" + renderPost(post.Post, g.postChecked(b, post.Post))
+		body += "\n\n" + g.postBlock(b, post.Post)
 	}
 	probe := probeNote(b)
 	if probe != "" {

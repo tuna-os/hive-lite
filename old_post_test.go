@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,10 +24,123 @@ func oldPostRig(t *testing.T, ai *PostAI) (*rig, func() int, string) {
 	if err := r.a.store.Save(b); err != nil {
 		t.Fatal(err)
 	}
-	if all := comments(r, 7); !strings.Contains(all, "the old text") || b.DoneProbe == "" {
-		t.Fatalf("no old post and probe:\n%s", all)
+	if b.DoneProbe == "" {
+		t.Fatal("no probe")
 	}
+	r.showOldPost(t, p)
 	return r, rulings, log
+}
+
+// showOldPost puts p's text into the escalation comment, as the daemon that
+// stored it did.
+func (r *rig) showOldPost(t *testing.T, p *UpstreamPost) {
+	t.Helper()
+	r.fk.mu.Lock()
+	defer r.fk.mu.Unlock()
+	for i, c := range r.fk.comments[7] {
+		if strings.HasPrefix(c.Body, escalationMarker) {
+			if !strings.Contains(c.Body, "the old text") {
+				r.fk.comments[7][i].Body += "\n\n" + renderPost(p, true)
+			}
+			return
+		}
+	}
+	t.Fatal("no escalation comment")
+}
+
+// An old post does not lift a park that no unasked ruling may move, and its text
+// does not stay ready to paste where the park shows it.
+func TestAnOldPostLeavesAHeldParkAlone(t *testing.T) {
+	old := func() *UpstreamPost {
+		p := testPost("https://github.com/up/stream", "The portal fails", "the old text")
+		p.AI = nil
+		return p
+	}
+	// park parks issue 7 for the owner with an old post and the reason why.
+	park := func(t *testing.T, r *rig, b *Bead, why string) {
+		t.Helper()
+		r.a.gov.setPost(b, why, old())
+		r.a.gov.escalateWith(context.Background(), b, whoOwner, why, nil, true)
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.showOldPost(t, old())
+	}
+	for name, tc := range map[string]struct {
+		setup func(t *testing.T) (*rig, func() int)
+		shown bool // the comment is of a park that has ended
+	}{
+		"labelled by hand": {shown: true, setup: func(t *testing.T) (*rig, func() int) {
+			r, rulings, _ := oldPostRig(t, nil)
+			b := r.bead(t, 7)
+			b.LastError = parkedByLabel
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			return r, rulings
+		}},
+		"merge only": {setup: func(t *testing.T) (*rig, func() int) {
+			r, rulings, _ := probeRig(t, whoOwner, "")
+			park(t, r, r.bead(t, 7), "PR #1 is approved; "+ownerMerges)
+			return r, rulings
+		}},
+		// The merge wait writes its comment itself once it has a note.
+		"merge only with a note": {setup: func(t *testing.T) (*rig, func() int) {
+			r, rulings, _ := probeRig(t, whoOwner, "")
+			b := r.bead(t, 7)
+			why := "PR #1 is approved; " + ownerMerges
+			b.setMergeWait(&mergeWait{Why: why, Note: "It is ready."})
+			r.a.gov.setPost(b, why, old())
+			b.LastError = "a failed branch update"
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			r.showOldPost(t, old())
+			return r, rulings
+		}},
+		"conflict limit": {setup: func(t *testing.T) (*rig, func() int) {
+			r, rulings, _ := probeRig(t, whoOwner, "")
+			b := r.bead(t, 7)
+			b.ConflictTotal = 1000
+			park(t, r, b, "100 "+parkConflictCap)
+			if !r.a.gov.stoppedAtConflictCap(b) {
+				t.Fatal("not at the limit")
+			}
+			return r, rulings
+		}},
+		"owner step": {setup: func(t *testing.T) (*rig, func() int) {
+			r := heldByTriage(t, ownerRuling)
+			r.settle(t)
+			b := r.bead(t, 7)
+			if !b.Escalated || !strings.HasPrefix(b.LastError, ownerStepWhy) {
+				t.Fatalf("not parked for the step: %+v", b)
+			}
+			r.a.gov.setPost(b, b.LastError, old())
+			r.showOldPost(t, old())
+			return r, func() int { return len(r.stepPrompts()) }
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, rulings := tc.setup(t)
+			before, n, said := r.bead(t, 7), rulings(), r.commentCount(7)
+			labels := slices.Clone(r.fk.issues[7].Labels)
+			r.unbackedTicks(t, 4)
+			b, all := r.bead(t, 7), comments(r, 7)
+			if got := rulings(); got != n {
+				t.Fatalf("%d rulings, want %d", got, n)
+			}
+			if b.Stage != before.Stage || !b.Escalated || b.LastError != before.LastError || b.StepHeld != before.StepHeld ||
+				b.ConflictTotal != before.ConflictTotal || !slices.Equal(r.fk.issues[7].Labels, labels) {
+				t.Fatalf("the park changed: %+v, was %+v", b, before)
+			}
+			if strings.Contains(all, "the old text") != tc.shown || r.commentCount(7) != said {
+				t.Fatalf("old text shown: want %v:\n%s", tc.shown, all)
+			}
+			if r.a.store.CommentMark("o/r", 7, oldPostMark).At != 0 {
+				t.Fatal("marked as ruled on, so it never is")
+			}
+		})
+	}
 }
 
 func (r *rig) unbackedTicks(t *testing.T, n int) {
@@ -80,6 +194,9 @@ func TestAnOldPostIsRuledOnOnceWithoutARuling(t *testing.T) {
 	r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = "nonsense"
 	before := rulings()
 	r.unbackedTicks(t, 12)
+	if all := comments(r, 7); strings.Contains(all, "the old text") {
+		t.Fatalf("still ready to paste:\n%s", all)
+	}
 	n := rulings()
 	if n == before || !strings.Contains(allPrompts(t, log), oldPostWhy) {
 		t.Fatalf("not sent to the decider: %d rulings", n)

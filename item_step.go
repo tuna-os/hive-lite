@@ -262,7 +262,7 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
 			return s.send("decider", nil)
-		} else if g.oldPostDue(b) {
+		} else if g.oldPostDue(ctx, b, is) {
 			// Once per item, also when no ruling comes of it.
 			g.store.SetCommentMark(b.Repo, b.Issue, oldPostMark, CommentMark{At: time.Now().Unix()})
 			log.Printf("%s: %s: the decider rules again", b.ID, oldPostWhy)
