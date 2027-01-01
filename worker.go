@@ -27,6 +27,7 @@ var workerSchema = json.RawMessage(`{
     "already_done": {"type": "boolean"},
     "target_branch": {"type": "string"},
     "description": {"type": "string"},
+    "trailers": {"type": "array", "items": {"type": "string"}},
     "owner_step": ` + ownerStepSchema + `
   }
 }`)
@@ -34,10 +35,11 @@ var workerSchema = json.RawMessage(`{
 var noChangePRBodyRE = regexp.MustCompile(`(?i)^(?:#{2,}\s|(?:feat|fix|docs|refactor|test|chore|perf|build|ci)(?:\([^)]*\))?:\s|(?:one slice of #\d+\b|adds?\b|fixes?\b|puts?\b|removes?\b|updates?\b|changes?\b|implements?\b|introduces?\b|refactors?\b|improves?\b))`)
 
 var (
-	thisPRRE     = regexp.MustCompile(`(?im)^[\s*_#-]*` + thisPR + `\b[^\w\n]+(?:(?:also|now) )?` + changeVerbs)
-	opensWithRE  = regexp.MustCompile(`(?i)^[*_]*` + changeVerbs)
-	changeItemRE = regexp.MustCompile(`(?i)^(?:[-*+]|\d+[.)])\s+[*_]*` + changeVerbs)
-	trailersRE   = regexp.MustCompile(`(?i)^(?:[\s*_-]*(?:refs?|references|part of|close[sd]?|fix(?:e[sd])?|resolve[sd]?):? ` +
+	thisPRRE        = regexp.MustCompile(`(?im)^[\s*_#-]*` + thisPR + `\b[^\w\n]+(?:(?:also|now) )?` + changeVerbs)
+	opensWithRE     = regexp.MustCompile(`(?i)^[*_]*` + changeVerbs)
+	changeItemRE    = regexp.MustCompile(`(?i)^(?:[-*+]|\d+[.)])\s+[*_]*` + changeVerbs)
+	workerTrailerRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*: [^\r\n]+$`)
+	trailersRE      = regexp.MustCompile(`(?i)^(?:[\s*_-]*(?:refs?|references|part of|close[sd]?|fix(?:e[sd])?|resolve[sd]?):? ` +
 		issueRef + `(?:(?:,| and|, and) ` + issueRef + `)*` + staysOpen + `[\s*_.,;]*)+$`)
 	changesHeadRE = regexp.MustCompile(`(?im)^\s*(?:#{1,6} |\*\*)(?:changes|what changed|what this (?:pr |change )?does):?(?:\*\*)?:?\s*$`)
 	noneRE        = regexp.MustCompile(`(?i)^[\s*_(-]*(?:$|#|(?:none|nothing|no|not|n/a)(?:[\W_]|$))`)
@@ -74,6 +76,7 @@ type workerAnswer struct {
 	NotDone     []int      `json:"not_done"`
 	OwnerStep   *ownerStep `json:"owner_step"`
 	Description string     `json:"description"`
+	Trailers    []string   `json:"trailers"`
 
 	TargetBranch string `json:"target_branch"`
 }
@@ -83,6 +86,7 @@ const workerRules = `You are the worker for %s. You run once, in a fresh checkou
 Rules:
 - Read AGENTS.md / CLAUDE.md / CONTRIBUTING.md if present and follow them.
 - Make the smallest change that fully resolves the task.
+- If a commit needs metadata trailers, include them in "trailers" as one "Token: Value" line per string (for example ["Soak-After: 7d"]). A trailer-only answer makes an empty commit; do not include issue-closing trailers.
 - Keep the PR small: independent changes go in separate, sequential PRs, so do one and set "partial": true. When your diff is over 200 changed lines (additions+deletions), split it, or say in the summary why it cannot be split. Upstream syncs and generated files are exempt. Neither rule applies to a fix round of an open PR, or to a PR that takes on several issues together: do all that was asked.
 - Test first, red then green. For a bug fix or a change in behaviour, write the test before the fix, run it and see it fail on the current code, then make it pass. If the repo has no test setup, add the smallest one its language supports. In the summary, name the test and say it failed before the change and passes after.
 - Run the repo's static analysis and linters (its CI config, Justfile or Makefile shows them) on what you change, and fix what they report in your lines.
@@ -98,7 +102,7 @@ Rules:
 - When your change does only part of the issue (one slice of a list, a first step), set "partial": true. The PR then refers to the issue without closing it, and hive-lite takes the next part after it merges.
 - Owner step: ` + ownerStepRule + `
 - Your final message must be only this JSON object:
-  {"summary": "<markdown: what changed and why — this becomes the description of a new PR>", "title": "<conventional-commit style PR title>", "partial": false, "edit_pr": false, "already_done": false, "target_branch": "", "description": "", "owner_step": {"step": "<only as above; else leave owner_step out>", "main_works_without": false}}
+  {"summary": "<markdown: what changed and why — this becomes the description of a new PR>", "title": "<conventional-commit style PR title>", "partial": false, "edit_pr": false, "already_done": false, "target_branch": "", "description": "", "trailers": [], "owner_step": {"step": "<only as above; else leave owner_step out>", "main_works_without": false}}
   On a fix round of an open PR the summary becomes a commit message, and the PR keeps its title and description unless the feedback below says how to replace them ("edit_pr" or "description").
 `
 
@@ -272,9 +276,21 @@ func (r *Roles) Work(ctx context.Context, b *Bead, issue *Issue, pr *PRState, fb
 		var ans workerAnswer
 		if res.Err == nil {
 			_ = json.Unmarshal(res.Answer, &ans)
-			_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
+			if err := validateWorkerTrailers(ans.Trailers, append([]int{b.Issue}, others...)); err != nil {
+				res.Err = err
+			} else {
+				_, res.Err = wt.Accept(ctx, r.cfg.DenyPaths)
+			}
 			if res.Err == nil && note != "" {
 				res.Err = wt.copiedInput(ctx, inputs)
+			}
+			if res.Err == errNoChange && len(ans.Trailers) > 0 {
+				if fb == nil {
+					res.Err = baseMismatch(base, ans)
+				}
+				if res.Err == errNoChange {
+					res.Err = nil
+				}
 			}
 			if errors.Is(res.Err, errNoChange) && fb != nil {
 				if err := r.reportStep(ctx, b, byWorker, "", pr, ans.OwnerStep); err != nil {
@@ -613,6 +629,24 @@ func mergeMessage(b *Bead, pr *PRState, agent string) string {
 	return fmt.Sprintf("Merge %s into %s\n\nRefs: #%d\nHive-Lite-Agent: %s\n", pr.Base.Ref, pr.Head.Ref, b.Issue, agent)
 }
 
+func validateWorkerTrailers(trailers []string, issues []int) error {
+	for i, trailer := range trailers {
+		if !workerTrailerRE.MatchString(trailer) {
+			return fmt.Errorf("worker trailer %d must be one `Token: Value` line", i+1)
+		}
+		_, value, _ := strings.Cut(trailer, ": ")
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("worker trailer %d has an empty value", i+1)
+		}
+		for _, issue := range issues {
+			if closingRE(issue).MatchString(trailer) {
+				return fmt.Errorf("worker trailer %d must not close issue #%d", i+1, issue)
+			}
+		}
+	}
+	return nil
+}
+
 func metadataFixable(why string) bool {
 	return why == "review" || why == "decision" || why == "human" || why == "metadata"
 }
@@ -709,8 +743,15 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 	}
 	refs := strings.Trim(strings.ReplaceAll(fmt.Sprint(nums), " ", ", #"), "[]")
 	msg := fmt.Sprintf("%s\n\n%s\n\nRefs: #%s\nHive-Lite-Agent: %s\n", keep(trunc(subject, 72), nums), keep(trunc(ans.Summary, 4000), nums), refs, agent)
+	if len(ans.Trailers) > 0 {
+		msg += strings.Join(ans.Trailers, "\n") + "\n"
+	}
 	parent, merging := wt.Base, wt.mergeParent != ""
-	if err := wt.Commit(ctx, msg); err != nil {
+	commit := wt.Commit
+	if len(ans.Trailers) > 0 {
+		commit = wt.CommitAllowEmpty
+	}
+	if err := commit(ctx, msg); err != nil {
 		return err
 	}
 	if fb != nil {

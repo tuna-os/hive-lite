@@ -506,6 +506,14 @@ func (w *Worktree) RangeDiff(ctx context.Context, base string) (diff, log string
 }
 
 func (w *Worktree) Commit(ctx context.Context, msg string) error {
+	return w.commit(ctx, msg, false)
+}
+
+func (w *Worktree) CommitAllowEmpty(ctx context.Context, msg string) error {
+	return w.commit(ctx, msg, true)
+}
+
+func (w *Worktree) commit(ctx context.Context, msg string, allowEmpty bool) error {
 	if w.mergeParent != "" {
 		if err := w.stage(ctx); err != nil {
 			return err
@@ -527,7 +535,12 @@ func (w *Worktree) Commit(ctx context.Context, msg string) error {
 	if _, err := w.g.run(ctx, w.Dir, "reset", "-q", "--soft", w.Base); err != nil {
 		return err
 	}
-	_, err := w.g.run(ctx, w.Dir, "commit", "-q", "--no-verify", "-m", msg)
+	args := []string{"commit", "-q", "--no-verify"}
+	if allowEmpty {
+		args = append(args, "--allow-empty")
+	}
+	args = append(args, "-m", msg)
+	_, err := w.g.run(ctx, w.Dir, args...)
 	return err
 }
 
