@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -110,6 +112,87 @@ func TestDeciderClosesATrackerOnlyAsCompleted(t *testing.T) {
 			_, closed := r.fk.closed[issue.Number]
 			if want := reason == "completed"; closed != want || (err == nil) != want {
 				t.Fatalf("closed %v, want %v: %v", closed, want, err)
+			}
+		})
+	}
+}
+
+// A ruling on the answer to a merged step closes issues on a path of its own.
+func TestMergedStepRulingClosesATrackerOnlyAsCompleted(t *testing.T) {
+	for _, reason := range []string{"", "not_planned", "completed"} {
+		t.Run(fmt.Sprintf("reason %q", reason), func(t *testing.T) {
+			r, issue := trackers["shared failure"](t)
+			b, err := r.a.store.Ensure("o/r", issue.Number, issue.Title, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.DecideWhy = mergedStepWhy + " (boss)"
+			d := &Decision{Decision: "CLOSE_ISSUE", CloseReason: reason, Rationale: "#3 covers it", RunID: "run",
+				FollowUps: []FollowUp{{Repo: "o/r", Title: "more", Body: "more", Fingerprint: "more"}}}
+			before := len(r.fk.issues)
+			err = r.a.gov.applyDecision(t.Context(), b, issue, nil, d)
+			_, closed := r.fk.closed[issue.Number]
+			if want := reason == "completed"; closed != want || (err == nil) != want {
+				t.Fatalf("closed %v, want %v: %v", closed, want, err)
+			}
+			if err != nil && (len(r.fk.issues) != before || strings.Contains(err.Error(), "WAIT_UNTIL")) {
+				t.Fatalf("want nothing filed and no ruling that does not apply: %d issues, %v", len(r.fk.issues)-before, err)
+			}
+		})
+	}
+}
+
+// The next decider run is told why its CLOSE_ISSUE was refused.
+func TestDeciderIsToldWhyATrackerStaysOpen(t *testing.T) {
+	const ruling = `{"decision":"CLOSE_ISSUE","close_reason":"not_planned","rationale":"#3 covers it","evidence":[{"kind":"file","ref":"README.md","claim":"the file"}]}`
+	for name, tc := range map[string]struct {
+		why, advice string
+		merged      bool
+	}{
+		"open item":   {why: "it was parked", advice: "rule WAIT_UNTIL with it"},
+		"merged step": {advice: "ESCALATE and name what is left", merged: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := signRig(t, breaksMain, "")
+			r.settle(t)
+			env := r.a.cfg.Agents["fake"].Env
+			env["DECISION_JSON"], env["PROMPT_LOG"] = ruling, filepath.Join(t.TempDir(), "prompts")
+			r.a.cfg.Agents["fake"].Cmd[2] = strings.Replace(r.a.cfg.Agents["fake"].Cmd[2], "p=$(cat)", `p=$(cat); printf '%s' "$p" >> "$PROMPT_LOG"`, 1)
+			r.fk.mu.Lock()
+			r.fk.issues[7].Body = mainBreakageIssueMarker + "shared-failure-x -->"
+			if r.fk.history == nil {
+				r.fk.history = map[int]map[string]any{}
+			}
+			r.fk.history[7] = hiveWrote()
+			if tc.merged {
+				pr := r.fk.onlyPR()
+				pr.Merged, pr.State = true, "closed"
+			}
+			r.fk.mu.Unlock()
+			if tc.merged {
+				r.says(t, "boss", "OWNER", "Done.")
+			} else {
+				b := r.bead(t, 7)
+				b.Stage, b.DecideWhy, b.Decisions, b.Escalated = StNeedsHuman, tc.why, 0, false
+				if err := r.a.store.Save(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				r.clearBackoff(t)
+				r.tick(t)
+			}
+			if _, closed := r.fk.closed[7]; closed {
+				t.Fatal("closed the tracker")
+			}
+			prompts, err := os.ReadFile(env["PROMPT_LOG"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"CLOSE_ISSUE that hive-lite refused: this issue tracks a failing check", tc.advice} {
+				if !strings.Contains(string(prompts), want) {
+					t.Fatalf("the decider was not told %q: %+v", want, r.bead(t, 7))
+				}
 			}
 		})
 	}
