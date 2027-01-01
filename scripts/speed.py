@@ -64,6 +64,17 @@ whoever wrote it: what its CI cost. It only reads.
                     the base branch that leaves the PR's added and removed lines
                     as they were. A total over the sampled PRs
   stale_base_min    runner-minutes of the runs on those heads, a total
+  stale_after_failure  of the stale_base_reruns heads, those whose previous head
+                    had a run that concluded failure: the branch was updated
+                    after CI failed. A total
+  stale_after_failure_then_fix  of those, the ones followed by at least one head
+                    that is not itself such a base merge: the update was not
+                    enough. A total
+For these two: only merged PRs are counted, so updates on PRs that were closed or
+are still open are not seen; a later conflict round counts as a fix; PaC failures
+are not seen; a later head counts only if it got a run; and a run shows the
+conclusion of its latest attempt, so a failure that a re-run turned green is not
+seen.
 Not counted: Tekton/PaC and every other CI outside GitHub Actions; skipped and
 unfinished jobs; jobs that never got a runner, such as one cancelled while
 queued (their times are queue wait), though their run's head still counts; runs made after the merge or by other events (comments,
@@ -78,7 +89,8 @@ limit of 5000 per hour.
 --repo owner/name (repeatable) limits the rows and the per-PR requests to those
 repositories; the search for merged PRs still covers all of tuna-os.
 .github/workflows/ci-cost.yml runs --ci --json over the repositories it names
-every Tuesday for the last 7 days, or by hand (`since`, `until`, `sample`); the
+every Tuesday for the last 7 days, or by hand (`since`, `until`, `sample`, and
+`repo` for one of those repositories only); the
 JSON is in the run's summary and `ci-cost` artifact.
 
 --stages prints where PR age accumulates: one row per tuna-os repository and ISO
@@ -392,13 +404,17 @@ def pr_ci(repo, pr, queued):
         heads[r["head_sha"]] = heads.get(r["head_sha"], 0) + minutes(repo, r)
     order = list(heads)
     stale = [h for previous, h in zip(order, order[1:]) if base_merge_only(repo, pr["baseRefName"], previous, h)]
+    failed = {r["head_sha"] for r in runs if r.get("conclusion") == "failure"}
+    after_failure = [i for i in range(1, len(order)) if order[i] in stale and order[i - 1] in failed]
+    then_fix = sum(any(h not in stale for h in order[i + 1:]) for i in after_failure)
     queue = 0
     for r in queued:
         m = QUEUE_BRANCH.match(r["head_branch"])
         if m and m[1] == pr["baseRefName"] and int(m[2]) == pr["number"] and opened <= ts(r["created_at"]) <= merged:
             queue += minutes(repo, r)
     return {"heads": len(heads), "min": sum(heads.values()), "queue": queue,
-            "stale": len(stale), "stale_min": sum(heads[h] for h in stale)}
+            "stale": len(stale), "stale_min": sum(heads[h] for h in stale),
+            "after_failure": len(after_failure), "then_fix": then_fix}
 
 
 def ci_measure(since, until, sample, only=()):
@@ -417,7 +433,8 @@ def ci_measure(since, until, sample, only=()):
         picked = [known[i * len(known) // n] for i in range(n)]
         queued = queue_runs(repo, min(ts(p["createdAt"]) for p in picked), until) if picked else []
         got = [pr_ci(repo, p, queued) for p in picked]
-        total = {k: sum(g[k] for g in got) for k in ("heads", "min", "queue", "stale", "stale_min")}
+        total = {k: sum(g[k] for g in got) for k in
+                 ("heads", "min", "queue", "stale", "stale_min", "after_failure", "then_fix")}
 
         def mean(key, digits):
             return round(total[key] / n, digits) if n else None
@@ -426,7 +443,9 @@ def ci_measure(since, until, sample, only=()):
                      "no_ci": sum(not g["heads"] for g in got), "heads_per_pr": mean("heads", 2),
                      "runner_min_per_pr": mean("min", 1), "queue_min_per_pr": mean("queue", 1),
                      "stale_base_reruns": total["stale"] if n else None,
-                     "stale_base_min": round(total["stale_min"], 1) if n else None}
+                     "stale_base_min": round(total["stale_min"], 1) if n else None,
+                     "stale_after_failure": total["after_failure"] if n else None,
+                     "stale_after_failure_then_fix": total["then_fix"] if n else None}
     return {"window": f"{since:%Y-%m-%dT%H:%MZ}..{until:%Y-%m-%dT%H:%MZ}", "days": round(days, 2), "repositories": res}
 
 
@@ -754,7 +773,8 @@ def main():
             print(json.dumps(res, indent=1))
             return
         cols = ["merged", "merged_per_day", "sampled", "no_ci", "heads_per_pr", "runner_min_per_pr",
-                "queue_min_per_pr", "stale_base_reruns", "stale_base_min"]
+                "queue_min_per_pr", "stale_base_reruns", "stale_base_min", "stale_after_failure",
+                "stale_after_failure_then_fix"]
         print(f"window {res['window']} ({res['days']} days)")
         width = max([len("repository"), *map(len, res["repositories"])])
         print(f"{'repository':<{width}}  " + "  ".join(cols))

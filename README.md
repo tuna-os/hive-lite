@@ -333,7 +333,11 @@ gh workflow run ci-cost.yml -f since=2026-12-19 -f until=2026-12-24T21:00:00Z
 gh workflow run ci-cost.yml -f since=2026-12-26 -f until=<end>
 ```
 
-The JSON is in each run's summary and its `ci-cost` artifact, kept for 90 days.
+The JSON is in each run's summary and its `ci-cost` artifact, kept for 90 days. `-f repo=tuna-os/tuna-desktop` measures
+one of the five repositories only, so that a larger `sample` fits in the API limit. `stale_after_failure` counts branch
+updates made after CI failed, and `stale_after_failure_then_fix` those that still needed another head (merged PRs only;
+see `speed.py --help` for the limits). The first comparison is in
+[`speed-ci-2027-01-01.md`](scripts/speed-ci-2027-01-01.md).
 
 ## Find it
 

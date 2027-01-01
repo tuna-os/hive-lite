@@ -17,6 +17,9 @@ on:
         description: Most PRs measured per repository (0 measures all)
         type: string
         default: '10'
+      repo:
+        description: Measure only this repository (e.g. tuna-os/tuna-desktop); default all five
+        type: string
 permissions:
   contents: read
   actions: read
@@ -40,6 +43,7 @@ jobs:
           SINCE: ${{ inputs.since }}
           UNTIL: ${{ inputs.until }}
           SAMPLE: ${{ inputs.sample }}
+          REPO: ${{ inputs.repo }}
         run: |
           # A scheduled run has no inputs.
           until=${UNTIL:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
@@ -48,10 +52,21 @@ jobs:
             end=$(date -u -d "$until" +%s)
             since=$(date -u -d "@$((end - 7 * 86400))" +%Y-%m-%dT%H:%M:%SZ)
           fi
+          repos=(tuna-os/tuna-desktop tuna-os/escape-hatch tuna-os/tunaOS tuna-os/tunaos-packages tuna-os/hive-lite)
+          if [ -n "$REPO" ]; then
+            case "$REPO" in
+              tuna-os/tuna-desktop | tuna-os/escape-hatch | tuna-os/tunaOS | tuna-os/tunaos-packages | tuna-os/hive-lite)
+                repos=("$REPO") ;;
+              *)
+                echo "::error::repo must be empty or one of: ${repos[*]}"
+                exit 1 ;;
+            esac
+          fi
+          flags=()
+          for r in "${repos[@]}"; do flags+=(--repo "$r"); done
           # One run only: a second does not fit in the token's hourly limit.
           python3 scripts/speed.py --ci --json --since "$since" --until "$until" --sample "${SAMPLE:-10}" \
-            --repo tuna-os/tuna-desktop --repo tuna-os/escape-hatch --repo tuna-os/tunaOS \
-            --repo tuna-os/tunaos-packages --repo tuna-os/hive-lite > ci-cost.json
+            "${flags[@]}" > ci-cost.json
           cat ci-cost.json
           {
             echo '```json'
