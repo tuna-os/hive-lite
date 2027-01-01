@@ -325,21 +325,44 @@ func (g *Governor) postBlock(b *Bead, p *UpstreamPost) string {
 	return renderPost(p, g.postChecked(b, p))
 }
 
-// oldPostDue reports whether b's park is to be ruled on again for its old post.
-// The text is taken out of the park's comment first, also where the park is held
-// and no ruling follows.
-func (g *Governor) oldPostDue(ctx context.Context, b *Bead, is *Issue) bool {
+// oldPost is the record of b's park when the post in it is old. It belongs to the
+// park if the escalation comment shows its reason: a ruling that fails changes
+// the bead's reason and leaves the park, its comment and its post (#549). The
+// bead's reason counts too, for a merge wait's comment and for a failed edit.
+func (g *Governor) oldPost(b *Bead) (postRecord, bool) {
 	r := g.postRecord(b)
-	why := b.parkedWhy()
-	// A record can outlive its park.
-	if !g.deciderOn() || r.Post == nil || !r.Post.old() || b.DecideWhy != "" || g.running(b.ID) ||
-		why != r.Why && !strings.HasPrefix(why, r.Why+"\n\n") {
-		return false
+	// A record can outlive its park, and a park by hand or by the PR is not it.
+	if r.Post == nil || !r.Post.old() || !decidable(b) || g.running(b.ID) {
+		return r, false
 	}
-	if g.store.CommentMark(b.Repo, b.Issue, oldPostHiddenMark).Key != r.Why {
+	_, shown, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
+	shown, _, _ = strings.Cut(shown, "\x00")
+	why := b.parkedWhy()
+	return r, r.Why == shown || why == r.Why || strings.HasPrefix(why, r.Why+"\n\n")
+}
+
+// withholdOldPost takes the text of an old post out of b's escalation comment,
+// also where the park is held or a ruling on it is pending.
+func (g *Governor) withholdOldPost(ctx context.Context, b *Bead) {
+	if r, ok := g.oldPost(b); ok && g.store.CommentMark(b.Repo, b.Issue, oldPostHiddenMark).Key != r.Why {
 		g.hideOldPost(ctx, b, r)
 	}
-	return !g.heldPark(b, is) && g.store.CommentMark(b.Repo, b.Issue, oldPostMark).At == 0
+}
+
+// oldPostDue returns the reason b is parked for, if it is to be ruled on again
+// for its old post, or "".
+func (g *Governor) oldPostDue(b *Bead, is *Issue) string {
+	r, ok := g.oldPost(b)
+	if !ok || !g.deciderOn() || b.DecideWhy != "" || g.store.CommentMark(b.Repo, b.Issue, oldPostMark).At != 0 {
+		return ""
+	}
+	// A failed ruling hides what the park is for, and so that it is held.
+	parked := *b
+	parked.LastError, parked.MergeWait = r.Why, ""
+	if g.heldPark(b, is) || g.heldPark(&parked, is) {
+		return ""
+	}
+	return r.Why
 }
 
 // hideOldPost writes b's escalation comment again, which changes nothing about

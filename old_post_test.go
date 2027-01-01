@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -120,24 +121,89 @@ func TestAnOldPostLeavesAHeldParkAlone(t *testing.T) {
 			return r, func() int { return len(r.stepPrompts()) }
 		}},
 	} {
+		for _, failed := range []bool{false, true} {
+			// A hand label is the reason itself.
+			if failed && name == "labelled by hand" {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, failed ruling %v", name, failed), func(t *testing.T) {
+				r, rulings := tc.setup(t)
+				if failed {
+					b := r.bead(t, 7)
+					b.LastError = "decider: judge: no valid decision"
+					if err := r.a.store.Save(b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before, n, said := r.bead(t, 7), rulings(), r.commentCount(7)
+				labels := slices.Clone(r.fk.issues[7].Labels)
+				r.unbackedTicks(t, 4)
+				b, all := r.bead(t, 7), comments(r, 7)
+				if got := rulings(); got != n {
+					t.Fatalf("%d rulings, want %d", got, n)
+				}
+				if b.Stage != before.Stage || !b.Escalated || b.LastError != before.LastError || b.StepHeld != before.StepHeld ||
+					b.ConflictTotal != before.ConflictTotal || !slices.Equal(r.fk.issues[7].Labels, labels) {
+					t.Fatalf("the park changed: %+v, was %+v", b, before)
+				}
+				if strings.Contains(all, "the old text") != tc.shown || r.commentCount(7) != said {
+					t.Fatalf("old text shown: want %v:\n%s", tc.shown, all)
+				}
+				if r.a.store.CommentMark("o/r", 7, oldPostMark).At != 0 {
+					t.Fatal("marked as ruled on, so it never is")
+				}
+			})
+		}
+	}
+}
+
+// A re-ruling for another reason that fails leaves the park, its comment and its
+// post, and changes only the bead's reason (#549).
+func TestAnOldPostIsRuledOnAfterAFailedRuling(t *testing.T) {
+	for name, tc := range map[string]struct{ pending bool }{
+		"failed before": {},
+		"pending":       {pending: true},
+	} {
 		t.Run(name, func(t *testing.T) {
-			r, rulings := tc.setup(t)
-			before, n, said := r.bead(t, 7), rulings(), r.commentCount(7)
-			labels := slices.Clone(r.fk.issues[7].Labels)
-			r.unbackedTicks(t, 4)
-			b, all := r.bead(t, 7), comments(r, 7)
+			r, rulings, log := oldPostRig(t, nil)
+			b := r.bead(t, 7)
+			parkedFor := b.LastError
+			if r.a.gov.postRecord(b).Dirty {
+				t.Fatal("the comment does not show the post")
+			}
+			if tc.pending {
+				b.DecideWhy = textChangedWhy + "; rule again."
+				b.BackoffUntil = time.Now().Add(time.Hour).Unix()
+			} else {
+				r.a.gov.escalate(context.Background(), b, "decider: judge: no valid decision")
+			}
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			if tc.pending {
+				// The ruling can be a long way off.
+				r.tick(t)
+				if all := comments(r, 7); strings.Contains(all, "the old text") {
+					t.Fatalf("ready to paste while a ruling is pending:\n%s", all)
+				}
+				r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = "nonsense"
+			}
+			r.unbackedTicks(t, 12)
+			if all := comments(r, 7); strings.Contains(all, "the old text") {
+				t.Fatalf("still ready to paste:\n%s", all)
+			}
+			p := allPrompts(t, log)
+			_, asked, ok := strings.Cut(p, oldPostWhy)
+			if !ok || r.a.store.CommentMark("o/r", 7, oldPostMark).At == 0 {
+				t.Fatalf("not sent to the decider:\n%s", p)
+			}
+			if !strings.Contains(asked, parkedFor) {
+				t.Fatalf("the decider is not told what the park is for, %q:\n%s", parkedFor, asked)
+			}
+			n := rulings()
+			r.unbackedTicks(t, 6)
 			if got := rulings(); got != n {
-				t.Fatalf("%d rulings, want %d", got, n)
-			}
-			if b.Stage != before.Stage || !b.Escalated || b.LastError != before.LastError || b.StepHeld != before.StepHeld ||
-				b.ConflictTotal != before.ConflictTotal || !slices.Equal(r.fk.issues[7].Labels, labels) {
-				t.Fatalf("the park changed: %+v, was %+v", b, before)
-			}
-			if strings.Contains(all, "the old text") != tc.shown || r.commentCount(7) != said {
-				t.Fatalf("old text shown: want %v:\n%s", tc.shown, all)
-			}
-			if r.a.store.CommentMark("o/r", 7, oldPostMark).At != 0 {
-				t.Fatal("marked as ruled on, so it never is")
+				t.Fatalf("triggered again: %d rulings, want %d", got, n)
 			}
 		})
 	}
