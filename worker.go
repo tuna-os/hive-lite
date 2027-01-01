@@ -682,7 +682,7 @@ func (r *Roles) publish(ctx context.Context, b *Bead, issue *Issue, pr *PRState,
 		if err := r.forge.Comment(ctx, runID, b.Repo, b.Issue, body); err != nil {
 			return err
 		}
-		b.Stage, b.LastError = StNeedsHuman, "advisory proposal posted"
+		b.Stage, b.LastError = StNeedsHuman, advisoryPosted
 		return nil
 	}
 	subject := ans.Title
