@@ -1034,6 +1034,12 @@ func (g *Governor) applyMergedStep(ctx context.Context, b *Bead, d *Decision, ba
 	if hasLabel(is.Labels, g.cfg.Labels.Hold) {
 		return nil
 	}
+	if d.Decision == "CLOSE_ISSUE" && is.State != "closed" {
+		if err := g.refuseTrackerClose(ctx, b.Repo, is, d,
+			"when another open issue covers the cause, ESCALATE and name what is left in the rationale"); err != nil {
+			return err
+		}
+	}
 	// A PR into another branch closes its issue only here, and the work a
 	// DIRECT names must not go with it unseen. While closes are paused the
 	// issue stays open for now, but closes later without another ruling.

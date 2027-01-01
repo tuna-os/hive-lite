@@ -98,7 +98,7 @@ func (s *itemStep) trackSharedFailure(ctx context.Context, shared []sharedFailur
 		b.BackoffUntil = time.Now().Add(time.Minute).Unix()
 		return rest()
 	}
-	if own, err := g.isTracker(ctx, b.Repo, s.issue, mainBreakageIssueMarker); err != nil {
+	if own, err := g.forge.isTracker(ctx, b.Repo, s.issue, mainBreakageIssueMarker); err != nil {
 		return retry(err)
 	} else if own {
 		return nil
