@@ -1378,9 +1378,10 @@ func TestSpentRunBudgetRefreshes(t *testing.T) {
 		r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-time.Hour).Unix(), b.ID)
 	}
 
-	t.Run("merged PR", func(t *testing.T) {
-		r := setup(t)
-		defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
+	merged := func(t *testing.T, r *rig) *Bead {
+		t.Helper()
+		g := nextPartGrace
+		t.Cleanup(func() { nextPartGrace = g })
 		nextPartGrace = 0
 		approvedPR(t, r)
 		for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
@@ -1390,6 +1391,12 @@ func TestSpentRunBudgetRefreshes(t *testing.T) {
 		if b.Stage != StMerged {
 			t.Fatalf("not merged: %+v", b)
 		}
+		return b
+	}
+
+	t.Run("merged PR", func(t *testing.T) {
+		r := setup(t)
+		b := merged(t, r)
 		b.RunsTotal = maxRunAttempts
 		if err := r.a.store.Save(b); err != nil {
 			t.Fatal(err)
@@ -1399,6 +1406,76 @@ func TestSpentRunBudgetRefreshes(t *testing.T) {
 			r.tick(t)
 		}
 		dispatched(t, r)
+	})
+	t.Run("merged PR with open findings", func(t *testing.T) {
+		r := setup(t)
+		b := merged(t, r)
+		b.Verdict, b.ReviewSHA, b.VerdictBody, b.RunsTotal = "REQUEST_CHANGES", b.HeadSHA, openFinding, maxRunAttempts
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 3 && r.bead(t, 7).Stage == StMerged; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		if b = r.bead(t, 7); b.MergedFindings == "" || b.RunsTotal != 0 {
+			t.Fatalf("the next round keeps the spent RUN total: %+v", b)
+		}
+	})
+	// The PR of an item that is parked for something else never reaches
+	// continueAfterMerge: the ruling takes it off.
+	for _, tc := range []struct {
+		name   string
+		probe  *DoneProbe
+		rounds int
+	}{
+		{name: "merged while parked, operator retry"},
+		{name: "merged while parked, done probe", probe: &DoneProbe{Kind: probePRMerged, Repo: "o/r", Number: 41}},
+		{name: "merged while parked, merge bound reached", probe: &DoneProbe{Kind: probePRMerged, Repo: "o/r", Number: 41}, rounds: maxMergedOpenRounds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := setup(t)
+			pr := approvedPR(t, r)
+			b := r.bead(t, 7)
+			b.RunsTotal, b.MergedOpenRounds = maxRunAttempts, tc.rounds
+			r.a.gov.setProbe(b, tc.probe, whoOperator)
+			r.a.gov.escalateWith(context.Background(), b, whoOperator, deciderEscalated+"no RUNs left", nil, false)
+			if err := r.a.store.Save(b); err != nil {
+				t.Fatal(err)
+			}
+			ownerMergesPR(t, r, pr)
+			r.a.cfg.Agents["judge"].Env["DECISION_JSON"] = run
+			if tc.probe == nil {
+				parkedFor(t, r, 2*operatorRetryAfter)
+			} else {
+				parkedFor(t, r, 3*time.Hour)
+				r.setPR(func() {
+					r.fk.prs[41] = &fakePR{PRState: PRState{PR: PR{Number: 41}, State: "closed", Merged: true}}
+				})
+				probeDue(t, r)
+			}
+			for i := 0; i < 5 && r.bead(t, 7).Plumb == "" && !strings.Contains(r.bead(t, 7).LastError, "total RUNs"); i++ {
+				r.look(t)
+			}
+			if tc.rounds == 0 {
+				dispatched(t, r)
+			} else if b = r.bead(t, 7); b.PR != 0 || b.Plumb != "" || b.RunsTotal != maxRunAttempts {
+				t.Fatalf("a merge past the bound refreshed the RUN total: %+v", b)
+			}
+		})
+	}
+	t.Run("merged PR replaced by another", func(t *testing.T) {
+		r := setup(t)
+		pr := approvedPR(t, r)
+		r.setPR(func() { pr.Merged, pr.State = true, "closed" })
+		b := r.bead(t, 7)
+		b.RunsUsed, b.RunsTotal = maxRuns, maxRunAttempts
+		if err := leavePR(context.Background(), r.a.gov.forge, b, pr.Number+1); err != nil {
+			t.Fatal(err)
+		}
+		if b.RunsUsed != 0 || b.RunsTotal != 0 || b.MergedOpenRounds != 1 {
+			t.Fatalf("the merged PR left the spent RUN total: %+v", b)
+		}
 	})
 	t.Run("maintainer answer", func(t *testing.T) {
 		r := setup(t)

@@ -122,8 +122,18 @@ func leavePR(ctx context.Context, forge *Forge, b *Bead, n int) error {
 		return nil
 	}
 	b.unjudge()
-	if _, err := keepIfMerged(ctx, forge, b); err != nil {
-		return err
+	if b.PR != 0 {
+		p, err := forge.GetPR(ctx, b.Repo, b.PR)
+		if err != nil && !isNotFound(err) {
+			return fmt.Errorf("has PR #%d merged? %w", b.PR, err)
+		}
+		if err == nil && p.Merged {
+			if b.openFindings() || b.MergedFindings != "" {
+				b.mergedHead(p)
+				b.keepMergedFindings()
+			}
+			b.refreshRunsOnMerge()
+		}
 	}
 	b.dropFix(n)
 	if b.openFindings() {

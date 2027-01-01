@@ -94,6 +94,25 @@ func (g *Governor) mergedWhileParked(ctx context.Context, b *Bead, is *Issue, la
 	return false
 }
 
+// countMergedRound counts a merged PR of an item whose issue stays open, and
+// reports whether it refreshes the item's budgets: only maxMergedOpenRounds do.
+// ruleAgain and restartReleased start the count again.
+func (b *Bead) countMergedRound() bool {
+	if b.MergedOpenRounds >= maxMergedOpenRounds {
+		return false
+	}
+	b.MergedOpenRounds++
+	b.RunsTotal = 0
+	return true
+}
+
+// refreshRunsOnMerge is for a merged PR that leaves b on another way than through
+// continueAfterMerge. Its callers take the PR off b, so each merge counts once.
+func (b *Bead) refreshRunsOnMerge() {
+	b.countMergedRound()
+	b.RunsUsed, b.RunsLastSpec = 0, ""
+}
+
 func (g *Governor) mergedNote(ctx context.Context, b *Bead, open *PRState) (string, error) {
 	if open != nil || b.PR == 0 || !g.deciderOn() {
 		return "", nil
@@ -119,6 +138,7 @@ func (g *Governor) mergedNote(ctx context.Context, b *Bead, open *PRState) (stri
 func (b *Bead) dropMergedPR(note string) string {
 	if note != "" {
 		b.keepMergedFindings()
+		b.refreshRunsOnMerge()
 		b.PR, b.HeadSHA, b.RefusedChange, b.StepHeld = 0, "", "", false
 		b.resetConflicts()
 	}

@@ -292,7 +292,7 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 
 // ruleAgain sends a parked item, which stays parked, to the decider with fresh
 // ruling and failure-streak RUN budgets. It runs on its own, so RunsTotal stays:
-// only a merge or a person refreshes that loop guard.
+// only a merge (see countMergedRound) or a person refreshes that loop guard.
 func (s *itemStep) ruleAgain(ctx context.Context, why string) *outcome {
 	g, b := s.g, s.b
 	b.DecideWhy = why + " The earlier reason:\n" + trunc(b.LastError, 3000)
@@ -468,9 +468,8 @@ func (s *itemStep) continueAfterMerge(ctx context.Context) *outcome {
 		}
 		if g.deciderOn() {
 			merged := b.PR
-			if b.MergedOpenRounds < maxMergedOpenRounds {
-				b.MergedOpenRounds++
-				b.Decisions, b.Retries, b.RunsTotal = 0, 0, 0
+			if b.countMergedRound() {
+				b.Decisions, b.Retries = 0, 0
 			}
 			b.RunsUsed, b.RunsLastSpec = 0, ""
 			b.PR, b.HeadSHA, b.StepHeld = 0, "", false
