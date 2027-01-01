@@ -1340,3 +1340,78 @@ func TestPaCRunThatNeverStartedIsNotATestFailure(t *testing.T) {
 		}
 	})
 }
+
+// An item at the per-item RUN cap may RUN again once its PR merged or a person
+// acted on it (#564).
+func TestSpentRunBudgetRefreshes(t *testing.T) {
+	run := `{"decision":"RUN","run":{"workflow":"check.yml","ref":"main","dispatch":true},"rationale":"Measure it.","evidence":[{"kind":"file","ref":".github/workflows/check.yml","claim":"the workflow"}]}`
+	setup := func(t *testing.T) *rig {
+		r := withDecider(newRig(t, "auto-merge", "WORKER_PARTIAL=1", "DECISION_JSON="+run))
+		dir := filepath.Join(t.TempDir(), "wf")
+		sh(t, filepath.Dir(dir), "git", "clone", "-q", r.remote, dir)
+		os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755)
+		os.WriteFile(filepath.Join(dir, ".github", "workflows", "check.yml"), []byte("on:\n  workflow_dispatch:\njobs: {}\n"), 0o644)
+		sh(t, dir, "git", "add", ".")
+		sh(t, dir, "git", "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-qm", "wf")
+		sh(t, dir, "git", "push", "-q", "origin", "main")
+		return r
+	}
+	dispatched := func(t *testing.T, r *rig) {
+		t.Helper()
+		b := r.bead(t, 7)
+		if b.Plumb == "" || b.RunsTotal != 1 ||
+			!strings.Contains(strings.Join(r.fk.writes, "\n"), "POST /actions/workflows/check.yml/dispatches") {
+			t.Fatalf("the RUN was not dispatched: %+v", b)
+		}
+	}
+	parked := func(t *testing.T, r *rig, labels ...Label) {
+		t.Helper()
+		r.fk.issues[7] = &Issue{Number: 7, Title: "Measure it", Body: "x", Labels: []Label{{"hive/actionable"}}}
+		r.tick(t)
+		b := r.bead(t, 7)
+		r.fk.issues[7].Labels = append([]Label{{"hive/actionable"}}, labels...)
+		b.Stage, b.Escalated, b.PR, b.Plumb, b.DecideWhy, b.LastError = StNeedsHuman, true, 0, "", "", "stuck"
+		b.Decisions, b.RunsUsed, b.RunsTotal, b.BackoffUntil = 0, 0, maxRunAttempts, 0
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		r.a.store.db.Exec(`UPDATE beads SET stage_since = ? WHERE id = ?`, time.Now().Add(-time.Hour).Unix(), b.ID)
+	}
+
+	t.Run("merged PR", func(t *testing.T) {
+		r := setup(t)
+		defer func(g time.Duration) { nextPartGrace = g }(nextPartGrace)
+		nextPartGrace = 0
+		approvedPR(t, r)
+		for i := 0; i < 4 && r.bead(t, 7).Stage != StMerged; i++ {
+			r.tick(t)
+		}
+		b := r.bead(t, 7)
+		if b.Stage != StMerged {
+			t.Fatalf("not merged: %+v", b)
+		}
+		b.RunsTotal = maxRunAttempts
+		if err := r.a.store.Save(b); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 3 && r.bead(t, 7).Plumb == ""; i++ {
+			r.clearBackoff(t)
+			r.tick(t)
+		}
+		dispatched(t, r)
+	})
+	t.Run("maintainer answer", func(t *testing.T) {
+		r := setup(t)
+		r.a.cfg.Governor.Maintainer = "boss"
+		parked(t, r, Label{r.a.cfg.Labels.NeedsHuman})
+		r.says(t, "boss", "OWNER", "Measure it again.")
+		r.tick(t)
+		dispatched(t, r)
+	})
+	t.Run("park label removed", func(t *testing.T) {
+		r := setup(t)
+		parked(t, r)
+		r.tick(t)
+		dispatched(t, r)
+	})
+}

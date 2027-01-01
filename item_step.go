@@ -231,6 +231,7 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			log.Printf("%s: %s answered: out of the queue", b.ID, c.User.Login)
 			_ = g.store.RestartStage(b.ID)
 			b.Retries, b.Escalated, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, 0, 0, 0, 0
+			b.RunsTotal = 0
 			b.resetConflicts()
 			b.DirectedNoChangeSHA = ""
 			g.store.ForgetConflicts(b.ID)
@@ -290,7 +291,8 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 }
 
 // ruleAgain sends a parked item, which stays parked, to the decider with fresh
-// ruling and run budgets.
+// ruling and failure-streak RUN budgets. It runs on its own, so RunsTotal stays:
+// only a merge or a person refreshes that loop guard.
 func (s *itemStep) ruleAgain(ctx context.Context, why string) *outcome {
 	g, b := s.g, s.b
 	b.DecideWhy = why + " The earlier reason:\n" + trunc(b.LastError, 3000)
@@ -355,6 +357,11 @@ func (s *itemStep) askDecider(ctx context.Context) *outcome {
 	g, b, pr := s.g, s.b, s.pr
 	if b.Stage == StNeedsHuman && b.Escalated && !s.needsHuman {
 		b.DirectedNoChangeSHA = ""
+		// A person took the park label off; an unlisted park never had one. Once
+		// only: a RUN that fails to start leaves the item here, with DecideWhy set.
+		if b.DecideWhy == "" && !unlistedPark(b) {
+			b.RunsUsed, b.RunsTotal = 0, 0
+		}
 	}
 	if b.Stage == StNeedsHuman && !s.needsHuman && pr != nil {
 		if n := neededAt(b, pr.Head.SHA); n != nil && (b.Escalated || strings.HasPrefix(b.DecideWhy, noPushHelps) && n.edited(pr)) {
@@ -404,6 +411,9 @@ func (s *itemStep) recheckParkedGate(ctx context.Context) *outcome {
 func (s *itemStep) restartReleased(ctx context.Context) *outcome {
 	g, b, is, pr := s.g, s.b, s.issue, s.pr
 	if b.Stage == StNeedsHuman && b.Escalated && !s.needsHuman {
+		if !unlistedPark(b) {
+			b.RunsTotal = 0
+		}
 		b.Retries, b.Escalated, b.LastError, b.BackoffUntil, b.Decisions, b.RunsUsed, b.MalformedNoChange = 0, false, "", 0, 0, 0, 0
 		b.resetConflicts()
 		b.MergedOpenRounds = 0
@@ -460,7 +470,7 @@ func (s *itemStep) continueAfterMerge(ctx context.Context) *outcome {
 			merged := b.PR
 			if b.MergedOpenRounds < maxMergedOpenRounds {
 				b.MergedOpenRounds++
-				b.Decisions, b.Retries = 0, 0
+				b.Decisions, b.Retries, b.RunsTotal = 0, 0, 0
 			}
 			b.RunsUsed, b.RunsLastSpec = 0, ""
 			b.PR, b.HeadSHA, b.StepHeld = 0, "", false
