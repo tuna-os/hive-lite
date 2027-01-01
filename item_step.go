@@ -50,6 +50,7 @@ func (g *Governor) step(ctx context.Context, b *Bead, is *Issue, pr *PRState, lo
 		s.holdForHuman,
 		s.sendTriageDecision,
 		s.parkStalled,
+		s.pickUpClosedPR,
 		s.askDecider,
 		s.recheckParkedGate,
 		s.restartReleased,
@@ -318,6 +319,32 @@ func (s *itemStep) parkStalled(ctx context.Context) *outcome {
 		}
 	}
 	return nil
+}
+
+// pickUpClosedPR gives an item whose PR was closed, and that nobody was asked
+// about, a next step: a ruling, or a person where none can be had.
+func (s *itemStep) pickUpClosedPR(ctx context.Context) *outcome {
+	g, b, is, pr := s.g, s.b, s.issue, s.pr
+	if b.Stage != StNeedsHuman || b.Escalated || b.DecideWhy != "" || b.LastError != closedPRWhy || s.needsHuman {
+		return nil
+	}
+	if pr != nil { // reopened, or a new one
+		b.Stage, b.LastError = StPROpen, ""
+		return nil
+	}
+	if time.Now().Unix() < b.BackoffUntil {
+		return rest()
+	}
+	next, act := g.park(ctx, b, is, nil, "the PR of this item was closed without a merge, and nothing says what comes next. Do not reopen, push to or merge that PR")
+	// A split bundle is no longer parked.
+	if b.Stage == StNeedsHuman {
+		after := ""
+		if act {
+			after = "the decider rules on it."
+		}
+		g.status(ctx, "", b, "The PR of this item was closed without a merge.", after)
+	}
+	return decided(next, act)
 }
 
 func (s *itemStep) askDecider(ctx context.Context) *outcome {

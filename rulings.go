@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const closedPRWhy = "PR closed without merge"
+
 const (
 	evidenceRejectMark   = "decider: evidence rejected ("
 	waitRejectMark       = "decider: wait rejected ("
@@ -69,7 +71,7 @@ func (g *Governor) deciderOn() bool {
 }
 
 func decidable(b *Bead) bool {
-	return b.LastError != "PR closed without merge" && b.LastError != "advisory proposal posted" && b.LastError != parkedByLabel && !unlistedPark(b)
+	return b.LastError != closedPRWhy && b.LastError != "advisory proposal posted" && b.LastError != parkedByLabel && !unlistedPark(b)
 }
 
 func (g *Governor) park(ctx context.Context, b *Bead, is *Issue, pr *PRState, why string) (candidate, bool) {

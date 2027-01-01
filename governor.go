@@ -436,7 +436,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		if g.running(b.ID) || follows[b.Issue] {
 			continue
 		}
-		if b.PR == 0 && b.Stage == StNeedsHuman && listed[b.Issue] == nil && prs[b.Issue] == nil {
+		if b.PR == 0 && (b.Stage == StNeedsHuman || b.Stage == StWaiting) && listed[b.Issue] == nil && prs[b.Issue] == nil {
 			// A parked item without a PR has no other way out once its issue is closed by hand.
 			if is, err := g.forge.GetIssue(ctx, repo, b.Issue); err == nil && is.State == "closed" {
 				b.Stage, b.Escalated, b.DecideWhy, b.LastError = StClosed, false, "", "the issue is closed"
@@ -468,14 +468,34 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
 			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {
-			b.Stage, b.LastError, b.PR, b.WaitUntil, b.WaitThen = StNeedsHuman, "PR closed without merge", 0, 0, ""
-			b.RefusedChange, b.UnpushedFix = "", ""
-			g.endPRSteps(b)
-			b.clearVerdict()
+			g.dropClosedPR(ctx, b, listed[b.Issue] != nil)
 		}
 		_ = g.store.Save(b)
 	}
 	return out, nil
+}
+
+// dropClosedPR takes b's PR, closed without a merge, off the item. A wait stands
+// with its note, and an item that was at work goes back to a worker. Any other
+// one is left for pickUpClosedPR, or for the person who has it.
+func (g *Governor) dropClosedPR(ctx context.Context, b *Bead, listed bool) {
+	pr := b.PR
+	b.PR, b.HeadSHA, b.RefusedChange, b.UnpushedFix = 0, "", "", ""
+	g.endPRSteps(b)
+	b.clearVerdict()
+	switch {
+	case listed && b.Stage == StWaiting:
+		// A wait for a tracking issue is its mark alone.
+		if _, ok := mainBreakageWaitIssue(b.WaitThen); !ok {
+			// No "#": the PR is not one of the things the wait is for.
+			b.WaitThen += fmt.Sprintf("\n(PR %d of this item was closed without a merge during the wait: do not reopen, push to or merge it)", pr)
+		}
+		g.status(ctx, "", b, fmt.Sprintf("PR %d was closed without a merge. The wait stands.", pr), "")
+	case listed && (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady):
+		b.Stage = StActionable
+	default:
+		b.Stage, b.LastError, b.WaitUntil, b.WaitThen = StNeedsHuman, closedPRWhy, 0, ""
+	}
 }
 
 // awaitsWorker says whether the item has no PR and nothing but a worker is next.
