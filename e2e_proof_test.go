@@ -16,7 +16,8 @@ import (
 const (
 	proofCheck = "proof-gate"
 	greenURL   = "https://github.com/o/r/actions/runs/42"
-	staleLine  = "Proof: https://github.com/o/r/actions/runs/7"
+	staleLine  = "Proof: " + staleURL
+	staleURL   = "https://github.com/o/r/actions/runs/7"
 	dispatched = "POST /actions/workflows/vm.yml/dispatches"
 
 	cleanVM   = "on:\n  pull_request:\n  workflow_dispatch:\njobs:\n  vm:\n    steps:\n      - run: just e2e\n"
@@ -1516,12 +1517,25 @@ func TestDirectAboutTheProofGate(t *testing.T) {
 		refused         bool
 		want            string
 	}{
-		"a proof line":         {direction: proofDirection, refused: true, want: `RUN vm.yml on the PR's head branch "hive-lite/7"`},
-		"no RUNs left":         {direction: "proof: x", runs: maxRuns, refused: true, want: "no RUNs remain"},
-		"a list item":          {direction: "Add:\n- Proof: " + greenURL, refused: true},
-		"prose":                {direction: "The e2e-proof-gate reads the `Proof:` line: do not write one.\n`Proof:` lines are hive-lite's."},
-		"the PR's own line":    {direction: "Keep this line:\nProof: " + greenURL, body: "Proof: " + greenURL},
-		"another than the PRs": {direction: "Proof: " + staleLine, body: "Proof: " + greenURL, refused: true},
+		"a proof line":                            {direction: proofDirection, refused: true, want: `RUN vm.yml on the PR's head branch "hive-lite/7"`},
+		"no RUNs left":                            {direction: "proof: x", runs: maxRuns, refused: true, want: "no RUNs remain"},
+		"a list item":                             {direction: "Add:\n- Proof: " + greenURL, refused: true},
+		"prose":                                   {direction: "The e2e-proof-gate reads the `Proof:` line: do not write one.\n`Proof:` lines are hive-lite's."},
+		"the PR's own line":                       {direction: "Keep this line:\nProof: " + greenURL, body: "Proof: " + greenURL},
+		"another than the PRs":                    {direction: staleLine, body: "Proof: " + greenURL, refused: true},
+		"only a list item in the PR's":            {direction: "Put this on its own line:\nProof: " + greenURL, body: "- Proof: " + greenURL, refused: true},
+		"only mid-sentence in the PR's":           {direction: "Proof: " + greenURL, body: "The gate wants Proof: " + greenURL + " here.", refused: true},
+		"a URL in code marks":                     {direction: "Proof: `" + staleURL + "`", body: "Proof: " + greenURL, refused: true},
+		"a URL in quotes":                         {direction: `Proof: "` + staleURL + `"`, body: "Proof: " + greenURL, refused: true},
+		"a quote right after the prefix":          {direction: `Proof:"` + staleURL + `"`, body: "Proof: " + greenURL, refused: true},
+		"the URL on the next line":                {direction: "Proof:\n" + staleURL, body: "Proof: " + greenURL, refused: true},
+		"the URL below an empty line of the PR's": {direction: "Proof:\n" + greenURL, body: "Proof:", refused: true},
+		"the PR's URL begins with it":             {direction: "Proof: " + greenURL, body: "Proof: " + greenURL + "456", refused: true},
+		"the PR's URL goes on":                    {direction: "Proof: " + greenURL, body: "Proof: " + greenURL + "/job/4", refused: true},
+		"a URL after the code-marked prefix":      {direction: "Add:\n`Proof:` " + greenURL, refused: true},
+		"the PR's own line in code marks":         {direction: "Keep:\n- `Proof: " + greenURL + "`", body: "Proof: " + greenURL},
+		"the PR's own line, indented and CRLF":    {direction: "Keep:\r\n  Proof: " + greenURL + "\r\n", body: "Text.\r\n  Proof: " + greenURL + "\r\n"},
+		"the PR's own line with a closing word":   {direction: "Keep:\nProof: a, closes #8", body: "Proof: a, Refs #8"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := withDecider(newRig(t, "auto-merge", "DECISION_JSON="+proofDirect(c.direction)))

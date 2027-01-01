@@ -314,13 +314,21 @@ func (p *E2EProof) dropped(old, body string) (lines []string) {
 	return lines
 }
 
-// asksForLine says whether a direction has a proof line that the PR's description lacks. A list or quote mark, or
-// a code mark, may stand before it. A prefix that the mark closes again is prose about the line.
+// asksForLine says whether a direction has a proof line that a rewrite of the PR's description would drop. A list
+// or quote mark, or a code mark, may stand before it. A prefix that the code mark closes again, with no URL after
+// it, is prose about the line. Only a whole line of the description with something after the prefix is kept.
 func (p *E2EProof) asksForLine(direction, description string) bool {
-	re := regexp.MustCompile("(?im)^[ \t]*(?:(?:[-*+>]|[0-9]+[.)])[ \t]+)*[`\"']*(" +
-		regexp.QuoteMeta(strings.TrimSpace(p.Prefix)) + "(?:[^`\"'\r\n][^`\"'\r\n]*|\r?$))")
+	prefix := strings.TrimSpace(p.Prefix)
+	re := regexp.MustCompile("(?im)^[ \t]*(?:(?:[-*+>]|[0-9]+[.)])[ \t]+)*([`\"']*)(" + regexp.QuoteMeta(prefix) + "([^\r\n]*))")
 	return slices.ContainsFunc(re.FindAllStringSubmatch(direction, -1), func(m []string) bool {
-		return !strings.Contains(description, strings.TrimSpace(m[1]))
+		closing := []byte(m[1])
+		slices.Reverse(closing)
+		rest := strings.TrimSpace(m[3])
+		if len(closing) > 0 && rest != "" && rest[0] == closing[0] && !strings.HasPrefix(strings.TrimLeft(rest, " \t`\"'<["), "http") {
+			return false
+		}
+		line := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[2]), string(closing)))
+		return strings.EqualFold(line, prefix) || len(p.dropped(description, line)) > 0
 	})
 }
 
