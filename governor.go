@@ -439,8 +439,13 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 		if b.PR == 0 && (b.Stage == StNeedsHuman || b.Stage == StWaiting) && listed[b.Issue] == nil && prs[b.Issue] == nil {
 			// A parked item without a PR has no other way out once its issue is closed by hand.
 			if is, err := g.forge.GetIssue(ctx, repo, b.Issue); err == nil && is.State == "closed" {
+				waited := b.Stage == StWaiting
 				b.Stage, b.Escalated, b.DecideWhy, b.LastError = StClosed, false, "", "the issue is closed"
-				log.Printf("%s: parked, but its issue is closed: %s", b.ID, b.Stage)
+				b.WaitUntil, b.WaitThen = 0, ""
+				log.Printf("%s: parked or waiting, but its issue is closed: %s", b.ID, b.Stage)
+				if waited {
+					g.status(ctx, "", b, "The issue is closed, so the wait is over.", "")
+				}
 				_ = g.store.Save(b)
 			}
 			continue
@@ -468,7 +473,7 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 			b.Stage, b.WaitUntil, b.WaitThen = StMerged, 0, ""
 			b.resetConflicts()
 		} else if p.State == "closed" || p.Head.SHA == "" {
-			g.dropClosedPR(ctx, b, listed[b.Issue] != nil)
+			g.dropClosedPR(ctx, b)
 		}
 		_ = g.store.Save(b)
 	}
@@ -477,24 +482,29 @@ func (g *Governor) reconcile(ctx context.Context, repo string) ([]candidate, err
 
 // dropClosedPR takes b's PR, closed without a merge, off the item. A wait stands
 // with its note, and an item that was at work goes back to a worker. Any other
-// one is left for pickUpClosedPR, or for the person who has it.
-func (g *Governor) dropClosedPR(ctx context.Context, b *Bead, listed bool) {
+// one is left for pickUpClosedPR, or for the person who has it. None of this
+// depends on the issue list, which an open issue can be missing from for a tick.
+func (g *Governor) dropClosedPR(ctx context.Context, b *Bead) {
 	pr := b.PR
 	b.PR, b.HeadSHA, b.RefusedChange, b.UnpushedFix = 0, "", "", ""
 	g.endPRSteps(b)
 	b.clearVerdict()
-	switch {
-	case listed && b.Stage == StWaiting:
+	switch b.Stage {
+	case StWaiting:
 		// A wait for a tracking issue is its mark alone.
 		if _, ok := mainBreakageWaitIssue(b.WaitThen); !ok {
-			// No "#": the PR is not one of the things the wait is for.
-			b.WaitThen += fmt.Sprintf("\n(PR %d of this item was closed without a merge during the wait: do not reopen, push to or merge it)", pr)
+			b.WaitThen += fmt.Sprintf(closedPRNote, pr)
 		}
 		g.status(ctx, "", b, fmt.Sprintf("PR %d was closed without a merge. The wait stands.", pr), "")
-	case listed && (b.Stage == StPROpen || b.Stage == StFixing || b.Stage == StMergeReady):
+	case StPROpen, StFixing, StMergeReady:
+		// The queue closes it if its issue is no longer to be worked on.
 		b.Stage = StActionable
 	default:
-		b.Stage, b.LastError, b.WaitUntil, b.WaitThen = StNeedsHuman, closedPRWhy, 0, ""
+		// A proposal keeps its reason: the decider stays away from it.
+		if b.LastError != advisoryPosted {
+			b.LastError = closedPRWhy
+		}
+		b.Stage, b.WaitUntil, b.WaitThen = StNeedsHuman, 0, ""
 	}
 }
 

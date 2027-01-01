@@ -22,10 +22,23 @@ type waitRef struct {
 	number int
 }
 
-// waitRefs are the issues and PRs that b's wait note names, without b's own.
+// closedPRNote is added to the note of a wait whose PR was closed. It has no
+// "#": the PR is not one of the things the wait is for.
+const closedPRNote = "\n(PR %d of this item was closed without a merge during the wait: do not reopen, push to or merge it)"
+
+var closedPRNoteRE = regexp.MustCompile(`\(PR (\d+) of this item was closed without a merge during the wait`)
+
+// waitRefs are the issues and PRs that b's wait note names, without b's own:
+// its PR, and any that closedPRNote records.
 func (b *Bead) waitRefs() []waitRef {
 	org, _, _ := strings.Cut(b.Repo, "/")
 	var refs []waitRef
+	own := []int{b.Issue, b.PR}
+	for _, m := range closedPRNoteRE.FindAllStringSubmatch(b.WaitThen, -1) {
+		if n, err := strconv.Atoi(m[1]); err == nil {
+			own = append(own, n)
+		}
+	}
 	for _, m := range waitRefRE.FindAllStringSubmatch(b.WaitThen, -1) {
 		n, err := strconv.Atoi(m[3])
 		if err != nil {
@@ -40,7 +53,7 @@ func (b *Bead) waitRefs() []waitRef {
 			ref.repo = owner + "/" + m[2]
 		}
 		same := func(r waitRef) bool { return r.number == n && strings.EqualFold(r.repo, ref.repo) }
-		if same(waitRef{b.Repo, b.Issue}) || same(waitRef{b.Repo, b.PR}) || slices.ContainsFunc(refs, same) {
+		if strings.EqualFold(ref.repo, b.Repo) && slices.Contains(own, n) || slices.ContainsFunc(refs, same) {
 			continue
 		}
 		refs = append(refs, ref)

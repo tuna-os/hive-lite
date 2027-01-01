@@ -336,14 +336,11 @@ func (s *itemStep) pickUpClosedPR(ctx context.Context) *outcome {
 		return rest()
 	}
 	next, act := g.park(ctx, b, is, nil, "the PR of this item was closed without a merge, and nothing says what comes next. Do not reopen, push to or merge that PR")
-	// A split bundle is no longer parked.
-	if b.Stage == StNeedsHuman {
-		after := ""
-		if act {
-			after = "the decider rules on it."
-		}
-		g.status(ctx, "", b, "The PR of this item was closed without a merge.", after)
+	after := ""
+	if act {
+		after = "the decider rules on it."
 	}
+	g.status(ctx, "", b, "The PR of this item was closed without a merge.", after)
 	return decided(next, act)
 }
 

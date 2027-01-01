@@ -48,6 +48,7 @@ type fakeGH struct {
 	next                                       int
 	writes                                     []string
 	closed                                     map[int]string
+	unlisted                                   map[int]bool // open, but missing from the issue list
 	mq, noMergeCommit                          bool
 	enqueueRefuse                              string
 	ruleset                                    string
@@ -485,7 +486,7 @@ func (f *fakeGH) servePath(w http.ResponseWriter, r *http.Request, repo, p strin
 		}
 		for _, n := range slices.Backward(slices.Sorted(maps.Keys(f.issues))) {
 			is := f.issues[n]
-			if _, gone := f.closed[n]; !gone && (want == "" || hasLabel(is.Labels, want)) {
+			if _, gone := f.closed[n]; !gone && !f.unlisted[n] && (want == "" || hasLabel(is.Labels, want)) {
 				l = append(l, *is)
 			}
 		}
