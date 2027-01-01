@@ -27,7 +27,13 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 	if _, err := db.Exec(old); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO beads (id, external_ref, title, stage, retries, updated_at, repo, issue) VALUES ('o/r#1','u','t','045-needs-human',2,1,'o/r',1);
+	if _, err := db.Exec(`CREATE TABLE failure_sightings (
+		repo TEXT NOT NULL, base TEXT NOT NULL, check_name TEXT NOT NULL, signature TEXT NOT NULL,
+		pr INTEGER NOT NULL, head TEXT NOT NULL, at INTEGER NOT NULL,
+		PRIMARY KEY (repo, pr, head, check_name, signature)
+	);
+	INSERT INTO failure_sightings VALUES ('o/r','main','test','sig',1,'head',1);
+	INSERT INTO beads (id, external_ref, title, stage, retries, updated_at, repo, issue) VALUES ('o/r#1','u','t','045-needs-human',2,1,'o/r',1);
 		INSERT INTO runs (id, bead_id, role, agent_cli, started_at) VALUES ('r1','o/r#1','worker','c',1)`); err != nil {
 		t.Fatal(err)
 	}
@@ -37,6 +43,10 @@ func TestStoreMigratesOldSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	var marked string
+	if err := st.db.QueryRow(`SELECT marked_lines FROM failure_sightings WHERE pr = 1`).Scan(&marked); err != nil || marked != "" {
+		t.Fatalf("old failure sightings were not migrated: lines %q, err %v", marked, err)
+	}
 	b, err := st.Bead("o/r#1")
 	if err != nil || b == nil || b.Retries != 2 {
 		t.Fatalf("bead lost: %+v %v", b, err)

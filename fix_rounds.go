@@ -188,10 +188,10 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	// behind it must be shared too.
 	red := slices.Concat(failed, behind)
 	// Before updateStale, which may move the head: this records the failures.
-	shared := g.sharedFailures(ctx, b, pr, red)
+	shared, nearly := g.sharedFailures(ctx, b, pr, red)
 	if s.ciUnread {
 		// The jobs behind a gate are unknown, so the gate alone would count.
-		shared = nil
+		shared, nearly = nil, nil
 	}
 	updated, err := g.updateStale(ctx, b, pr, failed)
 	if errors.Is(err, errConflict) {
@@ -203,7 +203,7 @@ func (s *itemStep) ciFix(ctx context.Context, failed []CheckRun) *outcome {
 	if proofOnly {
 		return decided(g.park(ctx, b, is, pr, g.proofNeeds(ctx, p, b.Repo, pr)))
 	}
-	if o := s.retrySharedFailure(ctx, failed, behind, shared); o != nil {
+	if o := s.retrySharedFailure(ctx, failed, behind, shared, nearly); o != nil {
 		return o
 	}
 	fb := &Feedback{Why: "ci", Checks: failed, Behind: behind, Shared: shared}
