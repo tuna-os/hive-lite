@@ -111,6 +111,17 @@ func (g *Governor) applyDecision(ctx context.Context, b *Bead, is *Issue, pr *PR
 	if strings.HasPrefix(b.DecideWhy, mergedStepWhy) {
 		return g.applyMergedStep(ctx, b, d, base)
 	}
+	// As in triage: closing a tracker says its cause is gone.
+	if d.Decision == "CLOSE_ISSUE" && d.CloseReason != "completed" && is != nil {
+		own, err := g.forge.isTracker(ctx, b.Repo, is, mainBreakageIssueMarker)
+		if err != nil {
+			return err
+		}
+		if own {
+			return errors.New("CLOSE_ISSUE refused: this issue tracks a failing check, and closing it releases the items that wait for it. " +
+				"Rule close_reason \"completed\" only when the check passes again; when another open issue covers the cause, rule WAIT_UNTIL with it in \"waits_on\"")
+		}
+	}
 	var (
 		ci       CI
 		touched  bool
