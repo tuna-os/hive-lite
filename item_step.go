@@ -218,6 +218,7 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			}
 		}
 		g.fixProbeComment(ctx, b, is)
+		g.withholdOldPost(ctx, b)
 		if c := g.maintainerAnswer(ctx, b, is); c != nil {
 			note, err := g.mergedNote(ctx, b, pr)
 			if err != nil {
@@ -263,6 +264,12 @@ func (s *itemStep) holdForHuman(ctx context.Context) *outcome {
 			g.store.SetCommentMark(b.Repo, b.Issue, operatorRetryMark, CommentMark{})
 			g.store.SetCommentMark(b.Repo, b.Issue, escalationMarker, CommentMark{})
 			return s.send("decider", nil)
+		} else if parkedFor := g.oldPostDue(b, is); parkedFor != "" {
+			// Once per item, also when no ruling comes of it.
+			g.store.SetCommentMark(b.Repo, b.Issue, oldPostMark, CommentMark{At: time.Now().Unix()})
+			log.Printf("%s: %s: the decider rules again", b.ID, oldPostWhy)
+			b.LastError = parkedFor // not the error of a ruling that failed since
+			return s.ruleAgain(ctx, oldPostWhy+". Its text must not be posted as it stands. If the post is still needed, ESCALATE again with a new post.")
 		} else if why := g.parkWatch(ctx, b, is); why != "" {
 			log.Printf("%s: %s: the decider rules again", b.ID, why)
 			b.forgetIssueDirect()

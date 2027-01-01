@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -47,6 +48,12 @@ const (
 	maxPostLink     = 6000
 
 	postMark = "escalation-post"
+	// oldPostMark: the item's post from before the AI-rules check was ruled on.
+	// oldPostHiddenMark: Key is the park whose comment withholds its text.
+	oldPostMark       = "old-post-ruled"
+	oldPostHiddenMark = "old-post-hidden"
+
+	oldPostWhy = "the post on this park was written before the other project's rules on AI were checked"
 
 	postIssue       = "issue"
 	postPullRequest = "pull_request" // also a GitLab merge request
@@ -302,6 +309,79 @@ func (g *Governor) savePost(b *Bead, r postRecord) {
 		m.Key = string(j)
 	}
 	g.store.SetCommentMark(b.Repo, b.Issue, postMark, m)
+}
+
+// old reports that p was stored without the AI-rules result, which no new
+// ruling can be (checkPost).
+func (p *UpstreamPost) old() bool { return p.AI == nil }
+
+// postBlock is renderPost for an escalation comment, which never offers the
+// text of an old post.
+func (g *Governor) postBlock(b *Bead, p *UpstreamPost) string {
+	if p.old() {
+		return fmt.Sprintf("**Do not post the text** that was prepared for %s: it was written before that project's rules on AI "+
+			"were checked, so it is not shown.", codeSpan(p.Tracker))
+	}
+	return renderPost(p, g.postChecked(b, p))
+}
+
+// oldPost is the record of b's park when the post in it is old. It belongs to the
+// park if the escalation comment shows its reason: a ruling that fails changes
+// the bead's reason and leaves the park, its comment and its post (#549). The
+// bead's reason counts too, for a merge wait's comment and for a failed edit.
+func (g *Governor) oldPost(b *Bead) (postRecord, bool) {
+	r := g.postRecord(b)
+	// A record can outlive its park, and a park by hand or by the PR is not it.
+	if r.Post == nil || !r.Post.old() || !decidable(b) || g.running(b.ID) {
+		return r, false
+	}
+	_, shown, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
+	shown, _, _ = strings.Cut(shown, "\x00")
+	why := b.parkedWhy()
+	return r, r.Why == shown || why == r.Why || strings.HasPrefix(why, r.Why+"\n\n")
+}
+
+// withholdOldPost takes the text of an old post out of b's escalation comment,
+// also where the park is held or a ruling on it is pending.
+func (g *Governor) withholdOldPost(ctx context.Context, b *Bead) {
+	if r, ok := g.oldPost(b); ok && g.store.CommentMark(b.Repo, b.Issue, oldPostHiddenMark).Key != r.Why {
+		g.hideOldPost(ctx, b, r)
+	}
+}
+
+// oldPostDue returns the reason b is parked for, if it is to be ruled on again
+// for its old post, or "".
+func (g *Governor) oldPostDue(b *Bead, is *Issue) string {
+	r, ok := g.oldPost(b)
+	if !ok || !g.deciderOn() || b.DecideWhy != "" || g.store.CommentMark(b.Repo, b.Issue, oldPostMark).At != 0 {
+		return ""
+	}
+	// A failed ruling hides what the park is for, and so that it is held.
+	parked := *b
+	parked.LastError, parked.MergeWait = r.Why, ""
+	if g.heldPark(b, is) || g.heldPark(&parked, is) {
+		return ""
+	}
+	return r.Why
+}
+
+// hideOldPost writes b's escalation comment again, which changes nothing about
+// the park. A failed edit is tried again on the next tick.
+func (g *Governor) hideOldPost(ctx context.Context, b *Bead, r postRecord) {
+	who, _, _ := strings.Cut(g.store.CommentMark(b.Repo, b.Issue, escalationMarker).Key, "\x00")
+	r.Dirty = true
+	g.savePost(b, r)
+	mw := &mergeWait{}
+	if b.MergeWait != "" && json.Unmarshal([]byte(b.MergeWait), mw) == nil && mw.Note != "" {
+		g.writeMergeWait(ctx, b, mw.Why, mw.Note)
+	} else {
+		kept := *b
+		g.escalateWith(ctx, b, who, r.Why, nil, false)
+		*b = kept
+	}
+	if !g.postRecord(b).Dirty {
+		g.store.SetCommentMark(b.Repo, b.Issue, oldPostHiddenMark, CommentMark{Key: r.Why})
+	}
 }
 
 func (g *Governor) setPost(b *Bead, why string, p *UpstreamPost) {

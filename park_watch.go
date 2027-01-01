@@ -33,7 +33,8 @@ const (
 // ruledAgain reports whether why asks for another ruling on a park that stands:
 // its comment and done_probe are kept.
 func ruledAgain(why string) bool {
-	return strings.HasPrefix(why, unansweredWhy) || strings.HasPrefix(why, followUpClosedWhy) || strings.HasPrefix(why, textChangedWhy)
+	return strings.HasPrefix(why, unansweredWhy) || strings.HasPrefix(why, followUpClosedWhy) || strings.HasPrefix(why, textChangedWhy) ||
+		strings.HasPrefix(why, oldPostWhy)
 }
 
 func textHash(is *Issue) string {
@@ -81,13 +82,19 @@ func parkState(ctx context.Context, forge *Forge, store *Store, b *Bead, is *Iss
 	return m
 }
 
+// heldPark: the parked item b moves only by what a person or its PR does, so no
+// ruling that nobody asked for may move it. A PR that waits for the owner's
+// merge or for a step on record moves by that alone, a park at the conflict
+// limit stays, and so does one that nothing rules on (decidable).
+func (g *Governor) heldPark(b *Bead, is *Issue) bool {
+	return !decidable(b) || g.waitsForMergeOnly(b) || g.waitsForOwner(b, is) || g.stoppedAtConflictCap(b)
+}
+
 // parkWatch says why the parked item b is to be ruled on again, or "". Each
 // change is reported once. An edit that is held back (editHeld) stays unrecorded,
 // so it is reported later.
 func (g *Governor) parkWatch(ctx context.Context, b *Bead, is *Issue) string {
-	// A PR that waits for the owner's merge or for a step on record moves by
-	// that alone, and a park at the conflict limit stays.
-	if !g.deciderOn() || !decidable(b) || g.waitsForMergeOnly(b) || g.waitsForOwner(b, is) || g.stoppedAtConflictCap(b) {
+	if !g.deciderOn() || g.heldPark(b, is) {
 		return ""
 	}
 	old := g.store.CommentMark(b.Repo, b.Issue, parkWatchMark)
