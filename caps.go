@@ -259,6 +259,10 @@ func (a *app) capsJSON(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if window <= 0 {
+		http.Error(w, "window", http.StatusBadRequest)
+		return
+	}
 	window = min(max(window, time.Hour), capKeep)
 	to := time.Now().UTC()
 	from := to.Add(-window)
@@ -298,6 +302,9 @@ func (a *app) capsJSON(w http.ResponseWriter, r *http.Request) {
 		Repos:       make([]repoReport, 0, len(rows)),
 	}
 	for _, row := range rows {
+		if a.forge == nil || !a.forge.Public(r.Context(), row.Repo) {
+			continue
+		}
 		out.Repos = append(out.Repos, repoReport{
 			Repo: row.Repo, PRCap: row.PRCap, PRCapNow: row.PRNow, QueueCap: row.QueueCap,
 			WatchedH: row.Observed.Hours(), OpenPRCapH: row.OpenPRs.Hours(),

@@ -100,9 +100,35 @@ func TestCapsJSONHandler(t *testing.T) {
 	if w.Code != http.StatusOK || got.WindowHours != 720 || got.To.Sub(got.From) != 720*time.Hour {
 		t.Fatalf("clamped window: status %d, report %+v, body %s", w.Code, got, w.Body)
 	}
-	w, _ = get("?window=bad")
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("bad window: status %d, want %d", w.Code, http.StatusBadRequest)
+	for _, window := range []string{"bad", "0", "-24h"} {
+		w, _ = get("?window=" + window)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("window %q: status %d, want %d", window, w.Code, http.StatusBadRequest)
+		}
+	}
+}
+
+func TestCapsJSONHandlerOmitsPrivateRepos(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.private = true
+	mux := http.NewServeMux()
+	r.a.publicPages(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/caps", nil))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var got struct {
+		Repos []struct {
+			Repo string `json:"repo"`
+		} `json:"repos"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Repos) != 0 {
+		t.Fatalf("private repositories exposed: %+v", got.Repos)
 	}
 }
 
