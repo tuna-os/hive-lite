@@ -333,6 +333,8 @@ hand for two windows with the same `sample`:
 ```sh
 # before #424
 gh workflow run ci-cost.yml -f since=2026-12-19 -f until=2026-12-24T21:00:00Z
+# #410 150-PR tuna-desktop before measurement
+gh workflow run ci-cost.yml -f since=2026-12-19 -f until=2026-12-24T21:00:00Z -f sample=150 -f repo=tuna-os/tuna-desktop
 # after: start no earlier than 2026-12-26, and set until once the window has passed
 gh workflow run ci-cost.yml -f since=2026-12-26 -f until=<end>
 # 150-PR tuna-desktop after measurement for #410
