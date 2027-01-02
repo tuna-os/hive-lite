@@ -335,6 +335,8 @@ hand for two windows with the same `sample`:
 gh workflow run ci-cost.yml -f since=2026-12-19 -f until=2026-12-24T21:00:00Z
 # after: start no earlier than 2026-12-26, and set until once the window has passed
 gh workflow run ci-cost.yml -f since=2026-12-26 -f until=<end>
+# 150-PR tuna-desktop after measurement for #410
+gh workflow run ci-cost.yml -f since=2026-12-26 -f until=2026-12-31T21:00:00Z -f sample=150 -f repo=tuna-os/tuna-desktop
 ```
 
 The JSON is in each run's summary and its `ci-cost` artifact, kept for 90 days. `-f repo=tuna-os/tuna-desktop` measures
