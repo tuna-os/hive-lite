@@ -43,6 +43,8 @@ An item counts for a cap only if a higher cap would let it run. It does not coun
 
 The hours of two limits can overlap. Whether an open PR covers an issue that the queue cap keeps out is asked once an hour, for up to 10 new issues of a repo in each tick, so `QUEUE CAP H` and `WAITING` can read low just after a restart. Before you raise a cap, check that CI and review can take more.
 
+The daemon also serves this report as JSON at `GET /caps?window=168h` on its public listener, as it does `/footprint`, so the numbers can be read and posted on #411 without shell access to the host.
+
 ## What review costs
 
 `hive-lite reviews [-config hive.toml]` prints one line for each repo and UTC day of the last 21 days. A review round is the reviewer runs of an item on one head until its verdict is recorded, so quorum and security reviews are one round, and a later review of the same or a new head is another. Runs from before this command existed carry no head: they are one round until a worker run succeeds, so `LATER` and `ROUNDS/ITEM` read low and `FIRST` high for days that have them. Triage and scan runs are left out.
