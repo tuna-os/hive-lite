@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -245,6 +247,73 @@ func (r capRow) boundBy() string {
 		}
 	}
 	return by
+}
+
+func (a *app) capsJSON(w http.ResponseWriter, r *http.Request) {
+	window := 168 * time.Hour
+	if _, ok := r.URL.Query()["window"]; ok {
+		var err error
+		window, err = time.ParseDuration(r.URL.Query().Get("window"))
+		if err != nil {
+			http.Error(w, "window", http.StatusBadRequest)
+			return
+		}
+	}
+	if window <= 0 {
+		http.Error(w, "window", http.StatusBadRequest)
+		return
+	}
+	window = min(max(window, time.Hour), capKeep)
+	to := time.Now().UTC()
+	from := to.Add(-window)
+	rows, err := a.store.capReport(a.cfg, from, to)
+	if err != nil {
+		log.Printf("caps: %v", err)
+		http.Error(w, "store", http.StatusInternalServerError)
+		return
+	}
+
+	type repoReport struct {
+		Repo         string  `json:"repo"`
+		PRCap        int     `json:"pr_cap"`
+		PRCapNow     int     `json:"pr_cap_now"`
+		QueueCap     int     `json:"queue_cap"`
+		WatchedH     float64 `json:"watched_h"`
+		OpenPRCapH   float64 `json:"open_pr_cap_h"`
+		QueueCapH    float64 `json:"queue_cap_h"`
+		SlotsH       float64 `json:"slots_h"`
+		Waiting      float64 `json:"waiting"`
+		MergedPerDay float64 `json:"merged_per_day"`
+		QueueWaitS   float64 `json:"queue_wait_s"`
+		Items        int     `json:"items"`
+		BoundBy      string  `json:"bound_by"`
+	}
+	out := struct {
+		WindowHours float64      `json:"window_hours"`
+		From        string       `json:"from"`
+		To          string       `json:"to"`
+		SlotsLimit  string       `json:"slots_limit"`
+		Repos       []repoReport `json:"repos"`
+	}{
+		WindowHours: window.Hours(),
+		From:        from.Format(time.RFC3339),
+		To:          to.Format(time.RFC3339),
+		SlotsLimit:  a.store.slotsLimit(a.cfg),
+		Repos:       make([]repoReport, 0, len(rows)),
+	}
+	for _, row := range rows {
+		if a.forge == nil || !a.forge.Public(r.Context(), row.Repo) {
+			continue
+		}
+		out.Repos = append(out.Repos, repoReport{
+			Repo: row.Repo, PRCap: row.PRCap, PRCapNow: row.PRNow, QueueCap: row.QueueCap,
+			WatchedH: row.Observed.Hours(), OpenPRCapH: row.OpenPRs.Hours(),
+			QueueCapH: row.Queue.Hours(), SlotsH: row.Slots.Hours(), Waiting: row.Waiting,
+			MergedPerDay: row.Merged, QueueWaitS: row.Wait.Seconds(), Items: row.Started, BoundBy: row.boundBy(),
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 // capReport reads the window [from, to) for every repo the config lists. The

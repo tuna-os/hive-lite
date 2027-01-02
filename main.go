@@ -592,6 +592,7 @@ func (a *app) routes() http.Handler {
 func (a *app) publicPages(m *http.ServeMux) {
 	m.HandleFunc("GET /items/{owner}/{repo}/{n}", a.itemPage)
 	m.HandleFunc("GET /footprint", a.footprintJSON)
+	m.HandleFunc("GET /caps", a.capsJSON)
 }
 
 func (a *app) itemPage(w http.ResponseWriter, r *http.Request) {

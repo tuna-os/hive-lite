@@ -1,11 +1,136 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestCapsJSONHandler(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	now := time.Now()
+	if err := r.a.store.addCapTime(now, time.Minute, map[string]*capSeen{
+		"o/r": {openPRs: 1, queue: 1, slots: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	type repoRow struct {
+		Repo         string  `json:"repo"`
+		PRCap        int     `json:"pr_cap"`
+		PRCapNow     int     `json:"pr_cap_now"`
+		QueueCap     int     `json:"queue_cap"`
+		WatchedH     float64 `json:"watched_h"`
+		OpenPRCapH   float64 `json:"open_pr_cap_h"`
+		QueueCapH    float64 `json:"queue_cap_h"`
+		SlotsH       float64 `json:"slots_h"`
+		Waiting      float64 `json:"waiting"`
+		MergedPerDay float64 `json:"merged_per_day"`
+		QueueWaitS   float64 `json:"queue_wait_s"`
+		Items        int     `json:"items"`
+		BoundBy      string  `json:"bound_by"`
+	}
+	type report struct {
+		WindowHours float64   `json:"window_hours"`
+		From        time.Time `json:"from"`
+		To          time.Time `json:"to"`
+		SlotsLimit  string    `json:"slots_limit"`
+		Repos       []repoRow `json:"repos"`
+	}
+	mux := http.NewServeMux()
+	r.a.publicPages(mux)
+	get := func(query string) (*httptest.ResponseRecorder, report) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/caps"+query, nil)
+		mux.ServeHTTP(w, req)
+		var got report
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err == nil && w.Code == http.StatusOK {
+			return w, got
+		} else if w.Code == http.StatusOK {
+			t.Fatalf("decode report: %v: %s", err, w.Body)
+		}
+		return w, got
+	}
+
+	w, got := get("")
+	if w.Code != http.StatusOK {
+		t.Fatalf("default window: status %d: %s", w.Code, w.Body)
+	}
+	if got.WindowHours != 168 || got.To.IsZero() || got.From.IsZero() ||
+		got.To.Sub(got.From) != 168*time.Hour || got.SlotsLimit != r.a.store.slotsLimit(r.a.cfg) {
+		t.Fatalf("report window/limit: %+v", got)
+	}
+	if len(got.Repos) != 1 {
+		t.Fatalf("repos: %+v", got.Repos)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"window_hours", "from", "to", "slots_limit", "repos"} {
+		if _, ok := fields[key]; !ok {
+			t.Errorf("report missing JSON field %q", key)
+		}
+	}
+	var repoFields []map[string]json.RawMessage
+	if err := json.Unmarshal(fields["repos"], &repoFields); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"repo", "pr_cap", "pr_cap_now", "queue_cap", "watched_h", "open_pr_cap_h",
+		"queue_cap_h", "slots_h", "waiting", "merged_per_day", "queue_wait_s", "items", "bound_by"} {
+		if _, ok := repoFields[0][key]; !ok {
+			t.Errorf("repo missing JSON field %q", key)
+		}
+	}
+	row := got.Repos[0]
+	if row.Repo != "o/r" || row.PRCap != r.a.cfg.openPRCap("o/r") ||
+		row.PRCapNow != 0 || row.QueueCap != r.a.cfg.queueCap("o/r") || row.WatchedH <= 0 ||
+		row.OpenPRCapH <= 0 || row.QueueCapH <= 0 || row.SlotsH <= 0 ||
+		row.Waiting != 3 || row.MergedPerDay < 0 || row.QueueWaitS < 0 ||
+		row.Items < 0 || row.BoundBy != "open-prs" {
+		t.Fatalf("repo row: %+v", row)
+	}
+
+	w, got = get("?window=999h")
+	if w.Code != http.StatusOK || got.WindowHours != 720 || got.To.Sub(got.From) != 720*time.Hour {
+		t.Fatalf("clamped window: status %d, report %+v, body %s", w.Code, got, w.Body)
+	}
+	for _, window := range []string{"bad", "0", "-24h"} {
+		w, _ = get("?window=" + window)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("window %q: status %d, want %d", window, w.Code, http.StatusBadRequest)
+		}
+	}
+}
+
+func TestCapsJSONHandlerOmitsPrivateRepos(t *testing.T) {
+	r := newRig(t, "auto-merge")
+	r.fk.private = true
+	mux := http.NewServeMux()
+	r.a.publicPages(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/caps", nil))
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var got struct {
+		Repos []struct {
+			Repo string `json:"repo"`
+		} `json:"repos"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Repos) != 0 {
+		t.Fatalf("private repositories exposed: %+v", got.Repos)
+	}
+}
 
 func TestCapsReportsTimeBoundByEachLimit(t *testing.T) {
 	labelled := func(n int) *Issue {
