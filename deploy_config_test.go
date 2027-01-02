@@ -62,6 +62,20 @@ func TestDeployConfigsListEachRepoOnce(t *testing.T) {
 	}
 }
 
+func TestReefManagesSpeechdSpiel(t *testing.T) {
+	cfg, err := loadConfig("deploy/hive.toml.reef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := cfg.managedRepo("tuna-os/speechd-spiel"); !ok || got != "tuna-os/speechd-spiel" {
+		t.Fatalf("managedRepo(speechd-spiel) = %q, %v", got, ok)
+	}
+	probe := DoneProbe{Kind: probeIssueClosed, Repo: "tuna-os/speechd-spiel", Number: 1}
+	if why := checkDoneProbe(cfg, &probe); why != "" {
+		t.Fatalf("done_probe rejected managed speechd-spiel: %s", why)
+	}
+}
+
 func TestDeployConfigsCopilotFallback(t *testing.T) {
 	for _, f := range []string{"deploy/hive.toml.reef", "deploy/hive.toml.school"} {
 		t.Run(f, func(t *testing.T) {

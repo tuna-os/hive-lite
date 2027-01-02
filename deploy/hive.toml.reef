@@ -25,6 +25,7 @@ repos = [
   "tuna-os/proton-unofficial-sdk",
   "tuna-os/tuta-unofficial-sdk",
   "tuna-os/ohio",
+  "tuna-os/speechd-spiel",
 ]
 peer_configs = ["/var/home/james/.config/hive-lite/school/hive.toml"]
 poll_interval_sec = 120
